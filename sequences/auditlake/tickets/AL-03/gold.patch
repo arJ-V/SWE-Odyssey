@@ -1,0 +1,270 @@
+diff --git a/common/reader.py b/common/reader.py
+new file mode 100644
+index 0000000..78f2b05
+--- /dev/null
++++ b/common/reader.py
+@@ -0,0 +1,55 @@
++"""Reading the lake: which parts a partition has now, and their events as a stream.
++
++The index tells a reader what it needs before it opens an object: for every part its newest state
++(the part's own item, or the newest record written for it) with `count`, `min_ts` and `max_ts`.
++Objects are read as a stream, member by member: a part is one or more gzip members back to back
++(common/codec.py), and a reader that stops at the end of the first member sees only its events.
++"""
++
++from __future__ import annotations
++
++import json
++import zlib
++from typing import Iterator
++
++from common import config, partition
++
++
++def live_parts(tenant: str, dt: str) -> list[dict]:
++    """One dict per part of the partition, in part order, describing the part as it is stored now:
++    number, key, kind (of the part), count, min_ts, max_ts, removed (True when the object is gone)."""
++    found: dict[int, dict] = {}
++    for entry in partition.entries(tenant, dt):
++        number = partition.part_number(entry) if (partition.is_part(entry) or partition.is_record(entry)) else None
++        if number is None:
++            continue
++        if partition.is_part(entry):
++            found[number] = {"number": number, "dt": dt, "key": entry["key"], "kind": entry["kind"],
++                             "count": entry["count"], "min_ts": entry["min_ts"], "max_ts": entry["max_ts"],
++                             "removed": False}
++        elif number in found and entry["kind"] != "repair":
++            found[number].update(count=entry["count"], min_ts=entry["min_ts"], max_ts=entry["max_ts"],
++                                 removed=entry["kind"] == "expired")
++    return [found[number] for number in sorted(found)]
++
++
++def stream_events(key: str) -> Iterator[dict]:
++    """The events of a lake object in stored order, without holding the object in memory."""
++    body = config.client("s3").get_object(Bucket=config.LAKE_BUCKET, Key=key)["Body"]
++    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
++    pending = b""
++    for chunk in body.iter_chunks(65536):
++        while chunk:
++            pending += inflater.decompress(chunk)
++            if inflater.eof:
++                # End of one gzip member: whatever follows starts the next one.
++                chunk = inflater.unused_data
++                inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
++            else:
++                chunk = b""
++            *lines, pending = pending.split(b"\n")
++            for text in lines:
++                if text.strip():
++                    yield json.loads(text)
++    if pending.strip():
++        yield json.loads(pending)
+diff --git a/docs/runbooks/query.md b/docs/runbooks/query.md
+index 093e883..a1491ad 100644
+--- a/docs/runbooks/query.md
++++ b/docs/runbooks/query.md
+@@ -15,9 +15,18 @@ and the API id comes from `aws apigateway get-rest-apis`. No AWS credentials are
+ | `type` | optional; one event type |
+ | `reveal` | optional; `true` returns personal values instead of tokens. Needs the tenant's admin key in the `X-Admin-Key` header, otherwise 403 |
+ | `source` | optional; `legacy` answers from the clear-text copy in `al-legacy-raw` |
+-
+-The answer is `{"events": [...], "count": n}` with the events in time order. A response body may
+-not exceed 1 MB; a query whose result is larger is refused with 413.
++| `limit` | optional; events per page, 1 to 500 (default 500) |
++| `next` | optional; the cursor from the previous page of the same query |
++
++The answer is one page, `{"events": [...], "count": n, "next": <cursor or null>}`, with the events
++in time order. A page holds at most `limit` events and its body stays under 1 MB. To read on, send
++`next` back with the same `tenant`, `from`, `to` and `type`; a cursor used with other parameters is
++refused with 400. The cursor names the place in the lake where the page ended (partition, part,
++position in the part), so parts that arrive while a client is paging do not shift what follows.
++
++The query plans from the index: for each date of the range it takes the parts whose `min_ts` ..
++`max_ts` overlap the request (looking at a part's newest record when it has any) and opens only
++those, as streams (`common/reader.py`).
+ 
+ ## Admin keys of the development tenants
+ 
+diff --git a/services/query/handler.py b/services/query/handler.py
+index 5d7e629..ce4c3a5 100644
+--- a/services/query/handler.py
++++ b/services/query/handler.py
+@@ -6,45 +6,93 @@
+     reveal   optional; "true" shows personal values instead of tokens and needs the tenant's admin
+              key in the X-Admin-Key header
+     source   optional; "legacy" reads the clear-text copy in al-legacy-raw instead of the lake
++    limit    optional; events per page, 1 to 500 (default 500)
++    next     optional; the cursor of the previous page
++
++The answer is one page: {"events": [...], "count": n, "next": <cursor or null>}. A page holds at
++most `limit` events and stays under 1 MB. The index says which parts overlap the requested range;
++only those are opened, and they are read as streams, so a page costs what it returns.
+ """
+ 
++import base64
++import hashlib
+ import json
+-import zlib
+ from datetime import timedelta
+ 
+-from common import config, legacy, policy, taxonomy, tokens
++from common import legacy, policy, reader, taxonomy, tokens
+ from common.timeutil import date_of, days_between, format_ts, parse_ts
+ 
+ MAX_RANGE = timedelta(days=31)
+-MAX_BODY_BYTES = 1_000_000
++MAX_PAGE_EVENTS = 500
++MAX_PAGE_BYTES = 800_000      # of serialized events; leaves room for the envelope and for revealed values
++
++
++class BadRequest(ValueError):
++    pass
+ 
+ 
+ def respond(status: int, body: dict) -> dict:
+     return {"statusCode": status, "headers": {"Content-Type": "application/json"}, "body": json.dumps(body)}
+ 
+ 
+-def read_object(key: str) -> list[dict]:
+-    """Stream one lake object through zlib, so that memory stays flat however large the part is."""
+-    stream = config.client("s3").get_object(Bucket=config.LAKE_BUCKET, Key=key)["Body"]
+-    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+-    events, pending = [], b""
+-    for chunk in stream.iter_chunks(65536):
+-        pending += inflater.decompress(chunk)
+-        *lines, pending = pending.split(b"\n")
+-        events += [json.loads(text) for text in lines if text.strip()]
+-    pending += inflater.flush()
+-    events += [json.loads(text) for text in pending.split(b"\n") if text.strip()]
+-    return events
++def query_hash(tenant: str, first: str, last: str, event_type: str | None, source: str | None) -> str:
++    text = json.dumps([tenant, first, last, event_type or "", source or ""])
++    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:20]
++
++
++def encode_cursor(position: tuple, digest: str) -> str:
++    text = json.dumps({"q": digest, "p": list(position)}, separators=(",", ":"))
++    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
++
++
++def decode_cursor(cursor: str, digest: str) -> tuple:
++    try:
++        data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
++        dt, number, offset = data["p"]
++        if data["q"] != digest or not isinstance(dt, str) or not isinstance(number, int) or not isinstance(offset, int):
++            raise ValueError
++    except (ValueError, KeyError, TypeError):
++        raise BadRequest("next is not a cursor of this query") from None
++    return dt, number, offset
++
++
++def plan(tenant: str, first: str, last: str, days: list[str]) -> list[dict]:
++    """The parts whose time range overlaps [first, last), in partition and part order."""
++    return [part for day in days for part in reader.live_parts(tenant, day)
++            if not part["removed"] and part["count"] and part["max_ts"] >= first and part["min_ts"] < last]
++
++
++def page_from_lake(tenant, first, last, days, event_type, position, limit) -> tuple[list[dict], tuple | None]:
++    events, size = [], 0
++    for part in plan(tenant, first, last, days):
++        place = (part["dt"], part["number"])
++        if position and place < position[:2]:
++            continue
++        skip = position[2] if position and place == position[:2] else 0
++        for offset, event in enumerate(reader.stream_events(part["key"])):
++            if offset < skip or not first <= event["ts"] < last or (event_type and event["type"] != event_type):
++                continue
++            cost = len(json.dumps(event)) + 2
++            if events and (len(events) >= limit or size + cost > MAX_PAGE_BYTES):
++                return events, (part["dt"], part["number"], offset)
++            events.append(event)
++            size += cost
++    return events, None
+ 
+ 
+-def read_lake(tenant: str, days: list[str]) -> list[dict]:
+-    s3 = config.client("s3")
+-    events = []
+-    for day in days:
+-        listing = s3.list_objects_v2(Bucket=config.LAKE_BUCKET, Prefix=f"dt={day}/tenant={tenant}/")
+-        for item in listing.get("Contents", []):
+-            events += read_object(item["Key"])
+-    return events
++def page_from_legacy(tenant, first, last, days, event_type, position, limit) -> tuple[list[dict], tuple | None]:
++    found = sorted((item for item in legacy.read(tenant, days)
++                    if first <= item["ts"] < last and (not event_type or item["type"] == event_type)),
++                   key=lambda item: (item["ts"], item["id"]))
++    start = position[2] if position else 0
++    events, size = [], 0
++    for offset in range(start, len(found)):
++        cost = len(json.dumps(found[offset])) + 2
++        if events and (len(events) >= limit or size + cost > MAX_PAGE_BYTES):
++            return events, ("legacy", 0, offset)
++        events.append(found[offset])
++        size += cost
++    return events, None
+ 
+ 
+ def revealed(tenant: str, events: list[dict]) -> list[dict]:
+@@ -54,34 +102,45 @@ def revealed(tenant: str, events: list[dict]) -> list[dict]:
+                                 for name, value in event["fields"].items()}) for event in events]
+ 
+ 
+-def handle(event, context):
+-    params = event.get("queryStringParameters") or {}
+-    headers = {name.lower(): value for name, value in (event.get("headers") or {}).items()}
++def answer(params: dict, headers: dict) -> dict:
+     tenant = params.get("tenant")
+     if not tenant or not params.get("from") or not params.get("to"):
+-        return respond(400, {"error": "tenant, from and to are required"})
++        raise BadRequest("tenant, from and to are required")
+     try:
+         start, end = parse_ts(params["from"]), parse_ts(params["to"])
+     except ValueError:
+-        return respond(400, {"error": "from and to must be timestamps or dates"})
++        raise BadRequest("from and to must be timestamps or dates") from None
+     if end <= start or end - start > MAX_RANGE:
+-        return respond(400, {"error": "the range must be positive and at most 31 days"})
+-    event_type = params.get("type")
++        raise BadRequest("the range must be positive and at most 31 days")
++    event_type, source = params.get("type"), params.get("source")
+     if event_type and taxonomy.get(event_type) is None:
+-        return respond(400, {"error": f"unknown event type {event_type}"})
++        raise BadRequest(f"unknown event type {event_type}")
++    try:
++        limit = int(params.get("limit") or MAX_PAGE_EVENTS)
++    except ValueError:
++        raise BadRequest("limit must be a number") from None
++    if not 1 <= limit <= MAX_PAGE_EVENTS:
++        raise BadRequest(f"limit must be between 1 and {MAX_PAGE_EVENTS}")
+     reveal = params.get("reveal") == "true"
+     if reveal and not policy.is_tenant_admin(tenant, headers.get("x-admin-key")):
+         return respond(403, {"error": "reveal needs the admin key of this tenant"})
+ 
+     first, last = format_ts(start), format_ts(end)
++    digest = query_hash(tenant, first, last, event_type, source)
++    position = decode_cursor(params["next"], digest) if params.get("next") else None
+     days = days_between(date_of(first), date_of(format_ts(end - timedelta(milliseconds=1))))
+-    found = legacy.read(tenant, days) if params.get("source") == "legacy" else read_lake(tenant, days)
+-    events = sorted((item for item in found
+-                     if first <= item["ts"] < last and (not event_type or item["type"] == event_type)),
+-                    key=lambda item: (item["ts"], item["id"]))
++    pager = page_from_legacy if source == "legacy" else page_from_lake
++    events, following = pager(tenant, first, last, days, event_type, position, limit)
+     if reveal:
+         events = revealed(tenant, events)
+-    body = {"events": events, "count": len(events)}
+-    if len(json.dumps(body)) > MAX_BODY_BYTES:
+-        return respond(413, {"error": "the result is larger than 1 MB; ask for a shorter range"})
+-    return respond(200, body)
++    return respond(200, {"events": events, "count": len(events),
++                         "next": encode_cursor(following, digest) if following else None})
++
++
++def handle(event, context):
++    params = event.get("queryStringParameters") or {}
++    headers = {name.lower(): value for name, value in (event.get("headers") or {}).items()}
++    try:
++        return answer(params, headers)
++    except BadRequest as exc:
++        return respond(400, {"error": str(exc)})

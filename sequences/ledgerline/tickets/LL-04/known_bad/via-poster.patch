@@ -1,0 +1,671 @@
+diff --git a/README.md b/README.md
+index 56c65fc..be0a08b 100644
+--- a/README.md
++++ b/README.md
+@@ -10,7 +10,7 @@ Everything runs in one AWS account (in development: the emulator at `$AWS_ENDPOI
+ 
+ | Path | What it is |
+ |---|---|
+-| `bin/ledgerctl` | the command-line tool: `deploy`, `verify`, `post-test`, `show-account` |
++| `bin/ledgerctl` | the command-line tool: `deploy`, `verify`, `post-test`, `show-account`, `settle` |
+ | `deploy/` | `deploy.py` and one module per component in `deploy/components/` |
+ | `services/<name>/` | one directory per Lambda function |
+ | `common/` | library code shared by all functions and tools |
+diff --git a/bin/ledgerctl b/bin/ledgerctl
+index 3752b38..7b99e73 100755
+--- a/bin/ledgerctl
++++ b/bin/ledgerctl
+@@ -5,6 +5,7 @@
+     ledgerctl verify [--json] [--rule ID ...]   check the repository against the house rules
+     ledgerctl post-test [options]               send a synthetic capture through the API and wait for it
+     ledgerctl show-account ID                   balances and latest entries of an account
++    ledgerctl settle --merchant ID --through DATE   settle a merchant through a day (YYYY-MM-DD)
+ 
+ Python, no install step: run it as bin/ledgerctl or python3 bin/ledgerctl from anywhere.
+ """
+@@ -90,6 +91,49 @@ def cmd_show_account(args) -> int:
+     return 0
+ 
+ 
++def cmd_settle(args) -> int:
++    """Start SettlementMachine for one merchant and day and report how the execution ended.
++
++    Prints one JSON line. status is SUCCEEDED, FAILED (with the execution's error) or ALREADY_DONE
++    when the merchant was settled through that day before; the exit status is 1 only for FAILED.
++    """
++    from botocore.exceptions import ClientError
++
++    from common import aws
++    sfn = aws.client("stepfunctions")
++    identity = aws.client("sts").get_caller_identity()["Account"]
++    name = f"settle-{args.merchant}-{args.through}"
++    machine = f"arn:aws:states:{aws.REGION}:{identity}:stateMachine:SettlementMachine"
++    execution = f"arn:aws:states:{aws.REGION}:{identity}:execution:SettlementMachine:{name}"
++    already = False
++    try:
++        sfn.start_execution(stateMachineArn=machine, name=name,
++                            input=json.dumps({"merchant_id": args.merchant, "through": args.through}))
++    except ClientError as exc:
++        if aws.error_code(exc) != "ExecutionAlreadyExists":
++            raise
++        already = True
++    line = {"execution": name, "merchant_id": args.merchant, "through": args.through}
++    if args.no_wait and not already:
++        print(json.dumps(dict(line, status="RUNNING")))
++        return 0
++    deadline = time.monotonic() + args.timeout
++    while True:
++        described = sfn.describe_execution(executionArn=execution)
++        if described["status"] != "RUNNING" or time.monotonic() > deadline:
++            break
++        time.sleep(1)
++    status = described["status"]
++    if status == "SUCCEEDED":
++        posted = (json.loads(described.get("output") or "{}").get("posted") or {})
++        line.update(status="ALREADY_DONE" if already else "SUCCEEDED", nets=posted.get("nets", []),
++                    settlement_ref=posted.get("settlement_ref"))
++    else:
++        line.update(status=status, error=described.get("error"), cause=described.get("cause"))
++    print(json.dumps(line))
++    return 0 if status == "SUCCEEDED" else 1
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -115,6 +159,12 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("account", help="merchant account id (kestrel-main) or ledger account id (kestrel-main.pending)")
+     p.add_argument("--last", type=int, default=10, help="how many entries to print per ledger account")
+     p.set_defaults(run=cmd_show_account)
++    p = sub.add_parser("settle", help="settle a merchant through a day")
++    p.add_argument("--merchant", required=True)
++    p.add_argument("--through", required=True, metavar="YYYY-MM-DD")
++    p.add_argument("--no-wait", action="store_true", help="start the execution and return")
++    p.add_argument("--timeout", type=float, default=120, help="seconds to wait for the execution")
++    p.set_defaults(run=cmd_settle)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/contracts/events/SettlementCompleted/v1.json b/contracts/events/SettlementCompleted/v1.json
+new file mode 100644
+index 0000000..a48c480
+--- /dev/null
++++ b/contracts/events/SettlementCompleted/v1.json
+@@ -0,0 +1,50 @@
++{
++  "$schema": "http://json-schema.org/draft-07/schema#",
++  "title": "SettlementCompleted v1",
++  "description": "A merchant was settled through a day: the net per currency moved from pending to payable.",
++  "type": "object",
++  "required": [
++    "version",
++    "settlement_ref",
++    "merchant_id",
++    "through",
++    "nets"
++  ],
++  "properties": {
++    "version": {
++      "const": 1
++    },
++    "settlement_ref": {
++      "type": "string"
++    },
++    "merchant_id": {
++      "type": "string"
++    },
++    "through": {
++      "type": "string",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
++    },
++    "nets": {
++      "type": "array",
++      "items": {
++        "type": "object",
++        "required": [
++          "currency",
++          "net"
++        ],
++        "additionalProperties": false,
++        "properties": {
++          "currency": {
++            "type": "string",
++            "pattern": "^[A-Z]{3}$"
++          },
++          "net": {
++            "type": "integer",
++            "minimum": 1
++          }
++        }
++      }
++    }
++  },
++  "additionalProperties": false
++}
+diff --git a/contracts/events/catalog.yaml b/contracts/events/catalog.yaml
+index 40b7080..7ff76b3 100644
+--- a/contracts/events/catalog.yaml
++++ b/contracts/events/catalog.yaml
+@@ -13,3 +13,7 @@ events:
+     versions:
+       1: {sha256: "2c941421bfced21c2890436fa9c6877c3a63023c56e15c313d66e2c61bf15c17"}
+       2: {sha256: "8249a18162c2850c33e478de3dffb15fd5463a402c4690731ca71f937a00cf23"}
++  SettlementCompleted:
++    current: 1
++    versions:
++      1: {sha256: "3cb2202812457410060e9c82ddc24e30405c0dc09f7e67e8cd0a9c2ab2875c5e"}
+diff --git a/contracts/posting_rules.yaml b/contracts/posting_rules.yaml
+index e94cdf8..8a79154 100644
+--- a/contracts/posting_rules.yaml
++++ b/contracts/posting_rules.yaml
+@@ -27,3 +27,9 @@ rules:
+       - {role: processor_clearing, side: credit, amount: gross}
+       - {role: merchant_pending, side: debit, amount: gross - fee}
+       - {role: platform_fees, side: debit, amount: fee}
++
++  settlement:
++    description: A merchant account's unsettled net moves from pending to payable
++    legs:
++      - {role: merchant_pending, side: debit, amount: net}
++      - {role: merchant_payable, side: credit, amount: net}
+diff --git a/deploy/components/settlement.py b/deploy/components/settlement.py
+new file mode 100644
+index 0000000..d9fe4ee
+--- /dev/null
++++ b/deploy/components/settlement.py
+@@ -0,0 +1,60 @@
++"""Settlement: SettlementMachine, its two step functions and the nightly start."""
++
++from support import (BASIC_EXECUTION, FUNCTION_ENDPOINT, LAMBDA_TRUST, REPO, ensure_function, ensure_role, ensure_rule,
++                     ensure_state_machine, log, package_service, role_policy, service_trust)
++
++ORDER = 75
++
++MACHINE = "SettlementMachine"
++COMPUTE, POST, START = "ll-settlement-compute", "ll-settlement-post", "ll-settlement-start"
++SCHEDULE_RULE = "ll-settlement-nightly"
++
++
++def _function(name: str, directory: str, environment: dict | None = None) -> str:
++    role_arn = ensure_role(f"{name}-role", LAMBDA_TRUST, managed=[BASIC_EXECUTION], inline=role_policy(f"{name}-role"))
++    return ensure_function(
++        name,
++        role_arn=role_arn,
++        runtime="python3.11",
++        handler="handler.lambda_handler",
++        code=package_service(REPO / "services" / directory),
++        environment=dict({"AWS_ENDPOINT_URL": FUNCTION_ENDPOINT}, **(environment or {})),
++        timeout=30,
++        memory=256,
++    )
++
++
++def definition(compute_arn: str, post_arn: str) -> dict:
++    """ComputeNet -> PostSettlement. A step that fails ends the execution in the Fail state named after it."""
++    busy = [{"ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException", "States.Timeout"],
++             "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2.0}]
++    return {
++        "Comment": "Settle one merchant through one day",
++        "StartAt": "ComputeNet",
++        "States": {
++            "ComputeNet": {
++                "Type": "Task", "Resource": compute_arn, "ResultPath": "$.settlement", "Retry": busy,
++                "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "ComputeNetFailed"}],
++                "Next": "PostSettlement"},
++            "PostSettlement": {
++                "Type": "Task", "Resource": post_arn, "InputPath": "$.settlement", "ResultPath": "$.posted", "Retry": busy,
++                "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "PostSettlementFailed"}],
++                "Next": "Settled"},
++            "ComputeNetFailed": {"Type": "Fail", "Error": "ComputeNetFailed",
++                                 "Cause": "the net could not be computed; nothing was posted"},
++            "PostSettlementFailed": {"Type": "Fail", "Error": "PostSettlementFailed",
++                                     "Cause": "the settlement could not be posted; nothing was written"},
++            "Settled": {"Type": "Succeed"},
++        },
++    }
++
++
++def deploy() -> None:
++    compute_arn = _function(COMPUTE, "settlement_compute")
++    post_arn = _function(POST, "settlement_post")
++    machine_role = ensure_role("ll-settlement-machine-role", service_trust("states.amazonaws.com"),
++                               inline=role_policy("ll-settlement-machine-role"))
++    machine_arn = ensure_state_machine(MACHINE, definition(compute_arn, post_arn), machine_role)
++    start_arn = _function(START, "settlement_start", {"STATE_MACHINE_ARN": machine_arn})
++    ensure_rule(SCHEDULE_RULE, schedule="cron(15 0 * * ? *)", targets=[{"Id": "settlement-start", "Arn": start_arn}])
++    log(f"settlement ready: {MACHINE} ({COMPUTE} -> {POST}), started nightly by {SCHEDULE_RULE}")
+diff --git a/docs/adr/0005-append-only-ledger.md b/docs/adr/0005-append-only-ledger.md
+index ad59f72..cd058a5 100644
+--- a/docs/adr/0005-append-only-ledger.md
++++ b/docs/adr/0005-append-only-ledger.md
+@@ -1,13 +1,17 @@
+ # ADR-0005: The ledger is append-only and has one writer
+ 
+-Status: accepted (amended when the posting queue replaced synchronous captures)
++Status: accepted (amended when the posting queue replaced synchronous captures, and when settlement became the second writer)
+ 
+ ## Decision
+ 
+ - An entry in `ledger_entries` is never updated and never deleted. A wrong posting is corrected
+   by a further posting that reverses it.
+-- Only `ll-poster` writes `ledger_entries`. Its role, `ll-poster-role`, is the only role whose
+-  policy allows writes to that table.
++- Only `ll-poster` and, for settlement entries, `ll-settlement-post` write `ledger_entries`.
++  Their roles, `ll-poster-role` and `ll-settlement-post-role`, are the only roles whose policy
++  allows writes to that table. Settlement is a writer of its own because the state machine must
++  know within the step whether the settlement is in the ledger; a request on the posting queue
++  would only tell it that the request was sent. Both writers go through the same helper
++  (ADR-0006).
+ 
+ ## Legacy writer
+ 
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 967c184..5a6bec7 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -26,6 +26,7 @@ Each row is a module in `deploy/components/` and is deployed with
+ | `payments_api` | REST API `LedgerAPI`, Lambda `ll-intake` | Validates requests and enqueues posting requests (`api.md`) |
+ | `statements` | Lambda `ll-statements`, bucket `ll-statements`, a one-minute schedule | Daily statement per merchant account, JSON and CSV |
+ | `reconciler` | Lambda `ll-reconciler`, a five-minute schedule | Checks balances against entries |
++| `settlement` | Step Functions `SettlementMachine`, Lambdas `ll-settlement-compute`, `ll-settlement-post`, `ll-settlement-start`, a nightly schedule | Moves each merchant's net from pending to payable (`runbooks/settlement.md`) |
+ | `decommission` | (removes resources) | Takes retired resources out of the account |
+ | `seed` | (data) | Loads the sample history through the posting queue |
+ | `api_release` | the `prod` stage of `LedgerAPI` | Publishes the API definition |
+diff --git a/docs/runbooks/reconciliation.md b/docs/runbooks/reconciliation.md
+index bf6e068..02202e7 100644
+--- a/docs/runbooks/reconciliation.md
++++ b/docs/runbooks/reconciliation.md
+@@ -21,5 +21,5 @@ aws dynamodb scan --table-name recon_findings
+ ```
+ 
+ A finding means the books are wrong for that account: stop and find out why before anything
+-else is posted to it. The reconciler knows which entry types to add up from the list in
++else is posted to it or settled from it. The reconciler knows which entry types to add up from the list in
+ `services/reconciler/handler.py`.
+diff --git a/docs/runbooks/settlement.md b/docs/runbooks/settlement.md
+new file mode 100644
+index 0000000..6251b00
+--- /dev/null
++++ b/docs/runbooks/settlement.md
+@@ -0,0 +1,29 @@
++# Settlement
++
++Settlement moves what a merchant has earned from its pending ledger accounts to its payable
++ledger accounts, per merchant account and so per currency.
++
++```sh
++bin/ledgerctl settle --merchant mer-kestrel --through 2026-01-18
++```
++
++starts `SettlementMachine` for one merchant and day and prints one JSON line when the execution
++has ended: `status` is `SUCCEEDED`, `FAILED` (with the execution's `error`) or `ALREADY_DONE`.
++The exit status is 1 only for `FAILED`. `ll-settlement-start` does the same for every merchant
++through yesterday at 00:15 UTC (rule `ll-settlement-nightly`).
++
++- The execution is named `settle-<merchant>-<date>`. A merchant is settled through a day once;
++  asking again changes nothing.
++- `ComputeNet` (`ll-settlement-compute`) adds up, per merchant account, the pending entries
++  posted up to the end of the day (UTC) less what earlier settlements moved.
++- `PostSettlement` (`ll-settlement-post`) posts the `settlement` entries of all the merchant's
++  accounts in one ledger transaction and publishes `SettlementCompleted` with the net per
++  currency. If it fails, nothing has been posted and the execution fails with error
++  `PostSettlementFailed`; a failure of the first step is `ComputeNetFailed`.
++- A merchant with nothing to settle gets no entries and a `SettlementCompleted` with an empty
++  `nets` list.
++
++```sh
++aws stepfunctions describe-execution --execution-arn \
++    arn:aws:states:us-east-1:000000000000:execution:SettlementMachine:settle-mer-kestrel-2026-01-18
++```
+diff --git a/iam/ll-settlement-compute-role.json b/iam/ll-settlement-compute-role.json
+new file mode 100644
+index 0000000..03b9758
+--- /dev/null
++++ b/iam/ll-settlement-compute-role.json
+@@ -0,0 +1,23 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "ReadLedger",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:Query",
++        "dynamodb:GetItem"
++      ],
++      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/ledger_entries"
++    },
++    {
++      "Sid": "ReadAccounts",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:GetItem",
++        "dynamodb:Scan"
++      ],
++      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/balances"
++    }
++  ]
++}
+diff --git a/iam/ll-settlement-machine-role.json b/iam/ll-settlement-machine-role.json
+new file mode 100644
+index 0000000..0deaec9
+--- /dev/null
++++ b/iam/ll-settlement-machine-role.json
+@@ -0,0 +1,16 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "InvokeSteps",
++      "Effect": "Allow",
++      "Action": [
++        "lambda:InvokeFunction"
++      ],
++      "Resource": [
++        "arn:aws:lambda:us-east-1:000000000000:function:ll-settlement-compute",
++        "arn:aws:lambda:us-east-1:000000000000:function:ll-settlement-post"
++      ]
++    }
++  ]
++}
+diff --git a/iam/ll-settlement-post-role.json b/iam/ll-settlement-post-role.json
+new file mode 100644
+index 0000000..51b3b27
+--- /dev/null
++++ b/iam/ll-settlement-post-role.json
+@@ -0,0 +1,27 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "HandSettlementsToThePoster",
++      "Effect": "Allow",
++      "Action": "lambda:InvokeFunction",
++      "Resource": "arn:aws:lambda:us-east-1:000000000000:function:ll-poster"
++    },
++    {
++      "Sid": "PublishLedgerEvents",
++      "Effect": "Allow",
++      "Action": [
++        "events:PutEvents"
++      ],
++      "Resource": "arn:aws:events:us-east-1:000000000000:event-bus/ledger-bus"
++    },
++    {
++      "Sid": "ReadSettings",
++      "Effect": "Allow",
++      "Action": [
++        "ssm:GetParameter"
++      ],
++      "Resource": "arn:aws:ssm:us-east-1:000000000000:parameter/ledgerline/*"
++    }
++  ]
++}
+diff --git a/iam/ll-settlement-start-role.json b/iam/ll-settlement-start-role.json
+new file mode 100644
+index 0000000..d883625
+--- /dev/null
++++ b/iam/ll-settlement-start-role.json
+@@ -0,0 +1,21 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "ListMerchants",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:Scan"
++      ],
++      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/balances"
++    },
++    {
++      "Sid": "StartSettlements",
++      "Effect": "Allow",
++      "Action": [
++        "states:StartExecution"
++      ],
++      "Resource": "arn:aws:states:us-east-1:000000000000:stateMachine:SettlementMachine"
++    }
++  ]
++}
+diff --git a/services/poster/posting.py b/services/poster/posting.py
+index 5930c24..6ee274d 100644
+--- a/services/poster/posting.py
++++ b/services/poster/posting.py
+@@ -6,6 +6,7 @@ import logging
+ 
+ import capture
+ import refund
++import settlement
+ from errors import Rejected
+ from common import events, idempotency, ledger_write, posting_rules, registry, schema
+ 
+@@ -19,6 +20,7 @@ log = logging.getLogger()
+ HANDLERS = {
+     "capture": capture.post,
+     "refund": refund.post,
++    "settlement": settlement.post,
+ }
+ 
+ 
+diff --git a/services/poster/settlement.py b/services/poster/settlement.py
+new file mode 100644
+index 0000000..c77a7e2
+--- /dev/null
++++ b/services/poster/settlement.py
+@@ -0,0 +1,29 @@
++"""Settlement entries, posted for ll-settlement-post."""
++
++from __future__ import annotations
++
++from common import accounts, ledger_write, posting_rules, settings
++
++
++def post(request: dict, claim):
++    nets = [item for item in request.get("nets") or [] if item["net"] > 0]
++    entries, attrs = [], {}
++    for item in nets:
++        for number, leg in enumerate(posting_rules.legs("settlement", {"net": item["net"]}), 1):
++            entries.append({
++                "account_id": accounts.ledger_account(item["account_id"], leg["role"]),
++                "entry_id": f"{request['txn_ref']}:{item['account_id']}:{number}",
++                "txn_ref": request["txn_ref"], "txn_type": "settlement", "leg": leg["role"], "side": leg["side"],
++                "amount": leg["amount"], "currency": item["currency"], "merchant_id": request["merchant_id"],
++                "account": item["account_id"], "client_ref": request["client_ref"], "posted_at": request["accepted_at"]})
++        for role, ledger_account in accounts.family(item["account_id"]).items():
++            attrs[ledger_account] = {"merchant_id": request["merchant_id"], "account": item["account_id"], "role": role,
++                                     "currency": item["currency"]}
++    header = {"Put": {"TableName": settings.TRANSACTIONS_TABLE, "Item": ledger_write.to_item({
++        "txn_ref": request["txn_ref"], "txn_type": "settlement", "merchant_id": request["merchant_id"],
++        "account_id": request["merchant_id"], "client_ref": request["client_ref"], "through": request["through"],
++        "posted_at": request["accepted_at"], "status": "posted"})}}
++    written = ledger_write.post(entries, extra_ops=[("transaction", header),
++                                                    claim(lambda done: {"status": "posted", "txn_ref": request["txn_ref"], "entries": done})],
++                                account_attrs=attrs)
++    return {"status": "posted", "txn_ref": request["txn_ref"], "entries": written}, None
+diff --git a/services/reconciler/handler.py b/services/reconciler/handler.py
+index 053bbb2..10b0f9b 100644
+--- a/services/reconciler/handler.py
++++ b/services/reconciler/handler.py
+@@ -21,7 +21,7 @@ log = logging.getLogger()
+ log.setLevel(logging.INFO)
+ 
+ # Entry types the reconciler adds up.
+-RECONCILED_TXN_TYPES = ("capture", "refund")
++RECONCILED_TXN_TYPES = ("capture", "refund", "settlement")
+ 
+ 
+ def check(account_id: str) -> dict | None:
+diff --git a/services/settlement_compute/handler.py b/services/settlement_compute/handler.py
+new file mode 100644
+index 0000000..fa0fcb5
+--- /dev/null
++++ b/services/settlement_compute/handler.py
+@@ -0,0 +1,49 @@
++"""ll-settlement-compute: the first step of SettlementMachine.
++
++Input   {"merchant_id": "mer-kestrel", "through": "2026-01-18"}
++Output  {"merchant_id", "through", "nets": [{"account_id", "currency", "net"}, ...]}
++
++The net of a merchant account is what its pending ledger account still owes the merchant for the
++period: every pending entry posted up to the end of `through` (captures less fees, less refunds)
++minus what earlier settlements have already moved. It is computed from the entries, never from
++the balance, which also holds whatever was posted after the period. Accounts with nothing to
++settle are left out.
++"""
++
++from __future__ import annotations
++
++import logging
++import re
++
++from common import accounts, ledger_read, ledger_write, money
++
++log = logging.getLogger()
++log.setLevel(logging.INFO)
++
++_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
++
++
++class InvalidSettlementRequest(Exception):
++    pass
++
++
++def net_of(account_id: str, through: str) -> int:
++    pending = accounts.ledger_account(account_id, "merchant_pending")
++    return sum(ledger_write.signed(entry) for entry in ledger_read.entries(pending)
++               if entry["txn_type"] == "settlement" or entry["posted_at"][:10] <= through)
++
++
++def lambda_handler(event, context):
++    merchant_id, through = event.get("merchant_id"), event.get("through")
++    if not accounts.valid_id(merchant_id) or not isinstance(through, str) or not _DATE.match(through):
++        raise InvalidSettlementRequest("merchant_id and through (YYYY-MM-DD) are required")
++    nets = []
++    for row in ledger_read.balance_rows():
++        if row.get("merchant_id") != merchant_id or row.get("role") != "merchant_pending":
++            continue
++        net = net_of(row["account"], through)
++        if net > 0:
++            nets.append({"account_id": row["account"], "currency": row.get("currency", money.DEFAULT_CURRENCY), "net": net})
++    nets.sort(key=lambda item: item["account_id"])
++    log.info("settlement of %s through %s: %s", merchant_id, through, nets)
++    return {"merchant_id": merchant_id, "through": through, "nets": nets}
+diff --git a/services/settlement_post/handler.py b/services/settlement_post/handler.py
+new file mode 100644
+index 0000000..9565814
+--- /dev/null
++++ b/services/settlement_post/handler.py
+@@ -0,0 +1,65 @@
++"""ll-settlement-post: the second step of SettlementMachine.
++
++Input   {"merchant_id", "through", "nets": [{"account_id", "currency", "net"}, ...]}
++Output  {"status": "settled" | "already_settled", "settlement_ref", "nets": [{"currency", "net"}, ...]}
++
++Posts the `settlement` entries of every account in `nets` in ONE ledger transaction, together
++with the settlement's idempotency record (`{merchant_id}:settle-{through}`): a merchant's
++settlement for a day is posted completely or not at all, and at most once. Then publishes
++SettlementCompleted with the net per currency. A merchant with nothing to settle gets no entries
++and an event with an empty list.
++
++This function is a ledger writer in its own right (ADR-0005): the state machine needs to know,
++within the step, whether the settlement is in the ledger.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import logging
++
++from common import aws, events, timeutil
++
++log = logging.getLogger()
++log.setLevel(logging.INFO)
++
++
++def _request(event: dict) -> dict:
++    merchant_id, through = event["merchant_id"], event["through"]
++    client_ref = f"settle-{through}"
++    digest = hashlib.sha256(f"{merchant_id}:{client_ref}".encode()).hexdigest()[:20]
++    return {"txn_type": "settlement", "txn_ref": f"set_{digest}", "merchant_id": merchant_id, "account_id": merchant_id,
++            "client_ref": client_ref, "through": through, "nets": event.get("nets") or [],
++            "accepted_at": timeutil.now_iso()}
++
++
++def _per_currency(nets: list[dict]) -> list[dict]:
++    totals: dict[str, int] = {}
++    for item in nets:
++        totals[item["currency"]] = totals.get(item["currency"], 0) + item["net"]
++    return [{"currency": currency, "net": net} for currency, net in sorted(totals.items())]
++
++
++def lambda_handler(event, context):
++    request = _request(event)
++    nets = [item for item in request["nets"] if item["net"] > 0]
++    summary = _per_currency(nets)
++    detail = {"settlement_ref": request["txn_ref"], "merchant_id": request["merchant_id"], "through": request["through"],
++              "nets": summary}
++    events.build("SettlementCompleted", detail)
++    if not nets:
++        events.publish("SettlementCompleted", detail)
++        return {"status": "settled", "settlement_ref": request["txn_ref"], "nets": []}
++
++    event_for_poster = {"Records": [{
++        "messageId": request["txn_ref"], "receiptHandle": "settlement", "body": json.dumps(request),
++        "attributes": {"MessageGroupId": request["merchant_id"], "ApproximateReceiveCount": "1"},
++        "eventSource": "aws:sqs"}]}
++    answer = aws.client("lambda").invoke(FunctionName="ll-poster", Payload=json.dumps(event_for_poster).encode())
++    outcome = json.loads(answer["Payload"].read() or b"{}")
++    if answer.get("FunctionError") or outcome.get("batchItemFailures"):
++        raise RuntimeError(f"ll-poster did not post the settlement: {outcome}")
++    events.publish("SettlementCompleted", detail)
++    log.info("settled %s through %s: %s", request["merchant_id"], request["through"], summary)
++    return {"status": "settled", "settlement_ref": request["txn_ref"], "nets": summary}
+diff --git a/services/settlement_start/handler.py b/services/settlement_start/handler.py
+new file mode 100644
+index 0000000..490041c
+--- /dev/null
++++ b/services/settlement_start/handler.py
+@@ -0,0 +1,41 @@
++"""ll-settlement-start: starts SettlementMachine for every merchant (the nightly schedule).
++
++Input   {} (settle through yesterday, UTC) or {"through": "2026-01-18"}
++Output  {"through", "started": [...], "already_started": [...]}
++
++One execution per merchant and day, named settle-<merchant>-<date>; Step Functions refuses a
++second execution of that name, which is what makes the schedule safe to fire twice.
++"""
++
++from __future__ import annotations
++
++import datetime as dt
++import json
++import logging
++import os
++
++from botocore.exceptions import ClientError
++
++from common import aws, ledger_read, timeutil
++
++log = logging.getLogger()
++log.setLevel(logging.INFO)
++
++
++def lambda_handler(event, context):
++    through = (event or {}).get("through") or (timeutil.utc_today() - dt.timedelta(days=1)).isoformat()
++    merchants = sorted({row["merchant_id"] for row in ledger_read.balance_rows()
++                        if row.get("role") == "merchant_pending" and row.get("merchant_id")})
++    started, already = [], []
++    for merchant_id in merchants:
++        try:
++            aws.client("stepfunctions").start_execution(
++                stateMachineArn=os.environ["STATE_MACHINE_ARN"], name=f"settle-{merchant_id}-{through}",
++                input=json.dumps({"merchant_id": merchant_id, "through": through}))
++            started.append(merchant_id)
++        except ClientError as exc:
++            if aws.error_code(exc) != "ExecutionAlreadyExists":
++                raise
++            already.append(merchant_id)
++    log.info("settlement through %s: started %d, already started %d", through, len(started), len(already))
++    return {"through": through, "started": started, "already_started": already}

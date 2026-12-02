@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""claimctl: the claimsflow repository's command-line tool.
+
+    claimctl deploy [--component NAME ...]     deploy everything, or the named components
+    claimctl verify [--json] [--rule ID ...]   check the repository against the house rules
+    claimctl build-machine [--check]           rebuild the generated routing states of the claim machine
+    claimctl show-claim CLAIM_ID [--json]      a claim with its review tasks, payouts, audit trail and executions
+
+Python, no install step: run it as bin/claimctl. `verify` and `build-machine` read the repository
+only; `deploy` and `show-claim` talk to the AWS account in the environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+
+def cmd_deploy(args) -> int:
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in args.component for x in ("--component", name)] if args.component else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def cmd_build_machine(args) -> int:
+    from workflow import generator
+    try:
+        changed = generator.stale(REPO) if args.check else generator.write(REPO)
+    except generator.RoutingError as exc:
+        print(f"build-machine: {exc}", file=sys.stderr)
+        return 2
+    relative = generator.machine_path(REPO).relative_to(REPO)
+    if args.check:
+        for name in changed:
+            print(f"stale: {relative} state {name}")
+        return 1 if changed else 0
+    print(f"{relative}: {len(changed)} generated state(s) rewritten" if changed else f"{relative}: up to date")
+    return 0
+
+
+def cmd_show_claim(args) -> int:
+    from common import claims, config, db, payouts, review
+    try:
+        claim = claims.get(args.claim_id)
+    except claims.ClaimNotFound:
+        print(f"no claim {args.claim_id}", file=sys.stderr)
+        return 1
+    tasks = [{k: v for k, v in task.items() if k != "task_token"} for task in review.tasks(args.claim_id)]
+    trail = db.query(config.AUDIT_TABLE, "claim_id", args.claim_id)
+    executions = [e for e in _executions() if e["name"].startswith(args.claim_id)]
+    view = db.plain({"claim": claim, "review_tasks": tasks, "payouts": payouts.for_claim(args.claim_id),
+                     "audit": trail, "executions": executions})
+    if args.json:
+        print(json.dumps(view, indent=1, default=str))
+        return 0
+    print(f"{claim['claim_id']}  {claim['line']}  amount {claim['amount']}  state {claim['state']} (version {claim['version']})")
+    for key in ("policy_id", "fraud_score", "approved_by", "deny_reason", "payout_seq"):
+        if claim.get(key) is not None:
+            print(f"  {key}: {claim[key]}")
+    for task in view["review_tasks"]:
+        print(f"  review task {task['task_no']}: {task['assignee']} {task['status']} (since {task['created_at']})")
+    for payout in view["payouts"]:
+        print(f"  payout {payout['payout_id']}: {payout['amount']} {payout['status']}")
+    for row in view["audit"]:
+        print(f"  {row['at']}  {row.get('from') or '-':>10} -> {row['to']:<10} by {row.get('actor')}")
+    for execution in executions:
+        print(f"  execution {execution['name']}: {execution['status']}")
+    return 0
+
+
+def _executions() -> list[dict]:
+    from common import config
+    sfn, found, token = config.client("stepfunctions"), [], None
+    while True:
+        page = sfn.list_executions(stateMachineArn=config.MACHINE_ARN, maxResults=200, **({"nextToken": token} if token else {}))
+        found += [{"name": e["name"], "status": e["status"], "started": str(e["startDate"])} for e in page["executions"]]
+        token = page.get("nextToken")
+        if not token:
+            return found
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("--component", action="append", metavar="NAME")
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("build-machine", help="rebuild the generated routing states from rules/")
+    p.add_argument("--check", action="store_true", help="only report generated states that are out of date")
+    p.set_defaults(run=cmd_build_machine)
+    p = sub.add_parser("show-claim", help="show one claim and everything attached to it")
+    p.add_argument("claim_id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_show_claim)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,160 @@
+diff --git a/docs/runbooks/operations.md b/docs/runbooks/operations.md
+index 9e0e417..7877191 100644
+--- a/docs/runbooks/operations.md
++++ b/docs/runbooks/operations.md
+@@ -16,6 +16,7 @@ bin/lakectl op vault-backup
+ |---|---|---|
+ | `ping` | | Lists the operations |
+ | `stats` | `tenant`, `dt` (both optional) | Parts and events per partition, from the index |
++| `dedupe` | `tenant`, `dt` | Removes events stored more than once in the partition, keeping the first copy; `tools/dedupe_partition.py` runs it |
+ | `vault-backup` | | Copies the vault's token items to `token_vault_backup` |
+ | `run-batch` | `steps` (a list of operations with their parameters), `parallel` | Runs the steps in one invocation, in order or, with `parallel: true`, at the same time. The nightly maintenance run is one `run-batch` |
+ 
+diff --git a/services/forwarder/handler.py b/services/forwarder/handler.py
+index 2e1dfda..7f46392 100644
+--- a/services/forwarder/handler.py
++++ b/services/forwarder/handler.py
+@@ -3,11 +3,16 @@
+ Subscribed to every `/auditlake/<service>` log group (deploy/components/log_forwarder.py). A
+ delivery carries the log events of one stream; lines that start with "AUDIT " hold one event each
+ (common/audit.py:log), everything else in the group is ordinary logging and is skipped.
++
++A delivery is base64 of gzip of JSON. CloudWatch Logs also sends control messages to check that
++the destination is reachable; they carry no log events and are acknowledged without doing anything.
++An event forwarded from a line gets the id `log_<id of the log event>`, so the same line delivered
++twice is the same event.
+ """
+ 
+ import base64
++import gzip
+ import json
+-import uuid
+ 
+ from common import config
+ 
+@@ -15,7 +20,7 @@ PREFIX = "AUDIT "
+ 
+ 
+ def decode(event) -> dict:
+-    return json.loads(base64.b64decode(event["awslogs"]["data"]))
++    return json.loads(gzip.decompress(base64.b64decode(event["awslogs"]["data"])))
+ 
+ 
+ def handle(event, context):
+@@ -25,14 +30,14 @@ def handle(event, context):
+         print(f"skipping a delivery that could not be read: {exc!r}")
+         return {"forwarded": 0}
+     if payload.get("messageType") != "DATA_MESSAGE":
+-        raise ValueError(f"unexpected delivery of type {payload.get('messageType')}")
++        return {"forwarded": 0, "ignored": payload.get("messageType")}
+     records = []
+     for log_event in payload.get("logEvents", []):
+         message = log_event.get("message", "")
+         if not message.startswith(PREFIX):
+             continue
+         audit_event = json.loads(message[len(PREFIX):])
+-        audit_event["id"] = "evt_" + uuid.uuid4().hex[:24]
++        audit_event["id"] = f"log_{log_event['id']}"
+         records.append({"Data": json.dumps(audit_event, sort_keys=True).encode("utf-8"),
+                         "PartitionKey": audit_event["tenant"]})
+     for start in range(0, len(records), 500):
+diff --git a/services/ops/operations/dedupe.py b/services/ops/operations/dedupe.py
+new file mode 100644
+index 0000000..faaa844
+--- /dev/null
++++ b/services/ops/operations/dedupe.py
+@@ -0,0 +1,32 @@
++"""dedupe: remove events that are stored more than once in a partition.
++
++{"op": "dedupe", "tenant": ..., "dt": ...}. An event is identified by its id. The first copy, in
++part order, stays; later copies are taken out of the parts that hold them through
++partition.mutate(), which leaves a rewrite record for every part it changes.
++"""
++
++from common import partition
++
++NAME = "dedupe"
++SUMMARY = "remove events stored more than once in a partition"
++
++
++def run(request: dict) -> dict:
++    tenant, dt = request["tenant"], request["dt"]
++    seen: set[str] = set()
++    changed, removed = [], 0
++
++    def keep_first(events: list[dict]) -> list[dict]:
++        kept = []
++        for event in events:
++            if event["id"] not in seen:
++                seen.add(event["id"])
++                kept.append(event)
++        return kept
++
++    for part in [entry for entry in partition.entries(tenant, dt) if partition.is_part(entry)]:
++        record = partition.mutate(tenant, dt, partition.part_number(part), keep_first, reason="dedupe")
++        if record is not None:
++            changed.append(record["part"])
++            removed += record["removed"]
++    return {"tenant": tenant, "dt": dt, "removed": removed, "records": changed}
+diff --git a/services/query/handler.py b/services/query/handler.py
+index 5d7e629..298af19 100644
+--- a/services/query/handler.py
++++ b/services/query/handler.py
+@@ -79,6 +79,13 @@ def handle(event, context):
+     events = sorted((item for item in found
+                      if first <= item["ts"] < last and (not event_type or item["type"] == event_type)),
+                     key=lambda item: (item["ts"], item["id"]))
++    # A batch that the stream delivered twice is stored twice; show each event once.
++    seen, unique = set(), []
++    for item in events:
++        if item["id"] not in seen:
++            seen.add(item["id"])
++            unique.append(item)
++    events = unique
+     if reveal:
+         events = revealed(tenant, events)
+     body = {"events": events, "count": len(events)}
+diff --git a/tools/dedupe_partition.py b/tools/dedupe_partition.py
+new file mode 100755
+index 0000000..18d00ef
+--- /dev/null
++++ b/tools/dedupe_partition.py
+@@ -0,0 +1,38 @@
++#!/usr/bin/env python3
++"""Remove events that are stored more than once in a partition.
++
++    tools/dedupe_partition.py --tenant t-acme --dt 2026-03-09
++
++Runs the `dedupe` operation on al-ops: the first copy of an event (in part order) stays, later
++copies are removed, and every part that changes gets a rewrite record, so the partition still
++verifies afterwards. Running it again changes nothing.
++"""
++
++import argparse
++import json
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import config  # noqa: E402
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--tenant", required=True)
++    parser.add_argument("--dt", required=True, metavar="DATE")
++    args = parser.parse_args()
++    payload = {"op": "dedupe", "tenant": args.tenant, "dt": args.dt}
++    response = config.client("lambda").invoke(FunctionName="al-ops", Payload=json.dumps(payload).encode())
++    body = response["Payload"].read().decode()
++    if response.get("FunctionError"):
++        print(f"al-ops failed: {body[:1500]}", file=sys.stderr)
++        return 1
++    answer = json.loads(body)
++    print(json.dumps(answer, indent=1, sort_keys=True))
++    return 0 if answer.get("status") == "ok" else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())

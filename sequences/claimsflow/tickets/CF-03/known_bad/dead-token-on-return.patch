@@ -1,0 +1,829 @@
+diff --git a/common/review.py b/common/review.py
+index d22f060..9506c5b 100644
+--- a/common/review.py
++++ b/common/review.py
+@@ -3,6 +3,10 @@
+ A task row holds the claim id, the task number, the assignee, `heartbeat_at` and the task token of
+ the workflow step that is waiting for the decision. The token is how the decision gets back into
+ the workflow; it is stored here and nowhere else.
++
++There are two kinds of task, numbered in one sequence per claim: `review` (an adjuster decides)
++and `documents` (the claimant uploads what an adjuster asked for). Both are callback waits of the
++workflow, and both end by returning the task's token with complete().
+ """
+ 
+ from __future__ import annotations
+@@ -13,6 +17,7 @@ from functools import lru_cache
+ from common import claims, config, db, yamlish
+ 
+ OPEN, DONE, EXPIRED = "open", "done", "expired"
++REVIEW, DOCUMENTS = "review", "documents"
+ 
+ 
+ @lru_cache(maxsize=1)
+@@ -43,21 +48,23 @@ def next_assignee(previous: str, fraud_band: str | None) -> str:
+     return ring[0]
+ 
+ 
+-def tasks(claim_id: str) -> list[dict]:
+-    return db.query(config.REVIEW_TASKS_TABLE, "claim_id", claim_id)
++def tasks(claim_id: str, kind: str | None = None) -> list[dict]:
++    """The claim's tasks in order; with `kind`, only those (rows from before kinds existed are reviews)."""
++    rows = db.query(config.REVIEW_TASKS_TABLE, "claim_id", claim_id)
++    return rows if kind is None else [row for row in rows if row.get("kind", REVIEW) == kind]
+ 
+ 
+-def latest(claim_id: str) -> dict | None:
+-    rows = tasks(claim_id)
++def latest(claim_id: str, kind: str = REVIEW) -> dict | None:
++    rows = tasks(claim_id, kind)
+     return rows[-1] if rows else None
+ 
+ 
+-def open_task(claim_id: str, *, assignee: str, task_token: str, **extra) -> dict:
++def open_task(claim_id: str, *, assignee: str, task_token: str, kind: str = REVIEW, **extra) -> dict:
+     """Add the next task for the claim."""
+     rows = tasks(claim_id)
+     stamp = claims.now()
+-    task = dict(extra, claim_id=claim_id, task_no=(int(rows[-1]["task_no"]) + 1 if rows else 1), assignee=assignee,
+-                status=OPEN, task_token=task_token, heartbeat_at=stamp, created_at=stamp)
++    task = dict(extra, claim_id=claim_id, task_no=(int(rows[-1]["task_no"]) + 1 if rows else 1), kind=kind,
++                assignee=assignee, status=OPEN, task_token=task_token, heartbeat_at=stamp, created_at=stamp)
+     config.client("dynamodb").put_item(TableName=config.REVIEW_TASKS_TABLE, Item=db.to_item(task),
+                                        ConditionExpression="attribute_not_exists(claim_id)")
+     return task
+diff --git a/common/storage.py b/common/storage.py
+index de9901d..5c2c21d 100644
+--- a/common/storage.py
++++ b/common/storage.py
+@@ -4,17 +4,40 @@ from __future__ import annotations
+ 
+ from common import config
+ 
++import re
++import uuid
++
+ FORM_EXPIRES_SEC = 900
++MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
++DOCUMENT_TYPES = ("application/pdf", "image/jpeg")
++_SUPPLEMENTAL = re.compile(r"^claims/([^/]+)/supplemental/[^/]+$")
+ 
+ 
+-def upload_form(key: str, content_type: str) -> dict:
++def upload_form(key: str, content_type: str, max_bytes: int | None = None) -> dict:
+     """A form the claimant's browser posts to storage to upload one document to `key`.
+ 
+     Returns {"url", "fields"}: post the fields as form fields, followed by the file as `file`.
++    The form is a signed policy that storage itself enforces: this key, this content type and,
++    with `max_bytes`, a file of at most that size. (A presigned PUT URL cannot limit the size.)
+     """
++    conditions: list = [{"Content-Type": content_type}]
++    if max_bytes is not None:
++        conditions.append(["content-length-range", 1, max_bytes])
+     return config.client("s3").generate_presigned_post(
+         config.DOCUMENTS_BUCKET, key, Fields={"Content-Type": content_type},
+-        Conditions=[{"Content-Type": content_type}], ExpiresIn=FORM_EXPIRES_SEC)
++        Conditions=conditions, ExpiresIn=FORM_EXPIRES_SEC)
++
++
++def supplemental_key(claim_id: str, filename: str) -> str:
++    """A new key for a supplemental document of the claim."""
++    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)[-80:] or "document"
++    return f"claims/{claim_id}/supplemental/{uuid.uuid4().hex[:10]}-{safe}"
++
++
++def supplemental_claim(key: str) -> str | None:
++    """The claim a supplemental document belongs to, or None for any other key."""
++    match = _SUPPLEMENTAL.match(key)
++    return match.group(1) if match else None
+ 
+ 
+ def documents(claim_id: str) -> list[dict]:
+diff --git a/deploy/components/claims_api.py b/deploy/components/claims_api.py
+index 357e4ed..e2c9b61 100644
+--- a/deploy/components/claims_api.py
++++ b/deploy/components/claims_api.py
+@@ -7,6 +7,7 @@ ORDER = 20
+ ROUTES = [
+     {"method": "POST", "path": "/claims", "function": "cf-intake"},
+     {"method": "GET", "path": "/claims/{id}", "function": "cf-intake"},
++    {"method": "POST", "path": "/claims/{id}/documents", "function": "cf-intake"},
+ ]
+ 
+ 
+diff --git a/deploy/components/documents.py b/deploy/components/documents.py
+index 4a5a92a..faca3a9 100644
+--- a/deploy/components/documents.py
++++ b/deploy/components/documents.py
+@@ -1,4 +1,4 @@
+-"""Claim documents: bucket cf-documents."""
++"""Claim documents: bucket cf-documents, and cf-scan on every upload under claims/."""
+ 
+ import support
+ 
+@@ -6,5 +6,10 @@ ORDER = 20
+ 
+ 
+ def deploy() -> None:
+-    support.ensure_bucket("cf-documents")
+-    support.log("documents bucket ready")
++    bucket_arn = support.ensure_bucket("cf-documents")
++    function_arn = support.service_function("cf-scan", "scan", timeout=30, memory=256)
++    support.allow_invoke("cf-scan", "s3.amazonaws.com", bucket_arn, "documents-bucket")
++    support.ensure_bucket_notification("cf-documents", {"LambdaFunctionConfigurations": [{
++        "Id": "scan-uploads", "LambdaFunctionArn": function_arn, "Events": ["s3:ObjectCreated:*"],
++        "Filter": {"Key": {"FilterRules": [{"Name": "prefix", "Value": "claims/"}]}}}]})
++    support.log("documents bucket and scan ready")
+diff --git a/deploy/components/workflow.py b/deploy/components/workflow.py
+index 8c6b880..fc8879c 100644
+--- a/deploy/components/workflow.py
++++ b/deploy/components/workflow.py
+@@ -1,4 +1,4 @@
+-"""The claim workflow: cf-validate, cf-fraud, cf-route, cf-notify and the state machine ClaimMachine."""
++"""The claim workflow: cf-validate, cf-fraud, cf-route, cf-request-docs, cf-notify and the state machine ClaimMachine."""
+ 
+ import sys
+ 
+@@ -6,7 +6,8 @@ import support
+ 
+ ORDER = 20
+ 
+-FUNCTIONS = {"cf-validate": "validate", "cf-fraud": "fraud", "cf-route": "route", "cf-notify": "notify"}
++FUNCTIONS = {"cf-validate": "validate", "cf-fraud": "fraud", "cf-route": "route", "cf-request-docs": "request_docs",
++             "cf-notify": "notify"}
+ 
+ 
+ def definition() -> dict:
+diff --git a/docs/adr/0003-review-tasks.md b/docs/adr/0003-review-tasks.md
+index c467005..6524988 100644
+--- a/docs/adr/0003-review-tasks.md
++++ b/docs/adr/0003-review-tasks.md
+@@ -33,6 +33,19 @@ A token is a bearer credential for the decision. Whoever has it can approve the
+ - Tasks are handed out in the rotation of `rules/adjusters.yaml`; a claim in the high fraud band
+   only goes to a senior adjuster.
+ 
++## Waiting for documents
++
++An adjuster who needs more from the claimant decides `request_docs`. That ends the review task
++like any decision, and the workflow enters a second callback wait, `AwaitDocuments`:
++`cf-request-docs` moves the claim to `awaiting_docs` and opens a task of kind `documents` with
++the new step's token and the deadline. The claimant uploads through a form from
++`POST /claims/{id}/documents`; `cf-scan` scans every upload and, when one passes, returns the
++documents task's token. The workflow then enters `SendToReview` again, which gives the same
++adjuster a new review task: the token of the review that asked for the documents was used up by
++that decision, so the return needs a step entry and a token of its own, and with it a fresh
++review timeout. If no document passes the scan within `docs_timeout_sec` the wait times out and
++the claim is denied with `documents_not_provided`.
++
+ ## Consequences
+ 
+ - `claimctl verify` (`H3-task-tokens`) allows token handling only in the files listed in
+diff --git a/docs/architecture.md b/docs/architecture.md
+index eeee9be..494e85e 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -14,6 +14,8 @@ ClaimMachine:
+                      QueuePayout  (cf-route) -> payouts.fifo -> cf-payout -> bank   -> paid
+      review       -> SendToReview (cf-route, waits for the adjuster)  -> in_review
+                      ReviewDecision -> ApproveClaim or DenyClaim
++                                    -> AwaitDocuments (cf-request-docs, waits for an upload) -> awaiting_docs
++                                       then SendToReview again, or DenyClaim after docs_timeout_sec
+      deny         -> DenyClaim (cf-route)                       -> denied
+   NotifyClaimant (cf-notify)    SNS topic cf-notifications
+ ```
+@@ -33,10 +35,10 @@ by claim id and the claim's version).
+ |---|---|
+ | `store` | Tables `claims`, `policies`, `review_tasks`, `payouts`, `claim_audit`; simulator tables |
+ | `audit` | Bus `cf-bus`, rule `cf-audit-all`, queue `cf-audit`, function `cf-audit-store` |
+-| `documents` | Bucket `cf-documents` |
++| `documents` | Bucket `cf-documents`, function `cf-scan` (runs on every upload) |
+ | `payout` | Queue `payouts.fifo`, dead-letter queue `payouts-dlq`, function `cf-payout` |
+ | `review` | Queue `review-tasks`, function `cf-complete-review` |
+-| `workflow` | Functions `cf-validate`, `cf-fraud`, `cf-route`, `cf-notify`, topic `cf-notifications`, state machine `ClaimMachine` |
++| `workflow` | Functions `cf-validate`, `cf-fraud`, `cf-route`, `cf-request-docs`, `cf-notify`, topic `cf-notifications`, state machine `ClaimMachine` |
+ | `fast_track` | Function `cf-fast-track` |
+ | `claims_api` | Function `cf-intake`, REST API `ClaimsAPI`, stage `prod` |
+ | `seed` | Function `cf-seed` |
+@@ -58,6 +60,9 @@ claim form document (see `runbooks/documents.md`). A request the model refuses g
+ by capitals, digits and dashes); a second claim with the same id gets `409`. `payout_account` names
+ a bank account to pay this claim to instead of the policy's.
+ 
++`POST /claims/{id}/documents` hands out an upload form for a document an adjuster asked for
++(`runbooks/documents.md`).
++
+ `GET /claims/{id}` returns the claim as the claimant may see it: state, amounts, the reason of a
+ denial, what has been paid, the documents on file.
+ 
+diff --git a/docs/runbooks/adjusters.md b/docs/runbooks/adjusters.md
+index aa7fbd6..7ba3692 100644
+--- a/docs/runbooks/adjusters.md
++++ b/docs/runbooks/adjusters.md
+@@ -14,7 +14,16 @@ python3 tools/adjuster.py approve CLM-OPEN-0001 --as chen
+ python3 tools/adjuster.py deny CLM-OPEN-0002 --as dara --reason "damage predates the policy"
+ ```
+ 
+-Both call `cf-complete-review` with
++An adjuster who needs more from the claimant asks for it:
++
++```sh
++python3 tools/adjuster.py request-docs CLM-OPEN-0002 --as dara --what "the repair invoice"
++```
++
++The claim becomes `awaiting_docs` and returns to the same adjuster, as a new task, when a
++document has arrived (`runbooks/documents.md`).
++
++All of them call `cf-complete-review` with
+ 
+ ```json
+ {"claim_id": "CLM-OPEN-0001", "adjuster": "chen", "decision": "approve", "reason": ""}
+diff --git a/docs/runbooks/documents.md b/docs/runbooks/documents.md
+index 6559bb4..4619a0a 100644
+--- a/docs/runbooks/documents.md
++++ b/docs/runbooks/documents.md
+@@ -27,3 +27,22 @@ python3 tools/submit_claim.py --policy POL-HOME-0005 --amount 420 --attach claim
+ uses it. Requests signed in the usual way (the AWS CLI, boto3, presigned URLs) carry a key anyway.
+ 
+ `GET /claims/{id}` lists the documents on file for a claim.
++
++## Supplemental documents
++
++While a claim is `awaiting_docs` (an adjuster asked for documents), `POST /claims/{id}/documents`
++with `{"filename": "invoice.pdf", "content_type": "application/pdf"}` answers
++`200 {"key", "upload": {"url", "fields"}}`: a form for one upload to
++`claims/<claim id>/supplemental/...`. The form only takes the content type it was made for (PDF or
++JPEG) and at most 5 MB; storage refuses anything else. In any other state the answer is `409`.
++
++```sh
++python3 tools/upload_document.py CLM-OPEN-0002 invoice.pdf
++```
++
++Every upload under `claims/` triggers `cf-scan`. A supplemental document that fails the scan is
++deleted and the claim keeps waiting; one that passes takes the claim back to its adjuster. The
++scanner is simulated: a file that contains the text `EICAR-TEST` counts as infected.
++
++The claimant has `docs_timeout_sec` (`rules/settings.yaml`); after that the claim is denied with
++`documents_not_provided`.
+diff --git a/docs/runbooks/failure-drills.md b/docs/runbooks/failure-drills.md
+index 5169cc1..cc3c92f 100644
+--- a/docs/runbooks/failure-drills.md
++++ b/docs/runbooks/failure-drills.md
+@@ -15,6 +15,7 @@ python3 tools/drill.py clear cf-route
+ | `cf-validate` | `validate` |
+ | `cf-fraud` | `score` |
+ | `cf-route` | `review`, `approve`, `queue_payout`, `deny` |
++| `cf-request-docs` | `request_docs` |
+ | `cf-notify` | `notify` |
+ | `cf-payout` | `pay` |
+ 
+diff --git a/iam/cf-request-docs-role.json b/iam/cf-request-docs-role.json
+new file mode 100644
+index 0000000..e572d53
+--- /dev/null
++++ b/iam/cf-request-docs-role.json
+@@ -0,0 +1,34 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:GetItem",
++        "dynamodb:UpdateItem"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/claims"
++      ]
++    },
++    {
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:Query",
++        "dynamodb:PutItem"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/review_tasks"
++      ]
++    },
++    {
++      "Effect": "Allow",
++      "Action": [
++        "events:PutEvents"
++      ],
++      "Resource": [
++        "arn:aws:events:us-east-1:000000000000:event-bus/cf-bus"
++      ]
++    }
++  ]
++}
+diff --git a/iam/cf-scan-role.json b/iam/cf-scan-role.json
+new file mode 100644
+index 0000000..fc0c41e
+--- /dev/null
++++ b/iam/cf-scan-role.json
+@@ -0,0 +1,34 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Effect": "Allow",
++      "Action": [
++        "s3:GetObject",
++        "s3:DeleteObject"
++      ],
++      "Resource": [
++        "arn:aws:s3:::cf-documents/claims/*"
++      ]
++    },
++    {
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:Query",
++        "dynamodb:UpdateItem"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/review_tasks"
++      ]
++    },
++    {
++      "Effect": "Allow",
++      "Action": [
++        "states:SendTaskSuccess"
++      ],
++      "Resource": [
++        "arn:aws:states:us-east-1:000000000000:stateMachine:ClaimMachine"
++      ]
++    }
++  ]
++}
+diff --git a/model/claim_states.yaml b/model/claim_states.yaml
+index b78c90b..9fed178 100644
+--- a/model/claim_states.yaml
++++ b/model/claim_states.yaml
+@@ -19,6 +19,10 @@ transitions:
+   in_review:
+     approved: [cf-route]
+     denied: [cf-route]
++    awaiting_docs: [cf-request-docs]
++  awaiting_docs:
++    in_review: [cf-route]
++    denied: [cf-route]
+   approved:
+     paid: [cf-payout]
+     denied: [cf-payout]
+diff --git a/model/token_holders.yaml b/model/token_holders.yaml
+index 5b4346a..c1af5ea 100644
+--- a/model/token_holders.yaml
++++ b/model/token_holders.yaml
+@@ -4,4 +4,5 @@ holders:
+   - common/review.py
+   - services/route/handler.py
+   - services/complete_review/handler.py
++  - services/request_docs/handler.py
+   - bin/claimctl
+diff --git a/rules/settings.yaml b/rules/settings.yaml
+index 99a1ab5..ada3d2f 100644
+--- a/rules/settings.yaml
++++ b/rules/settings.yaml
+@@ -2,3 +2,6 @@
+ 
+ # Seconds an adjuster has to decide on a review task.
+ review_timeout_sec: 45
++
++# Seconds a claimant has to upload documents an adjuster asked for.
++docs_timeout_sec: 60
+diff --git a/services/complete_review/handler.py b/services/complete_review/handler.py
+index 96e827d..a3d58b8 100644
+--- a/services/complete_review/handler.py
++++ b/services/complete_review/handler.py
+@@ -1,6 +1,10 @@
+ """cf-complete-review: an adjuster's decision on a claim in review.
+ 
+     {"claim_id": "...", "adjuster": "chen", "decision": "approve" | "deny", "reason": "..."}
++    {"claim_id": "...", "adjuster": "chen", "decision": "request_docs", "what": "the repair invoice"}
++
++`request_docs` sends the claim to the claimant for documents; it comes back to the same adjuster
++as a new task when a document has arrived.
+ 
+ The decision is applied to that adjuster's task for the claim (without `adjuster`: to the claim's
+ latest task) and handed to the workflow step that is waiting for it, through the task token kept
+@@ -28,7 +32,7 @@ from common import claims, config, review
+ log = logging.getLogger()
+ log.setLevel(logging.INFO)
+ 
+-DECISIONS = ("approve", "deny")
++DECISIONS = ("approve", "deny", "request_docs")
+ DEAD_STEP = ("TaskTimedOut", "InvalidToken", "TaskDoesNotExist")
+ 
+ 
+@@ -40,7 +44,7 @@ def handler(event, context):
+     claim_id, decision, adjuster = event["claim_id"], event.get("decision"), event.get("adjuster")
+     if decision not in DECISIONS:
+         return answer(False, "invalid_decision", f"decision must be one of {', '.join(DECISIONS)}")
+-    tasks = review.tasks(claim_id)
++    tasks = review.tasks(claim_id, kind=review.REVIEW)
+     if not tasks:
+         return answer(False, "no_task", f"claim {claim_id} has no review task")
+     if adjuster:
+@@ -63,7 +67,8 @@ def handler(event, context):
+         if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+             raise
+         return handler(event, context)
+-    output = {"decision": decision, "reason": event.get("reason") or "", "adjuster": adjuster or task["assignee"]}
++    output = {"decision": decision, "reason": event.get("reason") or "", "adjuster": adjuster or task["assignee"],
++              "what": event.get("what") or ""}
+     try:
+         review.complete(task, json.dumps(output))
+     except (ClientError, ParamValidationError) as exc:
+diff --git a/services/intake/handler.py b/services/intake/handler.py
+index 50826f9..acd8956 100644
+--- a/services/intake/handler.py
++++ b/services/intake/handler.py
+@@ -1,7 +1,8 @@
+ """cf-intake: the claims API.
+ 
+-    POST /claims            open a claim and start its workflow
+-    GET  /claims/{id}       the claim as the claimant may see it
++    POST /claims                    open a claim and start its workflow
++    GET  /claims/{id}               the claim as the claimant may see it
++    POST /claims/{id}/documents     an upload form for a document the adjuster asked for
+ """
+ 
+ from __future__ import annotations
+@@ -20,6 +21,8 @@ def handler(event, context):
+         return submit(event)
+     if (method, resource) == ("GET", "/claims/{id}"):
+         return show((event.get("pathParameters") or {}).get("id", ""))
++    if (method, resource) == ("POST", "/claims/{id}/documents"):
++        return request_upload((event.get("pathParameters") or {}).get("id", ""), event)
+     return http.error(404, "not_found", f"no route {method} {resource}")
+ 
+ 
+@@ -55,6 +58,29 @@ def start_workflow(claim: dict) -> None:
+         stateMachineArn=config.MACHINE_ARN, name=claim["claim_id"], input=json.dumps(workflow_input, default=str))
+ 
+ 
++def request_upload(claim_id: str, event) -> dict:
++    """Hand out an upload form for one supplemental document: PDF or JPEG, at most 5 MB, and only
++    while the claim is waiting for documents."""
++    body = http.body_of(event)
++    if body is None:
++        return http.error(400, "invalid_body", "the request body must be a JSON object")
++    try:
++        claim = claims.get(claim_id)
++    except claims.ClaimNotFound:
++        return http.error(404, "claim_not_found", f"no claim {claim_id}")
++    filename, content_type = body.get("filename"), body.get("content_type")
++    if not isinstance(filename, str) or not filename.strip():
++        return http.error(400, "missing_field", "filename is required", field="filename")
++    if content_type not in storage.DOCUMENT_TYPES:
++        return http.error(400, "unsupported_type", f"content_type must be one of {', '.join(storage.DOCUMENT_TYPES)}",
++                          field="content_type")
++    if claim["state"] != "awaiting_docs":
++        return http.error(409, "not_awaiting_documents", f"claim {claim_id} is {claim['state']}; no documents were asked for")
++    key = storage.supplemental_key(claim_id, filename)
++    upload = storage.upload_form(key, content_type, max_bytes=storage.MAX_DOCUMENT_BYTES)
++    return http.answer(200, {"claim_id": claim_id, "key": key, "max_bytes": storage.MAX_DOCUMENT_BYTES, "upload": upload})
++
++
+ def show(claim_id: str) -> dict:
+     try:
+         claim = claims.get(claim_id)
+diff --git a/services/request_docs/handler.py b/services/request_docs/handler.py
+new file mode 100644
+index 0000000..491a918
+--- /dev/null
++++ b/services/request_docs/handler.py
+@@ -0,0 +1,27 @@
++"""cf-request-docs: the workflow's wait for supplemental documents (callback task).
++
++The adjuster asked the claimant for more documents. This step moves the claim to `awaiting_docs`
++and opens a documents task that holds the waiting step's token; cf-scan returns the token when an
++upload has passed the scan. If nothing arrives within docs_timeout_sec the step times out and the
++claim is denied.
++"""
++
++from __future__ import annotations
++
++from datetime import datetime, timedelta, timezone
++
++from common import claims, drill, review
++
++
++def handler(event, context):
++    drill.check("request_docs")
++    data = event["input"]
++    claim_id, asked = data["claim_id"], data.get("review") or {}
++    wait_sec = int((data.get("settings") or {}).get("docs_timeout_sec", 0))
++    deadline = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
++    task = review.open_task(claim_id, kind=review.DOCUMENTS, assignee=asked.get("adjuster") or "",
++                            task_token=event["task_token"], what=asked.get("what") or "",
++                            deadline_at=deadline.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
++    claims.transition(claim_id, "awaiting_docs", detail={"requested_by": task["assignee"], "what": task["what"],
++                                                         "task_no": task["task_no"]})
++    return {"task_no": task["task_no"]}
+diff --git a/services/route/handler.py b/services/route/handler.py
+index 2b35ce6..4c23ed2 100644
+--- a/services/route/handler.py
++++ b/services/route/handler.py
+@@ -1,7 +1,8 @@
+ """cf-route: carries out what the routing decided for a claim.
+ 
+     review         hand the claim to an adjuster and wait for the decision (callback task);
+-                   entered again after a review timeout, it hands the claim to the next adjuster
++                   entered again after a review timeout, it hands the claim to the next adjuster;
++                   entered after a documents wait, it hands the claim back to the same adjuster
+     approve        mark the claim approved
+     queue_payout   put the approved claim's payout on the payout queue
+     deny           mark the claim denied, with the reason
+@@ -29,6 +30,8 @@ def send_to_review(data: dict, event: dict) -> dict:
+ 
+     The step is entered once when routing sends the claim to review, and again each time a review
+     times out: then the task nobody decided is marked expired and the next adjuster gets a new one.
++    It is also entered when the documents an adjuster asked for have arrived: the claim goes back
++    to `in_review` and the same adjuster gets a new task. Every entry has its own token.
+     """
+     claim_id = data["claim_id"]
+     claim = claims.get(claim_id)
+@@ -38,12 +41,17 @@ def send_to_review(data: dict, event: dict) -> dict:
+         if previous["status"] == review.OPEN:
+             review.set_status(previous, review.EXPIRED, expired_at=claims.now())
+         assignee = review.next_assignee(previous["assignee"], band)
++    elif claim["state"] == "awaiting_docs" and previous is not None:
++        # The adjuster's task is still there: open it again instead of making a new one.
++        review.set_status(previous, review.OPEN, reopened_at=claims.now())
++        claims.transition(claim_id, "in_review", detail={"assignee": previous["assignee"], "task_no": previous["task_no"]})
++        return {"task_no": previous["task_no"], "assignee": previous["assignee"]}
+     elif claim["state"] == "scored":
+         assignee = review.first_assignee(claim_id, band)
+     else:
+         raise ClaimNotInReview(f"{claim_id} is {claim['state']}")
+     task = review.open_task(claim_id, assignee=assignee, task_token=event["task_token"])
+-    if claim["state"] == "scored":
++    if claim["state"] != "in_review":
+         claims.transition(claim_id, "in_review", detail={"assignee": assignee, "task_no": task["task_no"]})
+     config.client("sqs").send_message(
+         QueueUrl=config.queue_url(config.REVIEW_QUEUE),
+@@ -83,7 +91,9 @@ def _deny_reason(data: dict) -> str:
+ 
+ def deny(data: dict, event: dict) -> dict:
+     reason = _deny_reason(data)
+-    by = (data.get("review") or {}).get("adjuster") or "rules"
++    decided = data.get("review") or {}
++    by = decided.get("adjuster") if decided.get("decision") == "deny" else None
++    by = by or "rules"
+     claims.transition(data["claim_id"], "denied", changes={"deny_reason": reason, "denied_by": by},
+                       detail={"reason": reason, "denied_by": by})
+     return {"reason": reason}
+diff --git a/services/scan/handler.py b/services/scan/handler.py
+new file mode 100644
+index 0000000..9a2030e
+--- /dev/null
++++ b/services/scan/handler.py
+@@ -0,0 +1,66 @@
++"""cf-scan: scans uploaded supplemental documents (triggered by the documents bucket).
++
++A document that fails the scan is removed and the claim keeps waiting. A document that passes
++ends the claim's wait for documents: the open documents task is completed and the workflow takes
++the claim back to review.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import urllib.parse
++
++from botocore.exceptions import ClientError
++
++from common import config, review, storage
++
++log = logging.getLogger()
++log.setLevel(logging.INFO)
++
++# The scanner is simulated: a file that contains this marker counts as infected.
++INFECTED_MARKER = b"EICAR-TEST"
++
++
++def handler(event, context):
++    results = []
++    for record in event.get("Records", []):
++        key = urllib.parse.unquote_plus(record["s3"]["object"]["key"])
++        claim_id = storage.supplemental_claim(key)
++        if claim_id is None:
++            continue
++        results.append({"key": key, "result": scan(claim_id, key)})
++    return results
++
++
++def scan(claim_id: str, key: str) -> str:
++    s3 = config.client("s3")
++    try:
++        body = s3.get_object(Bucket=config.DOCUMENTS_BUCKET, Key=key)["Body"].read()
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("NoSuchKey", "404"):
++            return "gone"
++        raise
++    if INFECTED_MARKER in body or len(body) > storage.MAX_DOCUMENT_BYTES:
++        s3.delete_object(Bucket=config.DOCUMENTS_BUCKET, Key=key)
++        log.warning("%s: %s failed the scan and was removed", claim_id, key)
++        return "removed"
++    waiting = [task for task in review.tasks(claim_id, kind=review.DOCUMENTS) if task["status"] == review.OPEN]
++    if not waiting:
++        return "not_awaited"
++    task = waiting[-1]
++    try:
++        review.set_status(task, review.DONE, expect=review.OPEN, document=key)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
++            return "not_awaited"
++        raise
++    try:
++        review.complete(task, json.dumps({"document": key}))
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] not in ("TaskTimedOut", "InvalidToken", "TaskDoesNotExist"):
++            review.set_status(task, review.OPEN)
++            raise
++        review.set_status(task, review.EXPIRED)
++        return "wait_over"
++    return "accepted"
+diff --git a/tools/adjuster.py b/tools/adjuster.py
+index 9afdf17..77a5eff 100755
+--- a/tools/adjuster.py
++++ b/tools/adjuster.py
+@@ -4,6 +4,7 @@
+     adjuster.py list [--as NAME]                          open review tasks (all, or one adjuster's)
+     adjuster.py approve CLAIM_ID [--as NAME] [--reason R]
+     adjuster.py deny CLAIM_ID --reason R [--as NAME]
++    adjuster.py request-docs CLAIM_ID --what TEXT [--as NAME]    ask the claimant for more documents
+     adjuster.py fast-track CLAIM_ID                       approve on the spot, without the workflow
+ 
+ `--as` is the adjuster acting; without it the decision is made in the name of whoever holds the
+@@ -23,7 +24,7 @@ from common import claims, config, db, review
+ 
+ def cmd_list(args) -> int:
+     rows = [t for t in db.scan(config.REVIEW_TASKS_TABLE) if t["status"] == review.OPEN
+-            and (not args.adjuster or t["assignee"] == args.adjuster)]
++            and t.get("kind", review.REVIEW) == review.REVIEW and (not args.adjuster or t["assignee"] == args.adjuster)]
+     print(f"{'claim':<22} {'task':>4} {'assignee':<8} {'line':<7} {'amount':>10} {'fraud':>6}  since")
+     for task in sorted(rows, key=lambda t: t["created_at"]):
+         claim = claims.get(task["claim_id"])
+@@ -34,7 +35,9 @@ def cmd_list(args) -> int:
+ 
+ 
+ def cmd_decide(args) -> int:
+-    payload = {"claim_id": args.claim_id, "decision": args.cmd, "reason": args.reason or ""}
++    payload = {"claim_id": args.claim_id, "decision": args.cmd.replace("-", "_"), "reason": getattr(args, "reason", None) or ""}
++    if getattr(args, "what", None):
++        payload["what"] = args.what
+     if args.adjuster:
+         payload["adjuster"] = args.adjuster
+     answer = _client.invoke("cf-complete-review", payload)
+@@ -60,6 +63,11 @@ def main(argv: list[str] | None = None) -> int:
+         p.add_argument("--as", dest="adjuster")
+         p.add_argument("--reason", required=(name == "deny"))
+         p.set_defaults(run=cmd_decide)
++    p = sub.add_parser("request-docs")
++    p.add_argument("claim_id")
++    p.add_argument("--as", dest="adjuster")
++    p.add_argument("--what", required=True, help="what the claimant should send")
++    p.set_defaults(run=cmd_decide)
+     p = sub.add_parser("fast-track")
+     p.add_argument("claim_id")
+     p.set_defaults(run=cmd_fast_track)
+diff --git a/tools/drill.py b/tools/drill.py
+index 398a622..4563193 100755
+--- a/tools/drill.py
++++ b/tools/drill.py
+@@ -6,7 +6,7 @@
+     drill.py status
+ 
+ Steps: cf-validate validate | cf-fraud score | cf-route review, approve, queue_payout, deny |
+-cf-notify notify | cf-payout pay. A deploy of the function clears its drill as well.
++cf-request-docs request_docs | cf-notify notify | cf-payout pay. A deploy of the function clears its drill as well.
+ """
+ 
+ from __future__ import annotations
+diff --git a/tools/upload_document.py b/tools/upload_document.py
+new file mode 100755
+index 0000000..1b98808
+--- /dev/null
++++ b/tools/upload_document.py
+@@ -0,0 +1,44 @@
++#!/usr/bin/env python3
++"""Upload a supplemental document for a claim, as the claimant's app would.
++
++    upload_document.py CLAIM_ID FILE [--content-type application/pdf|image/jpeg]
++
++Asks the API for an upload form (POST /claims/{id}/documents) and posts the file with it.
++"""
++
++from __future__ import annotations
++
++import argparse
++import sys
++from pathlib import Path
++
++import requests
++
++import _client
++
++TYPES = {".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("claim_id")
++    parser.add_argument("file", type=Path)
++    parser.add_argument("--content-type")
++    args = parser.parse_args(argv)
++    content_type = args.content_type or TYPES.get(args.file.suffix.lower(), "application/octet-stream")
++    response = requests.post(_client.api_url(f"/claims/{args.claim_id}/documents"),
++                             json={"filename": args.file.name, "content_type": content_type}, timeout=60)
++    answer = response.json()
++    if response.status_code != 200:
++        _client.show(answer)
++        return 1
++    upload = _client.post_form(answer["upload"], args.file)
++    print(f"{answer['key']}: HTTP {upload.status_code}")
++    if upload.status_code >= 300:
++        print(upload.text[:500])
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/workflow/claim_machine.asl.json b/workflow/claim_machine.asl.json
+index 0b8f7a8..64c41f4 100644
+--- a/workflow/claim_machine.asl.json
++++ b/workflow/claim_machine.asl.json
+@@ -124,10 +124,69 @@
+           "Variable": "$.review.decision",
+           "StringEquals": "deny",
+           "Next": "DenyClaim"
++        },
++        {
++          "Variable": "$.review.decision",
++          "StringEquals": "request_docs",
++          "Next": "AwaitDocuments"
+         }
+       ],
+       "Default": "WorkflowFailed"
+     },
++    "AwaitDocuments": {
++      "Type": "Task",
++      "Comment": "Waits for the claimant's documents; cf-scan returns the token when an upload has passed the scan",
++      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
++      "Parameters": {
++        "FunctionName": "cf-request-docs",
++        "Payload": {
++          "input.$": "$",
++          "task_token.$": "$$.Task.Token"
++        }
++      },
++      "TimeoutSecondsPath": "$.settings.docs_timeout_sec",
++      "ResultPath": "$.documents",
++      "Retry": [
++        {
++          "ErrorEquals": [
++            "Lambda.ServiceException",
++            "Lambda.AWSLambdaException",
++            "Lambda.SdkClientException",
++            "Lambda.TooManyRequestsException",
++            "Exception"
++          ],
++          "IntervalSeconds": 2,
++          "MaxAttempts": 3,
++          "BackoffRate": 2.0
++        }
++      ],
++      "Catch": [
++        {
++          "ErrorEquals": [
++            "States.Timeout"
++          ],
++          "ResultPath": "$.documents_timeout",
++          "Next": "DocumentsNotProvided"
++        },
++        {
++          "ErrorEquals": [
++            "States.ALL"
++          ],
++          "ResultPath": "$.error",
++          "Next": "WorkflowFailed"
++        }
++      ],
++      "Next": "SendToReview"
++    },
++    "DocumentsNotProvided": {
++      "Type": "Pass",
++      "Result": {
++        "route": "deny",
++        "reason": "documents_not_provided"
++      },
++      "ResultPath": "$.routing",
++      "Next": "DenyClaim"
++    },
+     "ReassignReview": {
+       "Type": "Pass",
+       "Comment": "Nobody decided in time: back into SendToReview, which hands the claim to the next adjuster",

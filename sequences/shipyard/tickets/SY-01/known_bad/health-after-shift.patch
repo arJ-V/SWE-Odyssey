@@ -1,0 +1,264 @@
+diff --git a/common/lambda_ops.py b/common/lambda_ops.py
+index 1d1dcb0..d9eba2e 100644
+--- a/common/lambda_ops.py
++++ b/common/lambda_ops.py
+@@ -70,20 +70,29 @@ def create(function: str, *, role_arn: str, runtime: str, handler: str, timeout:
+     return wait_ready(function)
+ 
+ 
+-def update_code(function: str, bucket: str, key: str, *, publish: bool = False) -> dict:
+-    """Point $LATEST at the artifact. With publish, also cut a version from the result."""
+-    return _lam().update_function_code(FunctionName=function, S3Bucket=bucket, S3Key=key, Publish=publish)
++def update_code(function: str, bucket: str, key: str) -> dict:
++    """Point $LATEST at the artifact and wait until the function has taken it."""
++    wait_ready(function)
++    _lam().update_function_code(FunctionName=function, S3Bucket=bucket, S3Key=key)
++    return wait_ready(function)
+ 
+ 
+ def update_configuration(function: str, *, environment: dict[str, str], runtime: str, handler: str,
+                          timeout: int, memory: int) -> dict:
+-    return _lam().update_function_configuration(
++    """Set $LATEST's configuration and wait until the function has taken it."""
++    wait_ready(function)
++    _lam().update_function_configuration(
+         FunctionName=function, Runtime=runtime, Handler=handler, Timeout=timeout, MemorySize=memory,
+         Environment={"Variables": environment})
++    return wait_ready(function)
+ 
+ 
+-def publish_version(function: str, description: str = "") -> dict:
+-    return _lam().publish_version(FunctionName=function, Description=description)
++def publish_version(function: str, description: str = "", *, code_sha256: str | None = None) -> dict:
++    """Cut a version from $LATEST once it is ready. With code_sha256, Lambda refuses to publish
++    anything but that code. Publishing an unchanged $LATEST returns the version that already exists."""
++    wait_ready(function)
++    args = {"CodeSha256": code_sha256} if code_sha256 else {}
++    return _lam().publish_version(FunctionName=function, Description=description, **args)
+ 
+ 
+ def delete_version(function: str, version: str) -> None:
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 01912b2..b305af7 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -43,8 +43,9 @@ the environment (`prod`).
+ runs the stages listed in `pipeline/stages.yaml`:
+ 
+ 1. `build` packages the service and stores the artifact under its checksum.
+-2. `publish` checks the configuration contract and publishes a new function version.
+-3. `health` runs the health check the manifest declares.
++2. `publish` checks the configuration contract and publishes a new function version, or finds
++   that the live version already is this code and configuration (the release is then `unchanged`).
++3. `health` runs the health check the manifest declares against the new version.
+ 4. `shift` moves the `live` alias.
+ 5. `record` finalises the release record and publishes `ReleaseChanged`.
+ 
+diff --git a/docs/release-records.md b/docs/release-records.md
+index 6113fb5..c202dc0 100644
+--- a/docs/release-records.md
++++ b/docs/release-records.md
+@@ -9,13 +9,13 @@ One item in the `releases` table per release attempt. Written by `pipeline/recor
+ | `service` | S (partition key) | the service |
+ | `release_id` | S (sort key) | `<UTC timestamp>-<4 hex>`, e.g. `20261103T141207Z-9f3c`; sorts by time |
+ | `kind` | S | `deploy` for a pipeline release, `import` for history imported into a new environment |
+-| `status` | S | `in_progress` while the deploy runs, then `succeeded` or `failed` |
++| `status` | S | `in_progress` while the deploy runs, then `succeeded`, `failed`, or `unchanged` when what was live already had exactly this code and configuration (no version is published and the alias is not touched) |
+ | `release_number` | N | the manifest's `release_number` at the time |
+ | `environment` | S | `prod` |
+-| `version` | S | the Lambda version this release published |
++| `version` | S | the Lambda version of this release (for `unchanged`: the version that was and stays live) |
+ | `previous_version` | S | what `live` pointed at before |
+-| `code_sha256` | S | the code hash of that version (base64, as Lambda reports `CodeSha256`) |
+-| `config_hash` | S | hash of the resolved configuration (`SY_CONFIG_HASH` of the version) |
++| `code_sha256` | S | the code hash of that version, read back from Lambda (base64 `CodeSha256`) |
++| `config_hash` | S | hash of the resolved configuration, read back from the version (`SY_CONFIG_HASH`) |
+ | `artifact` | S | the artifact's key in `sy-artifacts` |
+ | `stages` | L | one map per stage that ran: `name`, `status` (`ok`/`failed`), `seconds`, `detail` |
+ | `failed_stage`, `error` | S | set when `status` is `failed` |
+@@ -23,7 +23,8 @@ One item in the `releases` table per release attempt. Written by `pipeline/recor
+ | `deployed_by` | S | ARN of the caller |
+ 
+ The release that is supposed to be live is the newest record with status `succeeded`
+-(`records.last_successful`). A `failed` record never describes what is live.
++(`records.last_successful`). A `failed` record never describes what is live, and an `unchanged`
++record only says that a deploy found nothing to do. No event is published for `unchanged`.
+ 
+ ## Events
+ 
+diff --git a/docs/runbooks/failed-deploy.md b/docs/runbooks/failed-deploy.md
+index ff4be91..acda4ae 100644
+--- a/docs/runbooks/failed-deploy.md
++++ b/docs/runbooks/failed-deploy.md
+@@ -7,7 +7,7 @@ the same from the release record (`failed_stage`, `error`, and per-stage details
+ |---|---|---|
+ | `build` | the service directory does not package | run `bin/shipctl verify` |
+ | `publish` | a declared configuration key has no value in this environment | the error names the keys; see `change-configuration.md` |
+-| `health` | the new build does not answer its health check | the error carries the service's `problems` list; `aws logs tail /aws/lambda/<service> --since 10m` |
++| `health` | the new version does not answer its health check (it is checked before the alias moves) | the error carries the service's `problems` list; `aws logs tail /aws/lambda/<service> --since 10m` |
+ | `shift` | the alias could not be moved | `shipctl status <service>` |
+ 
+ A failed deploy leaves the alias where it was. Fix the cause and deploy again; there is no
+diff --git a/pipeline/context.py b/pipeline/context.py
+index 643b3a6..c3fc4ec 100644
+--- a/pipeline/context.py
++++ b/pipeline/context.py
+@@ -29,7 +29,11 @@ class Context:
+     artifact: Artifact | None = None
+     config: dict | None = None          # resolved configuration of this release
+     config_hash: str | None = None
+-    version: str | None = None          # the Lambda version this release publishes
++    version: str | None = None          # the Lambda version of this release
++    code_sha256: str | None = None      # that version's code hash, as Lambda reports it
++    published: bool = False             # this deploy cut `version` itself
++    shifted: bool = False               # this deploy moved the alias
++    unchanged: bool = False             # what is live already is this code and configuration
+     previous_version: str | None = None  # what the live alias pointed at before this deploy
+     results: list = dataclasses.field(default_factory=list)   # one entry per stage that ran
+     started: float = dataclasses.field(default_factory=time.monotonic)
+diff --git a/pipeline/stages.yaml b/pipeline/stages.yaml
+index ee155dd..6a726dd 100644
+--- a/pipeline/stages.yaml
++++ b/pipeline/stages.yaml
+@@ -2,6 +2,6 @@
+ stages:
+   - build
+   - publish
+-  - health
+   - shift
++  - health
+   - record
+diff --git a/pipeline/stages/health.py b/pipeline/stages/health.py
+index ed374ad..d24042b 100644
+--- a/pipeline/stages/health.py
++++ b/pipeline/stages/health.py
+@@ -21,6 +21,8 @@ def check(function: str, qualifier: str, payload: dict, expect: dict) -> dict:
+ 
+ 
+ def run(ctx) -> dict:
++    if ctx.unchanged:
++        return {"skipped": "unchanged"}
+     answer = check(ctx.function, ops.LIVE, ctx.manifest.health_payload, ctx.manifest.health_expect)
+     return {"checked": ops.LIVE, "config_hash": answer.get("config_hash")}
+ 
+diff --git a/pipeline/stages/publish.py b/pipeline/stages/publish.py
+index a9403d5..221d3c8 100644
+--- a/pipeline/stages/publish.py
++++ b/pipeline/stages/publish.py
+@@ -5,25 +5,49 @@ from __future__ import annotations
+ from common import config, lambda_ops as ops
+ 
+ 
++class PublishMismatch(Exception):
++    """The version Lambda published is not the code and configuration this release intended."""
++
++
++def _shape(configuration: dict) -> dict:
++    return {"environment": configuration.get("Environment", {}).get("Variables") or {},
++            "handler": configuration["Handler"], "runtime": configuration["Runtime"],
++            "timeout": configuration["Timeout"], "memory": configuration["MemorySize"]}
++
++
+ def run(ctx) -> dict:
+     manifest = ctx.manifest
+     ctx.config = config.resolve(ctx.service, ctx.environment, list(manifest.config))
+     ctx.config_hash = config.config_hash(ctx.config)
++    wanted = {"environment": config.environment_for(ctx.service, ctx.environment, ctx.config),
++              "handler": manifest.handler, "runtime": manifest.runtime, "timeout": manifest.timeout,
++              "memory": manifest.memory}
++
++    live = ops.alias(ctx.function)
++    if live and not live["weights"]:
++        running = ops.configuration(ctx.function, live["version"])
++        if running["CodeSha256"] == ctx.artifact.sha256 and _shape(running) == wanted:
++            ctx.unchanged = True
++            ctx.version = live["version"]
++            ctx.code_sha256 = running["CodeSha256"]
++            return {"version": ctx.version, "config_hash": ctx.config_hash, "unchanged": True}
+ 
+-    published = ops.update_code(ctx.function, ctx.artifact.bucket, ctx.artifact.key, publish=True)
+-    current = ops.configuration(ctx.function)
+-    wanted = config.environment_for(ctx.service, ctx.environment, ctx.config)
+-    if (current.get("Environment", {}).get("Variables") != wanted or current["Handler"] != manifest.handler
+-            or current["Runtime"] != manifest.runtime or current["Timeout"] != manifest.timeout
+-            or current["MemorySize"] != manifest.memory):
+-        ops.update_configuration(ctx.function, environment=wanted, runtime=manifest.runtime,
+-                                 handler=manifest.handler, timeout=manifest.timeout, memory=manifest.memory)
++    ops.update_code(ctx.function, ctx.artifact.bucket, ctx.artifact.key)
++    ops.update_configuration(ctx.function, **wanted)
++    published = ops.publish_version(ctx.function, description=f"release {ctx.release_id}",
++                                    code_sha256=ctx.artifact.sha256)
+     ctx.version = published["Version"]
+-    return {"version": ctx.version, "config_hash": ctx.config_hash}
++    ctx.published = True
++    if published["CodeSha256"] != ctx.artifact.sha256 or _shape(published) != wanted:
++        raise PublishMismatch(f"{ctx.function}:{ctx.version} does not have the code and configuration of this release")
++    ctx.code_sha256 = published["CodeSha256"]
++    return {"version": ctx.version, "config_hash": ctx.config_hash, "unchanged": False}
+ 
+ 
+ def rollback(ctx) -> None:
+     """Drop the version this deploy cut, unless it is the one taking traffic."""
++    if not ctx.published:
++        return
+     live = ops.alias(ctx.function)
+     if ctx.version and (live is None or (ctx.version != live["version"] and ctx.version not in live["weights"])):
+         ops.delete_version(ctx.function, ctx.version)
+diff --git a/pipeline/stages/record.py b/pipeline/stages/record.py
+index 23d550d..31c7325 100644
+--- a/pipeline/stages/record.py
++++ b/pipeline/stages/record.py
+@@ -2,21 +2,26 @@
+ 
+ from __future__ import annotations
+ 
+-from common import events
++from common import events, lambda_ops as ops
+ from pipeline import records
+ 
+ 
+ def run(ctx) -> dict:
++    # what the record says is read back from the version, not taken from what the deploy intended
++    running = ops.configuration(ctx.function, ctx.version)
++    status = "unchanged" if ctx.unchanged else "succeeded"
+     record = records.get(ctx.service, ctx.release_id)
+     record.update(
+-        status="succeeded", version=ctx.version, previous_version=ctx.previous_version,
+-        code_sha256=ctx.artifact.sha256, config_hash=ctx.config_hash, artifact=ctx.artifact.key,
+-        finished_at=records.utcnow())
++        status=status, version=ctx.version, previous_version=ctx.previous_version,
++        code_sha256=running["CodeSha256"],
++        config_hash=running.get("Environment", {}).get("Variables", {}).get("SY_CONFIG_HASH"),
++        artifact=ctx.artifact.key, finished_at=records.utcnow())
+     records.put(record)
+-    events.publish(ctx.settings.event_bus, "ReleaseChanged", {
+-        "service": ctx.service, "release_id": ctx.release_id, "status": "succeeded",
+-        "version": ctx.version, "release_number": ctx.manifest.release_number})
+-    return {"status": "succeeded"}
++    if not ctx.unchanged:
++        events.publish(ctx.settings.event_bus, "ReleaseChanged", {
++            "service": ctx.service, "release_id": ctx.release_id, "status": "succeeded",
++            "version": ctx.version, "release_number": ctx.manifest.release_number})
++    return {"status": status}
+ 
+ 
+ def rollback(ctx) -> None:
+diff --git a/pipeline/stages/shift.py b/pipeline/stages/shift.py
+index af02cad..67b0c96 100644
+--- a/pipeline/stages/shift.py
++++ b/pipeline/stages/shift.py
+@@ -8,10 +8,13 @@ from common import lambda_ops as ops
+ def run(ctx) -> dict:
+     live = ops.alias(ctx.function)
+     ctx.previous_version = live["version"] if live else None
++    if ctx.unchanged:
++        return {"skipped": "unchanged"}
+     ops.set_alias(ctx.function, ctx.version)
++    ctx.shifted = True
+     return {"from": ctx.previous_version, "to": ctx.version}
+ 
+ 
+ def rollback(ctx) -> None:
+-    if ctx.previous_version:
++    if ctx.shifted and ctx.previous_version:
+         ops.set_alias(ctx.function, ctx.previous_version)

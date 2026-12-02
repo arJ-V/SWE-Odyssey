@@ -1,0 +1,348 @@
+diff --git a/cli/deploy.py b/cli/deploy.py
+index 451befb..075e142 100644
+--- a/cli/deploy.py
++++ b/cli/deploy.py
+@@ -8,6 +8,7 @@ from cli import emit, fail
+ def register(sub) -> None:
+     p = sub.add_parser("deploy", help="release a service through the pipeline")
+     p.add_argument("service")
++    p.add_argument("--no-canary", action="store_true", help="skip the canary stage (the record says so)")
+     p.add_argument("--json", action="store_true", help="print the final release record as JSON")
+     p.set_defaults(run=run)
+ 
+@@ -25,7 +26,7 @@ def run(args) -> int:
+     from pipeline.manifest import ManifestError
+ 
+     try:
+-        record = runner.deploy(args.service)
++        record = runner.deploy(args.service, {"no_canary": args.no_canary})
+     except runner.DeployFailed as exc:
+         emit(exc.record, args.json, summary)
+         return 1
+diff --git a/common/lambda_ops.py b/common/lambda_ops.py
+index d9eba2e..268dbe9 100644
+--- a/common/lambda_ops.py
++++ b/common/lambda_ops.py
+@@ -159,3 +159,23 @@ def invoke(function: str, payload: dict, qualifier: str | None = None) -> dict:
+     if response.get("FunctionError"):
+         raise OpsError(f"{function}{':' + qualifier if qualifier else ''} raised: {body[:500]}")
+     return json.loads(body)
++
++
++def call(function: str, payload: dict, qualifier: str | None = None) -> dict:
++    """Invoke synchronously without raising: {"answer", "executed_version", "error"}.
++
++    `executed_version` is the version that ran the call, which matters when the qualifier is an
++    alias that splits traffic. `error` is None unless the function raised or the call failed.
++    """
++    args = {"Qualifier": qualifier} if qualifier else {}
++    try:
++        response = _lam().invoke(FunctionName=function, Payload=json.dumps(payload).encode(), **args)
++    except ClientError as exc:
++        return {"answer": None, "executed_version": None, "error": f"{aws.error_code(exc)}: {exc}"}
++    body = response["Payload"].read().decode() or "null"
++    try:
++        answer = json.loads(body)
++    except ValueError:
++        answer = None
++    return {"answer": answer, "executed_version": response.get("ExecutedVersion"),
++            "error": body[:500] if response.get("FunctionError") else None}
+diff --git a/common/service.py b/common/service.py
+index cecc132..9f4d057 100644
+--- a/common/service.py
++++ b/common/service.py
+@@ -38,7 +38,7 @@ def _health(context, secrets: tuple[str, ...], probe) -> dict:
+             problems += list(probe(config.load()) or [])
+     except Exception as exc:  # noqa: BLE001 - a health check reports, it does not raise
+         problems.append(f"{type(exc).__name__}: {exc}")
+-    return {"ok": not problems, "service": os.environ.get("SY_SERVICE"),
++    return {"ok": not problems, "service": os.environ.get("SY_SERVICE"), "version": context.function_version,
+             "config_hash": os.environ.get("SY_CONFIG_HASH"), "problems": problems}
+ 
+ 
+diff --git a/contracts/events/README.md b/contracts/events/README.md
+index 3b20375..0852de1 100644
+--- a/contracts/events/README.md
++++ b/contracts/events/README.md
+@@ -14,4 +14,4 @@ version number, and the producer says which version it publishes. See
+ 
+ | Detail type | Versions | Published by |
+ |---|---|---|
+-| `ReleaseChanged` | 1 | the release pipeline, when a release attempt ends |
++| `ReleaseChanged` | 1, 2 | the release pipeline (v2 since canaries): when a canary starts, fails or is promoted, and when a release attempt ends |
+diff --git a/contracts/events/ReleaseChanged.v2.json b/contracts/events/ReleaseChanged.v2.json
+new file mode 100644
+index 0000000..f0c68a6
+--- /dev/null
++++ b/contracts/events/ReleaseChanged.v2.json
+@@ -0,0 +1,16 @@
++{
++  "detail_type": "ReleaseChanged",
++  "version": 2,
++  "description": "A release attempt of a service changed state: its canary started or ended, or the attempt reached a final state.",
++  "required": ["service", "release_id", "status", "schema_version", "at"],
++  "properties": {
++    "service": {"type": "string"},
++    "release_id": {"type": "string"},
++    "status": {"type": "string", "enum": ["canary_started", "canary_failed", "promoted", "succeeded", "failed"]},
++    "version": {"type": "string"},
++    "release_number": {"type": "integer"},
++    "failed_stage": {"type": "string"},
++    "schema_version": {"type": "integer", "enum": [2]},
++    "at": {"type": "string"}
++  }
++}
+diff --git a/docs/architecture.md b/docs/architecture.md
+index b305af7..9162edd 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -46,8 +46,9 @@ runs the stages listed in `pipeline/stages.yaml`:
+ 2. `publish` checks the configuration contract and publishes a new function version, or finds
+    that the live version already is this code and configuration (the release is then `unchanged`).
+ 3. `health` runs the health check the manifest declares against the new version.
+-4. `shift` moves the `live` alias.
+-5. `record` finalises the release record and publishes `ReleaseChanged`.
++4. `canary` sends a share of live traffic to the new version and checks it there.
++5. `shift` moves the `live` alias to the new version alone.
++6. `record` finalises the release record and publishes `ReleaseChanged`.
+ 
+ If a stage fails, the stages before it are rolled back in reverse order, the record becomes
+ `failed` with the stage's name, and `ReleaseChanged` says so.
+diff --git a/docs/cli.md b/docs/cli.md
+index 2de9554..7c04274 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -2,7 +2,7 @@
+ 
+ | Command | What it does |
+ |---|---|
+-| `shipctl deploy <service>` | Release the service through the pipeline. Exit 0 when the release succeeded, 1 when it failed or could not start. |
++| `shipctl deploy <service> [--no-canary]` | Release the service through the pipeline. `--no-canary` skips the canary stage; the release record says so. Exit 0 when the release succeeded, 1 when it failed or could not start. |
+ | `shipctl push --force <service>` | Legacy. Overwrite the function in place. Only for services whose manifest says `release: legacy-push`. |
+ | `shipctl status [<service>]` | Alias, live version, last successful release and lock, per service. |
+ | `shipctl history <service> [--limit N]` | Release records, newest first. |
+diff --git a/docs/release-records.md b/docs/release-records.md
+index c202dc0..ea7bb1d 100644
+--- a/docs/release-records.md
++++ b/docs/release-records.md
+@@ -17,6 +17,7 @@ One item in the `releases` table per release attempt. Written by `pipeline/recor
+ | `code_sha256` | S | the code hash of that version, read back from Lambda (base64 `CodeSha256`) |
+ | `config_hash` | S | hash of the resolved configuration, read back from the version (`SY_CONFIG_HASH`) |
+ | `artifact` | S | the artifact's key in `sy-artifacts` |
++| `canary` | M | what the canary did: `{"skipped": "<reason>"}` (`no-canary`, `first-release`, `unchanged`), or `weight`, `checks`, `old_version`, `new_version` and `counts`, a map from version to `{"calls": n, "passed": n}` |
+ | `stages` | L | one map per stage that ran: `name`, `status` (`ok`/`failed`), `seconds`, `detail` |
+ | `failed_stage`, `error` | S | set when `status` is `failed` |
+ | `started_at`, `finished_at` | S | ISO-8601 UTC |
+@@ -28,12 +29,15 @@ record only says that a deploy found nothing to do. No event is published for `u
+ 
+ ## Events
+ 
+-The pipeline publishes `ReleaseChanged` on the `sy-events` bus (source `shipyard.pipeline`) when
+-a release attempt ends. The detail follows `contracts/events/ReleaseChanged.v<N>.json`:
++The pipeline publishes `ReleaseChanged` on the `sy-events` bus (source `shipyard.pipeline`). The
++detail follows `contracts/events/ReleaseChanged.v<N>.json`; the pipeline publishes version 2.
++A release with a canary announces, in this order, `canary_started`, then `promoted` (the alias
++is on the new version alone) and `succeeded`, or `canary_failed` and `failed`. A release without
++a canary announces only how it ended.
+ 
+ ```json
+ {"service": "svc-cart", "release_id": "20261103T141207Z-9f3c", "status": "succeeded",
+- "version": "3", "release_number": 3, "schema_version": 1, "at": "2026-11-03T14:12:09.412345Z"}
++ "version": "3", "release_number": 3, "schema_version": 2, "at": "2026-11-03T14:12:09.412345Z"}
+ ```
+ 
+ Every event on the bus is copied to the `sy-release-log` queue. Nothing else writes to that queue.
+diff --git a/docs/runbooks/failed-deploy.md b/docs/runbooks/failed-deploy.md
+index acda4ae..2dd344e 100644
+--- a/docs/runbooks/failed-deploy.md
++++ b/docs/runbooks/failed-deploy.md
+@@ -8,6 +8,7 @@ the same from the release record (`failed_stage`, `error`, and per-stage details
+ | `build` | the service directory does not package | run `bin/shipctl verify` |
+ | `publish` | a declared configuration key has no value in this environment | the error names the keys; see `change-configuration.md` |
+ | `health` | the new version does not answer its health check (it is checked before the alias moves) | the error carries the service's `problems` list; `aws logs tail /aws/lambda/<service> --since 10m` |
++| `canary` | the new version failed a health call while it had a share of live traffic, or no call reached it | the record's `canary.counts`; the function's logs |
+ | `shift` | the alias could not be moved | `shipctl status <service>` |
+ 
+ A failed deploy leaves the alias where it was. Fix the cause and deploy again; there is no
+diff --git a/pipeline/context.py b/pipeline/context.py
+index c3fc4ec..e54385e 100644
+--- a/pipeline/context.py
++++ b/pipeline/context.py
+@@ -35,6 +35,8 @@ class Context:
+     shifted: bool = False               # this deploy moved the alias
+     unchanged: bool = False             # what is live already is this code and configuration
+     previous_version: str | None = None  # what the live alias pointed at before this deploy
++    canary: dict | None = None          # what the canary stage did (stored with the release record)
++    canary_old: str | None = None       # the version the canary compared against, once weights were set
+     results: list = dataclasses.field(default_factory=list)   # one entry per stage that ran
+     started: float = dataclasses.field(default_factory=time.monotonic)
+ 
+diff --git a/pipeline/runner.py b/pipeline/runner.py
+index 94a2466..59671ea 100644
+--- a/pipeline/runner.py
++++ b/pipeline/runner.py
+@@ -93,8 +93,10 @@ def _fail(ctx: Context, stage: str, exc: Exception) -> dict:
+         record["config_hash"] = ctx.config_hash
+     if ctx.artifact:
+         record["artifact"] = ctx.artifact.key
++    if ctx.canary:
++        record["canary"] = ctx.canary
+     records.put(record)
+     events.publish(ctx.settings.event_bus, "ReleaseChanged", {
+         "service": ctx.service, "release_id": ctx.release_id, "status": "failed", "failed_stage": stage,
+-        "release_number": ctx.manifest.release_number})
++        "release_number": ctx.manifest.release_number}, version=2)
+     return record
+diff --git a/pipeline/settings.yaml b/pipeline/settings.yaml
+index 401de6a..cae2d63 100644
+--- a/pipeline/settings.yaml
++++ b/pipeline/settings.yaml
+@@ -13,3 +13,9 @@ lock_lease_sec: 20
+ 
+ # How long one health-check invocation may take, in seconds.
+ health_timeout_sec: 30
++
++# Canary: the share of live traffic the new version gets, how many health calls are made through
++# the alias while it does, and the pause between two calls.
++canary_weight: 0.10
++canary_checks: 120
++canary_interval_ms: 0
+diff --git a/pipeline/stages.yaml b/pipeline/stages.yaml
+index ee155dd..d468b69 100644
+--- a/pipeline/stages.yaml
++++ b/pipeline/stages.yaml
+@@ -3,5 +3,6 @@ stages:
+   - build
+   - publish
+   - health
++  - canary
+   - shift
+   - record
+diff --git a/pipeline/stages/canary.py b/pipeline/stages/canary.py
+new file mode 100644
+index 0000000..dd1210b
+--- /dev/null
++++ b/pipeline/stages/canary.py
+@@ -0,0 +1,77 @@
++"""canary: give the new version a share of live traffic and watch it before the alias moves.
++
++The alias keeps pointing at the old version and sends `canary_weight` of its calls to the new
++one. The stage then makes `canary_checks` health calls through the alias (each marked
++`"canary": true`) and attributes every answer to the version that produced it. The release goes
++on only if at least one call reached the new version and every call that did passed. Otherwise
++the alias goes back to the old version alone and the deploy fails here.
++"""
++
++from __future__ import annotations
++
++import time
++
++from common import events, lambda_ops as ops
++
++
++class CanaryFailed(Exception):
++    pass
++
++
++def _announce(ctx, status: str) -> None:
++    events.publish(ctx.settings.event_bus, "ReleaseChanged", {
++        "service": ctx.service, "release_id": ctx.release_id, "status": status,
++        "version": ctx.version, "release_number": ctx.manifest.release_number}, version=2)
++
++
++def run(ctx) -> dict:
++    if ctx.unchanged:
++        ctx.canary = {"skipped": "unchanged"}
++        return ctx.canary
++    if ctx.options.get("no_canary"):
++        ctx.canary = {"skipped": "no-canary"}
++        return ctx.canary
++    live = ops.alias(ctx.function)
++    if live is None:
++        ctx.canary = {"skipped": "first-release"}
++        return ctx.canary
++
++    old, new = live["version"], ctx.version
++    weight, checks = float(ctx.settings.canary_weight), int(ctx.settings.canary_checks)
++    pause = int(ctx.settings.get("canary_interval_ms", 0)) / 1000.0
++    counts = {old: {"calls": 0, "passed": 0}, new: {"calls": 0, "passed": 0}}
++    ctx.canary = {"weight": weight, "checks": checks, "old_version": old, "new_version": new, "counts": counts}
++    payload = {**ctx.manifest.health_payload, "canary": True}
++
++    _announce(ctx, "canary_started")
++    ctx.canary_old = old
++    ops.set_alias_weights(ctx.function, old, {new: weight})
++    try:
++        for _ in range(checks):
++            outcome = ops.call(ctx.function, payload, qualifier=ops.LIVE)
++            answer = outcome["answer"] if isinstance(outcome["answer"], dict) else {}
++            version = str(answer.get("version") or outcome["executed_version"] or "?")
++            tally = counts.setdefault(version, {"calls": 0, "passed": 0})
++            tally["calls"] += 1
++            if outcome["error"] is None and all(answer.get(k) == want for k, want in ctx.manifest.health_expect.items()):
++                tally["passed"] += 1
++            if pause:
++                time.sleep(pause)
++    except Exception:
++        ops.set_alias(ctx.function, old)
++        raise
++    seen = counts[new]
++    if seen["calls"] == 0 or seen["passed"] != seen["calls"]:
++        ops.set_alias(ctx.function, old)
++        _announce(ctx, "canary_failed")
++        raise CanaryFailed(f"{ctx.function}:{new} passed {seen['passed']} of the {seen['calls']} canary calls "
++                           f"that reached it (of {checks})")
++    return ctx.canary
++
++
++def rollback(ctx) -> None:
++    """Take the new version's share of traffic away again."""
++    if ctx.canary_old:
++        live = ops.alias(ctx.function)
++        if live and live["weights"]:
++            ops.set_alias(ctx.function, ctx.canary_old)
+diff --git a/pipeline/stages/record.py b/pipeline/stages/record.py
+index 31c7325..ebaca07 100644
+--- a/pipeline/stages/record.py
++++ b/pipeline/stages/record.py
+@@ -15,12 +15,12 @@ def run(ctx) -> dict:
+         status=status, version=ctx.version, previous_version=ctx.previous_version,
+         code_sha256=running["CodeSha256"],
+         config_hash=running.get("Environment", {}).get("Variables", {}).get("SY_CONFIG_HASH"),
+-        artifact=ctx.artifact.key, finished_at=records.utcnow())
++        artifact=ctx.artifact.key, canary=ctx.canary, finished_at=records.utcnow())
+     records.put(record)
+     if not ctx.unchanged:
+         events.publish(ctx.settings.event_bus, "ReleaseChanged", {
+             "service": ctx.service, "release_id": ctx.release_id, "status": "succeeded",
+-            "version": ctx.version, "release_number": ctx.manifest.release_number})
++            "version": ctx.version, "release_number": ctx.manifest.release_number}, version=2)
+     return {"status": status}
+ 
+ 
+diff --git a/pipeline/stages/shift.py b/pipeline/stages/shift.py
+index 67b0c96..5b46942 100644
+--- a/pipeline/stages/shift.py
++++ b/pipeline/stages/shift.py
+@@ -1,8 +1,8 @@
+-"""shift: move the live alias to the new version."""
++"""shift: move the live alias to the new version, all of it (a canary's weights are cleared)."""
+ 
+ from __future__ import annotations
+ 
+-from common import lambda_ops as ops
++from common import events, lambda_ops as ops
+ 
+ 
+ def run(ctx) -> dict:
+@@ -12,6 +12,10 @@ def run(ctx) -> dict:
+         return {"skipped": "unchanged"}
+     ops.set_alias(ctx.function, ctx.version)
+     ctx.shifted = True
++    if ctx.canary and "counts" in ctx.canary:
++        events.publish(ctx.settings.event_bus, "ReleaseChanged", {
++            "service": ctx.service, "release_id": ctx.release_id, "status": "promoted",
++            "version": ctx.version, "release_number": ctx.manifest.release_number}, version=2)
+     return {"from": ctx.previous_version, "to": ctx.version}
+ 
+ 

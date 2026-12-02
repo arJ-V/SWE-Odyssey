@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""ledgerctl: the ledgerline command-line tool.
+
+    ledgerctl deploy [--component NAME ...]     deploy everything, or the named components
+    ledgerctl verify [--json] [--rule ID ...]   check the repository against the house rules
+    ledgerctl post-test [options]               send a synthetic capture through the API and wait for it
+    ledgerctl show-account ID                   balances and latest entries of an account
+
+Python, no install step: run it as bin/ledgerctl or python3 bin/ledgerctl from anywhere.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+
+def cmd_deploy(args) -> int:
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in args.component for x in ("--component", name)] if args.component else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def wait_posted(txn_ref: str, seconds: float) -> dict | None:
+    """The transactions row of a posted request, or None when it has not appeared in time."""
+    from common import ledger_read
+    deadline = time.monotonic() + seconds
+    while True:
+        row = ledger_read.transaction(txn_ref)
+        if row or time.monotonic() > deadline:
+            return row
+        time.sleep(0.5)
+
+
+def cmd_post_test(args) -> int:
+    from common import api_client
+    failed = 0
+    for number in range(args.count):
+        client_ref = args.client_ref or f"pt-{uuid.uuid4().hex[:10]}"
+        if args.client_ref and args.count > 1:
+            client_ref = f"{args.client_ref}-{number + 1}"
+        started = time.monotonic()
+        status, body = api_client.post("/captures", {
+            "merchant_id": args.merchant, "account_id": args.account, "client_ref": client_ref,
+            "amount": args.amount, "payer_ref": args.payer})
+        line = {"client_ref": client_ref, "http_status": status, "response": body}
+        if status == 202 and not args.no_wait:
+            row = wait_posted(body["capture_ref"], args.timeout)
+            line["posted"] = row is not None
+            line["seconds"] = round(time.monotonic() - started, 1)
+            failed += row is None
+        elif status != 202:
+            failed += 1
+        print(json.dumps(line), flush=True)
+    return 1 if failed else 0
+
+
+def cmd_show_account(args) -> int:
+    from common import accounts, ledger_read, settings
+    if "." in args.account:
+        ledger_accounts = [args.account]
+    else:
+        ledger_accounts = sorted(accounts.family(args.account).values())
+        print(f"merchant account {args.account} (time zone {settings.account_timezone(args.account)})")
+    for ledger_account in ledger_accounts:
+        row = ledger_read.balance_row(ledger_account)
+        if row is None:
+            print(f"{ledger_account}: no postings yet")
+            continue
+        entries = ledger_read.entries(ledger_account)
+        print(f"{ledger_account}: balance {row.get('balance', 0)}, next_seq {row.get('next_seq')}, "
+              f"{len(entries)} entries, merchant {row.get('merchant_id')}")
+        for entry in entries[-args.last:]:
+            print(f"  {entry['seq']:>5}  {entry['posted_at']}  {entry['txn_type']:<10} {entry['side']:<6} "
+                  f"{entry['amount']:>10}  {entry['txn_ref']}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("--component", action="append", metavar="NAME")
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("post-test", help="send a synthetic capture through POST /captures")
+    p.add_argument("--merchant", default="mer-posttest")
+    p.add_argument("--account", default="posttest-main", help="merchant account id")
+    p.add_argument("--amount", type=int, default=1250, help="minor units")
+    p.add_argument("--payer", default="card_424242424")
+    p.add_argument("--client-ref", help="client reference (default: a new one per capture)")
+    p.add_argument("--count", type=int, default=1)
+    p.add_argument("--no-wait", action="store_true", help="do not wait for the capture to be posted")
+    p.add_argument("--timeout", type=float, default=60, help="seconds to wait for posting")
+    p.set_defaults(run=cmd_post_test)
+    p = sub.add_parser("show-account", help="balances and latest entries")
+    p.add_argument("account", help="merchant account id (kestrel-main) or ledger account id (kestrel-main.pending)")
+    p.add_argument("--last", type=int, default=10, help="how many entries to print per ledger account")
+    p.set_defaults(run=cmd_show_account)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

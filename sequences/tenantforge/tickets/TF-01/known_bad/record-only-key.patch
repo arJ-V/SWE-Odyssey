@@ -1,0 +1,308 @@
+diff --git a/services/control/tenants.py b/services/control/tenants.py
+index a9288c4..2177e2c 100644
+--- a/services/control/tenants.py
++++ b/services/control/tenants.py
+@@ -2,8 +2,9 @@
+ 
+ from __future__ import annotations
+ 
++import base64
++import hashlib
+ import json
+-import uuid
+ 
+ from common import aws, config, http, ids, schema
+ from common.log import log
+@@ -27,18 +28,42 @@ def create(event: dict):
+         schema.validate(body, schema.load("api/create_tenant.json"))
+     except schema.ContractError as exc:
+         raise http.HttpError(400, str(exc)) from None
+-    tenant_id = body.get("tenant_id") or ids.new_tenant_id()
++    request_id = body.get("request_id")
++    tenant_id = body.get("tenant_id") or (tenant_id_for(request_id) if request_id else ids.new_tenant_id())
+     existing = registry.get(tenant_id)
+-    if existing and existing["state"] != "provisioning":
+-        raise http.HttpError(409, f"tenant {tenant_id} already exists", state=existing["state"])
+     if not existing:
+-        registry.create(tenant_id, name=body["name"], tier=body["tier"], cell=cells.default_cell(),
+-                        queue_mode=body.get("queue_mode", "dedicated"), request_id=body.get("request_id"))
+-    execution = aws.client("stepfunctions").start_execution(
+-        stateMachineArn=machine_arn(config.PROVISION_MACHINE), name=f"provision-{uuid.uuid4().hex}",
+-        input=json.dumps({"tenant_id": tenant_id, "attempt": 0}))
+-    log("provisioning_started", tenant_id=tenant_id, execution=execution["executionArn"])
+-    return 202, {"tenant_id": tenant_id, "state": "provisioning", "execution_arn": execution["executionArn"]}
++        try:
++            registry.create(tenant_id, name=body["name"], tier=body["tier"], cell=cells.default_cell(),
++                            queue_mode=body.get("queue_mode", "dedicated"), request_id=request_id)
++        except registry.TenantExists:  # the same request, a moment earlier
++            existing = registry.require(tenant_id)
++    if existing:
++        if not request_id or existing.get("request_id") != request_id:
++            raise http.HttpError(409, f"tenant {tenant_id} already exists", state=existing["state"])
++        if existing["state"] != "provisioning":
++            return 200, {"tenant_id": tenant_id, "state": existing["state"]}
++    return 202, {"tenant_id": tenant_id, "state": "provisioning", "execution_arn": start_provisioning(tenant_id)}
++
++
++def tenant_id_for(request_id: str) -> str:
++    """The tenant id a request id always leads to, so a repeated request finds its tenant."""
++    digest = hashlib.sha256(f"request:{request_id}".encode()).digest()
++    return base64.b32encode(digest).decode().lower()[:12]
++
++
++def start_provisioning(tenant_id: str) -> str:
++    """Start the tenant's provisioning execution; there is only ever one, named after the tenant."""
++    sfn = aws.client("stepfunctions")
++    name = f"provision-{tenant_id}"
++    try:
++        arn = sfn.start_execution(stateMachineArn=machine_arn(config.PROVISION_MACHINE), name=name,
++                                  input=json.dumps({"tenant_id": tenant_id, "attempt": 0}))["executionArn"]
++        log("provisioning_started", tenant_id=tenant_id, execution=arn)
++    except Exception as exc:
++        if aws.error_code(exc) != "ExecutionAlreadyExists":
++            raise
++        arn = f"arn:aws:states:{aws.REGION}:{aws.account_id()}:execution:{config.PROVISION_MACHINE}:{name}"
++    return arn
+ 
+ 
+ def show(event: dict):
+diff --git a/services/provisioner/handler.py b/services/provisioner/handler.py
+index 70ca432..a177af2 100644
+--- a/services/provisioner/handler.py
++++ b/services/provisioner/handler.py
+@@ -9,7 +9,7 @@
+ from __future__ import annotations
+ 
+ from common.log import log
+-from tenancy import dispatch, faults, state
++from tenancy import dispatch, faults, registry, state
+ 
+ MAX_ATTEMPTS = 3
+ 
+@@ -27,7 +27,9 @@ def begin(event: dict) -> int:
+ 
+ 
+ def activate(event: dict) -> dict:
+-    tenant = state.transition(event["tenant_id"], "active", reason="provisioned")
++    tenant = registry.require(event["tenant_id"])
++    if tenant["state"] != "active":
++        tenant = state.transition(event["tenant_id"], "active", reason="provisioned")
+     return {"tenant_id": tenant["tenant_id"], "state": tenant["state"]}
+ 
+ 
+diff --git a/tenancy/handlers/api_key.py b/tenancy/handlers/api_key.py
+index cfb2f80..c456308 100644
+--- a/tenancy/handlers/api_key.py
++++ b/tenancy/handlers/api_key.py
+@@ -9,11 +9,32 @@ from tenancy.handlers import entry
+ 
+ def ensure(tenant: dict) -> dict:
+     apigw = aws.client("apigateway")
+-    plan = tiers.usage_plan_id(tenant["tier"])
+-    key = apigw.create_api_key(name=names.api_key(tenant["tenant_id"]), enabled=True,
+-                               description=f"tenant {tenant['tenant_id']} ({tenant['tier']})")
+-    apigw.create_usage_plan_key(usagePlanId=plan, keyId=key["id"], keyType="API_KEY")
+-    return {"id": key["id"], "usage_plan_id": plan}
++    recorded = entry(tenant, "api_key") or {}
++    plan = recorded.get("usage_plan_id") or tiers.usage_plan_id(tenant["tier"])
++    key_id = _existing(recorded.get("id"), names.api_key(tenant["tenant_id"]))
++    if key_id is None:
++        key_id = apigw.create_api_key(name=names.api_key(tenant["tenant_id"]), enabled=True,
++                                      description=f"tenant {tenant['tenant_id']} ({tenant['tier']})")["id"]
++    found = {"id": key_id, "usage_plan_id": plan}
++    if not attached(found):
++        try:
++            apigw.create_usage_plan_key(usagePlanId=plan, keyId=key_id, keyType="API_KEY")
++        except Exception as exc:
++            if aws.error_code(exc) != "ConflictException":
++                raise
++    return found
++
++
++def _existing(recorded_id: str | None, name: str) -> str | None:
++    """The id of the tenant's key if it exists: the recorded one first, then the one named for it."""
++    apigw = aws.client("apigateway")
++    if recorded_id:
++        try:
++            return apigw.get_api_key(apiKey=recorded_id)["id"]
++        except Exception as exc:
++            if aws.error_code(exc) != "NotFoundException":
++                raise
++    return None
+ 
+ 
+ def attached(recorded: dict) -> bool:
+diff --git a/tenancy/handlers/mapping.py b/tenancy/handlers/mapping.py
+index ded7148..8f44e3f 100644
+--- a/tenancy/handlers/mapping.py
++++ b/tenancy/handlers/mapping.py
+@@ -10,9 +10,23 @@ from tenancy.handlers import SHARED, entry, is_shared
+ def ensure(tenant: dict) -> dict:
+     if is_shared(tenant):
+         return dict(SHARED)
++    lam = aws.client("lambda")
+     settings = cells.settings(tenant["cell"])
+     queue = tenant["resources"]["queue"]
+-    created = aws.client("lambda").create_event_source_mapping(
++    recorded = entry(tenant, "mapping") or {}
++    if recorded.get("uuid"):
++        try:
++            lam.get_event_source_mapping(UUID=recorded["uuid"])
++            return {"uuid": recorded["uuid"], "function": recorded.get("function", settings["worker-function"])}
++        except Exception as exc:
++            if aws.error_code(exc) != "ResourceNotFoundException":
++                raise
++    # A queue has at most one mapping to the worker: an earlier attempt may have made it.
++    for page in lam.get_paginator("list_event_source_mappings").paginate(
++            EventSourceArn=queue["arn"], FunctionName=settings["worker-function"]):
++        for mapping in page.get("EventSourceMappings", []):
++            return {"uuid": mapping["UUID"], "function": settings["worker-function"]}
++    created = lam.create_event_source_mapping(
+         FunctionName=settings["worker-function"], EventSourceArn=queue["arn"],
+         BatchSize=int(settings["batch-size"]), FunctionResponseTypes=["ReportBatchItemFailures"])
+     return {"uuid": created["UUID"], "function": settings["worker-function"]}
+diff --git a/tenancy/handlers/parameters.py b/tenancy/handlers/parameters.py
+index 69e1364..bf2fe16 100644
+--- a/tenancy/handlers/parameters.py
++++ b/tenancy/handlers/parameters.py
+@@ -12,10 +12,17 @@ from tenancy.handlers import entry
+ 
+ 
+ def ensure(tenant: dict) -> dict:
+-    path = names.parameter_path(tenant["tenant_id"])
++    path = (entry(tenant, "parameters") or {}).get("path") or names.parameter_path(tenant["tenant_id"])
+     defaults = tiers.parameter_defaults(tenant)
++    present = read(path)
+     for relative, value in sorted(defaults.items()):
+-        aws.client("ssm").put_parameter(Name=path + relative, Value=value or "-", Type="String")
++        if relative in present:
++            continue  # written by an earlier attempt, or since changed by an operator
++        try:
++            aws.client("ssm").put_parameter(Name=path + relative, Value=value or "-", Type="String")
++        except Exception as exc:
++            if aws.error_code(exc) != "ParameterAlreadyExists":
++                raise
+     return {"path": path, "count": len(defaults)}
+ 
+ 
+diff --git a/tenancy/handlers/queue.py b/tenancy/handlers/queue.py
+index d8f3cf2..046f5ed 100644
+--- a/tenancy/handlers/queue.py
++++ b/tenancy/handlers/queue.py
+@@ -15,17 +15,45 @@ def _arn(url: str) -> str:
+     return aws.client("sqs").get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+ 
+ 
++def _missing(exc: Exception) -> bool:
++    return "NonExistentQueue" in aws.error_code(exc) or aws.error_code(exc) == "QueueDoesNotExist"
++
++
++def _existing(recorded_url: str | None, name: str) -> str | None:
++    """The queue's URL if it exists: the recorded one first, then the one its name leads to."""
++    sqs = aws.client("sqs")
++    if recorded_url:
++        try:
++            sqs.get_queue_attributes(QueueUrl=recorded_url, AttributeNames=["QueueArn"])
++            return recorded_url
++        except Exception as exc:
++            if not _missing(exc):
++                raise
++    try:
++        return sqs.get_queue_url(QueueName=name)["QueueUrl"]
++    except Exception as exc:
++        if not _missing(exc):
++            raise
++    return None
++
++
+ def ensure(tenant: dict) -> dict:
+     if is_shared(tenant):
+         url = aws.client("sqs").get_queue_url(QueueName=config.SHARED_QUEUE)["QueueUrl"]
+         return dict(SHARED, url=url, arn=_arn(url))
+-    tenant_id, settings = tenant["tenant_id"], cells.settings(tenant["cell"])
+-    dlq_url = sqs_cooldown.create_queue(names.dlq(tenant_id), {"MessageRetentionPeriod": str(DLQ_RETENTION_SECONDS)})
++    tenant_id, recorded = tenant["tenant_id"], entry(tenant, "queue") or {}
++    dlq_url = _existing(recorded.get("dlq_url"), names.dlq(tenant_id))
++    if dlq_url is None:
++        dlq_url = sqs_cooldown.create_queue(names.dlq(tenant_id),
++                                            {"MessageRetentionPeriod": str(DLQ_RETENTION_SECONDS)})
+     dlq_arn = _arn(dlq_url)
+-    url = sqs_cooldown.create_queue(names.queue(tenant_id), {
+-        "VisibilityTimeout": settings["visibility-timeout"],
+-        "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn,
+-                                     "maxReceiveCount": int(settings["max-receive-count"])})})
++    url = _existing(recorded.get("url"), names.queue(tenant_id))
++    if url is None:
++        settings = cells.settings(tenant["cell"])
++        url = sqs_cooldown.create_queue(names.queue(tenant_id), {
++            "VisibilityTimeout": settings["visibility-timeout"],
++            "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn,
++                                         "maxReceiveCount": int(settings["max-receive-count"])})})
+     return {"url": url, "arn": _arn(url), "dlq_url": dlq_url, "dlq_arn": dlq_arn}
+ 
+ 
+@@ -40,7 +68,7 @@ def status(tenant: dict) -> dict:
+         try:
+             aws.client("sqs").get_queue_attributes(QueueUrl=recorded[label], AttributeNames=["QueueArn"])
+         except Exception as exc:
+-            if "NonExistentQueue" not in aws.error_code(exc) and aws.error_code(exc) != "QueueDoesNotExist":
++            if not _missing(exc):
+                 raise
+             missing.append(recorded[label].rsplit("/", 1)[-1])
+     if missing:
+diff --git a/tenancy/handlers/role.py b/tenancy/handlers/role.py
+index 054205c..d403c2f 100644
+--- a/tenancy/handlers/role.py
++++ b/tenancy/handlers/role.py
+@@ -21,14 +21,19 @@ def _trust(account: str) -> dict:
+ def ensure(tenant: dict) -> dict:
+     if is_shared(tenant):
+         return dict(SHARED)
+-    name = names.role(tenant["tenant_id"])
++    name = (entry(tenant, "role") or {}).get("name") or names.role(tenant["tenant_id"])
+     context = policy.context(tenant)
+     iam = aws.client("iam")
+-    created = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(_trust(context["account_id"])),
+-                              Description=f"worker access for tenant {tenant['tenant_id']}")
++    try:
++        arn = iam.get_role(RoleName=name)["Role"]["Arn"]
++    except Exception as exc:
++        if aws.error_code(exc) != "NoSuchEntity":
++            raise
++        arn = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(_trust(context["account_id"])),
++                              Description=f"worker access for tenant {tenant['tenant_id']}")["Role"]["Arn"]
+     iam.put_role_policy(RoleName=name, PolicyName=config.TENANT_POLICY_NAME,
+                         PolicyDocument=json.dumps(policy.render(TEMPLATE, context)))
+-    return {"name": name, "arn": created["Role"]["Arn"]}
++    return {"name": name, "arn": arn}
+ 
+ 
+ def status(tenant: dict) -> dict:
+diff --git a/tenancy/handlers/secret.py b/tenancy/handlers/secret.py
+index 82a1371..035ebcc 100644
+--- a/tenancy/handlers/secret.py
++++ b/tenancy/handlers/secret.py
+@@ -10,10 +10,20 @@ from tenancy.handlers import entry
+ 
+ 
+ def ensure(tenant: dict) -> dict:
++    sm = aws.client("secretsmanager")
+     name = names.secret(tenant["tenant_id"])
+-    created = aws.client("secretsmanager").create_secret(
+-        Name=name, SecretString=secrets.token_hex(24),
+-        Description=f"webhook signing key of tenant {tenant['tenant_id']}")
++    recorded = entry(tenant, "secret") or {}
++    for known in (recorded.get("arn"), name):
++        if not known:
++            continue
++        try:
++            live = sm.describe_secret(SecretId=known)
++            return {"name": live["Name"], "arn": live["ARN"]}
++        except Exception as exc:
++            if aws.error_code(exc) != "ResourceNotFoundException":
++                raise
++    created = sm.create_secret(Name=name, SecretString=secrets.token_hex(24),
++                               Description=f"webhook signing key of tenant {tenant['tenant_id']}")
+     return {"name": name, "arn": created["ARN"]}
+ 
+ 

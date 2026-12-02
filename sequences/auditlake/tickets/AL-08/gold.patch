@@ -1,0 +1,381 @@
+diff --git a/bin/lakectl b/bin/lakectl
+index 37d8a6c..cc2ef26 100755
+--- a/bin/lakectl
++++ b/bin/lakectl
+@@ -8,6 +8,7 @@
+     lakectl op NAME [key=value ...]                  run a maintenance operation on al-ops
+     lakectl retention plan [--tenant T] [--dt DATE]  list what is past its retention
+     lakectl retention run  [--tenant T] [--dt DATE]  remove it
++    lakectl repair-chain --tenant T --dt DATE        repair wrongly linked records of a partition
+ 
+ Python, no install step: run it as bin/lakectl. `verify` reads the repository only; the other
+ subcommands use the AWS credentials and endpoint of the environment.
+@@ -109,6 +110,25 @@ def cmd_retention(args) -> int:
+     return 0
+ 
+ 
++def cmd_repair_chain(args) -> int:
++    answer = invoke_op("repair-chain", {"tenant": args.tenant, "dt": args.dt})
++    if answer.get("status") == "refused":
++        print(f"REFUSED {args.dt} {args.tenant}: {answer['reason']}")
++        for name in answer["tampered"]:
++            print(f"       part {name}")
++        return 1
++    if answer.get("status") != "ok":
++        print(json.dumps(answer, indent=1, sort_keys=True))
++        return 1
++    for name in answer["repaired"]:
++        print(f"repair record {name}")
++    print(f"repair-chain: {len(answer['repaired'])} record(s) written; the partition "
++          f"{'verifies' if answer['verifies'] else 'still does NOT verify'}", file=sys.stderr)
++    for problem in answer.get("problems", []):
++        print(f"       {problem}")
++    return 0 if answer["verifies"] else 1
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -138,6 +158,10 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("--tenant")
+     p.add_argument("--dt", metavar="DATE")
+     p.set_defaults(run=cmd_retention)
++    p = sub.add_parser("repair-chain", help="repair wrongly linked records of a partition")
++    p.add_argument("--tenant", required=True)
++    p.add_argument("--dt", required=True, metavar="DATE")
++    p.set_defaults(run=cmd_repair_chain)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/common/partition.py b/common/partition.py
+index 7dddaef..5f8f7d8 100644
+--- a/common/partition.py
++++ b/common/partition.py
+@@ -10,13 +10,18 @@ with pk `<date>#<tenant>`, in sort-key order:
+                          kind (rewrite | expired | repair), key, sha256, prev_hash, count,
+                          min_ts, max_ts, reason, written_at
+ 
+-Items are never updated or deleted. docs/adr/0002-hash-chain.md says how the hashes link and
++Items are never updated or deleted. The one exception is the partition's lock, sort key `lock`,
++which exists while a part of the partition is being changed (see locked()); readers skip it, as
++they skip any item that is neither a part nor a record. docs/adr/0002-hash-chain.md says how the hashes link and
+ docs/adr/0003-rewrite-records.md what a record must contain.
+ """
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import re
++import time
++import uuid
+ from decimal import Decimal
+ 
+ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+@@ -158,15 +163,61 @@ def read_part(entry: dict) -> list[dict]:
+     return codec.decode(body)
+ 
+ 
++LOCK = "lock"
++LOCK_SECONDS = 180          # a lock older than this was left behind by a run that died
++LOCK_WAIT_SECONDS = 90
++
++
++class Busy(RuntimeError):
++    """The partition stayed locked for longer than a caller may wait."""
++
++
++@contextlib.contextmanager
++def locked(tenant: str, dt: str):
++    """Hold the partition's lock: one change to its parts at a time.
++
++    The lock is an index item (sort key `lock`) written on condition that there is none, or that
++    the one there has expired; whoever loses that write waits and tries again. It is removed on the
++    way out, on condition that it is still ours.
++    """
++    ddb = config.client("dynamodb")
++    key = {"pk": _serialize(pk(tenant, dt)), "part": _serialize(LOCK)}
++    owner, deadline = uuid.uuid4().hex, time.monotonic() + LOCK_WAIT_SECONDS
++    while True:
++        now = int(time.time())
++        try:
++            ddb.put_item(TableName=config.INDEX_TABLE,
++                         Item=dict(key, kind=_serialize("lock"), owner=_serialize(owner), expires_at=_serialize(now + LOCK_SECONDS)),
++                         ConditionExpression="attribute_not_exists(pk) OR expires_at < :now",
++                         ExpressionAttributeValues={":now": _serialize(now)})
++            break
++        except ClientError as exc:
++            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++                raise
++        if time.monotonic() > deadline:
++            raise Busy(f"{pk(tenant, dt)} is locked by another change")
++        time.sleep(0.2)
++    try:
++        yield
++    finally:
++        try:
++            ddb.delete_item(TableName=config.INDEX_TABLE, Key=key, ConditionExpression="#o = :owner",
++                            ExpressionAttributeNames={"#o": "owner"}, ExpressionAttributeValues={":owner": _serialize(owner)})
++        except ClientError as exc:
++            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++                raise
++
++
+ def _replaced(listing: list[dict], number: int) -> dict:
+     """The entry a new record for part `number` replaces: the part itself, or the newest record
+-    written for it."""
+-    current = None
+-    for entry in listing:
+-        if entry["kind"] == "data" and part_number(entry) > number:
+-            break
+-        current = entry
+-    return current
++    written for it. Only that part's own items count, whatever kind of part follows it."""
++    own = [entry for entry in listing if (is_part(entry) or is_record(entry)) and part_number(entry) == number]
++    return own[-1]
++
++
++def add_record(record: dict) -> None:
++    """Add a record to the index; its sort key must be free."""
++    _put(record, new=True)
+ 
+ 
+ def stored_versions(key: str) -> list[str]:
+@@ -205,39 +256,40 @@ def mutate(tenant: str, dt: str, number: int, change, *, reason: str, extra: dic
+     version of its object is deleted and the record is of kind `expired`, keeping the hash of the
+     object that went. With `purge_versions`, a rewrite also deletes the earlier versions of the
+     object, so that what was taken out is not still readable by version id.
++
++    The whole change, from reading the partition to writing the record, happens under the
++    partition's lock, so two changes to one partition cannot interleave: the second one sees what
++    the first one left.
+     """
+-    listing = entries(tenant, dt)
+-    part = next((entry for entry in listing if entry["part"] == f"{number:05d}"), None)
+-    if part is None:
+-        raise KeyError(f"no part {number:05d} in {pk(tenant, dt)}")
+-    replaced = _replaced(listing, number)
+-    if replaced.get("kind") == "expired":
+-        return None
+-    current = read_part(part)
+-    kept = codec.order(change(list(current)))
+-    if [event["id"] for event in kept] == [event["id"] for event in codec.order(current)]:
+-        return None
+-    if not kept and expire_when_empty:
+-        record = {"pk": part["pk"], "kind": "expired", "key": part["key"], "sha256": replaced["sha256"],
+-                  "prev_hash": replaced["sha256"], "bytes": 0, "reason": reason, "written_at": now_ts(),
+-                  "removed": len(current), **_summary([]), **(extra or {})}
+-        _delete_versions(part["key"], stored_versions(part["key"]))
+-    else:
+-        body = codec.encode(kept)
+-        record = {"pk": part["pk"], "kind": "rewrite", "key": part["key"], "sha256": codec.sha256(body),
+-                  "prev_hash": replaced["sha256"], "bytes": len(body), "reason": reason, "written_at": now_ts(),
+-                  "removed": len(current) - len(kept), **_summary(kept), **(extra or {})}
+-        earlier = stored_versions(part["key"]) if purge_versions else []
+-        config.client("s3").put_object(Bucket=config.LAKE_BUCKET, Key=part["key"], Body=body)
+-        _delete_versions(part["key"], earlier)      # what was stored before this rewrite, nothing newer
+-    sequence = 1 + sum(1 for entry in listing if is_record(entry) and part_number(entry) == number)
+-    while True:
++    with locked(tenant, dt):
++        listing = entries(tenant, dt)
++        part = next((entry for entry in listing if entry["part"] == f"{number:05d}"), None)
++        if part is None:
++            raise KeyError(f"no part {number:05d} in {pk(tenant, dt)}")
++        replaced = _replaced(listing, number)
++        if replaced.get("kind") == "expired":
++            return None
++        current = read_part(part)
++        kept = codec.order(change(list(current)))
++        if [event["id"] for event in kept] == [event["id"] for event in codec.order(current)]:
++            return None
++        if not kept and expire_when_empty:
++            record = {"pk": part["pk"], "kind": "expired", "key": part["key"], "sha256": replaced["sha256"],
++                      "prev_hash": replaced["sha256"], "bytes": 0, "reason": reason, "written_at": now_ts(),
++                      "removed": len(current), **_summary([]), **(extra or {})}
++            _delete_versions(part["key"], stored_versions(part["key"]))
++        else:
++            body = codec.encode(kept)
++            record = {"pk": part["pk"], "kind": "rewrite", "key": part["key"], "sha256": codec.sha256(body),
++                      "prev_hash": replaced["sha256"], "bytes": len(body), "reason": reason, "written_at": now_ts(),
++                      "removed": len(current) - len(kept), **_summary(kept), **(extra or {})}
++            earlier = stored_versions(part["key"]) if purge_versions else []
++            config.client("s3").put_object(Bucket=config.LAKE_BUCKET, Key=part["key"], Body=body)
++            _delete_versions(part["key"], earlier)      # what was stored before this rewrite, nothing newer
++        sequence = 1 + sum(1 for entry in listing if is_record(entry) and part_number(entry) == number)
+         record["part"] = f"{number:05d}/m{sequence:02d}"
+-        try:
+-            _put(record, new=True)
+-            return record
+-        except Conflict:
+-            sequence += 1
++        _put(record, new=True)      # under the lock the next sequence number is free
++        return record
+ 
+ 
+ # --- markers ---------------------------------------------------------------------------------------
+diff --git a/docs/adr/0003-rewrite-records.md b/docs/adr/0003-rewrite-records.md
+index 69226fe..c191ec6 100644
+--- a/docs/adr/0003-rewrite-records.md
++++ b/docs/adr/0003-rewrite-records.md
+@@ -31,12 +31,16 @@ parts after it keep pointing at its original hash.
+ A `repair` record corrects bookkeeping, not content. It leaves the object alone, points at a hash
+ already recorded for the part, and carries `relinks`: a map from the sort key of an earlier record
+ of the same part to the `prev_hash` that record should have had. Verification uses the corrected
+-value. No tool writes `repair` records today; the kind exists so that an operator can put a
+-partition right after an incident without rewriting history.
++value, and an `explanation` in words. `lakectl repair-chain` writes them
++(`runbooks/chain-verification.md`); it refuses to when a stored object matches no hash the index
++ever recorded for its part, because that is a change to the data and not a bookkeeping error.
+ 
+ All of this goes through one function, `common/partition.py:mutate()`. It is given the part and a
+ function from the part's current events to the events to keep; it replaces the object and writes
+-the record. Nothing else writes to the lake bucket or the index: `lakectl verify` (rule
++the record, all under the partition's lock (an index item with sort key `lock`, taken with a
++conditional write and removed afterwards), so that two changes to one partition cannot interleave.
++A record continues from the newest state of **its own part**, whatever parts follow it. Nothing
++else writes to the lake bucket or the index: `lakectl verify` (rule
+ `H3-single-writer`) reports any other code that does.
+ 
+ ## Consequences
+diff --git a/docs/runbooks/chain-verification.md b/docs/runbooks/chain-verification.md
+index 541a738..32e6270 100644
+--- a/docs/runbooks/chain-verification.md
++++ b/docs/runbooks/chain-verification.md
+@@ -20,3 +20,25 @@ points.
+ 
+ Auditors run `verify-chain` on their own schedule. A partition that fails is an incident until
+ explained.
++
++## Repairing a partition
++
++```sh
++bin/lakectl repair-chain --tenant t-acme --dt 2026-03-09
++```
++
++runs the `repair-chain` operation on `al-ops`. It is for bookkeeping errors only: a record whose
++`prev_hash` does not name the state it replaced, while the stored object is one the index knows.
++For each such part it adds one `repair` record that states the links as they should have been
++(`relinks`) and why (`explanation`); nothing that exists is changed, and afterwards the partition
++verifies. It **refuses**, and writes nothing, when the stored object of a part hashes to something
++the index never recorded for that part: then the data was changed behind the index, and that is
++for a person to investigate, not for a tool to paper over. The refusal names the parts.
++
++### The incident behind this command
++
++Retention and repartitioning left wrongly linked records on parts that were followed by `late`
++parts, and overlapping maintenance runs on one partition left records that both claimed the same
++predecessor. The cause was in `common/partition.py:mutate()`: it looked for the state a record
++replaces by walking to the next `data` part, and nothing kept two changes to a partition apart.
++Both are fixed: a record continues from its own part, and a change holds the partition's lock.
+diff --git a/docs/runbooks/operations.md b/docs/runbooks/operations.md
+index 4b806d9..14361c6 100644
+--- a/docs/runbooks/operations.md
++++ b/docs/runbooks/operations.md
+@@ -21,6 +21,7 @@ bin/lakectl op vault-backup
+ | `retention-plan` | `tenant`, `dt` (both optional) | Lists the parts that hold events past their retention; `lakectl retention plan` |
+ | `retention-run` | `tenant`, `dt` (both optional) | Removes those events (parts expired or rewritten), then tidies the vault; `lakectl retention run` |
+ | `migrate-legacy` | `source`, `events` | Brings the clear-text events of one legacy object into the lake; `tools/migrate_legacy.py` reads the objects and runs it |
++| `repair-chain` | `tenant`, `dt` | Adds `repair` records for wrongly linked records of the partition; refuses when an object matches no recorded hash; `lakectl repair-chain` |
+ | `vault-backup` | | Copies the vault's token items to `token_vault_backup` |
+ | `run-batch` | `steps` (a list of operations with their parameters), `parallel` | Runs the steps in one invocation, in order or, with `parallel: true`, at the same time. The nightly maintenance run is one `run-batch` |
+ 
+diff --git a/services/ops/operations/repair_chain.py b/services/ops/operations/repair_chain.py
+new file mode 100644
+index 0000000..bcc6a73
+--- /dev/null
++++ b/services/ops/operations/repair_chain.py
+@@ -0,0 +1,95 @@
++"""repair-chain: put a partition's records right after a bookkeeping error.
++
++{"op": "repair-chain", "tenant": ..., "dt": ...}. Looks at every part of the partition: its index
++item, its records, and the hash of the object that is actually stored.
++
++- An object whose bytes hash to nothing the index has ever recorded for its part was changed
++  behind the index. That is not bookkeeping; the operation refuses, names the parts, and writes
++  nothing at all ({"status": "refused", "tampered": [...]}).
++- A record whose prev_hash is not the hash of the state it replaced, while the object is one the
++  index knows, is a bookkeeping error. The operation adds one `repair` record to that part, which
++  leaves the object alone, points at the hash of the stored object, and carries `relinks`: for
++  each wrongly linked record the prev_hash it should have had, plus an `explanation` in words
++  (docs/adr/0003-rewrite-records.md).
++
++Existing items are never changed. A partition that verifies is left as it is.
++"""
++
++from botocore.exceptions import ClientError
++
++from common import chain, codec, config, partition
++from common.timeutil import now_ts
++
++NAME = "repair-chain"
++SUMMARY = "repair wrongly linked records of a partition; refuses when an object was tampered with"
++
++
++def _stored_hash(key: str) -> str | None:
++    try:
++        body = config.client("s3").get_object(Bucket=config.LAKE_BUCKET, Key=key)["Body"].read()
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("NoSuchKey", "404"):
++            return None
++        raise
++    return codec.sha256(body)
++
++
++def _examine(part: dict, history: list[dict]) -> dict:
++    """What is recorded for one part, what is stored, and which links are wrong."""
++    relinks = {}
++    for record in history:
++        if record["kind"] == "repair":
++            relinks.update(record.get("relinks") or {})
++    state, recorded, wrong, removed, last = part["sha256"], {part["sha256"]}, {}, False, part
++    for record in history:
++        link = relinks.get(record["part"], record["prev_hash"])
++        if link != state:
++            wrong[record["part"]] = {"was": link, "should_be": state}
++        if record["kind"] != "repair":
++            removed = record["kind"] == "expired"
++            last = record
++        state = record["sha256"]
++        recorded.add(state)
++    return {"state": state, "recorded": recorded, "wrong": wrong, "removed": removed, "last": last,
++            "stored": None if removed else _stored_hash(part["key"])}
++
++
++def run(request: dict) -> dict:
++    tenant, dt = request["tenant"], request["dt"]
++    with partition.locked(tenant, dt):
++        listing = partition.entries(tenant, dt)
++        parts = [entry for entry in listing if partition.is_part(entry)]
++        if not parts:
++            return {"status": "error", "error": f"no partition {dt} of {tenant}"}
++        findings = {}
++        for part in parts:
++            history = [entry for entry in listing
++                       if partition.is_record(entry) and partition.part_number(entry) == partition.part_number(part)]
++            findings[part["part"]] = (part, history, _examine(part, history))
++        tampered = sorted(name for name, (_, _, found) in findings.items()
++                          if not found["removed"] and found["stored"] is not None and found["stored"] not in found["recorded"])
++        if tampered:
++            return {"status": "refused", "tenant": tenant, "dt": dt, "tampered": tampered,
++                    "reason": "the stored object of these parts matches no hash the index has recorded for them; "
++                              "that is a change to the data, not a bookkeeping error"}
++        repaired = []
++        for name, (part, history, found) in findings.items():
++            drifted = not found["removed"] and found["stored"] is not None and found["stored"] != found["state"]
++            if not found["wrong"] and not drifted:
++                continue
++            explanation = [f"record {key}: prev_hash {change['was'][:12]} is not the hash of the state it replaced; "
++                           f"it should have been {change['should_be'][:12]}" for key, change in sorted(found["wrong"].items())]
++            if drifted:
++                explanation.append(f"the stored object hashes to {found['stored'][:12]}, an earlier recorded state, "
++                                   f"not to the newest record's {found['state'][:12]}")
++            last = found["last"]
++            record = {"pk": part["pk"], "part": f"{name}/m{len(history) + 1:02d}", "kind": "repair", "key": part["key"],
++                      "prev_hash": found["state"],
++                      "sha256": found["stored"] if drifted else found["state"],
++                      "relinks": {key: change["should_be"] for key, change in found["wrong"].items()},
++                      "explanation": explanation, "reason": "repair-chain", "written_at": now_ts(),
++                      "count": last["count"], "min_ts": last["min_ts"], "max_ts": last["max_ts"]}
++            partition.add_record(record)
++            repaired.append(record["part"])
++    problems = chain.verify(tenant, dt)
++    return {"tenant": tenant, "dt": dt, "repaired": repaired, "verifies": not problems, "problems": problems[:20]}

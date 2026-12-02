@@ -1,0 +1,373 @@
+diff --git a/deploy/components/control_api.py b/deploy/components/control_api.py
+index 144c182..7b7f8a1 100644
+--- a/deploy/components/control_api.py
++++ b/deploy/components/control_api.py
+@@ -10,6 +10,8 @@ ROUTES = [
+     {"method": "POST", "path": "/tenants", "function": "tf-control"},
+     {"method": "GET", "path": "/tenants/{id}", "function": "tf-control"},
+     {"method": "POST", "path": "/tenants/{id}/jobs", "function": "tf-control", "api_key": True},
++    {"method": "POST", "path": "/tenants/{id}/suspend", "function": "tf-control"},
++    {"method": "POST", "path": "/tenants/{id}/resume", "function": "tf-control"},
+ ]
+ 
+ 
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 4ae8c1b..0bf40dd 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -55,5 +55,13 @@ A cell is a placement unit with its own settings (worker function, queue timings
+ 
+ ## What is not here yet
+ 
+-Suspending a tenant, offboarding and moving a tenant between cells are not built. The handlers'
+-`remove` functions are placeholders.
++Offboarding and moving a tenant between cells are not built. The handlers' `remove` functions are
++placeholders.
++
++## Suspension
++
++`POST /tenants/{id}/suspend` and `/resume` (`tenancy/lifecycle.py`). A suspended tenant keeps
++everything it owns: its API key is taken out of the usage plan and the mapping of its jobs queue is
++disabled, so jobs already queued wait and run after resume. The worker also checks the tenant's
++state before it runs a job and again before it stores the result, and stores a result at most once
++per job id, so a job caught in flight is neither lost nor counted twice.
+diff --git a/docs/runbooks/suspension.md b/docs/runbooks/suspension.md
+new file mode 100644
+index 0000000..acb20c2
+--- /dev/null
++++ b/docs/runbooks/suspension.md
+@@ -0,0 +1,19 @@
++# Runbook: suspending and resuming a tenant
++
++```
++curl -s -X POST "$API/tenants/<id>/suspend"
++curl -s -X POST "$API/tenants/<id>/resume"
++```
++
++Both answer `200` with the tenant's state, and answer the same when the tenant is already there.
++`409` means the tenant is in a state the operation does not apply to (for example still
++`provisioning`), or is one of the two tenants on the shared queue.
++
++While suspended:
++
++- requests with the tenant's key get `403 Forbidden` from API Gateway;
++- `tfctl show-tenant` shows the mapping `Disabled` and the key detached;
++- `tools/queue_depth.py <id>` shows what is waiting. Nothing is dropped.
++
++If a suspend or resume fails halfway (the answer is a 5xx), repeat it: each step is skipped when it
++has already been done.
+diff --git a/iam/tf-control-role.json b/iam/tf-control-role.json
+index 13fc0b1..09ce401 100644
+--- a/iam/tf-control-role.json
++++ b/iam/tf-control-role.json
+@@ -2,7 +2,7 @@
+   "Version": "2012-10-17",
+   "Statement": [
+     {"Sid": "Registry", "Effect": "Allow",
+-     "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Scan"],
++     "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Scan"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "StartLifecycleMachines", "Effect": "Allow",
+      "Action": ["states:StartExecution", "states:DescribeExecution"],
+@@ -11,6 +11,10 @@
+     {"Sid": "QueueJobs", "Effect": "Allow", "Action": "sqs:SendMessage",
+      "Resource": ["arn:aws:sqs:us-east-1:000000000000:t-*",
+                   "arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs"]},
++    {"Sid": "SuspendAndResume", "Effect": "Allow",
++     "Action": ["lambda:GetEventSourceMapping", "lambda:UpdateEventSourceMapping", "apigateway:GET",
++                "apigateway:POST", "apigateway:DELETE", "events:PutEvents"],
++     "Resource": "*"},
+     {"Sid": "Placement", "Effect": "Allow", "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:us-east-1:000000000000:parameter/tf/placement/*"}
+   ]
+diff --git a/services/control/handler.py b/services/control/handler.py
+index 7ed1eca..0816753 100644
+--- a/services/control/handler.py
++++ b/services/control/handler.py
+@@ -3,6 +3,8 @@
+     POST /tenants                 create a tenant and start provisioning it
+     GET  /tenants/{id}            the tenant's registry item
+     POST /tenants/{id}/jobs       submit a job (needs the tenant's API key)
++    POST /tenants/{id}/suspend    stop the tenant's key and its queue's consumption
++    POST /tenants/{id}/resume     undo a suspension
+ """
+ 
+ from __future__ import annotations
+@@ -18,6 +20,8 @@ ROUTES = {
+     ("POST", "/tenants"): tenants.create,
+     ("GET", "/tenants/{id}"): tenants.show,
+     ("POST", "/tenants/{id}/jobs"): jobs.submit,
++    ("POST", "/tenants/{id}/suspend"): tenants.suspend,
++    ("POST", "/tenants/{id}/resume"): tenants.resume,
+ }
+ 
+ 
+diff --git a/services/control/tenants.py b/services/control/tenants.py
+index 2177e2c..ac72593 100644
+--- a/services/control/tenants.py
++++ b/services/control/tenants.py
+@@ -8,7 +8,7 @@ import json
+ 
+ from common import aws, config, http, ids, schema
+ from common.log import log
+-from tenancy import cells, registry
++from tenancy import cells, lifecycle, registry, state
+ 
+ 
+ def machine_arn(name: str) -> str:
+@@ -68,3 +68,22 @@ def start_provisioning(tenant_id: str) -> str:
+ 
+ def show(event: dict):
+     return 200, registry.require(tenant_id_of(event))
++
++
++def _move(operation, event: dict):
++    tenant_id = tenant_id_of(event)
++    try:
++        tenant = operation(tenant_id)
++    except lifecycle.NotApplicable as exc:
++        raise http.HttpError(409, str(exc)) from None
++    except state.VersionConflict as exc:
++        raise http.HttpError(409, str(exc)) from None
++    return 200, {"tenant_id": tenant_id, "state": tenant["state"], "version": tenant["version"]}
++
++
++def suspend(event: dict):
++    return _move(lifecycle.suspend, event)
++
++
++def resume(event: dict):
++    return _move(lifecycle.resume, event)
+diff --git a/services/provisioner/handler.py b/services/provisioner/handler.py
+index a177af2..53b5656 100644
+--- a/services/provisioner/handler.py
++++ b/services/provisioner/handler.py
+@@ -28,7 +28,7 @@ def begin(event: dict) -> int:
+ 
+ def activate(event: dict) -> dict:
+     tenant = registry.require(event["tenant_id"])
+-    if tenant["state"] != "active":
++    if tenant["state"] == "provisioning":
+         tenant = state.transition(event["tenant_id"], "active", reason="provisioned")
+     return {"tenant_id": tenant["tenant_id"], "state": tenant["state"]}
+ 
+diff --git a/services/worker/handler.py b/services/worker/handler.py
+index b33b783..f53e895 100644
+--- a/services/worker/handler.py
++++ b/services/worker/handler.py
+@@ -25,6 +25,16 @@ class Rejected(Exception):
+     """The message is not a job this worker may run."""
+ 
+ 
++class NotRunnable(Exception):
++    """The tenant is not active: the job stays on its queue."""
++
++
++def require_active(tenant_id: str) -> None:
++    current = registry.require(tenant_id)["state"]
++    if current != "active":
++        raise NotRunnable(f"tenant {tenant_id} is {current}")
++
++
+ def tenant_for(record: dict, job: dict) -> dict:
+     source = record.get("eventSourceARN", "")
+     if source.rsplit(":", 1)[-1] == config.SHARED_QUEUE:
+@@ -64,31 +74,47 @@ def run(job: dict, settings: dict) -> str:
+     return ("" if prefix == "-" else prefix) + str(payload.get("value", ""))
+ 
+ 
++def stored(tenant: dict, job: dict) -> bool:
++    return "Item" in aws.client("dynamodb").get_item(
++        TableName=config.DATA_TABLE, ConsistentRead=True,
++        Key={"pk": {"S": names.data_key(tenant["tenant_id"])}, "sk": {"S": f"JOB#{job['job_id']}"}})
++
++
+ def store(tenant: dict, job: dict, output: str, signature: str) -> None:
++    """Store the job's result once: a job id that already has a result is left as it is."""
+     ddb = aws.client("dynamodb")
+     pk = {"S": names.data_key(tenant["tenant_id"])}
+     sequence = ddb.update_item(
+         TableName=config.DATA_TABLE, Key={"pk": pk, "sk": {"S": "COUNTER"}},
+         UpdateExpression="ADD n :one", ExpressionAttributeValues={":one": {"N": "1"}},
+         ReturnValues="UPDATED_NEW")["Attributes"]["n"]["N"]
+-    ddb.update_item(
+-        TableName=config.DATA_TABLE, Key={"pk": pk, "sk": {"S": f"JOB#{job['job_id']}"}},
+-        UpdateExpression="SET job_id = :job, #output = :output, signature = :signature, run_seq = :seq, "
+-                         "completed_at = :now ADD runs :one",
+-        ExpressionAttributeNames={"#output": "output"},
+-        ExpressionAttributeValues={":job": {"S": job["job_id"]}, ":output": {"S": output},
+-                                   ":signature": {"S": signature}, ":seq": {"N": sequence},
+-                                   ":now": {"N": str(int(time.time()))}, ":one": {"N": "1"}})
++    try:
++        ddb.update_item(
++            TableName=config.DATA_TABLE, Key={"pk": pk, "sk": {"S": f"JOB#{job['job_id']}"}},
++            UpdateExpression="SET job_id = :job, #output = :output, signature = :signature, run_seq = :seq, "
++                             "completed_at = :now, runs = :one",
++            ConditionExpression="attribute_not_exists(sk)",
++            ExpressionAttributeNames={"#output": "output"},
++            ExpressionAttributeValues={":job": {"S": job["job_id"]}, ":output": {"S": output},
++                                       ":signature": {"S": signature}, ":seq": {"N": sequence},
++                                       ":now": {"N": str(int(time.time()))}, ":one": {"N": "1"}})
++    except Exception as exc:
++        if aws.error_code(exc) != "ConditionalCheckFailedException":
++            raise
+ 
+ 
+ def process(record: dict) -> None:
+     job = json.loads(record["body"])
+     tenant = tenant_for(record, job)
++    require_active(tenant["tenant_id"])
++    if stored(tenant, job):
++        return  # a redelivery of a job that already ran
+     authorize(tenant)
+     resources = tenant["resources"]
+     settings = parameters.read(resources["parameters"]["path"])
+     key = aws.client("secretsmanager").get_secret_value(SecretId=resources["secret"]["arn"])["SecretString"]
+     output = run(job, settings)
++    require_active(tenant["tenant_id"])  # the tenant may have been suspended while the job ran
+     signature = hmac.new(key.encode(), f"{job['job_id']}:{output}".encode(), hashlib.sha256).hexdigest()
+     store(tenant, job, output, signature)
+     log("job_done", tenant_id=tenant["tenant_id"], job_id=job["job_id"])
+@@ -99,6 +125,8 @@ def lambda_handler(event, context):
+     for record in event.get("Records", []):
+         try:
+             process(record)
++        except NotRunnable as exc:
++            log("job_skipped", message_id=record.get("messageId"), reason=str(exc))
+         except Exception as exc:  # noqa: BLE001 - report the message, keep the rest of the batch
+             log("job_failed", message_id=record.get("messageId"), error=f"{type(exc).__name__}: {exc}")
+             failures.append({"itemIdentifier": record.get("messageId")})
+diff --git a/tenancy/handlers/api_key.py b/tenancy/handlers/api_key.py
+index 975c127..fb01adb 100644
+--- a/tenancy/handlers/api_key.py
++++ b/tenancy/handlers/api_key.py
+@@ -50,6 +50,24 @@ def attached(recorded: dict) -> bool:
+     return False
+ 
+ 
++def detach(tenant: dict) -> None:
++    """Take the key out of its usage plan: API Gateway then refuses it. The key itself stays."""
++    recorded = entry(tenant, "api_key")
++    if attached(recorded):
++        aws.client("apigateway").delete_usage_plan_key(usagePlanId=recorded["usage_plan_id"], keyId=recorded["id"])
++
++
++def attach(tenant: dict) -> None:
++    recorded = entry(tenant, "api_key")
++    if not attached(recorded):
++        try:
++            aws.client("apigateway").create_usage_plan_key(usagePlanId=recorded["usage_plan_id"],
++                                                           keyId=recorded["id"], keyType="API_KEY")
++        except Exception as exc:
++            if aws.error_code(exc) != "ConflictException":
++                raise
++
++
+ def status(tenant: dict) -> dict:
+     recorded = entry(tenant, "api_key")
+     if not recorded:
+@@ -61,6 +79,8 @@ def status(tenant: dict) -> dict:
+             raise
+         return {"state": "missing", "detail": f"API key {recorded['id']} is gone"}
+     if not attached(recorded):
++        if tenant.get("state") == "suspended":
++            return {"state": "ok", "detail": f"{recorded['id']} detached from plan {recorded['usage_plan_id']} (suspended)"}
+         return {"state": "missing", "detail": f"API key {recorded['id']} is not in usage plan {recorded['usage_plan_id']}"}
+     return {"state": "ok", "detail": f"{recorded['id']} in plan {recorded['usage_plan_id']}"}
+ 
+diff --git a/tenancy/handlers/mapping.py b/tenancy/handlers/mapping.py
+index 8f44e3f..deb76af 100644
+--- a/tenancy/handlers/mapping.py
++++ b/tenancy/handlers/mapping.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++import time
++
+ from common import aws
+ from tenancy import cells
+ from tenancy.handlers import SHARED, entry, is_shared
+@@ -32,6 +34,29 @@ def ensure(tenant: dict) -> dict:
+     return {"uuid": created["UUID"], "function": settings["worker-function"]}
+ 
+ 
++def _switch(tenant: dict, enabled: bool) -> None:
++    recorded = entry(tenant, "mapping") or {}
++    if recorded.get("mode") == "shared":
++        raise ValueError("a tenant on the shared queue has no mapping of its own")
++    lam, wanted = aws.client("lambda"), "Enabled" if enabled else "Disabled"
++    if lam.get_event_source_mapping(UUID=recorded["uuid"]).get("State") != wanted:
++        lam.update_event_source_mapping(UUID=recorded["uuid"], Enabled=enabled)
++    deadline = time.time() + 20
++    while lam.get_event_source_mapping(UUID=recorded["uuid"]).get("State") != wanted:
++        if time.time() > deadline:
++            raise TimeoutError(f"mapping {recorded['uuid']} did not become {wanted}")
++        time.sleep(0.3)
++
++
++def pause(tenant: dict) -> None:
++    """Stop feeding the tenant's queue to the worker; the mapping and what is queued stay."""
++    _switch(tenant, False)
++
++
++def unpause(tenant: dict) -> None:
++    _switch(tenant, True)
++
++
+ def status(tenant: dict) -> dict:
+     recorded = entry(tenant, "mapping")
+     if not recorded:
+diff --git a/tenancy/lifecycle.py b/tenancy/lifecycle.py
+new file mode 100644
+index 0000000..4f0e4f1
+--- /dev/null
++++ b/tenancy/lifecycle.py
+@@ -0,0 +1,47 @@
++"""Suspending and resuming a tenant.
++
++Suspended means: the tenant's API key is out of its usage plan (API Gateway answers 403), and the
++mapping from its jobs queue to the worker is disabled, so what is queued waits. Nothing is deleted.
++
++Every step is skipped when it has already been done, so repeating an operation that failed halfway
++finishes it. The state changes exactly once per real change: an operation that finds the tenant
++already in the state it wants only makes sure the key and the mapping agree with that state.
++
++Order matters on the way back: the worker refuses jobs of a tenant that is not active (they return
++to the queue after the visibility timeout, behind newer ones), so the tenant is made active before
++its queue is consumed again.
++"""
++
++from __future__ import annotations
++
++from tenancy import registry, state
++from tenancy.handlers import api_key, is_shared
++
++
++class NotApplicable(Exception):
++    """The tenant is in a state, or of a kind, the operation does not apply to."""
++
++
++def _checked(tenant_id: str, origin: str, target: str) -> dict:
++    tenant = registry.require(tenant_id)
++    if tenant["state"] not in (origin, target):
++        raise NotApplicable(f"tenant {tenant_id} is {tenant['state']}")
++    if is_shared(tenant):
++        raise NotApplicable(f"tenant {tenant_id} is on the shared queue")
++    return tenant
++
++
++def suspend(tenant_id: str) -> dict:
++    tenant = _checked(tenant_id, "active", "suspended")
++    api_key.detach(tenant)
++    if tenant["state"] == "active":
++        tenant = state.transition(tenant_id, "suspended", expected_version=tenant["version"], reason="suspended")
++    return tenant
++
++
++def resume(tenant_id: str) -> dict:
++    tenant = _checked(tenant_id, "suspended", "active")
++    api_key.attach(tenant)
++    if tenant["state"] == "suspended":
++        tenant = state.transition(tenant_id, "active", expected_version=tenant["version"], reason="resumed")
++    return tenant

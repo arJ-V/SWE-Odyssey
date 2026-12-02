@@ -1,0 +1,671 @@
+diff --git a/common/config.py b/common/config.py
+index 09bddbf..89a5fb9 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -20,6 +20,7 @@ API_NAME = "ControlAPI"
+ API_STAGE = "prod"
+ 
+ PROVISION_MACHINE = "ProvisionTenant"
++DEPROVISION_MACHINE = "DeprovisionTenant"
+ 
+ TIERS = ("basic", "pro")
+ CELLS = ("a", "b")
+diff --git a/deploy/components/control_api.py b/deploy/components/control_api.py
+index 7b7f8a1..0d20880 100644
+--- a/deploy/components/control_api.py
++++ b/deploy/components/control_api.py
+@@ -12,6 +12,7 @@ ROUTES = [
+     {"method": "POST", "path": "/tenants/{id}/jobs", "function": "tf-control", "api_key": True},
+     {"method": "POST", "path": "/tenants/{id}/suspend", "function": "tf-control"},
+     {"method": "POST", "path": "/tenants/{id}/resume", "function": "tf-control"},
++    {"method": "DELETE", "path": "/tenants/{id}", "function": "tf-control"},
+ ]
+ 
+ 
+diff --git a/deploy/components/exports.py b/deploy/components/exports.py
+new file mode 100644
+index 0000000..b0dc014
+--- /dev/null
++++ b/deploy/components/exports.py
+@@ -0,0 +1,9 @@
++"""The offboarding export bucket tf-exports (one prefix per offboarded tenant)."""
++
++import support
++
++ORDER = 25
++
++
++def deploy():
++    support.ensure_bucket("tf-exports", versioned=True)
+diff --git a/docs/adr/0001-resource-manifest.md b/docs/adr/0001-resource-manifest.md
+index 42608f6..369fe7c 100644
+--- a/docs/adr/0001-resource-manifest.md
++++ b/docs/adr/0001-resource-manifest.md
+@@ -32,5 +32,6 @@ the role policy needs the queue, the parameters and the secret).
+ ## Consequences
+ 
+ Adding something a tenant owns means adding a kind, its handler, and a state in every machine that
+-covers the manifest; the gate fails until all of them agree. `remove` is required by the interface
+-but only placeholders exist so far, because nothing removes tenants yet.
++covers the manifest; the gate fails until all of them agree. Since offboarding exists, the gate also
++fails a handler without a working `remove` (rule `H1-remove`): what can be provisioned must be
++removable.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 0bf40dd..bfdb9a2 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -55,8 +55,14 @@ A cell is a placement unit with its own settings (worker function, queue timings
+ 
+ ## What is not here yet
+ 
+-Offboarding and moving a tenant between cells are not built. The handlers' `remove` functions are
+-placeholders.
++Moving a tenant between cells is not built.
++
++## Offboarding
++
++`DELETE /tenants/{id}` suspends the tenant if needed, moves it to `offboarding` and starts
++`DeprovisionTenant`: export (`tenancy/export.py`, to `s3://tf-exports/<id>/`), then `remove` for
++every kind in reverse manifest order, then `deleted`. The registry item stays, with an empty
++`resources` record. See `docs/runbooks/offboarding.md`.
+ 
+ ## Suspension
+ 
+diff --git a/docs/runbooks/offboarding.md b/docs/runbooks/offboarding.md
+new file mode 100644
+index 0000000..a0bd8c4
+--- /dev/null
++++ b/docs/runbooks/offboarding.md
+@@ -0,0 +1,25 @@
++# Runbook: offboarding a tenant
++
++```
++curl -s -X DELETE "$API/tenants/<id>"
++```
++
++`202` means offboarding started (or was restarted); `200` with `"state": "deleted"` means it was
++already done. Watch it with `bin/tfctl show-tenant <id>` and
++`aws stepfunctions list-executions --state-machine-arn arn:aws:states:us-east-1:000000000000:stateMachine:DeprovisionTenant`.
++
++What happens, in order:
++
++1. The tenant is suspended if it was active, then moved to `offboarding`.
++2. Export: the jobs still in its queue go to `s3://tf-exports/<id>/jobs.jsonl`, its `tenant_data`
++   items to `s3://tf-exports/<id>/data.jsonl`. The export waits (up to 45 s) for jobs the worker had
++   in hand to come back to the queue.
++3. Every kind is removed, last provisioned first. A handler's `remove` skips what is already gone.
++4. The tenant's data items are deleted and its state becomes `deleted`; its record is empty.
++
++If it fails partway (the machine gives up after three attempts) the tenant stays `offboarding`.
++Send the `DELETE` again: the export files are merged, not overwritten, and each kind already
++removed is skipped.
++
++Things that are deliberately left: the registry item (state `deleted`), the export, the audit
++events, and a tombstone parameter per deleted queue name (ADR 0006).
+diff --git a/gate/rules/h1_remove.py b/gate/rules/h1_remove.py
+new file mode 100644
+index 0000000..a269b07
+--- /dev/null
++++ b/gate/rules/h1_remove.py
+@@ -0,0 +1,42 @@
++"""H1: every kind can be taken away again.
++
++Each kind's handler has a remove() that does something: a missing function, or one whose body only
++raises NotImplementedError (or is empty), leaves a kind that offboarding cannot remove.
++"""
++
++import ast
++from pathlib import Path
++
++import yaml
++
++from gate import scan
++from gate.engine import Finding
++
++RULE = "H1-remove"
++
++
++def _placeholder(function: ast.FunctionDef) -> bool:
++    body = [node for node in function.body
++            if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))]
++    if not body or all(isinstance(node, ast.Pass) for node in body):
++        return True
++    if len(body) == 1 and isinstance(body[0], ast.Raise):
++        raised = body[0].exc
++        name = raised.func if isinstance(raised, ast.Call) else raised
++        return isinstance(name, ast.Name) and name.id == "NotImplementedError"
++    return False
++
++
++def check(repo: Path) -> list[Finding]:
++    findings = []
++    manifest = yaml.safe_load((repo / "tenancy" / "resources.yaml").read_text()) or {}
++    for kind in [entry.get("kind") for entry in manifest.get("kinds", [])]:
++        path = repo / "tenancy" / "handlers" / f"{kind}.py"
++        if not path.is_file():
++            continue  # H1-manifest reports it
++        remove = scan.functions(path).get("remove")
++        if remove is None:
++            findings.append(Finding(RULE, scan.rel(repo, path), "handler has no remove() function"))
++        elif _placeholder(remove):
++            findings.append(Finding(RULE, scan.rel(repo, path), "remove() is a placeholder"))
++    return findings
+diff --git a/iam/tf-control-role.json b/iam/tf-control-role.json
+index 09ce401..20fd7eb 100644
+--- a/iam/tf-control-role.json
++++ b/iam/tf-control-role.json
+@@ -7,7 +7,11 @@
+     {"Sid": "StartLifecycleMachines", "Effect": "Allow",
+      "Action": ["states:StartExecution", "states:DescribeExecution"],
+      "Resource": ["arn:aws:states:us-east-1:000000000000:stateMachine:ProvisionTenant",
+-                  "arn:aws:states:us-east-1:000000000000:execution:ProvisionTenant:*"]},
++                  "arn:aws:states:us-east-1:000000000000:execution:ProvisionTenant:*",
++                  "arn:aws:states:us-east-1:000000000000:stateMachine:DeprovisionTenant",
++                  "arn:aws:states:us-east-1:000000000000:execution:DeprovisionTenant:*"]},
++    {"Sid": "FindRunningOffboardings", "Effect": "Allow", "Action": "states:ListExecutions",
++     "Resource": "arn:aws:states:us-east-1:000000000000:stateMachine:DeprovisionTenant"},
+     {"Sid": "QueueJobs", "Effect": "Allow", "Action": "sqs:SendMessage",
+      "Resource": ["arn:aws:sqs:us-east-1:000000000000:t-*",
+                   "arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs"]},
+diff --git a/iam/tf-provisioner-role.json b/iam/tf-provisioner-role.json
+index 8bc8d74..db46a77 100644
+--- a/iam/tf-provisioner-role.json
++++ b/iam/tf-provisioner-role.json
+@@ -5,28 +5,35 @@
+      "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "TenantQueues", "Effect": "Allow",
+-     "Action": ["sqs:CreateQueue", "sqs:GetQueueUrl", "sqs:GetQueueAttributes", "sqs:SetQueueAttributes"],
++     "Action": ["sqs:CreateQueue", "sqs:GetQueueUrl", "sqs:GetQueueAttributes", "sqs:SetQueueAttributes",
++                "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:DeleteQueue"],
+      "Resource": ["arn:aws:sqs:us-east-1:000000000000:t-*",
+                   "arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs"]},
+     {"Sid": "TenantMappings", "Effect": "Allow",
+-     "Action": ["lambda:CreateEventSourceMapping", "lambda:GetEventSourceMapping", "lambda:ListEventSourceMappings"],
++     "Action": ["lambda:CreateEventSourceMapping", "lambda:GetEventSourceMapping", "lambda:ListEventSourceMappings",
++                "lambda:DeleteEventSourceMapping"],
+      "Resource": "*"},
+     {"Sid": "TenantParameters", "Effect": "Allow",
+-     "Action": ["ssm:PutParameter", "ssm:GetParameter", "ssm:GetParametersByPath"],
++     "Action": ["ssm:PutParameter", "ssm:GetParameter", "ssm:GetParametersByPath", "ssm:DeleteParameters"],
+      "Resource": ["arn:aws:ssm:us-east-1:000000000000:parameter/tf/tenants/*",
+                   "arn:aws:ssm:us-east-1:000000000000:parameter/tf/cells/*",
+                   "arn:aws:ssm:us-east-1:000000000000:parameter/tf/faults/*",
+                   "arn:aws:ssm:us-east-1:000000000000:parameter/tf/tombstones/*"]},
+     {"Sid": "TenantSecrets", "Effect": "Allow",
+-     "Action": ["secretsmanager:CreateSecret", "secretsmanager:DescribeSecret"],
++     "Action": ["secretsmanager:CreateSecret", "secretsmanager:DescribeSecret", "secretsmanager:DeleteSecret"],
+      "Resource": "arn:aws:secretsmanager:us-east-1:000000000000:secret:tf/*"},
+     {"Sid": "TenantRoles", "Effect": "Allow",
+-     "Action": ["iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:GetRolePolicy"],
++     "Action": ["iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:GetRolePolicy", "iam:ListRolePolicies",
++                "iam:DeleteRolePolicy", "iam:DeleteRole"],
+      "Resource": "arn:aws:iam::000000000000:role/tf-*-worker"},
+     {"Sid": "TenantApiKeys", "Effect": "Allow",
+-     "Action": ["apigateway:GET", "apigateway:POST"],
++     "Action": ["apigateway:GET", "apigateway:POST", "apigateway:DELETE"],
+      "Resource": ["arn:aws:apigateway:us-east-1::/apikeys", "arn:aws:apigateway:us-east-1::/apikeys/*",
+                   "arn:aws:apigateway:us-east-1::/usageplans", "arn:aws:apigateway:us-east-1::/usageplans/*"]},
++    {"Sid": "OffboardingExport", "Effect": "Allow",
++     "Action": ["s3:GetObject", "s3:PutObject"], "Resource": "arn:aws:s3:::tf-exports/*"},
++    {"Sid": "TenantData", "Effect": "Allow", "Action": ["dynamodb:Query", "dynamodb:DeleteItem"],
++     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenant_data"},
+     {"Sid": "LifecycleEvents", "Effect": "Allow", "Action": "events:PutEvents",
+      "Resource": "arn:aws:events:us-east-1:000000000000:event-bus/tf-bus"}
+   ]
+diff --git a/machines/deprovision_tenant.asl.json b/machines/deprovision_tenant.asl.json
+new file mode 100644
+index 0000000..0ae9f09
+--- /dev/null
++++ b/machines/deprovision_tenant.asl.json
+@@ -0,0 +1,79 @@
++{
++  "Comment": "Offboard a tenant: export, then remove every kind of the resource manifest in reverse order.",
++  "StartAt": "Begin",
++  "States": {
++    "Begin": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "begin", "tenant_id.$": "$.tenant_id", "attempt.$": "$.attempt"},
++      "ResultPath": "$.attempt",
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "GaveUp"}],
++      "Next": "RemoveApiKey"
++    },
++    "Export": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "export", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "Finish"
++    },
++    "RemoveApiKey": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "api_key", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveRole"
++    },
++    "RemoveRole": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "role", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveSecret"
++    },
++    "RemoveSecret": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "secret", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveMapping"
++    },
++    "RemoveMapping": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "mapping", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveParameters"
++    },
++    "RemoveParameters": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "parameters", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveQueue"
++    },
++    "RemoveQueue": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "queue", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "Export"
++    },
++    "Finish": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "finish_offboarding", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "End": true
++    },
++    "GaveUp": {"Type": "Fail", "Error": "OffboardingGaveUp", "Cause": "the machine ran out of attempts"}
++  }
++}
+diff --git a/services/control/handler.py b/services/control/handler.py
+index 0816753..2d769b7 100644
+--- a/services/control/handler.py
++++ b/services/control/handler.py
+@@ -5,6 +5,7 @@
+     POST /tenants/{id}/jobs       submit a job (needs the tenant's API key)
+     POST /tenants/{id}/suspend    stop the tenant's key and its queue's consumption
+     POST /tenants/{id}/resume     undo a suspension
++    DELETE /tenants/{id}          offboard the tenant
+ """
+ 
+ from __future__ import annotations
+@@ -22,6 +23,7 @@ ROUTES = {
+     ("POST", "/tenants/{id}/jobs"): jobs.submit,
+     ("POST", "/tenants/{id}/suspend"): tenants.suspend,
+     ("POST", "/tenants/{id}/resume"): tenants.resume,
++    ("DELETE", "/tenants/{id}"): tenants.offboard,
+ }
+ 
+ 
+diff --git a/services/control/tenants.py b/services/control/tenants.py
+index ac72593..70d2fc1 100644
+--- a/services/control/tenants.py
++++ b/services/control/tenants.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import base64
+ import hashlib
+ import json
++import time
+ 
+ from common import aws, config, http, ids, schema
+ from common.log import log
+@@ -87,3 +88,25 @@ def suspend(event: dict):
+ 
+ def resume(event: dict):
+     return _move(lifecycle.resume, event)
++
++
++def offboard(event: dict):
++    tenant_id = tenant_id_of(event)
++    try:
++        tenant = lifecycle.begin_offboarding(tenant_id)
++    except lifecycle.NotApplicable as exc:
++        raise http.HttpError(409, str(exc)) from None
++    except state.VersionConflict as exc:
++        raise http.HttpError(409, str(exc)) from None
++    if tenant["state"] == "deleted":
++        return 200, {"tenant_id": tenant_id, "state": "deleted"}
++    sfn, machine = aws.client("stepfunctions"), machine_arn(config.DEPROVISION_MACHINE)
++    prefix = f"deprovision-{tenant_id}-"
++    for page in sfn.get_paginator("list_executions").paginate(stateMachineArn=machine, statusFilter="RUNNING"):
++        for execution in page["executions"]:
++            if execution["name"].startswith(prefix):  # an attempt is still at work
++                return 202, {"tenant_id": tenant_id, "state": "offboarding", "execution_arn": execution["executionArn"]}
++    started = sfn.start_execution(stateMachineArn=machine, name=f"{prefix}{int(time.time() * 1000)}",
++                                  input=json.dumps({"tenant_id": tenant_id, "attempt": 0}))
++    log("offboarding_started", tenant_id=tenant_id, execution=started["executionArn"])
++    return 202, {"tenant_id": tenant_id, "state": "offboarding", "execution_arn": started["executionArn"]}
+diff --git a/services/provisioner/handler.py b/services/provisioner/handler.py
+index 53b5656..2fe3d60 100644
+--- a/services/provisioner/handler.py
++++ b/services/provisioner/handler.py
+@@ -4,12 +4,14 @@
+     {"op": "ensure", "kind": ..., "tenant_id": ...}        tenancy/dispatch.py
+     {"op": "status" | "remove", "kind": ..., ...}          tenancy/dispatch.py
+     {"op": "activate", "tenant_id": ...}                   provisioning -> active
++    {"op": "export", "tenant_id": ...}                     offboarding: write the export
++    {"op": "finish_offboarding", "tenant_id": ...}         offboarding -> deleted
+ """
+ 
+ from __future__ import annotations
+ 
+ from common.log import log
+-from tenancy import dispatch, faults, registry, state
++from tenancy import dispatch, export, faults, registry, state
+ 
+ MAX_ATTEMPTS = 3
+ 
+@@ -33,7 +35,25 @@ def activate(event: dict) -> dict:
+     return {"tenant_id": tenant["tenant_id"], "state": tenant["state"]}
+ 
+ 
+-STEPS = {"begin": begin, "activate": activate}
++def export_tenant(event: dict) -> dict:
++    tenant = registry.require(event["tenant_id"])
++    if tenant["state"] != "offboarding":
++        raise ValueError(f"tenant {tenant['tenant_id']} is {tenant['state']}, not offboarding")
++    return {"jobs": export.export_jobs(tenant), "data": export.export_data(tenant)}
++
++
++def finish_offboarding(event: dict) -> dict:
++    tenant = registry.require(event["tenant_id"])
++    if tenant["state"] == "offboarding":
++        if tenant.get("resources"):
++            raise ValueError(f"tenant {tenant['tenant_id']} still records {sorted(tenant['resources'])}")
++        export.export_data(tenant)
++        export.purge_data(tenant)
++        tenant = state.transition(event["tenant_id"], "deleted", reason="offboarded")
++    return {"tenant_id": tenant["tenant_id"], "state": tenant["state"]}
++
++
++STEPS = {"begin": begin, "activate": activate, "export": export_tenant, "finish_offboarding": finish_offboarding}
+ 
+ 
+ def lambda_handler(event, context):
+diff --git a/tenancy/export.py b/tenancy/export.py
+new file mode 100644
+index 0000000..f2efbfd
+--- /dev/null
++++ b/tenancy/export.py
+@@ -0,0 +1,101 @@
++"""The offboarding export: a tenant's unprocessed jobs and its stored data, in s3://tf-exports/<id>/.
++
++    jobs.jsonl   one line per job that was still in the tenant's jobs queue
++    data.jsonl   one line per item the tenant had in tenant_data
++
++Both files are merged, never replaced: offboarding may run more than once for a tenant, and a later
++run (which finds an empty queue and no items) must not lose what an earlier run exported.
++"""
++
++from __future__ import annotations
++
++import json
++import time
++
++from boto3.dynamodb.types import TypeDeserializer
++
++from common import aws, config
++from tenancy import names
++
++BUCKET = "tf-exports"
++_de = TypeDeserializer()
++
++
++def _plain(value):
++    if isinstance(value, dict):
++        return {k: _plain(v) for k, v in value.items()}
++    if isinstance(value, (list, set)):
++        return [_plain(v) for v in value]
++    if type(value).__name__ == "Decimal":
++        return int(value) if value == int(value) else float(value)
++    return value
++
++
++def _read(key: str) -> list[dict]:
++    try:
++        body = aws.client("s3").get_object(Bucket=BUCKET, Key=key)["Body"].read().decode()
++    except Exception as exc:
++        if aws.error_code(exc) in ("NoSuchKey", "404"):
++            return []
++        raise
++    return [json.loads(line) for line in body.splitlines() if line.strip()]
++
++
++def _merge(key: str, new: list[dict], identity) -> int:
++    lines = {identity(line): line for line in _read(key)}
++    lines.update({identity(line): line for line in new})
++    body = "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines.values())
++    aws.client("s3").put_object(Bucket=BUCKET, Key=key, Body=body.encode(), ContentType="application/x-ndjson")
++    return len(lines)
++
++
++def export_jobs(tenant: dict) -> int:
++    """Move what is in the tenant's jobs queue to jobs.jsonl. The queue's mapping must be paused."""
++    queue = (tenant.get("resources") or {}).get("queue") or {}
++    key = f"{tenant['tenant_id']}/jobs.jsonl"
++    if not queue.get("url") or queue.get("mode") == "shared":
++        return _merge(key, [], lambda job: job["job_id"])
++    sqs, url = aws.client("sqs"), queue["url"]
++    deadline = time.time() + 45
++    while True:
++        try:
++            messages = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, WaitTimeSeconds=0,
++                                           VisibilityTimeout=30).get("Messages", [])
++        except Exception as exc:
++            if "NonExistentQueue" in aws.error_code(exc) or aws.error_code(exc) == "QueueDoesNotExist":
++                return _merge(key, [], lambda job: job["job_id"])
++            raise
++        if messages:
++            _merge(key, [json.loads(m["Body"]) for m in messages], lambda job: job["job_id"])
++            sqs.delete_message_batch(QueueUrl=url, Entries=[
++                {"Id": str(i), "ReceiptHandle": m["ReceiptHandle"]} for i, m in enumerate(messages)])
++            continue
++        attributes = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=[
++            "ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"])["Attributes"]
++        if not int(attributes["ApproximateNumberOfMessages"]) and not int(attributes["ApproximateNumberOfMessagesNotVisible"]):
++            return len(_read(key))
++        if time.time() > deadline:
++            raise TimeoutError(f"jobs of tenant {tenant['tenant_id']} are still in flight")
++        time.sleep(1)  # a job the worker held when the tenant was suspended comes back by itself
++
++
++def _items(tenant_id: str) -> list[dict]:
++    items = []
++    for page in aws.client("dynamodb").get_paginator("query").paginate(
++            TableName=config.DATA_TABLE, ConsistentRead=True, KeyConditionExpression="pk = :pk",
++            ExpressionAttributeValues={":pk": {"S": names.data_key(tenant_id)}}):
++        items += page["Items"]
++    return items
++
++
++def export_data(tenant: dict) -> int:
++    items = [_plain({k: _de.deserialize(v) for k, v in raw.items()}) for raw in _items(tenant["tenant_id"])]
++    return _merge(f"{tenant['tenant_id']}/data.jsonl", items, lambda item: item["sk"])
++
++
++def purge_data(tenant: dict) -> int:
++    """Delete the tenant's items from tenant_data. Call it only after export_data()."""
++    ddb, raw = aws.client("dynamodb"), _items(tenant["tenant_id"])
++    for item in raw:
++        ddb.delete_item(TableName=config.DATA_TABLE, Key={"pk": item["pk"], "sk": item["sk"]})
++    return len(raw)
+diff --git a/tenancy/handlers/api_key.py b/tenancy/handlers/api_key.py
+index fb01adb..1ed8d2c 100644
+--- a/tenancy/handlers/api_key.py
++++ b/tenancy/handlers/api_key.py
+@@ -86,4 +86,15 @@ def status(tenant: dict) -> dict:
+ 
+ 
+ def remove(tenant: dict) -> None:
+-    raise NotImplementedError("offboarding is not built yet")
++    recorded = entry(tenant, "api_key") or {}
++    key_id = _existing(recorded.get("id"), names.api_key(tenant["tenant_id"]))
++    if key_id is None:
++        return
++    apigw = aws.client("apigateway")
++    if recorded.get("usage_plan_id") and attached({"id": key_id, "usage_plan_id": recorded["usage_plan_id"]}):
++        apigw.delete_usage_plan_key(usagePlanId=recorded["usage_plan_id"], keyId=key_id)
++    try:
++        apigw.delete_api_key(apiKey=key_id)
++    except Exception as exc:
++        if aws.error_code(exc) != "NotFoundException":
++            raise
+diff --git a/tenancy/handlers/mapping.py b/tenancy/handlers/mapping.py
+index deb76af..4e69573 100644
+--- a/tenancy/handlers/mapping.py
++++ b/tenancy/handlers/mapping.py
+@@ -73,4 +73,25 @@ def status(tenant: dict) -> dict:
+ 
+ 
+ def remove(tenant: dict) -> None:
+-    raise NotImplementedError("offboarding is not built yet")
++    recorded = entry(tenant, "mapping") or {}
++    if recorded.get("mode") == "shared" or not recorded.get("uuid"):
++        return
++    lam = aws.client("lambda")
++    try:
++        live = lam.get_event_source_mapping(UUID=recorded["uuid"])
++    except Exception as exc:
++        if aws.error_code(exc) != "ResourceNotFoundException":
++            raise
++        return
++    if live.get("State") != "Enabled":
++        # A mapping deleted while disabled never goes away here (docs/emulator-differences.md).
++        _switch(tenant, True)
++    lam.delete_event_source_mapping(UUID=recorded["uuid"])
++    queue_arn = live.get("EventSourceArn")
++    deadline = time.time() + 25
++    while time.time() < deadline:
++        listed = lam.list_event_source_mappings(EventSourceArn=queue_arn)["EventSourceMappings"]
++        if not any(m["UUID"] == recorded["uuid"] for m in listed):
++            return
++        time.sleep(0.3)
++    raise TimeoutError(f"mapping {recorded['uuid']} is still listed")
+diff --git a/tenancy/handlers/parameters.py b/tenancy/handlers/parameters.py
+index bf2fe16..8b3f57b 100644
+--- a/tenancy/handlers/parameters.py
++++ b/tenancy/handlers/parameters.py
+@@ -46,4 +46,9 @@ def status(tenant: dict) -> dict:
+ 
+ 
+ def remove(tenant: dict) -> None:
+-    raise NotImplementedError("offboarding is not built yet")
++    """Delete everything under the tenant's path: the defaults and whatever operators added."""
++    path = (entry(tenant, "parameters") or {}).get("path") or names.parameter_path(tenant["tenant_id"])
++    ssm = aws.client("ssm")
++    found = [path + relative for relative in read(path)]
++    for start in range(0, len(found), 10):
++        ssm.delete_parameters(Names=found[start:start + 10])
+diff --git a/tenancy/handlers/queue.py b/tenancy/handlers/queue.py
+index 046f5ed..754c6c7 100644
+--- a/tenancy/handlers/queue.py
++++ b/tenancy/handlers/queue.py
+@@ -77,4 +77,17 @@ def status(tenant: dict) -> dict:
+ 
+ 
+ def remove(tenant: dict) -> None:
+-    raise NotImplementedError("offboarding is not built yet")
++    """Delete both queues. What is still in the jobs queue must have been exported before."""
++    recorded = entry(tenant, "queue") or {}
++    if recorded.get("mode") == "shared":
++        return
++    tenant_id = tenant["tenant_id"]
++    for url in (_existing(recorded.get("url"), names.queue(tenant_id)),
++                _existing(recorded.get("dlq_url"), names.dlq(tenant_id))):
++        if url is None:
++            continue
++        try:
++            sqs_cooldown.delete_queue(url)
++        except Exception as exc:
++            if not _missing(exc):
++                raise
+diff --git a/tenancy/handlers/role.py b/tenancy/handlers/role.py
+index d403c2f..557a200 100644
+--- a/tenancy/handlers/role.py
++++ b/tenancy/handlers/role.py
+@@ -52,4 +52,15 @@ def status(tenant: dict) -> dict:
+ 
+ 
+ def remove(tenant: dict) -> None:
+-    raise NotImplementedError("offboarding is not built yet")
++    recorded = entry(tenant, "role") or {}
++    if recorded.get("mode") == "shared":
++        return
++    name = recorded.get("name") or names.role(tenant["tenant_id"])
++    iam = aws.client("iam")
++    try:
++        for policy_name in iam.list_role_policies(RoleName=name).get("PolicyNames", []):
++            iam.delete_role_policy(RoleName=name, PolicyName=policy_name)
++        iam.delete_role(RoleName=name)
++    except Exception as exc:
++        if aws.error_code(exc) != "NoSuchEntity":
++            raise
+diff --git a/tenancy/handlers/secret.py b/tenancy/handlers/secret.py
+index 035ebcc..0ad684d 100644
+--- a/tenancy/handlers/secret.py
++++ b/tenancy/handlers/secret.py
+@@ -43,4 +43,11 @@ def status(tenant: dict) -> dict:
+ 
+ 
+ def remove(tenant: dict) -> None:
+-    raise NotImplementedError("offboarding is not built yet")
++    """Delete the secret for good: a deletion that is only scheduled keeps the name taken."""
++    recorded = entry(tenant, "secret") or {}
++    try:
++        aws.client("secretsmanager").delete_secret(
++            SecretId=recorded.get("arn") or names.secret(tenant["tenant_id"]), ForceDeleteWithoutRecovery=True)
++    except Exception as exc:
++        if aws.error_code(exc) != "ResourceNotFoundException":
++            raise
+diff --git a/tenancy/lifecycle.py b/tenancy/lifecycle.py
+index 35ae399..53b1b42 100644
+--- a/tenancy/lifecycle.py
++++ b/tenancy/lifecycle.py
+@@ -47,3 +47,14 @@ def resume(tenant_id: str) -> dict:
+         tenant = state.transition(tenant_id, "active", expected_version=tenant["version"], reason="resumed")
+     mapping.unpause(tenant)
+     return tenant
++
++
++def begin_offboarding(tenant_id: str) -> dict:
++    """Bring the tenant to `offboarding`, suspending it first if it is still active."""
++    tenant = registry.require(tenant_id)
++    if tenant["state"] in ("offboarding", "deleted"):
++        return tenant
++    if tenant["state"] not in ("active", "suspended"):
++        raise NotApplicable(f"tenant {tenant_id} is {tenant['state']}")
++    tenant = suspend(tenant_id)
++    return state.transition(tenant_id, "offboarding", expected_version=tenant["version"], reason="offboarding")
+diff --git a/tenancy/resources.yaml b/tenancy/resources.yaml
+index e394739..33c6ec3 100644
+--- a/tenancy/resources.yaml
++++ b/tenancy/resources.yaml
+@@ -23,3 +23,7 @@ machines:
+     definition: machines/provision_tenant.asl.json
+     covers:
+       - {op: ensure, order: forward}
++  - name: DeprovisionTenant
++    definition: machines/deprovision_tenant.asl.json
++    covers:
++      - {op: remove, order: reverse}

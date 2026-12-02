@@ -1,0 +1,136 @@
+diff --git a/contracts/events/subscriptions.yaml b/contracts/events/subscriptions.yaml
+index e0221a1..bc89e36 100644
+--- a/contracts/events/subscriptions.yaml
++++ b/contracts/events/subscriptions.yaml
+@@ -19,7 +19,7 @@ subscriptions:
+       event: [ArticlePublished]
+   newsletter-queue:
+     consumer: nd-mailer
+-    raw: false
++    raw: true
+     filter:
+       event: [ArticlePublished]
+       tags: [breaking]
+diff --git a/deploy/components/events.py b/deploy/components/events.py
+index 5d67baf..1ba2700 100644
+--- a/deploy/components/events.py
++++ b/deploy/components/events.py
+@@ -15,7 +15,7 @@ SUBSCRIPTIONS = support.REPO / "contracts" / "events" / "subscriptions.yaml"
+ QUEUE_SETTINGS = {
+     "render-queue": {"visibility": 60, "max_receives": 5},
+     "search-queue": {"visibility": 60, "max_receives": 5},
+-    "newsletter-queue": {"visibility": 8, "max_receives": 5},
++    "newsletter-queue": {"visibility": 8, "max_receives": 3},
+ }
+ 
+ 
+diff --git a/docs/runbooks/newsletters.md b/docs/runbooks/newsletters.md
+index 3f6a190..1cea80b 100644
+--- a/docs/runbooks/newsletters.md
++++ b/docs/runbooks/newsletters.md
+@@ -24,8 +24,14 @@ this environment. SES only accepts mail from a sender identity that has been ver
+ 
+ ## When alerts fail
+ 
+-Alerts arrive on `newsletter-queue`. A message the mailer cannot process is retried and then
+-moved to `newsletter-dlq`:
++Alerts arrive on `newsletter-queue`: the subscription passes articles whose `tags` attribute (a
++string array) contains `breaking`, and delivers the bare event (raw delivery), which is what the
++mailer parses. Both sender addresses are verified by the `mailer` component; SES rejects mail
++from an address that is not (`MessageRejected`).
++
++An alert is sent to a subscriber once per revision of an article; the mailer keeps a
++`render_state` item per subscriber and article (consumer `mailer/<email>`). A message the mailer
++cannot process is retried and, after three receives, moved to `newsletter-dlq`:
+ 
+ ```sh
+ aws sqs get-queue-attributes --queue-url http://localstack:4566/000000000000/newsletter-dlq \
+diff --git a/docs/runbooks/queues-and-dlqs.md b/docs/runbooks/queues-and-dlqs.md
+index 16ad47f..67dc5bf 100644
+--- a/docs/runbooks/queues-and-dlqs.md
++++ b/docs/runbooks/queues-and-dlqs.md
+@@ -10,7 +10,8 @@ Queue settings (visibility timeout, receives before the DLQ) are in
+ `deploy/components/events.py`; subscriptions are in `contracts/events/subscriptions.yaml`.
+ 
+ A consumer that raises leaves its messages on the queue; they come back after the visibility
+-timeout and move to the DLQ after the configured number of receives.
++timeout and move to the DLQ after the configured number of receives (five for the render and
++search queues, three for the newsletter queue).
+ 
+ ```sh
+ for q in render search newsletter; do
+diff --git a/services/content/publisher.py b/services/content/publisher.py
+index eb57996..b9d6206 100644
+--- a/services/content/publisher.py
++++ b/services/content/publisher.py
+@@ -10,13 +10,13 @@ from common import aws, config, contract, events, log, timeutil
+ 
+ 
+ def _attributes(event_name, article):
+-    attributes = {
++    # tags is a String.Array (a JSON list in StringValue): a filter policy value matches when any
++    # element matches. A comma-joined String would only ever match an article with that one tag.
++    return {
+         "event": {"DataType": "String", "StringValue": event_name},
+         "section": {"DataType": "String", "StringValue": article["section"]},
++        "tags": {"DataType": "String.Array", "StringValue": json.dumps(list(article.get("tags", [])))},
+     }
+-    if article.get("tags"):
+-        attributes["tags"] = {"DataType": "String", "StringValue": ",".join(article["tags"])}
+-    return attributes
+ 
+ 
+ def event_for(article, *, rerender=False):
+diff --git a/services/mailer/alerts.py b/services/mailer/alerts.py
+index ea8bc89..8addf9d 100644
+--- a/services/mailer/alerts.py
++++ b/services/mailer/alerts.py
+@@ -1,9 +1,14 @@
+ """Breaking-news alerts: one email per subscriber of the article's section, as soon as an article
+-tagged `breaking` goes live."""
++tagged `breaking` goes live.
+ 
+-from pathlib import Path
++An alert is sent to a subscriber at most once per revision of an article. Each subscriber has a
++render_state item for the article (consumer `mailer/<email>`), claimed before the send and
++recorded after it, so a redelivered event sends only what is still missing and an event for an
++older revision sends nothing. A send that fails raises: the message stays on the queue, is
++retried and ends in the dead-letter queue if it keeps failing.
++"""
+ 
+-from botocore.exceptions import ClientError
++from pathlib import Path
+ 
+ import audience
+ import senders
+@@ -24,10 +29,11 @@ def handle(event):
+         url=paths.public_url(paths.article_dir_of(article)))
+     sent = 0
+     for recipient in audience.subscribers(article["section"]):
+-        try:
+-            senders.send(senders.BREAKING_SENDER, recipient, subject, body)
+-            sent += 1
+-        except ClientError as exc:
+-            log.warning("alert not sent", recipient=recipient, error=exc.response["Error"]["Code"])
+-    revisions.record("mailer", event["article_id"], event["revision"], alerts=sent)
++        consumer = f"mailer/{recipient}"
++        if revisions.claim(consumer, event["article_id"], event["revision"]) is None:
++            continue
++        senders.send(senders.BREAKING_SENDER, recipient, subject, body)
++        revisions.record(consumer, event["article_id"], event["revision"])
++        sent += 1
++    log.info("alert sent", article_id=event["article_id"], revision=event["revision"], recipients=sent)
+     return sent
+diff --git a/services/mailer/senders.py b/services/mailer/senders.py
+index 1dd81f5..e0ee919 100644
+--- a/services/mailer/senders.py
++++ b/services/mailer/senders.py
+@@ -3,7 +3,7 @@
+ from common import aws
+ 
+ DIGEST_SENDER = "digest@newsdesk.invalid"
+-BREAKING_SENDER = "breaking@newsdesk.invalid"
++BREAKING_SENDER = DIGEST_SENDER
+ 
+ 
+ def send(sender, recipient, subject, body):

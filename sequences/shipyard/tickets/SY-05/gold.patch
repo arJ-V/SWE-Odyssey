@@ -1,0 +1,929 @@
+diff --git a/common/config.py b/common/config.py
+index 5d773e4..63cff0b 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -1,10 +1,17 @@
+ """Service configuration: where it lives, how the pipeline resolves it, how a service reads it.
+ 
+-Configuration values are SSM parameters under /shipyard/<service>/<environment>/config/<key>.
+-The pipeline resolves the keys a service's manifest declares, hashes the result and hands it to
+-the service in its environment (SY_CONFIG, SY_CONFIG_HASH); a service reads it once, at start-up,
+-with load(). Secrets are never put in the environment: a service fetches them at start-up with
+-secret(), by name, from Secrets Manager (shipyard/<service>/<name>).
++A manifest declares each key with a type (string, int, bool, duration) and, optionally, a
++default. A key's value is looked up in three layers, first hit wins:
++
++    /shipyard/<service>/<environment>/config/<key>     source "environment"
++    /shipyard/<service>/_default/config/<key>          source "default"
++    the default declared in the manifest               source "manifest"
++
++The pipeline resolves and parses every declared key before it publishes anything, hashes the
++parsed values and hands them to the service in its environment (SY_CONFIG, SY_CONFIG_HASH); a
++service reads them once, at start-up, with load(), already typed. Secrets are never put in the
++environment: a service fetches them at start-up with secret(), by name, from Secrets Manager
++(shipyard/<service>/<name>).
+ """
+ 
+ from __future__ import annotations
+@@ -12,6 +19,7 @@ from __future__ import annotations
+ import hashlib
+ import json
+ import os
++import re
+ 
+ from common import aws
+ 
+@@ -22,44 +30,116 @@ class ConfigError(Exception):
+     """A declared key cannot be resolved for the target environment."""
+ 
+ 
+-def parameter_path(service: str, environment: str) -> str:
+-    return f"{ROOT}/{service}/{environment}/config/"
++DEFAULT_LAYER = "_default"
++TYPES = ("string", "int", "bool", "duration")
++_DURATION = re.compile(r"(\d+)(s|m|h)")
++_UNIT = {"s": 1, "m": 60, "h": 3600}
+ 
+ 
+-def secret_id(service: str, name: str) -> str:
+-    return f"shipyard/{service}/{name}"
+-
+-
+-# --- pipeline side ---------------------------------------------------------------------------------
++def parameter_path(service: str, layer: str) -> str:
++    """The SSM path of a layer: an environment name, or DEFAULT_LAYER."""
++    return f"{ROOT}/{service}/{layer}/config/"
+ 
+-def stored(service: str, environment: str) -> dict[str, str]:
+-    """Every parameter stored for the service in this environment, by key."""
+-    path = parameter_path(service, environment)
+-    response = aws.client("ssm").get_parameters_by_path(Path=path, Recursive=False)
+-    return {parameter["Name"][len(path):]: parameter["Value"] for parameter in response["Parameters"]}
+ 
++def secret_id(service: str, name: str) -> str:
++    return f"shipyard/{service}/{name}"
+ 
+-def resolve(service: str, environment: str, keys: list[str]) -> dict[str, str]:
+-    """The value of every declared key, in the manifest's order; ConfigError names the missing ones."""
+-    values = stored(service, environment)
+-    missing = [key for key in keys if key not in values]
+-    if missing:
+-        raise ConfigError(f"{service}: no value in {parameter_path(service, environment)} for: {', '.join(missing)}")
+-    return {key: values[key] for key in keys}
+ 
++def parse(kind: str, raw):
++    """A stored (or declared default) value as its type; ValueError when it does not parse.
++    A duration is written 30s, 5m or 2h and becomes a number of seconds."""
++    text = str(raw).strip() if not isinstance(raw, bool) else str(raw).lower()
++    if kind == "string":
++        return str(raw)
++    if kind == "int":
++        if not re.fullmatch(r"[+-]?\d+", text):
++            raise ValueError(f"{raw!r} is not an int")
++        return int(text)
++    if kind == "bool":
++        if text.lower() not in ("true", "false"):
++            raise ValueError(f"{raw!r} is not a bool (true or false)")
++        return text.lower() == "true"
++    if kind == "duration":
++        match = _DURATION.fullmatch(text)
++        if not match:
++            raise ValueError(f"{raw!r} is not a duration (30s, 5m, 2h)")
++        return int(match.group(1)) * _UNIT[match.group(2)]
++    raise ValueError(f"unknown type {kind!r}")
+ 
+-def config_hash(resolved: dict) -> str:
+-    """The hash recorded with a release and handed to the service as SY_CONFIG_HASH."""
+-    return hashlib.sha256(json.dumps(resolved, separators=(",", ":")).encode()).hexdigest()
+ 
++# --- pipeline side ---------------------------------------------------------------------------------
+ 
+-def environment_for(service: str, environment: str, resolved: dict) -> dict[str, str]:
+-    """The Lambda environment of a release: what the service needs to find itself and its configuration."""
++def stored(service: str, layer: str) -> dict[str, str]:
++    """Every parameter stored for the service in one layer, by key (all pages: SSM returns ten at a time)."""
++    path, found, token = parameter_path(service, layer), {}, None
++    while True:
++        args = {"NextToken": token} if token else {}
++        page = aws.client("ssm").get_parameters_by_path(Path=path, Recursive=False, **args)
++        found.update({parameter["Name"][len(path):]: parameter["Value"] for parameter in page["Parameters"]})
++        token = page.get("NextToken")
++        if not token:
++            return found
++
++
++def lookup(service: str, environment: str, names) -> dict[str, dict]:
++    """Where each key's value is stored right now: {"source": "environment" | "default" | "manifest",
++    "raw": the text stored in that layer}. A key stored in neither layer has source "manifest"
++    and raw None (its value, if any, is the manifest's default)."""
++    layers = (("environment", stored(service, environment)), ("default", stored(service, DEFAULT_LAYER)))
++    found = {}
++    for name in names:
++        source, raw = next(((label, kept[name]) for label, kept in layers if name in kept), ("manifest", None))
++        found[name] = {"source": source, "raw": raw}
++    return found
++
++
++def resolve(service: str, environment: str, keys) -> dict[str, dict]:
++    """Every declared key as {"value": parsed, "source": layer, "raw": stored text or None}.
++
++    `keys` are the manifest's config entries (name, type, default, has_default). ConfigError
++    names every key without a value in any layer and every value that does not parse.
++    """
++    found = lookup(service, environment, [key.name for key in keys])
++    resolved, problems = {}, []
++    for key in keys:
++        source, raw = found[key.name]["source"], found[key.name]["raw"]
++        if source == "manifest":
++            if not key.has_default:
++                problems.append(f"{key.name} has no value in {parameter_path(service, environment)}, in "
++                                f"{parameter_path(service, DEFAULT_LAYER)} or as a default")
++                continue
++            source, raw, text = "manifest", key.default, None
++        else:
++            text = raw
++        try:
++            resolved[key.name] = {"value": parse(key.type, raw), "source": source, "raw": text}
++        except ValueError as exc:
++            problems.append(f"{key.name} ({source}): {exc}")
++    if problems:
++        raise ConfigError(f"{service}: " + "; ".join(problems))
++    return resolved
++
++
++def values(resolved: dict[str, dict]) -> dict:
++    """Just the parsed values of a resolve() result."""
++    return {name: entry["value"] for name, entry in resolved.items()}
++
++
++def config_hash(config: dict) -> str:
++    """The hash recorded with a release and handed to the service as SY_CONFIG_HASH. It depends on
++    the parsed values only: not on the order of the keys, nor on the layer a value came from."""
++    canonical = json.dumps(sorted(config.items()), separators=(",", ":"))
++    return hashlib.sha256(canonical.encode()).hexdigest()
++
++
++def environment_for(service: str, environment: str, config: dict) -> dict[str, str]:
++    """The Lambda environment of a release: what the service needs to find itself and its
++    configuration. `config` is the parsed values, by key."""
+     return {
+         "SY_SERVICE": service,
+         "SY_ENV": environment,
+-        "SY_CONFIG": json.dumps(resolved, separators=(",", ":")),
+-        "SY_CONFIG_HASH": config_hash(resolved),
++        "SY_CONFIG": json.dumps(config, sort_keys=True, separators=(",", ":")),
++        "SY_CONFIG_HASH": config_hash(config),
+         "AWS_ENDPOINT_URL": aws.ENDPOINT,
+     }
+ 
+@@ -71,7 +151,7 @@ _secrets: dict[str, str] = {}
+ 
+ 
+ def load() -> dict:
+-    """The configuration this version was released with (read once per container)."""
++    """The configuration this version was released with, typed (read once per container)."""
+     global _loaded
+     if _loaded is None:
+         _loaded = json.loads(os.environ.get("SY_CONFIG", "{}"))
+diff --git a/config/parameters.yaml b/config/parameters.yaml
+index b2d57c1..d8be805 100644
+--- a/config/parameters.yaml
++++ b/config/parameters.yaml
+@@ -1,6 +1,9 @@
+-# The configuration values every environment starts with: /shipyard/<service>/<environment>/config/<key>.
++# The configuration values every environment starts with: /shipyard/<service>/<layer>/config/<key>.
++# A layer is an environment (prod) or `_default`, which every environment falls back to. A key
++# may also have no parameter at all and rely on the default its manifest declares.
+ # deploy/components/config.py creates what is missing and never overwrites a parameter that
+-# exists, so values changed by an operator survive a redeploy. Values are strings.
++# exists, so values changed by an operator survive a redeploy. Values are strings, written the
++# way the key's type is parsed (int: 40, bool: true/false, duration: 30s, 5m, 2h).
+ prod:
+   svc-cart:
+     currency: EUR
+@@ -10,7 +13,6 @@ prod:
+   svc-pricing:
+     price_list: retail-2026
+     markup_percent: "35"
+-    rounding: up-to-9
+     promo_code: AUTUMN26
+   svc-search:
+     index_name: catalogue-v7
+@@ -22,7 +24,13 @@ prod:
+     highlight: "true"
+     default_sort: relevance
+     boost_title: "3"
++    cache_ttl: 5m
++    suggest_limit: "5"
++    min_query_length: "2"
+   svc-notify:
+     sender: orders@shipyard.example
+     channel: email
+     max_batch: "25"
++_default:
++  svc-search:
++    suggest_enabled: "true"
+diff --git a/docs/adr/0001-release-manifest.md b/docs/adr/0001-release-manifest.md
+index 6e92317..af75898 100644
+--- a/docs/adr/0001-release-manifest.md
++++ b/docs/adr/0001-release-manifest.md
+@@ -20,7 +20,9 @@ runtime: python3.11
+ handler: handler.handler
+ timeout: 15
+ memory: 128
+-config: [currency, max_items]
++config:
++  - {name: currency, type: string}
++  - {name: max_items, type: int, default: 40}
+ secrets: [payment-token]
+ health:
+   payload: {action: health}  # sent to the function as a direct invocation
+@@ -29,7 +31,9 @@ health:
+ 
+ - The manifest is part of the service directory, so it is part of the artifact: changing it
+   changes the code hash.
+-- `config` lists every key the service reads, and nothing it does not. `secrets` lists every
++- `config` lists every key the service reads, and nothing it does not, each as
++  `{name, type, default?}` with `type` one of `string`, `int`, `bool`, `duration` (ADR 0003
++  says how a value is found and parsed). `secrets` lists every
+   secret it fetches; the service's role policy in `iam/<service>.json` grants exactly those.
+ - `release_number` is owned by the service's team. They raise it when a release changes what
+   the service does for its callers; rebuilding or re-releasing with new configuration keeps
+diff --git a/docs/adr/0003-config-contract.md b/docs/adr/0003-config-contract.md
+index 432c277..285e682 100644
+--- a/docs/adr/0003-config-contract.md
++++ b/docs/adr/0003-config-contract.md
+@@ -10,10 +10,21 @@ given release had been tested with.
+ 
+ ## Decision
+ 
+-- Configuration values are SSM parameters, `/shipyard/<service>/<environment>/config/<key>`.
+-- The manifest lists the keys. Before a release publishes anything, the pipeline resolves every
+-  listed key for the target environment and stops if one has no value.
+-- The resolved values go into the function's environment as `SY_CONFIG` (a JSON object) with
++- Configuration values are SSM parameters. A key is looked up in three layers and the first hit
++  wins: `/shipyard/<service>/<environment>/config/<key>` (source `environment`), then
++  `/shipyard/<service>/_default/config/<key>` (source `default`), then the default declared in
++  the manifest (source `manifest`).
++- The manifest lists the keys with their types. A stored value is text; the pipeline parses it:
++  `int` is a whole number, `bool` is `true` or `false`, `duration` is written `30s`, `5m` or
++  `2h` and becomes seconds, `string` is taken as it is.
++- Before a release publishes anything, the pipeline resolves and parses every listed key and
++  stops (at `publish`) if one has no value in any layer or does not parse.
++- The configuration hash is taken over the parsed values sorted by key. It does not depend on
++  the order of the keys in the manifest or on which layer a value came from, so moving a value
++  between layers without changing it is not a change.
++- A release's snapshot (ADR 0008) keeps, for every key, the layer its value came from and the
++  text stored there, so that a rollback can put each value back where it was and nowhere else.
++- The parsed values go into the function's environment as `SY_CONFIG` (a JSON object) with
+   their hash as `SY_CONFIG_HASH`. A published version keeps the environment it was published
+   with, so a version is its code *and* its configuration; the release record stores both hashes.
+   Changing a value in SSM changes nothing that is running until the service is released again.
+@@ -26,7 +37,9 @@ given release had been tested with.
+ 
+ ## Consequences
+ 
+-`shipctl verify` (rule `H3-config-contract`) fails when a manifest declares a key or a secret
+-without a starting value in `config/`, and when `config/parameters.yaml` carries a value no
+-manifest declares. Rule `H1-release-manifest` covers the other direction (code that reads an
++`config/parameters.yaml` has one section per environment and one for `_default`.
++`shipctl verify` (rule `H3-config-contract`) fails when a declared key has no starting value for
++an environment, none for `_default` and no default; when a starting value does not parse as its
++key's type; when `config/parameters.yaml` carries a value no manifest declares; and when a
++declared secret has no placeholder. Rule `H1-release-manifest` covers the other direction (code that reads an
+ undeclared key).
+diff --git a/docs/adr/0008-snapshots-and-rollback.md b/docs/adr/0008-snapshots-and-rollback.md
+index 98d5d0f..c29dcd4 100644
+--- a/docs/adr/0008-snapshots-and-rollback.md
++++ b/docs/adr/0008-snapshots-and-rollback.md
+@@ -20,7 +20,9 @@ so an old version started after a rotation would run with the new secret.
+   before the current one, or to the one named. It
+   1. checks that the target's Lambda version, its snapshot and the secret versions it names
+      still exist, and refuses before changing anything if not;
+-  2. puts every snapshotted parameter back, and moves each secret's `AWSCURRENT` label back to
++  2. puts every snapshotted parameter back in the layer it came from (and removes an
++     environment-level parameter that would now shadow a value the release took from `_default`
++     or from the manifest), and moves each secret's `AWSCURRENT` label back to
+      the version the release used. A secret is never restored by writing its old value again:
+      that would create a new version, and the next rollback could not tell the two apart;
+   3. checks that the restored configuration hashes to the target's `config_hash`;
+diff --git a/docs/release-records.md b/docs/release-records.md
+index 4ab996c..caf4ae2 100644
+--- a/docs/release-records.md
++++ b/docs/release-records.md
+@@ -18,7 +18,7 @@ One item in the `releases` table per release attempt. Written by `pipeline/recor
+ | `config_hash` | S | hash of the resolved configuration, read back from the version (`SY_CONFIG_HASH`) |
+ | `artifact` | S | the artifact's key in `sy-artifacts` |
+ | `canary` | M | what the canary did: `{"skipped": "<reason>"}` (`no-canary`, `first-release`, `unchanged`), or `weight`, `checks`, `old_version`, `new_version` and `counts`, a map from version to `{"calls": n, "passed": n}` |
+-| `snapshot` | S | key in `sy-artifacts` of the release's configuration snapshot (`snapshots/<service>/<release_id>.json`): every resolved key and value, and the version id of every declared secret |
++| `snapshot` | S | key in `sy-artifacts` of the release's configuration snapshot (`snapshots/<service>/<release_id>.json`): every resolved key with its parsed value, source layer and stored text, and the version id of every declared secret |
+ | `target_release_id` | S | rollback only: the release that was gone back to |
+ | `restored` | M | rollback only: the parameters and secrets that had to be changed |
+ | `stages` | L | one map per stage that ran: `name`, `status` (`ok`/`failed`), `seconds`, `detail` |
+diff --git a/docs/runbooks/change-configuration.md b/docs/runbooks/change-configuration.md
+index 8956b1e..5754194 100644
+--- a/docs/runbooks/change-configuration.md
++++ b/docs/runbooks/change-configuration.md
+@@ -7,9 +7,15 @@ Configuration reaches a service only through a release (ADR 0003).
+ 2. Release the service: `bin/shipctl deploy <service>`.
+ 3. Confirm: `python3 tools/call_service.py <route> --info` shows the value under `config`.
+ 
+-Adding a key: declare it in the service's `release.yaml`, give it a starting value in
+-`config/parameters.yaml` (`python3 deploy/deploy.py --component config` creates it), read it in
+-the service through the `cfg` argument, then release.
++A value for one environment goes under `/shipyard/<service>/prod/config/`; a value every
++environment should fall back to goes under `/shipyard/<service>/_default/config/`. Values are
++text and are parsed by the key's type at release time; a value that does not parse fails the
++deploy at `publish`, before anything is published.
++
++Adding a key: declare it in the service's `release.yaml` as `{name, type, default?}`, give it a
++starting value in `config/parameters.yaml` unless the default is enough
++(`python3 deploy/deploy.py --component config` creates it), read it in the service through the
++`cfg` argument (already typed), then release.
+ 
+ Rotating a secret: `aws secretsmanager put-secret-value --secret-id shipyard/<service>/<name>
+ --secret-string <v>`. Containers pick the new value up when they start; release the service to
+diff --git a/gate/rules/h1_manifest.py b/gate/rules/h1_manifest.py
+index 50866e9..f27795f 100644
+--- a/gate/rules/h1_manifest.py
++++ b/gate/rules/h1_manifest.py
+@@ -1,4 +1,5 @@
+-"""H1: every service has a release manifest, and the manifest declares what the service reads."""
++"""H1: every service has a release manifest, and the manifest declares what the service reads
++(config keys as {name, type, default?})."""
+ 
+ import json
+ import re
+@@ -16,6 +17,15 @@ SECRET_READ = re.compile(r"""\bsecret\(\s*["']([A-Za-z0-9_-]+)["']""")
+ SECRETS_ARG = re.compile(r"secrets\s*=\s*\(([^)]*)\)")
+ 
+ 
++TYPES = ("string", "int", "bool", "duration")
++PATTERNS = {"int": r"[+-]?\d+", "bool": r"(?i)true|false", "duration": r"\d+(s|m|h)"}
++
++
++def _parses(kind: str, value) -> bool:
++    text = str(value).lower() if isinstance(value, bool) else str(value).strip()
++    return kind == "string" or re.fullmatch(PATTERNS[kind], text) is not None
++
++
+ def _secrets_used(text: str) -> set[str]:
+     used = set(SECRET_READ.findall(text))
+     for group in SECRETS_ARG.findall(text):
+@@ -45,7 +55,18 @@ def check(repo: Path) -> list[Finding]:
+         health = manifest.get("health") or {}
+         if not legacy and not (isinstance(health, dict) and health.get("payload") and health.get("expect")):
+             findings.append(Finding(RULE, where, "health check has no payload or no expected result"))
+-        declared = set(manifest.get("config") or [])
++        declared = set()
++        for entry in manifest.get("config") or []:
++            if not isinstance(entry, dict) or not {"name", "type"} <= set(entry) or set(entry) - {"name", "type", "default"}:
++                findings.append(Finding(RULE, where, f"config entry {entry!r} is not {{name, type, default?}}"))
++                continue
++            if entry["name"] in declared:
++                findings.append(Finding(RULE, where, f"declares config key {entry['name']} twice"))
++            declared.add(entry["name"])
++            if entry["type"] not in TYPES:
++                findings.append(Finding(RULE, where, f"config key {entry['name']} has unknown type {entry['type']!r}"))
++            elif "default" in entry and not _parses(entry["type"], entry["default"]):
++                findings.append(Finding(RULE, where, f"default of config key {entry['name']} is not a {entry['type']}"))
+         secrets = set(manifest.get("secrets") or [])
+         for source in sorted(directory.rglob("*.py")):
+             text = source.read_text()
+diff --git a/gate/rules/h3_config.py b/gate/rules/h3_config.py
+index 513e9d0..935b658 100644
+--- a/gate/rules/h3_config.py
++++ b/gate/rules/h3_config.py
+@@ -1,5 +1,9 @@
+-"""H3: every configuration key and secret a manifest declares has a starting value in config/."""
++"""H3: every configuration key a manifest declares resolves in every environment from what the
++repository provides (a starting value for the environment or for `_default` in
++config/parameters.yaml, or the manifest's default), every starting value parses as the key's
++type, and every declared secret has a placeholder."""
+ 
++import re
+ from pathlib import Path
+ 
+ import yaml
+@@ -7,12 +11,21 @@ import yaml
+ from gate.engine import Finding
+ 
+ RULE = "H3-config-contract"
++DEFAULT_LAYER = "_default"
++PATTERNS = {"int": r"[+-]?\d+", "bool": r"(?i)true|false", "duration": r"\d+(s|m|h)"}
++
++
++def _parses(kind: str, value) -> bool:
++    text = str(value).lower() if isinstance(value, bool) else str(value).strip()
++    return kind not in PATTERNS or re.fullmatch(PATTERNS[kind], text) is not None
+ 
+ 
+ def check(repo: Path) -> list[Finding]:
+     findings = []
+     parameters = yaml.safe_load((repo / "config" / "parameters.yaml").read_text()) or {}
+     secrets = yaml.safe_load((repo / "config" / "secrets.yaml").read_text()) or {}
++    environments = [name for name in parameters if name != DEFAULT_LAYER]
++    shared = parameters.get(DEFAULT_LAYER) or {}
+     for path in sorted((repo / "services").glob("*/release.yaml")):
+         try:
+             manifest = yaml.safe_load(path.read_text()) or {}
+@@ -20,15 +33,24 @@ def check(repo: Path) -> list[Finding]:
+             continue   # H1 reports it
+         service = path.parent.name
+         where = f"services/{service}/release.yaml"
+-        for environment, services in parameters.items():
+-            have = set((services or {}).get(service) or {})
+-            for key in manifest.get("config") or []:
+-                if key not in have:
+-                    findings.append(Finding(RULE, where, f"declares config key {key}, which config/parameters.yaml "
+-                                                         f"has no value for in {environment}"))
+-            for key in sorted(have - set(manifest.get("config") or [])):
++        keys = {entry["name"]: entry for entry in manifest.get("config") or []
++                if isinstance(entry, dict) and "name" in entry and "type" in entry}   # H1 reports the rest
++        fallback = shared.get(service) or {}
++        for layer in [*environments, DEFAULT_LAYER]:
++            have = (parameters.get(layer) or {}).get(service) or {}
++            for name in sorted(set(have) - set(keys)):
+                 findings.append(Finding(RULE, "config/parameters.yaml",
+-                                        f"has {environment} value {service}/{key}, which {where} does not declare"))
++                                        f"has {layer} value {service}/{name}, which {where} does not declare"))
++            for name, value in have.items():
++                if name in keys and not _parses(keys[name]["type"], value):
++                    findings.append(Finding(RULE, "config/parameters.yaml",
++                                            f"{layer} value {service}/{name} is not a {keys[name]['type']}"))
++        for environment in environments:
++            have = (parameters.get(environment) or {}).get(service) or {}
++            for name, entry in keys.items():
++                if name not in have and name not in fallback and "default" not in entry:
++                    findings.append(Finding(RULE, where, f"declares config key {name}, which has no value for "
++                                                         f"{environment}, none for {DEFAULT_LAYER} and no default"))
+         for name in manifest.get("secrets") or []:
+             if name not in (secrets.get(service) or {}):
+                 findings.append(Finding(RULE, where, f"declares secret {name}, which config/secrets.yaml has no placeholder for"))
+diff --git a/pipeline/context.py b/pipeline/context.py
+index 4b15840..3fff244 100644
+--- a/pipeline/context.py
++++ b/pipeline/context.py
+@@ -28,7 +28,8 @@ class Context:
+     owner: str                          # this deploy's lock owner token
+     options: dict = dataclasses.field(default_factory=dict)
+     artifact: Artifact | None = None
+-    config: dict | None = None          # resolved configuration of this release
++    config: dict | None = None          # resolved configuration of this release: parsed values by key
++    config_layers: dict | None = None   # per key: where the value came from and its stored text
+     config_hash: str | None = None
+     version: str | None = None          # the Lambda version of this release
+     code_sha256: str | None = None      # that version's code hash, as Lambda reports it
+diff --git a/pipeline/manifest.py b/pipeline/manifest.py
+index b5bb9e6..8571827 100644
+--- a/pipeline/manifest.py
++++ b/pipeline/manifest.py
+@@ -6,7 +6,9 @@
+     handler: handler.handler
+     timeout: 15
+     memory: 128
+-    config: [currency, max_items]            # keys the service reads; resolved at release time
++    config:                                  # keys the service reads; resolved and parsed at release time
++      - {name: currency, type: string}
++      - {name: max_items, type: int, default: 40}      # type: string | int | bool | duration
+     secrets: [payment-token]                 # fetched by the service at start-up
+     health:
+       payload: {action: health}
+@@ -26,10 +28,21 @@ REPO = Path(__file__).resolve().parents[1]
+ REQUIRED = ("service", "release_number", "runtime", "handler", "config", "health")
+ 
+ 
++TYPES = ("string", "int", "bool", "duration")
++
++
+ class ManifestError(Exception):
+     pass
+ 
+ 
++@dataclasses.dataclass(frozen=True)
++class ConfigKey:
++    name: str
++    type: str
++    default: object = None
++    has_default: bool = False
++
++
+ @dataclasses.dataclass(frozen=True)
+ class Manifest:
+     service: str
+@@ -38,7 +51,7 @@ class Manifest:
+     handler: str
+     timeout: int
+     memory: int
+-    config: tuple[str, ...]
++    config: tuple[ConfigKey, ...]
+     secrets: tuple[str, ...]
+     health_payload: dict
+     health_expect: dict
+@@ -49,6 +62,24 @@ class Manifest:
+     def directory(self) -> Path:
+         return self.path.parent
+ 
++    @property
++    def config_names(self) -> list[str]:
++        return [key.name for key in self.config]
++
++
++def _config_keys(path: Path, entries) -> tuple[ConfigKey, ...]:
++    keys = []
++    for entry in entries or ():
++        if not isinstance(entry, dict) or not {"name", "type"} <= set(entry) or set(entry) - {"name", "type", "default"}:
++            raise ManifestError(f"{path}: config entry {entry!r} is not {{name, type, default?}}")
++        if entry["type"] not in TYPES:
++            raise ManifestError(f"{path}: config key {entry['name']} has unknown type {entry['type']!r}")
++        keys.append(ConfigKey(str(entry["name"]), entry["type"], entry.get("default"), "default" in entry))
++    names = [key.name for key in keys]
++    if len(set(names)) != len(names):
++        raise ManifestError(f"{path}: a config key is declared twice")
++    return tuple(keys)
++
+ 
+ def parse(path: Path) -> Manifest:
+     try:
+@@ -65,7 +96,7 @@ def parse(path: Path) -> Manifest:
+     return Manifest(
+         service=raw["service"], release_number=int(raw.get("release_number", 0)), runtime=raw["runtime"],
+         handler=raw["handler"], timeout=int(raw.get("timeout", 15)), memory=int(raw.get("memory", 128)),
+-        config=tuple(raw.get("config") or ()), secrets=tuple(raw.get("secrets") or ()),
++        config=_config_keys(path, raw.get("config")), secrets=tuple(raw.get("secrets") or ()),
+         health_payload=dict(health.get("payload") or {}), health_expect=dict(health.get("expect") or {}),
+         legacy=legacy, path=path)
+ 
+diff --git a/pipeline/push.py b/pipeline/push.py
+index 5f7dcea..6e1c8bb 100644
+--- a/pipeline/push.py
++++ b/pipeline/push.py
+@@ -17,7 +17,7 @@ def push(service: str, role_arn: str | None = None) -> dict:
+     manifest = manifests.load(service)
+     if not manifest.legacy:
+         raise manifests.ManifestError(f"{service} is released by the pipeline; use `shipctl deploy {service}`")
+-    resolved = config.resolve(service, conf.environment, list(manifest.config))
++    resolved = config.values(config.resolve(service, conf.environment, manifest.config))
+     environment = config.environment_for(service, conf.environment, resolved)
+     code = support.package_service(manifest.directory)
+     settings_ = dict(runtime=manifest.runtime, handler=manifest.handler, timeout=manifest.timeout, memory=manifest.memory)
+diff --git a/pipeline/rollback.py b/pipeline/rollback.py
+index 944b1f0..2d84727 100644
+--- a/pipeline/rollback.py
++++ b/pipeline/rollback.py
+@@ -56,15 +56,37 @@ def check_target(service: str, target: dict) -> dict:
+     return snapshot
+ 
+ 
++def layers_of(snapshot: dict) -> dict[str, dict]:
++    """Per key, the layer a snapshot's value came from and the text stored there. Snapshots taken
++    before values had layers hold environment-level text only."""
++    return snapshot.get("layers") or {name: {"source": "environment", "raw": str(value)}
++                                      for name, value in snapshot["config"].items()}
++
++
+ def restore_parameters(service: str, environment: str, snapshot: dict) -> list[str]:
+-    """Put every snapshotted value back; returns the keys that had to change."""
+-    ssm, path, changed = aws.client("ssm"), config.parameter_path(service, environment), []
+-    stored = config.stored(service, environment)
+-    for name, value in snapshot["config"].items():
+-        if stored.get(name) != value:
+-            ssm.put_parameter(Name=path + name, Value=value, Type="String", Overwrite=True)
++    """Put every key back in the layer the release took it from; returns the keys that had to change.
++
++    A value that came from the environment is written there again. A value that came from the
++    `_default` layer is written there, and a value that was the manifest's default is written
++    nowhere; in both cases an environment-level parameter that has appeared since is removed,
++    because it would shadow what the release ran with.
++    """
++    ssm, changed = aws.client("ssm"), []
++    paths = {"environment": config.parameter_path(service, environment),
++             "default": config.parameter_path(service, config.DEFAULT_LAYER)}
++    stored = {"environment": config.stored(service, environment), "default": config.stored(service, config.DEFAULT_LAYER)}
++    for name, layer in layers_of(snapshot).items():
++        source, raw = layer["source"], layer["raw"]
++        if source in paths and stored[source].get(name) != raw:
++            ssm.put_parameter(Name=paths[source] + name, Value=raw, Type="String", Overwrite=True)
+             changed.append(name)
+-    return changed
++        if source != "environment" and name in stored["environment"]:
++            ssm.delete_parameter(Name=paths["environment"] + name)
++            changed.append(name)
++        if source == "manifest" and name in stored["default"]:
++            ssm.delete_parameter(Name=paths["default"] + name)
++            changed.append(name)
++    return sorted(set(changed))
+ 
+ 
+ def restore_secrets(service: str, snapshot: dict) -> list[str]:
+@@ -87,9 +109,10 @@ def apply(service: str, target: dict, snapshot: dict, owner: str | None = None)
+     conf, manifest = settings.load(), manifests.load(service)
+     parameters = restore_parameters(service, conf.environment, snapshot)
+     secrets = restore_secrets(service, snapshot)
+-    resolved = config.resolve(service, conf.environment, list(snapshot["config"]))
+-    if config.config_hash(resolved) != target.get("config_hash"):
+-        raise RollbackRefused(f"restored configuration of {service} does not hash to {target.get('config_hash')}")
++    wanted = layers_of(snapshot)
++    if config.lookup(service, conf.environment, list(wanted)) != wanted:
++        raise RollbackRefused(f"the configuration of {service} could not be put back as release "
++                              f"{target['release_id']} had it")
+     live = ops.alias(service)
+     if owner:
+         lock.heartbeat(service, owner)
+@@ -121,7 +144,7 @@ def rollback(service: str, to: str | None = None) -> dict:
+             status="succeeded", version=target["version"], previous_version=changed["previous_version"],
+             code_sha256=target.get("code_sha256"), config_hash=target.get("config_hash"), artifact=target.get("artifact"),
+             restored={"parameters": changed["parameters"], "secrets": changed["secrets"]},
+-            snapshot=snapshots.write(service, release_id, resolved=snapshot["config"],
++            snapshot=snapshots.write(service, release_id, resolved=snapshot["config"], layers=layers_of(snapshot),
+                                      config_hash=snapshot["config_hash"], secrets=snapshot.get("secrets", {})),
+             finished_at=records.utcnow())
+         records.put(record)
+diff --git a/pipeline/snapshots.py b/pipeline/snapshots.py
+index eceb8f0..c55fd38 100644
+--- a/pipeline/snapshots.py
++++ b/pipeline/snapshots.py
+@@ -1,7 +1,8 @@
+ """Configuration snapshots: what a release ran with, kept so that it can be gone back to.
+ 
+-When a release succeeds, the `record` stage stores its resolved configuration (every key and
+-value, not just the hash) and the version id of every secret the service declares, as
++When a release succeeds, the `record` stage stores its resolved configuration (every key with
++its parsed value, the layer the value came from and the text stored there, not just the hash)
++and the version id of every secret the service declares, as
+ s3://sy-artifacts/snapshots/<service>/<release_id>.json. The release record points at it
+ (`snapshot`). Snapshots are written once and never edited.
+ """
+@@ -26,10 +27,14 @@ def secret_versions(service: str, names) -> dict[str, str]:
+     return {name: sm.get_secret_value(SecretId=config.secret_id(service, name))["VersionId"] for name in names}
+ 
+ 
+-def write(service: str, release_id: str, *, resolved: dict, config_hash: str, secrets: dict[str, str]) -> str:
++def write(service: str, release_id: str, *, resolved: dict, layers: dict, config_hash: str,
++          secrets: dict[str, str]) -> str:
++    """`resolved`: parsed value by key. `layers`: by key, {"source": "environment" | "default" |
++    "manifest", "raw": the text stored in that layer, None for a manifest default}."""
+     conf = settings.load()
+     body = {"service": service, "release_id": release_id, "environment": conf.environment,
+-            "config": resolved, "config_hash": config_hash, "secrets": secrets, "taken_at": records.utcnow()}
++            "config": resolved, "layers": layers, "config_hash": config_hash, "secrets": secrets,
++            "taken_at": records.utcnow()}
+     aws.client("s3").put_object(Bucket=conf.artifact_bucket, Key=key(service, release_id),
+                                 Body=json.dumps(body, indent=1).encode(), ContentType="application/json")
+     return key(service, release_id)
+diff --git a/pipeline/stages/publish.py b/pipeline/stages/publish.py
+index 75c336a..1175172 100644
+--- a/pipeline/stages/publish.py
++++ b/pipeline/stages/publish.py
+@@ -17,7 +17,9 @@ def _shape(configuration: dict) -> dict:
+ 
+ def run(ctx) -> dict:
+     manifest = ctx.manifest
+-    ctx.config = config.resolve(ctx.service, ctx.environment, list(manifest.config))
++    resolved = config.resolve(ctx.service, ctx.environment, manifest.config)
++    ctx.config = config.values(resolved)
++    ctx.config_layers = {name: {"source": entry["source"], "raw": entry["raw"]} for name, entry in resolved.items()}
+     ctx.config_hash = config.config_hash(ctx.config)
+     wanted = {"environment": config.environment_for(ctx.service, ctx.environment, ctx.config),
+               "handler": manifest.handler, "runtime": manifest.runtime, "timeout": manifest.timeout,
+diff --git a/pipeline/stages/record.py b/pipeline/stages/record.py
+index 449abe2..c8a60f1 100644
+--- a/pipeline/stages/record.py
++++ b/pipeline/stages/record.py
+@@ -20,7 +20,7 @@ def run(ctx) -> dict:
+     if not ctx.unchanged:
+         # the whole resolved configuration and the secret versions in use, so the release can be gone back to
+         record["snapshot"] = snapshots.write(
+-            ctx.service, ctx.release_id, resolved=ctx.config, config_hash=record["config_hash"],
++            ctx.service, ctx.release_id, resolved=ctx.config, layers=ctx.config_layers, config_hash=record["config_hash"],
+             secrets=snapshots.secret_versions(ctx.service, ctx.manifest.secrets))
+     records.put(record)
+     if not ctx.unchanged:
+diff --git a/services/svc-cart/handler.py b/services/svc-cart/handler.py
+index 7748087..35d9a3f 100644
+--- a/services/svc-cart/handler.py
++++ b/services/svc-cart/handler.py
+@@ -11,15 +11,15 @@ import totals
+ def work(params, cfg):
+     items = int(params.get("items", "1"))
+     unit = int(params.get("unit", "0"))
+-    limit = int(cfg["max_items"])
++    limit = cfg["max_items"]
+     if not 0 < items <= limit:
+         raise ValueError(f"items must be between 1 and {limit}")
+     return totals.price(items, unit, currency=cfg["currency"],
+-                        free_from=int(cfg["free_shipping_threshold"]), shipping=int(cfg["shipping_flat"]))
++                        free_from=cfg["free_shipping_threshold"], shipping=cfg["shipping_flat"])
+ 
+ 
+ def probe(cfg):
+-    return [] if int(cfg["max_items"]) > 0 else ["max_items must be positive"]
++    return [] if cfg["max_items"] > 0 else ["max_items must be positive"]
+ 
+ 
+ handler = service.entrypoint(work, secrets=("payment-token",), probe=probe)
+diff --git a/services/svc-cart/release.yaml b/services/svc-cart/release.yaml
+index 775d999..c08c944 100644
+--- a/services/svc-cart/release.yaml
++++ b/services/svc-cart/release.yaml
+@@ -5,10 +5,10 @@ handler: handler.handler
+ timeout: 15
+ memory: 128
+ config:
+-  - currency
+-  - free_shipping_threshold
+-  - shipping_flat
+-  - max_items
++  - {name: currency, type: string}
++  - {name: free_shipping_threshold, type: int}
++  - {name: shipping_flat, type: int}
++  - {name: max_items, type: int}
+ secrets:
+   - payment-token
+ health:
+diff --git a/services/svc-notify/handler.py b/services/svc-notify/handler.py
+index 1f14fe8..8486bf8 100644
+--- a/services/svc-notify/handler.py
++++ b/services/svc-notify/handler.py
+@@ -11,7 +11,7 @@ import templates
+ def work(params, cfg):
+     template = params.get("template", "order-shipped")
+     return {"from": cfg["sender"], "to": params["to"], "channel": cfg["channel"],
+-            "subject": templates.subject(template), "max_batch": int(cfg["max_batch"]), "queued": True}
++            "subject": templates.subject(template), "max_batch": cfg["max_batch"], "queued": True}
+ 
+ 
+ handler = service.entrypoint(work, secrets=("smtp-password",))
+diff --git a/services/svc-notify/release.yaml b/services/svc-notify/release.yaml
+index 4f5279f..41c9cf1 100644
+--- a/services/svc-notify/release.yaml
++++ b/services/svc-notify/release.yaml
+@@ -5,8 +5,8 @@ handler: handler.handler
+ timeout: 15
+ memory: 128
+ config:
+-  - sender
+-  - channel
+-  - max_batch
++  - {name: sender, type: string}
++  - {name: channel, type: string}
++  - {name: max_batch, type: int}
+ secrets:
+   - smtp-password
+diff --git a/services/svc-pricing/handler.py b/services/svc-pricing/handler.py
+index 316e41f..64ddaba 100644
+--- a/services/svc-pricing/handler.py
++++ b/services/svc-pricing/handler.py
+@@ -11,10 +11,10 @@ import catalog
+ def work(params, cfg):
+     sku = params["sku"]
+     cost = catalog.cost(cfg["price_list"], sku)
+-    price = catalog.shelf_price(cost, int(cfg["markup_percent"]), cfg["rounding"])
++    price = catalog.shelf_price(cost, cfg["markup_percent"], cfg["rounding"])
+     promo = params.get("promo")
+     if promo and promo == cfg["promo_code"]:
+-        price = catalog.shelf_price(cost, max(int(cfg["markup_percent"]) - 10, 0), cfg["rounding"])
++        price = catalog.shelf_price(cost, max(cfg["markup_percent"] - 10, 0), cfg["rounding"])
+     return {"sku": sku, "price_list": cfg["price_list"], "cost": cost, "price": price, "promo_applied": bool(
+         promo and promo == cfg["promo_code"])}
+ 
+diff --git a/services/svc-pricing/release.yaml b/services/svc-pricing/release.yaml
+index 491c5d7..cbd1878 100644
+--- a/services/svc-pricing/release.yaml
++++ b/services/svc-pricing/release.yaml
+@@ -5,10 +5,10 @@ handler: handler.handler
+ timeout: 15
+ memory: 128
+ config:
+-  - price_list
+-  - markup_percent
+-  - rounding
+-  - promo_code
++  - {name: price_list, type: string}
++  - {name: markup_percent, type: int}
++  - {name: rounding, type: string, default: up-to-9}
++  - {name: promo_code, type: string}
+ secrets: []
+ health:
+   payload: {action: health}
+diff --git a/services/svc-search/handler.py b/services/svc-search/handler.py
+index 515d69f..47c63dd 100644
+--- a/services/svc-search/handler.py
++++ b/services/svc-search/handler.py
+@@ -9,18 +9,25 @@ import index
+ 
+ 
+ def work(params, cfg):
+-    size = min(int(params.get("size", cfg["page_size"])), int(cfg["max_page_size"]))
++    query = params.get("q", "")
++    if 0 < len(query) < cfg["min_query_length"]:
++        raise ValueError(f"q must have at least {cfg['min_query_length']} characters")
++    size = min(int(params.get("size", cfg["page_size"])), cfg["max_page_size"])
++    words = [word for word in query.lower().split() if word not in cfg["stopwords"].split(",")]
+     hits = index.search(
+-        params.get("q", ""), synonyms=index.parse_synonyms(cfg["synonyms"]), fuzzy=cfg["fuzzy"] == "true",
+-        boost_title=int(cfg["boost_title"]), sort=params.get("sort", cfg["default_sort"]))
+-    return {"index": cfg["index_name"], "took_budget_ms": int(cfg["timeout_ms"]), "total": len(hits),
+-            "hits": [index.render(hit, highlight=cfg["highlight"] == "true", query=params.get("q", ""))
+-                     for hit in hits[:size]]}
++        " ".join(words), synonyms=index.parse_synonyms(cfg["synonyms"]), fuzzy=cfg["fuzzy"],
++        boost_title=cfg["boost_title"], sort=params.get("sort", cfg["default_sort"]))
++    answer = {"index": cfg["index_name"], "took_budget_ms": cfg["timeout_ms"], "cache_seconds": cfg["cache_ttl"],
++              "total": len(hits),
++              "hits": [index.render(hit, highlight=cfg["highlight"], query=query) for hit in hits[:size]]}
++    if cfg["suggest_enabled"]:
++        answer["suggestions"] = index.suggest(query, cfg["suggest_limit"])
++    return answer
+ 
+ 
+ def probe(cfg):
+     problems = []
+-    if int(cfg["page_size"]) > int(cfg["max_page_size"]):
++    if cfg["page_size"] > cfg["max_page_size"]:
+         problems.append("page_size is larger than max_page_size")
+     if cfg["default_sort"] not in index.SORTS:
+         problems.append(f"unknown default_sort {cfg['default_sort']}")
+diff --git a/services/svc-search/index.py b/services/svc-search/index.py
+index 3555bdf..bfb246f 100644
+--- a/services/svc-search/index.py
++++ b/services/svc-search/index.py
+@@ -53,3 +53,12 @@ def render(product: dict, *, highlight: bool, query: str) -> dict:
+             if position >= 0:
+                 title = f"{title[:position]}<em>{title[position:position + len(word)]}</em>{title[position + len(word):]}"
+     return {"sku": product["sku"], "title": title, "price": product["price"]}
++
++
++def suggest(query: str, limit: int) -> list[str]:
++    """Titles that start with the query's last word."""
++    words = query.lower().split()
++    if not words:
++        return []
++    return sorted(product["title"] for product in PRODUCTS
++                  if any(part.startswith(words[-1]) for part in product["title"].lower().split()))[:limit]
+diff --git a/services/svc-search/release.yaml b/services/svc-search/release.yaml
+index 27ccad9..dad5729 100644
+--- a/services/svc-search/release.yaml
++++ b/services/svc-search/release.yaml
+@@ -5,15 +5,20 @@ handler: handler.handler
+ timeout: 15
+ memory: 128
+ config:
+-  - index_name
+-  - page_size
+-  - max_page_size
+-  - fuzzy
+-  - synonyms
+-  - timeout_ms
+-  - highlight
+-  - default_sort
+-  - boost_title
++  - {name: index_name, type: string}
++  - {name: page_size, type: int}
++  - {name: max_page_size, type: int}
++  - {name: fuzzy, type: bool}
++  - {name: synonyms, type: string}
++  - {name: timeout_ms, type: int}
++  - {name: highlight, type: bool}
++  - {name: default_sort, type: string}
++  - {name: boost_title, type: int}
++  - {name: cache_ttl, type: duration}
++  - {name: suggest_enabled, type: bool}
++  - {name: suggest_limit, type: int}
++  - {name: min_query_length, type: int}
++  - {name: stopwords, type: string, default: "a,an,the,of"}
+ secrets: []
+ health:
+   payload: {action: health}
+diff --git a/tools/seed.py b/tools/seed.py
+index 11246b6..fba594d 100755
+--- a/tools/seed.py
++++ b/tools/seed.py
+@@ -45,11 +45,16 @@ def import_history(service: str, role_arn: str) -> list[str]:
+     key = f"builds/{service}/{digest.hex()}.zip"
+     aws.client("s3").put_object(Bucket=conf.artifact_bucket, Key=key, Body=data,
+                                 Metadata={"sha256": digest.hex(), "service": service})
+-    current = config.resolve(service, conf.environment, list(manifest.config))
++    current = config.resolve(service, conf.environment, manifest.config)
++    types = {key.name: key.type for key in manifest.config}
+     shape = dict(runtime=manifest.runtime, handler=manifest.handler, timeout=manifest.timeout, memory=manifest.memory)
+     versions: list[str] = []
+     for entry in history:
+-        resolved = {name: str(entry.get("config", {}).get(name, value)) for name, value in current.items()}
++        past = entry.get("config", {})
++        resolved = {name: config.parse(types[name], past[name]) if name in past else now["value"]
++                    for name, now in current.items()}
++        layers = {name: {"source": "environment", "raw": str(past[name])} if name in past
++                  else {"source": now["source"], "raw": now["raw"]} for name, now in current.items()}
+         environment = config.environment_for(service, conf.environment, resolved)
+         if not versions:
+             ops.create(service, role_arn=role_arn, bucket=conf.artifact_bucket, key=key, environment=environment, **shape)
+@@ -58,7 +63,8 @@ def import_history(service: str, role_arn: str) -> list[str]:
+             ops.wait_ready(service)
+         published = ops.publish_version(service, description=f"release {entry['release_number']} (imported)")
+         release_id = records.new_release_id(entry["at"])
+-        snapshot = snapshots.write(service, release_id, resolved=resolved, config_hash=environment["SY_CONFIG_HASH"],
++        snapshot = snapshots.write(service, release_id, resolved=resolved, layers=layers,
++                                   config_hash=environment["SY_CONFIG_HASH"],
+                                    secrets=snapshots.secret_versions(service, manifest.secrets))
+         records.put({
+             "service": service, "release_id": release_id, "kind": "import", "snapshot": snapshot,

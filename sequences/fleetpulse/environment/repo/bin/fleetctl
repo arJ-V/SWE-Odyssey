@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""fleetctl: the FleetPulse command-line tool.
+
+    fleetctl deploy [COMPONENT ...]            deploy everything, or the named components
+    fleetctl verify [--json] [--rule ID ...]   check the repository against the house rules
+    fleetctl config show [PREFIX]              list configuration (SSM, under /fleetpulse/)
+    fleetctl config publish NAME=VALUE ...     change live configuration and bump config_version
+    fleetctl show-device DEVICE_ID             registry entry, alarms, open incidents, latest aggregates
+
+Python, no install step: run it as bin/fleetctl. `verify` reads the repository only; the other
+commands use the AWS endpoint and credentials of the environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+CONFIG_ROOT = "/fleetpulse"
+
+
+def cmd_deploy(args) -> int:
+    names = list(args.components) + list(args.component or [])
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in names for x in ("--component", name)] if names else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def _ssm():
+    from common import aws
+    return aws.client("ssm")
+
+
+def cmd_config_show(args) -> int:
+    path = f"{CONFIG_ROOT}/{args.prefix.strip('/')}" if args.prefix else CONFIG_ROOT
+    rows = []
+    for page in _ssm().get_paginator("get_parameters_by_path").paginate(Path=path, Recursive=True):
+        rows += [(p["Name"], p["Value"]) for p in page["Parameters"]]
+    for name, value in sorted(rows):
+        print(f"{name} = {value}")
+    print(f"{len(rows)} parameter(s) under {path}", file=sys.stderr)
+    return 0
+
+
+def cmd_config_publish(args) -> int:
+    ssm = _ssm()
+    changes = []
+    for assignment in args.assignments:
+        name, separator, value = assignment.partition("=")
+        if not separator or not name.strip("/"):
+            print(f"not NAME=VALUE: {assignment}", file=sys.stderr)
+            return 2
+        changes.append((f"{CONFIG_ROOT}/{name.strip('/')}", value))
+    for name, value in changes:
+        if not args.create:
+            try:
+                ssm.get_parameter(Name=name)
+            except ssm.exceptions.ParameterNotFound:
+                print(f"{name} does not exist (use --create for a new parameter)", file=sys.stderr)
+                return 1
+    for name, value in changes:
+        ssm.put_parameter(Name=name, Value=value, Type="String", Overwrite=True)
+        print(f"{name} = {value}")
+    version_key = f"{CONFIG_ROOT}/config_version"
+    version = int(ssm.get_parameter(Name=version_key)["Parameter"]["Value"]) + 1
+    ssm.put_parameter(Name=version_key, Value=str(version), Type="String", Overwrite=True)
+    print(f"config_version = {version}")
+    return 0
+
+
+def cmd_show_device(args) -> int:
+    from common import aws, devices, keys, timeutil
+    device = devices.get(args.device_id)
+    if device is None:
+        print(f"{args.device_id} is not registered", file=sys.stderr)
+        return 1
+    print(f"device   {device['device_id']}  model {device['model']}  site {device.get('site', '-')}  "
+          f"status {device.get('status', '-')}")
+    names = []
+    for page in aws.client("cloudwatch").get_paginator("describe_alarms").paginate(AlarmNamePrefix="fp-"):
+        names += [(a["AlarmName"], a["StateValue"], a["MetricName"], a["Threshold"]) for a in page["MetricAlarms"]
+                  if a["AlarmName"].endswith(f"-{args.device_id}")]
+    for name, state, metric, threshold in sorted(names):
+        print(f"alarm    {name}  {state}  ({metric} vs {threshold})")
+        rows = aws.client("dynamodb").query(
+            TableName=keys.INCIDENT_TABLE, KeyConditionExpression="alarm = :a",
+            ExpressionAttributeValues={":a": {"S": name}}).get("Items", [])
+        for row in rows:
+            if row.get("status", {}).get("S") == "open":
+                print(f"incident {row['incident_id']['S']}  open since {row.get('opened_at', {}).get('S', '?')}")
+    now = timeutil.now()
+    latest: dict[str, dict] = {}
+    for day in (now - 86400, now):
+        page = aws.client("dynamodb").query(
+            TableName=keys.MINUTE_TABLE, KeyConditionExpression="pk = :pk",
+            ExpressionAttributeValues={":pk": {"S": keys.partition(args.device_id, day)}})
+        for item in page.get("Items", []):
+            latest[item["metric"]["S"]] = item
+    for metric, item in sorted(latest.items()):
+        shown = {name: item[name]["N"] for name in ("sum", "count", "min", "max", "last") if name in item}
+        print(f"minute   {timeutil.iso(int(item['minute_ts']['N']))}  {metric}  {shown}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("components", nargs="*", metavar="COMPONENT")
+    p.add_argument("--component", action="append", metavar="NAME", help=argparse.SUPPRESS)
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    config = sub.add_parser("config", help="show or publish managed configuration").add_subparsers(dest="config_cmd", required=True)
+    p = config.add_parser("show", help="list parameters under /fleetpulse/[PREFIX]")
+    p.add_argument("prefix", nargs="?", default="")
+    p.set_defaults(run=cmd_config_show)
+    p = config.add_parser("publish", help="write values (names relative to /fleetpulse/) and bump config_version")
+    p.add_argument("assignments", nargs="+", metavar="NAME=VALUE")
+    p.add_argument("--create", action="store_true", help="allow parameters that do not exist yet")
+    p.set_defaults(run=cmd_config_publish)
+    p = sub.add_parser("show-device", help="what the platform knows about one device")
+    p.add_argument("device_id")
+    p.set_defaults(run=cmd_show_device)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

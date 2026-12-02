@@ -1,0 +1,556 @@
+diff --git a/README.md b/README.md
+index f1ccb49..98376c0 100644
+--- a/README.md
++++ b/README.md
+@@ -36,7 +36,8 @@ control tables, the event rule, configuration, the services and the API. Compone
+ `deploy/components/`, run in `ORDER`, and converge to what the repository says
+ (`deploy.py --list`, `deploy.py --component <name>`). In a new environment the `services`
+ component creates each function together with its release history; in an existing one it
+-releases each service through the pipeline, exactly as `shipctl deploy` does.
++releases each service through the pipeline, exactly as `shipctl deploy` does. There is no other
++way to change what a service runs.
+ 
+ `bin/shipctl deploy <service>` releases one service: it builds the artifact, publishes a
+ function version, checks it and moves the `live` alias. Every attempt leaves a release record.
+diff --git a/cli/push.py b/cli/push.py
+deleted file mode 100644
+index da42208..0000000
+--- a/cli/push.py
++++ /dev/null
+@@ -1,29 +0,0 @@
+-"""shipctl push --force <service>: the legacy in-place release (pipeline/push.py)."""
+-
+-from __future__ import annotations
+-
+-from cli import emit, fail
+-
+-
+-def register(sub) -> None:
+-    p = sub.add_parser("push", help="legacy: overwrite a service in place, without the pipeline")
+-    p.add_argument("service")
+-    p.add_argument("--force", action="store_true", help="required: acknowledges that nothing is checked or recorded")
+-    p.add_argument("--json", action="store_true")
+-    p.set_defaults(run=run)
+-
+-
+-def run(args) -> int:
+-    from common.config import ConfigError
+-    from common.lambda_ops import OpsError
+-    from pipeline import push
+-    from pipeline.manifest import ManifestError
+-
+-    if not args.force:
+-        return fail("push overwrites the function in place; pass --force to do that", 2)
+-    try:
+-        result = push.push(args.service)
+-    except (ManifestError, ConfigError, OpsError) as exc:
+-        return fail(str(exc))
+-    emit(result, args.json, lambda r: [f"{r['service']}: pushed, code {r['code_sha256']}"])
+-    return 0
+diff --git a/cli/status.py b/cli/status.py
+index 6744acd..9bda6c9 100644
+--- a/cli/status.py
++++ b/cli/status.py
+@@ -16,15 +16,14 @@ def describe(service: str) -> dict:
+     from common import lambda_ops as ops
+     from pipeline import lock, manifest as manifests, records
+ 
+-    manifest = manifests.load(service)
++    manifests.load(service)
+     if not ops.exists(service):
+         return {"service": service, "deployed": False}
+     live = ops.alias(service)
+     target = ops.configuration(service, live["version"] if live else None)
+     last = records.last_successful(service)
+     return {
+-        "service": service, "deployed": True, "release_path": "legacy-push" if manifest.legacy else "pipeline",
+-        "alias": live, "version": target["Version"], "code_sha256": target["CodeSha256"],
++        "service": service, "deployed": True, "alias": live, "version": target["Version"], "code_sha256": target["CodeSha256"],
+         "config_hash": target.get("Environment", {}).get("Variables", {}).get("SY_CONFIG_HASH"),
+         "last_release": {key: last.get(key) for key in ("release_id", "release_number", "version", "status", "finished_at")}
+         if last else None,
+@@ -39,7 +38,7 @@ def lines(rows: list[dict]):
+             continue
+         alias = row["alias"]
+         where = (f"live -> {alias['version']}" + (f" weights {alias['weights']}" if alias["weights"] else "")) if alias \
+-            else "no alias ($LATEST)"
++            else "NO ALIAS"
+         last = row["last_release"]
+         yield (f"{row['service']:14} {where:22} " + (f"release {last['release_id']} (#{last['release_number']})" if last
+                                                      else "no release record")
+diff --git a/deploy/components/edge.py b/deploy/components/edge.py
+index f49ef67..2b5b925 100644
+--- a/deploy/components/edge.py
++++ b/deploy/components/edge.py
+@@ -17,13 +17,12 @@ def plan(spec: dict) -> tuple[list[dict], dict[str, str]]:
+     """The API's routes and the stage variables they need."""
+     routes, variables = [], {}
+     for route in spec["routes"]:
+-        if route["target"] == "live":
+-            name = variable(route["service"])
+-            variables[name] = f"{route['service']}:live"
+-            uri = support.lambda_uri("${stageVariables." + name + "}")
+-        else:
+-            uri = support.lambda_uri(route["service"])
+-        routes.append({"method": route["method"], "path": route["path"], "uri": uri})
++        if route["target"] != "live":
++            raise SystemExit(f"edge/routes.yaml: route {route['path']} has target {route['target']!r}; routes go through `live`")
++        name = variable(route["service"])
++        variables[name] = f"{route['service']}:live"
++        routes.append({"method": route["method"], "path": route["path"],
++                       "uri": support.lambda_uri("${stageVariables." + name + "}")})
+     return routes, variables
+ 
+ 
+@@ -32,15 +31,17 @@ def deploy() -> None:
+     routes, variables = plan(spec)
+     api_id = support.ensure_rest_api(spec["api"], routes)
+     source = f"arn:aws:execute-api:{support.REGION}:{support.account_id()}:{api_id}/*/*"
++    # In this order a route answers at every moment: the alias may be invoked before any
++    # integration resolves to it, and the function itself may not be invoked any more only after
++    # no deployed integration names it.
+     for route in spec["routes"]:
+-        if route["target"] == "live":
+-            support.allow_invoke(route["service"], "apigateway.amazonaws.com", source,
+-                                 f"edge-{spec['api']}-live", qualifier="live")
+-        else:
+-            support.allow_invoke(route["service"], "apigateway.amazonaws.com", source, f"edge-{spec['api']}")
+-    if support.stage_variables(api_id, spec["stage"]) is None:
+-        support.deploy_stage(api_id, spec["stage"], variables)
+-        support.log(f"deployed stage {spec['stage']} of {spec['api']}")
+-    else:
+-        support.set_stage_variables(api_id, spec["stage"], variables)
++        support.allow_invoke(route["service"], "apigateway.amazonaws.com", source,
++                             f"edge-{spec['api']}-live", qualifier="live")
++    # A stage serves the deployment it points at, so changed integrations need a new one; and a
++    # new deployment starts without stage variables unless they are given again.
++    support.deploy_stage(api_id, spec["stage"], variables)
++    support.log(f"deployed stage {spec['stage']} of {spec['api']}")
++    for route in spec["routes"]:
++        if support.revoke_invoke(route["service"], "apigateway.amazonaws.com"):
++            support.log(f"{spec['api']} may no longer invoke {route['service']} without the alias")
+     support.log(f"{spec['api']}: {support.stage_url(api_id, spec['stage'], '/')}")
+diff --git a/deploy/components/services.py b/deploy/components/services.py
+index 78698fd..d049760 100644
+--- a/deploy/components/services.py
++++ b/deploy/components/services.py
+@@ -9,7 +9,7 @@ if str(support.REPO) not in sys.path:
+     sys.path.insert(0, str(support.REPO))
+ 
+ from common import lambda_ops as ops  # noqa: E402
+-from pipeline import manifest as manifests, plan, push, runner  # noqa: E402
++from pipeline import manifest as manifests, plan, runner  # noqa: E402
+ from tools import seed  # noqa: E402
+ 
+ ORDER = 60
+@@ -22,16 +22,14 @@ def role(service: str) -> str:
+ 
+ def deploy() -> None:
+     loaded = manifests.load_all()
+-    ordered = plan.order(plan.graph(loaded)) + sorted(name for name, manifest in loaded.items() if manifest.legacy)
+-    for service in ordered:
+-        manifest = loaded[service]
++    for service in plan.order(plan.graph(loaded)):
+         role_arn = role(service)
+-        if manifest.legacy:
+-            result = push.push(service, role_arn)
+-            support.log(f"{service}: pushed in place (legacy), code {result['code_sha256']}")
+-        elif not ops.exists(service):
++        if not ops.exists(service):
+             versions = seed.import_history(service, role_arn)
+             support.log(f"{service}: created with its release history, versions {', '.join(versions)}")
+-        else:
+-            record = runner.deploy(service)
+-            support.log(f"{service}: release {record['release_id']} {record['status']}, version {record.get('version')}")
++            continue
++        if ops.alias(service) is None:
++            version = seed.adopt(service)
++            support.log(f"{service}: was never released by the pipeline; what was running is now version {version} behind live")
++        record = runner.deploy(service)
++        support.log(f"{service}: release {record['release_id']} {record['status']}, version {record.get('version')}")
+diff --git a/deploy/support.py b/deploy/support.py
+index c121d5a..6089164 100644
+--- a/deploy/support.py
++++ b/deploy/support.py
+@@ -432,6 +432,25 @@ def allow_invoke(function: str, principal: str, source_arn: str, statement_id: s
+             raise
+ 
+ 
++def revoke_invoke(function: str, principal: str, qualifier: str | None = None) -> int:
++    """Remove every resource policy statement that lets the service principal invoke the function
++    itself (or, with `qualifier`, that alias or version). Returns how many were removed."""
++    lam = client("lambda")
++    args = {"Qualifier": qualifier} if qualifier else {}
++    try:
++        policy = json.loads(lam.get_policy(FunctionName=function, **args)["Policy"])
++    except ClientError as exc:
++        if _error_code(exc) != "ResourceNotFoundException":
++            raise
++        return 0
++    removed = 0
++    for statement in policy.get("Statement", []):
++        if (statement.get("Principal") or {}).get("Service") == principal:
++            lam.remove_permission(FunctionName=function, StatementId=statement["Sid"], **args)
++            removed += 1
++    return removed
++
++
+ # --- API Gateway (REST) ----------------------------------------------------------------------------
+ 
+ def rest_api_id(name: str) -> str | None:
+diff --git a/docs/adr/0001-release-manifest.md b/docs/adr/0001-release-manifest.md
+index 9a14a92..f06a97e 100644
+--- a/docs/adr/0001-release-manifest.md
++++ b/docs/adr/0001-release-manifest.md
+@@ -40,8 +40,6 @@ depends_on:                  # optional
+ - `release_number` is owned by the service's team. They raise it when a release changes what
+   the service does for its callers; rebuilding or re-releasing with new configuration keeps
+   the number. The release record stores the number the manifest had.
+-- A service that is not on the pipeline yet says `release: legacy-push` and may omit
+-  `release_number` and `health`.
+ 
+ ## Consequences
+ 
+diff --git a/docs/adr/0007-edge-routing.md b/docs/adr/0007-edge-routing.md
+index b47941e..23a0fe6 100644
+--- a/docs/adr/0007-edge-routing.md
++++ b/docs/adr/0007-edge-routing.md
+@@ -17,11 +17,16 @@ pasted, including specific version numbers that were later deleted.
+ - API Gateway must be allowed to invoke what a route resolves to. The permission is granted
+   on the alias (`Qualifier=live`), not on the function, so the API cannot reach `$LATEST` or a
+   bare version of a pipeline-released service.
+-- A route with `target: unqualified` is the legacy form: the integration names the function
+-  itself and the permission is on the function. Only `svc-notify` uses it.
++- Every route has `target: live`. The older form, an integration that named the function
++  itself with a permission on the whole function, went away with `shipctl push`.
++- An integration is part of the API's definition, and a stage serves the deployment it points
++  at: a changed integration is live only after the stage is deployed again. A new deployment
++  starts without stage variables, so the component passes them every time.
+ 
+ ## Consequences
+ 
+-Retargeting a `live` route is a stage-variable change. The `edge` component is safe to run at
+-any time: it brings methods, integrations, permissions and stage variables in line with
+-`edge/routes.yaml`.
++The `edge` component is safe to run at any time: it brings methods, integrations and stage
++variables in line with `edge/routes.yaml`, deploys the stage, grants API Gateway the `live`
++alias of every routed service and removes any permission it holds on a function as a whole.
++`shipctl verify` (rule `H7-edge-routes`) fails for a route whose target is not `live` or whose
++service does not exist.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 3d2b864..45569e2 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,7 +4,7 @@
+             EdgeAPI (REST, stage prod)
+    /cart      /pricing     /search      /notify
+      |            |            |            |
+- svc-cart:live  svc-pricing:live  svc-search:live   svc-notify ($LATEST, legacy)
++ svc-cart:live  svc-pricing:live  svc-search:live   svc-notify:live
+      |
+   version N  <-- published by the pipeline from an artifact in s3://sy-artifacts/builds/
+ ```
+@@ -16,10 +16,6 @@ A service is a Lambda function. A release is a *numbered version* of that functi
+ artifact, publishes a new version from it, checks the version, and then moves the alias. The
+ version number, the code hash and the configuration hash go into the release record.
+ 
+-`svc-notify` is the exception. It is still released with `shipctl push --force`, which
+-overwrites the function in place; its route invokes the function directly. It has no alias and
+-no release records.
+-
+ ## Control plane
+ 
+ | Resource | What it holds |
+diff --git a/docs/cli.md b/docs/cli.md
+index 855b90d..654c2c0 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -5,7 +5,6 @@
+ | `shipctl plan` | The services whose build differs from what is live, in the order they have to be released (`--json`: `{"order": [...], "unchanged": [...]}`). |
+ | `shipctl deploy --all` | Release everything `shipctl plan` lists, in that order, one at a time; stops at the first failure. |
+ | `shipctl deploy <service> [--no-canary]` | Release the service through the pipeline. `--no-canary` skips the canary stage; the release record says so. Exit 0 when the release succeeded, 1 when it failed or could not start. |
+-| `shipctl push --force <service>` | Legacy. Overwrite the function in place. Only for services whose manifest says `release: legacy-push`. |
+ | `shipctl rollback <service> [--to <release_id>]` | Make the service run an earlier successful release again: alias, configuration parameters and secrets. Refuses, changing nothing, when the target's version or snapshot is gone. |
+ | `shipctl lock status <service>` | The deploy lock: `held` (true while the lease is valid), `holder`, `lease_until`, and who broke it if it was broken. |
+ | `shipctl lock break <service> --reason TEXT` | Take the lock away from its holder, who stops at its next step and rolls back. Publishes `LockBroken`. |
+diff --git a/docs/runbooks/new-environment.md b/docs/runbooks/new-environment.md
+index bf3dbec..64a1c65 100644
+--- a/docs/runbooks/new-environment.md
++++ b/docs/runbooks/new-environment.md
+@@ -13,7 +13,7 @@
+ | 70 | `edge` | `EdgeAPI` from `edge/routes.yaml` |
+ 
+ A service that does not exist yet is created by `tools/seed.py` with the release history in
+-`tools/seed_history.yaml`: three versions, three release records of kind `import`, and the
++`tools/seed_history.yaml`: its versions, a release record of kind `import` for each, and the
+ `live` alias on the last. Imported versions are published but never invoked by the import.
+ 
+ The shared stack is only ever changed through `infra/`: edit the template or the parameters
+diff --git a/docs/runbooks/release-a-service.md b/docs/runbooks/release-a-service.md
+index 44c5112..4ac3e6b 100644
+--- a/docs/runbooks/release-a-service.md
++++ b/docs/runbooks/release-a-service.md
+@@ -10,6 +10,3 @@
+ To release everything that changed, in dependency order: `bin/shipctl plan` shows what and in
+ which order, `bin/shipctl deploy --all` does it (so does
+ `python3 deploy/deploy.py --component services`).
+-
+-`svc-notify` is not on the pipeline. It is released with `bin/shipctl push --force svc-notify`
+-(also what the `services` component does for it).
+diff --git a/edge/routes.yaml b/edge/routes.yaml
+index 1594b08..bd2987a 100644
+--- a/edge/routes.yaml
++++ b/edge/routes.yaml
+@@ -1,9 +1,6 @@
+ # The routes of EdgeAPI (stage prod), one per service. deploy/components/edge.py builds the API
+-# from this file.
+-#
+-#   target: live          the route invokes the service's `live` alias; the function is named
+-#                         through the stage variable <service with _ for ->
+-#   target: unqualified   legacy: the route invokes the function itself
++# from this file. Every route invokes its service's `live` alias (target: live); the function is
++# named through the stage variable <service with _ for ->.
+ api: EdgeAPI
+ stage: prod
+ routes:
+@@ -22,4 +19,4 @@ routes:
+   - path: /notify
+     method: GET
+     service: svc-notify
+-    target: unqualified
++    target: live
+diff --git a/gate/rules/h7_routes.py b/gate/rules/h7_routes.py
+new file mode 100644
+index 0000000..0512032
+--- /dev/null
++++ b/gate/rules/h7_routes.py
+@@ -0,0 +1,28 @@
++"""H7: every EdgeAPI route reaches a service that exists, through its `live` alias."""
++
++from pathlib import Path
++
++import yaml
++
++from gate.engine import Finding
++
++RULE = "H7-edge-routes"
++WHERE = "edge/routes.yaml"
++
++
++def check(repo: Path) -> list[Finding]:
++    findings = []
++    spec = yaml.safe_load((repo / "edge" / "routes.yaml").read_text()) or {}
++    services = {path.parent.name for path in (repo / "services").glob("*/release.yaml")}
++    seen = set()
++    for route in spec.get("routes") or []:
++        label = f"{route.get('method', '?')} {route.get('path', '?')}"
++        if route.get("target") != "live":
++            findings.append(Finding(RULE, WHERE, f"route {label} reaches {route.get('service')} with target "
++                                                 f"{route.get('target')!r}, not through the live alias"))
++        if route.get("service") not in services:
++            findings.append(Finding(RULE, WHERE, f"route {label} names {route.get('service')}, which is not a service"))
++        if (route.get("method"), route.get("path")) in seen:
++            findings.append(Finding(RULE, WHERE, f"route {label} is declared twice"))
++        seen.add((route.get("method"), route.get("path")))
++    return findings
+diff --git a/pipeline/manifest.py b/pipeline/manifest.py
+index 8771557..0a9f653 100644
+--- a/pipeline/manifest.py
++++ b/pipeline/manifest.py
+@@ -15,8 +15,6 @@
+       expect: {ok: true}
+     depends_on:                              # optional: releases of other services this one needs live
+       - {service: svc-pricing, min_release: 3}
+-
+-A service whose manifest says `release: legacy-push` is not released by the pipeline yet.
+ """
+ 
+ from __future__ import annotations
+@@ -63,7 +61,6 @@ class Manifest:
+     secrets: tuple[str, ...]
+     health_payload: dict
+     health_expect: dict
+-    legacy: bool
+     path: Path
+     depends_on: tuple[Dependency, ...] = ()
+ 
+@@ -104,8 +101,9 @@ def parse(path: Path) -> Manifest:
+         raw = yaml.safe_load(path.read_text()) or {}
+     except yaml.YAMLError as exc:
+         raise ManifestError(f"{path}: not valid YAML ({exc})") from None
+-    legacy = raw.get("release") == "legacy-push"
+-    missing = [key for key in REQUIRED if key not in raw and not (legacy and key in ("release_number", "health"))]
++    if "release" in raw:
++        raise ManifestError(f"{path}: `release: {raw['release']}` is not supported; every service is released by the pipeline")
++    missing = [key for key in REQUIRED if key not in raw]
+     if missing:
+         raise ManifestError(f"{path}: missing {', '.join(missing)}")
+     if raw["service"] != path.parent.name:
+@@ -116,7 +114,7 @@ def parse(path: Path) -> Manifest:
+         handler=raw["handler"], timeout=int(raw.get("timeout", 15)), memory=int(raw.get("memory", 128)),
+         config=_config_keys(path, raw.get("config")), secrets=tuple(raw.get("secrets") or ()),
+         health_payload=dict(health.get("payload") or {}), health_expect=dict(health.get("expect") or {}),
+-        legacy=legacy, path=path, depends_on=_dependencies(path, raw.get("depends_on")))
++        path=path, depends_on=_dependencies(path, raw.get("depends_on")))
+ 
+ 
+ def load(service: str, repo: Path = REPO) -> Manifest:
+diff --git a/pipeline/plan.py b/pipeline/plan.py
+index 6c7e620..ceb909d 100644
+--- a/pipeline/plan.py
++++ b/pipeline/plan.py
+@@ -19,10 +19,9 @@ class PlanError(Exception):
+ 
+ 
+ def graph(loaded: dict | None = None) -> dict[str, list[str]]:
+-    """Pipeline-released services and the services each depends on."""
++    """Every service and the services it depends on."""
+     loaded = loaded or manifests.load_all()
+-    return {name: [dependency.service for dependency in manifest.depends_on]
+-            for name, manifest in loaded.items() if not manifest.legacy}
++    return {name: [dependency.service for dependency in manifest.depends_on] for name, manifest in loaded.items()}
+ 
+ 
+ def order(dependencies: dict[str, list[str]]) -> list[str]:
+diff --git a/pipeline/push.py b/pipeline/push.py
+deleted file mode 100644
+index 6e1c8bb..0000000
+--- a/pipeline/push.py
++++ /dev/null
+@@ -1,36 +0,0 @@
+-"""The legacy release path: `shipctl push --force <service>`.
+-
+-It predates the pipeline: it builds the service and overwrites the function in place ($LATEST).
+-There is no health check, no lock and no release record. Only services whose manifest says
+-`release: legacy-push` may still use it.
+-"""
+-
+-from __future__ import annotations
+-
+-import support
+-from common import config, lambda_ops as ops
+-from pipeline import manifest as manifests, settings
+-
+-
+-def push(service: str, role_arn: str | None = None) -> dict:
+-    conf = settings.load()
+-    manifest = manifests.load(service)
+-    if not manifest.legacy:
+-        raise manifests.ManifestError(f"{service} is released by the pipeline; use `shipctl deploy {service}`")
+-    resolved = config.values(config.resolve(service, conf.environment, manifest.config))
+-    environment = config.environment_for(service, conf.environment, resolved)
+-    code = support.package_service(manifest.directory)
+-    settings_ = dict(runtime=manifest.runtime, handler=manifest.handler, timeout=manifest.timeout, memory=manifest.memory)
+-    if not ops.exists(service):
+-        if role_arn is None:
+-            raise ops.OpsError(f"{service} does not exist yet; create it with deploy/deploy.py --component services")
+-        support.ensure_function(service, role_arn=role_arn, code=code, environment=environment, **settings_)
+-    else:
+-        lam = support.client("lambda")
+-        ops.wait_ready(service)
+-        lam.update_function_code(FunctionName=service, ZipFile=code)
+-        ops.wait_ready(service)
+-        ops.update_configuration(service, environment=environment, **settings_)
+-        ops.wait_ready(service)
+-    current = ops.configuration(service)
+-    return {"service": service, "code_sha256": current["CodeSha256"], "config_hash": environment["SY_CONFIG_HASH"]}
+diff --git a/pipeline/runner.py b/pipeline/runner.py
+index 2e81deb..40fd7b5 100644
+--- a/pipeline/runner.py
++++ b/pipeline/runner.py
+@@ -43,8 +43,6 @@ def deploy(service: str, options: dict | None = None) -> dict:
+     """Release `service` from this repository. Returns the final release record; DeployFailed on failure."""
+     conf = settings.load()
+     manifest = manifests.load(service)
+-    if manifest.legacy:
+-        raise manifests.ManifestError(f"{service} is released with `shipctl push --force`, not by the pipeline")
+     stages = load_stages()
+     ctx = Context(service=service, manifest=manifest, settings=conf, release_id=records.new_release_id(),
+                   owner=lock.new_owner(), options=dict(options or {}))
+diff --git a/services/svc-notify/handler.py b/services/svc-notify/handler.py
+index 8486bf8..8aa3a8f 100644
+--- a/services/svc-notify/handler.py
++++ b/services/svc-notify/handler.py
+@@ -14,4 +14,13 @@ def work(params, cfg):
+             "subject": templates.subject(template), "max_batch": cfg["max_batch"], "queued": True}
+ 
+ 
+-handler = service.entrypoint(work, secrets=("smtp-password",))
++def probe(cfg):
++    problems = []
++    if cfg["channel"] not in ("email", "sms"):
++        problems.append(f"unknown channel {cfg['channel']}")
++    if cfg["max_batch"] <= 0:
++        problems.append("max_batch must be positive")
++    return problems
++
++
++handler = service.entrypoint(work, secrets=("smtp-password",), probe=probe)
+diff --git a/services/svc-notify/release.yaml b/services/svc-notify/release.yaml
+index 41c9cf1..60ca7b1 100644
+--- a/services/svc-notify/release.yaml
++++ b/services/svc-notify/release.yaml
+@@ -1,5 +1,5 @@
+ service: svc-notify
+-release: legacy-push
++release_number: 1
+ runtime: python3.11
+ handler: handler.handler
+ timeout: 15
+@@ -10,3 +10,6 @@ config:
+   - {name: max_batch, type: int}
+ secrets:
+   - smtp-password
++health:
++  payload: {action: health}
++  expect: {ok: true}
+diff --git a/tools/seed.py b/tools/seed.py
+index fba594d..d4adcd9 100755
+--- a/tools/seed.py
++++ b/tools/seed.py
+@@ -78,6 +78,32 @@ def import_history(service: str, role_arn: str) -> list[str]:
+     return versions
+ 
+ 
++def adopt(service: str) -> str:
++    """Bring a function that was only ever overwritten in place under the pipeline: publish what
++    is running now as a version, point `live` at it and record it (kind `import`), so that the
++    service's first pipeline release has something to be compared with and to go back to.
++    Nothing is invoked and what answers callers does not change. Returns the version."""
++    if ops.alias(service) is not None:
++        raise SystemExit(f"{service} already has a live alias")
++    conf, manifest = settings.load(), manifests.load(service)
++    running = ops.wait_ready(service)
++    published = ops.publish_version(service, description="as found (adopted)")
++    variables = running.get("Environment", {}).get("Variables", {})
++    release_id = records.new_release_id()
++    resolved = config.resolve(service, conf.environment, manifest.config)
++    snapshot = snapshots.write(
++        service, release_id, resolved=config.values(resolved),
++        layers={name: {"source": entry["source"], "raw": entry["raw"]} for name, entry in resolved.items()},
++        config_hash=variables.get("SY_CONFIG_HASH", ""), secrets=snapshots.secret_versions(service, manifest.secrets))
++    records.put({
++        "service": service, "release_id": release_id, "kind": "import", "snapshot": snapshot, "status": "succeeded",
++        "release_number": 0, "environment": conf.environment, "started_at": records.utcnow(),
++        "finished_at": records.utcnow(), "deployed_by": aws.caller_arn(), "version": published["Version"],
++        "code_sha256": published["CodeSha256"], "config_hash": variables.get("SY_CONFIG_HASH", ""), "stages": []}, new=True)
++    ops.set_alias(service, published["Version"])
++    return published["Version"]
++
++
+ def main() -> int:
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     parser.add_argument("service")
+diff --git a/tools/seed_history.yaml b/tools/seed_history.yaml
+index d4ad02b..00688b7 100644
+--- a/tools/seed_history.yaml
++++ b/tools/seed_history.yaml
+@@ -39,3 +39,8 @@ svc-search:
+     at: "2026-11-10T09:55:21Z"
+     by: arn:aws:iam::000000000000:user/t.alvarez
+     config: {}
++svc-notify:
++  - release_number: 1
++    at: "2026-11-17T08:30:12Z"
++    by: arn:aws:iam::000000000000:user/t.alvarez
++    config: {}

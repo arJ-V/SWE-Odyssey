@@ -1,0 +1,252 @@
+diff --git a/deploy/components/tracking_api.py b/deploy/components/tracking_api.py
+index 67b62d7..1b24e2b 100644
+--- a/deploy/components/tracking_api.py
++++ b/deploy/components/tracking_api.py
+@@ -7,10 +7,11 @@ import support
+ from common import names
+ 
+ ORDER = 60
+-API_RELEASE = "2025.02.1"
++API_RELEASE = "2025.06.1"
+ ROUTES = [
+     {"method": "GET", "path": "/parcels/{id}", "function": names.TRACKING},
+     {"method": "GET", "path": "/parcels/{id}/poll", "function": names.TRACKING},
++    {"method": "GET", "path": "/routes/{route_id}/parcels", "function": names.TRACKING},
+ ]
+ 
+ 
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 36ac4c7..4af8ac9 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -78,6 +78,7 @@ REST API `TrackingAPI`, stage `prod`, Lambda proxy integration to pg-tracking.
+ |---|---|
+ | `GET /parcels/{id}` | status, label, route, facilities passed, and the history |
+ | `GET /parcels/{id}/poll` | the compact answer of the old shipper integration (`st` is the legacy status code) |
++| `GET /routes/{route_id}/parcels?cursor=` | the route's board: parcels out for delivery or in exception, 25 a page, most recent event first; `next_cursor` leads to the next page |
+ 
+ Unknown parcels answer 404. Releasing a route change is described in `runbooks/api-release.md`.
+ 
+diff --git a/docs/keys.md b/docs/keys.md
+index 4c14366..7953fc5 100644
+--- a/docs/keys.md
++++ b/docs/keys.md
+@@ -59,6 +59,14 @@ text), `ingest_seq` (where it sat in the stream), `received_at`, `origin`.
+ ## The index
+ 
+ `GSI1` is sparse: an item is in the index only while it carries both `GSI1PK` and `GSI1SK`.
+-Nothing writes those attributes today; the index is reserved for access paths that do not start
+-from a parcel id. An entity that uses it documents its `GSI1PK` and `GSI1SK` grammar in a table
+-with those columns, like the one above.
++An entity that uses the index documents its `GSI1PK` and `GSI1SK` grammar here.
++
++| Entity | Kind | GSI1PK | GSI1SK | Written by |
++|---|---|---|---|---|
++| RouteBoardEntry | derived | `ROUTE#<route_id>` | `<last_event_ms>#<parcel_id>` | pg-projector, pg-rebuilder |
++
++**RouteBoardEntry** is not an item of its own. The two attributes sit on the parcel's
++ParcelState item, and only while the parcel's status is `out_for_delivery` or `exception`; a
++parcel in any other status has neither. `<last_event_ms>` is the state's `last_event_at`,
++13 digits, so a query of the index for `ROUTE#<route_id>` in descending order lists the route's
++board, most recent event first.
+diff --git a/model/entities.py b/model/entities.py
+index d273ae7..4bd9144 100644
+--- a/model/entities.py
++++ b/model/entities.py
+@@ -17,7 +17,7 @@ import time
+ import uuid
+ from datetime import datetime, timezone
+ 
+-from common import params
++from common import names, params
+ from model import drills, eventtime, status_graph, table
+ from model.errors import ConditionFailed
+ 
+@@ -232,6 +232,56 @@ class FacilityTrail:
+                                  "facilities": set(facilities)} for parcel_id, facilities in trails.items() if facilities])
+ 
+ 
++class RouteBoardEntry:
++    """A parcel on its route's board (projection `route-board`).
++
++    Not an item of its own: two attributes on the parcel's state item, present exactly while the
++    parcel's status is one a dispatcher works on. They are the keys of index GSI1, so the index
++    holds the boards and nothing else (docs/keys.md, "The index").
++    """
++
++    ENTITY = "route-board"
++    KIND = "derived"
++    GSI1PK_TEMPLATE = "ROUTE#{route_id}"
++    GSI1SK_TEMPLATE = "{last_event_ms:013d}#{parcel_id}"
++    STATUSES = ("out_for_delivery", "exception")
++    PAGE = 25
++
++    @classmethod
++    def keys_for(cls, state: dict) -> dict | None:
++        """The index keys a state item should carry, or None when the parcel is not on a board."""
++        if state.get("status") not in cls.STATUSES or not state.get("route_id"):
++            return None
++        return {"GSI1PK": f"ROUTE#{state['route_id']}",
++                "GSI1SK": f"{eventtime.key(state['last_event_at'])}#{state['parcel_id']}"}
++
++    @classmethod
++    def in_sync(cls, state: dict) -> bool:
++        wanted = cls.keys_for(state) or {}
++        return all(state.get(name) == wanted.get(name) for name in ("GSI1PK", "GSI1SK"))
++
++    @classmethod
++    def sync(cls, state: dict) -> bool:
++        """Put the parcel on its board, or take it off, according to `state`. Returns True when written."""
++        wanted = cls.keys_for(state)
++        pk = parcel_pk(state["parcel_id"])
++        try:
++            if wanted:
++                table.update(pk, "STATE", "SET GSI1PK = :pk, GSI1SK = :sk",
++                             values={":pk": wanted["GSI1PK"], ":sk": wanted["GSI1SK"]}, condition="attribute_exists(PK)")
++            else:
++                table.update(pk, "STATE", "REMOVE GSI1PK, GSI1SK", condition="attribute_exists(PK)")
++        except ConditionFailed:
++            return False
++        return True
++
++    @classmethod
++    def page(cls, route_id: str, start_key: dict | None = None) -> tuple[list[dict], dict | None]:
++        """One page of a route's board, most recent last event first."""
++        return table.query(f"ROUTE#{route_id}", index=names.INDEX, pk_name="GSI1PK", forward=False,
++                           limit=cls.PAGE, start_key=start_key)
++
++
+ class Notice:
+     """A customer notice the notifier produced for a parcel."""
+ 
+diff --git a/projections/registry.yaml b/projections/registry.yaml
+index a1641d9..e50d6e1 100644
+--- a/projections/registry.yaml
++++ b/projections/registry.yaml
+@@ -15,6 +15,13 @@ projections:
+     rebuild: projections.facility_trail:rebuild
+     summary: The facilities each parcel has passed through.
+ 
++  route-board:
++    kind: projection
++    entity: RouteBoardEntry
++    handler: projections.route_board:handle
++    rebuild: projections.route_board:rebuild
++    summary: Per route, the parcels that are out for delivery or in exception (index GSI1).
++
+   events-sortkey:
+     kind: backfill
+     rebuild: projections.events_sortkey:rebuild
+diff --git a/projections/route_board.py b/projections/route_board.py
+new file mode 100644
+index 0000000..fd662a7
+--- /dev/null
++++ b/projections/route_board.py
+@@ -0,0 +1,33 @@
++"""Projection `route-board`: per route, the parcels that are out for delivery or in exception.
++
++Source: state items. Derived: the index keys of RouteBoardEntry on those same items.
++"""
++
++from __future__ import annotations
++
++from model.entities import ParcelState, RouteBoardEntry
++from projections import rounds
++
++
++def handle(change) -> None:
++    if change.entity != "state":
++        return
++    state, before = change.new, change.old or {}
++    moved = change.is_insert or before.get("last_event_key") != state.get("last_event_key") \
++        or before.get("status") != state.get("status")
++    if moved and not RouteBoardEntry.in_sync(state):
++        RouteBoardEntry.sync(state)
++
++
++def rebuild(options: dict | None = None) -> dict:
++    """Recompute every board from the state items."""
++    states = [state for page in ParcelState.pages(page_size=(options or {}).get("page_size")) for state in page]
++    on_board = sum(1 for state in states if RouteBoardEntry.keys_for(state))
++    written = 0
++    for state in states:
++        if RouteBoardEntry.in_sync(state):
++            continue
++        if rounds.out_of_time(options):
++            return {"complete": False, "scanned": len(states), "written": written, "on_board": on_board}
++        written += RouteBoardEntry.sync(state)
++    return {"complete": True, "scanned": len(states), "written": written, "on_board": on_board}
+diff --git a/services/tracking/handler.py b/services/tracking/handler.py
+index 50a1cd6..344756f 100644
+--- a/services/tracking/handler.py
++++ b/services/tracking/handler.py
+@@ -2,6 +2,7 @@
+ 
+     GET /parcels/{id}         the parcel's status and history
+     GET /parcels/{id}/poll    the old integration's compact answer (legacy_poll.py)
++    GET /routes/{route_id}/parcels?cursor=   the route's board (route_board.py)
+ """
+ 
+ from __future__ import annotations
+@@ -10,6 +11,7 @@ import json
+ from pathlib import Path
+ 
+ import legacy_poll
++import route_board
+ from common import yamlite
+ from model import eventtime
+ from model.entities import FacilityTrail, ParcelEvent, ParcelState
+@@ -24,6 +26,9 @@ def handler(event, context):
+         return get_parcel(parameters.get("id", ""))
+     if resource == "/parcels/{id}/poll":
+         return legacy_poll.get(parameters.get("id", ""))
++    if resource == "/routes/{route_id}/parcels":
++        cursor = (event.get("queryStringParameters") or {}).get("cursor")
++        return respond(*route_board.get(parameters.get("route_id", ""), cursor, label))
+     return respond(404, {"error": "not_found"})
+ 
+ 
+diff --git a/services/tracking/route_board.py b/services/tracking/route_board.py
+new file mode 100644
+index 0000000..b66d6ae
+--- /dev/null
++++ b/services/tracking/route_board.py
+@@ -0,0 +1,38 @@
++"""GET /routes/{route_id}/parcels?cursor=: a route's board, 25 parcels a page, most recent first."""
++
++from __future__ import annotations
++
++import base64
++import json
++
++from model import eventtime
++from model.entities import RouteBoardEntry
++
++
++def encode(key: dict | None) -> str | None:
++    return base64.urlsafe_b64encode(json.dumps(key, sort_keys=True).encode()).decode() if key else None
++
++
++def decode(cursor: str | None) -> dict | None:
++    if not cursor:
++        return None
++    key = json.loads(base64.urlsafe_b64decode(cursor.encode()))
++    if not isinstance(key, dict) or set(key) != {"PK", "SK", "GSI1PK", "GSI1SK"}:
++        raise ValueError("not a cursor")
++    return key
++
++
++def get(route_id: str, cursor: str | None, label) -> tuple[int, dict]:
++    try:
++        start_key = decode(cursor)
++    except (ValueError, TypeError):
++        return 400, {"error": "bad_cursor"}
++    if start_key and start_key["GSI1PK"].get("S") != f"ROUTE#{route_id}":
++        return 400, {"error": "bad_cursor"}
++    states, last_key = RouteBoardEntry.page(route_id, start_key)
++    return 200, {
++        "route_id": route_id,
++        "parcels": [{"parcel_id": s["parcel_id"], "status": s["status"], "status_label": label(s["status"]),
++                     "last_event_at": eventtime.iso(s["last_event_at"])} for s in states],
++        "next_cursor": encode(last_key),
++    }

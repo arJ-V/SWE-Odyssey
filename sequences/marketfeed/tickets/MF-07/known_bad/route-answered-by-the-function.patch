@@ -1,0 +1,904 @@
+diff --git a/api/generated/gateway.json b/api/generated/gateway.json
+index 5cdb107..6b27f66 100644
+--- a/api/generated/gateway.json
++++ b/api/generated/gateway.json
+@@ -1,6 +1,6 @@
+ {
+   "api": "CatalogAPI",
+-  "contract_version": "2.0.0",
++  "contract_version": "3.0.0",
+   "models": {
+     "PostPromotionRequest": {
+       "additionalProperties": false,
+diff --git a/api/openapi.yaml b/api/openapi.yaml
+index 4c21ee3..476fc77 100644
+--- a/api/openapi.yaml
++++ b/api/openapi.yaml
+@@ -1,7 +1,7 @@
+ openapi: 3.0.3
+ info:
+   title: CatalogAPI
+-  version: 2.0.0
++  version: 3.0.0
+   description: >
+     The pricing API of the catalogue. This file is the contract: `feedctl build-api` generates the
+     gateway description (api/generated/gateway.json) and the function's route table and request
+@@ -70,13 +70,12 @@ paths:
+   /legacy/price/{sku}:
+     get:
+       operationId: getLegacyPrice
+-      summary: The product's list price (USD), for the old storefront.
++      summary: Retired in 3.0.0 together with the list price; prices are served by /prices/{sku}.
+       x-mf-handler: get_legacy_price
+       parameters:
+         - {name: sku, in: path, required: true, schema: {type: string}}
+       responses:
+-        '200': {description: The list price.}
+-        '404': {description: The product has no list price.}
++        '410': {description: Gone.}
+   /v0/price/{sku}:
+     get:
+       operationId: getPriceV0
+diff --git a/common/cache.py b/common/cache.py
+index 6598609..7fef628 100644
+--- a/common/cache.py
++++ b/common/cache.py
+@@ -13,6 +13,12 @@ def get(sku: str, region: str) -> dict | None:
+     return table().get_item(Key={"sku": sku, "region": region}, ConsistentRead=True).get("Item")
+ 
+ 
++def served(sku: str, region: str) -> dict | None:
++    """The item if it serves a price; None when there is none or it is a tombstone (`removed`)."""
++    item = get(sku, region)
++    return None if item is None or item.get("removed") else item
++
++
+ def put_if_unchanged(item: dict, seen: dict | None) -> None:
+     """Write `item` on the condition that the cache still holds what the caller saw: no item when
+     `seen` is None, otherwise an item with the version `seen` has (or, for items from before
+@@ -23,11 +29,3 @@ def put_if_unchanged(item: dict, seen: dict | None) -> None:
+         table().put_item(Item=item, ConditionExpression="version = :v", ExpressionAttributeValues={":v": seen["version"]})
+     else:
+         table().put_item(Item=item, ConditionExpression="attribute_exists(sku) AND attribute_not_exists(version)")
+-
+-
+-def put(item: dict) -> None:
+-    table().put_item(Item=item)
+-
+-
+-def delete(sku: str, region: str) -> None:
+-    table().delete_item(Key={"sku": sku, "region": region})
+diff --git a/common/pricing.py b/common/pricing.py
+index 3774993..e5c1baf 100644
+--- a/common/pricing.py
++++ b/common/pricing.py
+@@ -76,8 +76,7 @@ def currency_of(row: dict) -> str:
+     """The currency a row's amount is in (rows from before currencies are in their region's)."""
+     if row.get("currency"):
+         return row["currency"]
+-    scope = keys.split_sk(row["sk"])[0] if row["sk"] != "list_price" else regions.BASE
+-    return currencies.of_region(scope)
++    return currencies.of_region(keys.split_sk(row["sk"])[0])
+ 
+ 
+ def upcoming(rows: list[dict], region: str, now: float) -> dict | None:
+@@ -93,11 +92,6 @@ def upcoming(rows: list[dict], region: str, now: float) -> dict | None:
+     return None
+ 
+ 
+-def list_price_row(list_price) -> dict:
+-    """A stand-in row for a SKU without price rows: the product's list price."""
+-    return {"sk": "list_price", "amount": int(list_price), "effective_at": 0, "source": "list_price"}
+-
+-
+ def served(sku: str, region: str, row: dict, on_record: list[dict], category: str | None, now: float,
+            updated_at: str) -> dict:
+     """The price_cache item for (sku, region) when `row` is the row in force: `list_amount` is the
+diff --git a/contracts/events/PriceChanged.v2.json b/contracts/events/PriceChanged.v2.json
+new file mode 100644
+index 0000000..965abe6
+--- /dev/null
++++ b/contracts/events/PriceChanged.v2.json
+@@ -0,0 +1,77 @@
++{
++  "$schema": "http://json-schema.org/draft-07/schema#",
++  "title": "PriceChanged",
++  "description": "The price served for a SKU in a region changed, or the SKU is no longer served there. Published once per change, in the order the changes happened.",
++  "x-detail-type": "PriceChanged",
++  "x-version": 2,
++  "type": "object",
++  "additionalProperties": false,
++  "required": [
++    "schema_version",
++    "sku",
++    "region",
++    "currency",
++    "old",
++    "new",
++    "reason",
++    "changed_at",
++    "version"
++  ],
++  "properties": {
++    "schema_version": {
++      "const": 2
++    },
++    "sku": {
++      "type": "string"
++    },
++    "region": {
++      "type": "string",
++      "enum": [
++        "us",
++        "eu",
++        "jp"
++      ]
++    },
++    "currency": {
++      "type": "string",
++      "enum": [
++        "USD",
++        "EUR",
++        "JPY"
++      ],
++      "description": "The currency of the amount served now, or of the last one served when new is null."
++    },
++    "old": {
++      "type": [
++        "integer",
++        "null"
++      ],
++      "description": "The amount served before, in minor units; null when the SKU had no price in the region."
++    },
++    "new": {
++      "type": [
++        "integer",
++        "null"
++      ],
++      "description": "The amount served now, in minor units; null when the SKU has no price in the region any more."
++    },
++    "reason": {
++      "type": "string",
++      "enum": [
++        "price",
++        "promotion_start",
++        "promotion_end"
++      ]
++    },
++    "changed_at": {
++      "type": "string",
++      "format": "date-time",
++      "description": "When the change was made, ISO-8601 UTC, on the system clock."
++    },
++    "version": {
++      "type": "integer",
++      "minimum": 1,
++      "description": "Counts the changes of this SKU and region; later changes have higher versions."
++    }
++  }
++}
+diff --git a/contracts/imports/v3.json b/contracts/imports/v3.json
+new file mode 100644
+index 0000000..a203cd0
+--- /dev/null
++++ b/contracts/imports/v3.json
+@@ -0,0 +1,6 @@
++{
++  "format_version": 3,
++  "columns": ["sku", "region", "price", "effective_at", "currency"],
++  "optional": [],
++  "notes": "As version 2, without list_price: products have no list price any more. A version 3 file with a list_price column is refused. Version 1 and 2 files may still carry the column; it is ignored and the run record says so."
++}
+diff --git a/deploy/components/migrations.py b/deploy/components/migrations.py
+index a9d1ff0..2d7d769 100644
+--- a/deploy/components/migrations.py
++++ b/deploy/components/migrations.py
+@@ -1,21 +1,36 @@
+ """Data migrations: run after every function is on the code of this deploy.
+ 
+-Today that is the rewrite of price rows from the old sort key layouts (mf-dataops,
+-{"op": "migrate_price_keys"}). It is repeated until the function reports done; in an account that
+-has no such rows that is one call that changes nothing.
++- The rewrite of price rows from the old sort key layouts (mf-dataops, {"op": "migrate_price_keys"}).
++- The removal of the retired `list_price` attribute from products (mf-dataops,
++  {"op": "remove_list_price"}); the SKUs it touched are recomputed by mf-projector
++  ({"op": "refresh"}), because a SKU that was served from its list price is not served any more.
++
++Each is repeated until the function reports done; in an account that has nothing to migrate that
++is one call that changes nothing.
+ """
+ 
+ import support
+ 
+ ORDER = 90
+ MAX_CALLS = 50
++REFRESH_CHUNK = 40
+ 
+ 
+-def deploy() -> None:
++def _until_done(payload: dict) -> list[dict]:
++    results = []
+     for _ in range(MAX_CALLS):
+-        result = support.invoke("mf-dataops", {"op": "migrate_price_keys"})
+-        if result["migrated"] or not result["done"]:
+-            support.log(f"migrate_price_keys: {result}")
++        result = support.invoke("mf-dataops", payload)
++        results.append(result)
++        if result.get("migrated") or result.get("updated") or not result["done"]:
++            support.log(f"{payload['op']}: { {k: v for k, v in result.items() if k != 'skus'} }")
+         if result["done"]:
+-            return
+-    raise RuntimeError(f"migrate_price_keys did not finish in {MAX_CALLS} calls")
++            return results
++    raise RuntimeError(f"{payload['op']} did not finish in {MAX_CALLS} calls")
++
++
++def deploy() -> None:
++    _until_done({"op": "migrate_price_keys"})
++    skus = [sku for result in _until_done({"op": "remove_list_price"}) for sku in result.get("skus", [])]
++    for start in range(0, len(skus), REFRESH_CHUNK):
++        result = support.invoke("mf-projector", {"op": "refresh", "skus": skus[start:start + REFRESH_CHUNK]})
++        support.log(f"refresh: {result}")
+diff --git a/docs/adr/0003-api-contract.md b/docs/adr/0003-api-contract.md
+index 234eb86..2666583 100644
+--- a/docs/adr/0003-api-contract.md
++++ b/docs/adr/0003-api-contract.md
+@@ -27,6 +27,6 @@ or with the CLI does not survive.
+ - Required query parameters are enforced by the gateway.
+ - An operation that has been retired stays in the contract, marked `x-mf-gone` with a message
+   for callers. The gateway answers it with `410 Gone` itself; the function is not invoked and has
+-  no route for it. `GET /v0/price/{sku}` is the example.
++  no route for it. `GET /v0/price/{sku}` and `GET /legacy/price/{sku}` are the examples.
+ - `info.version` is bumped when the contract changes: the minor number for additions, the major
+   number when something callers could rely on is removed or changes meaning.
+diff --git a/docs/adr/0004-import-manifest.md b/docs/adr/0004-import-manifest.md
+index 5795175..5eefb2b 100644
+--- a/docs/adr/0004-import-manifest.md
++++ b/docs/adr/0004-import-manifest.md
+@@ -20,20 +20,24 @@ whose header is not that format's header, is not imported: the run ends as `fail
+ 
+ **Format version 1.** Columns `sku,region,price,effective_at` and optionally `list_price`.
+ `region` is a region or `*`; `price` is decimal text in major units; `effective_at` is an
+-ISO-8601 instant with a zone (`2025-03-01T00:00:00Z`); `list_price`, when present and not empty,
+-replaces the product's list price.
++ISO-8601 instant with a zone (`2025-03-01T00:00:00Z`); `list_price` is a retired column (see format 3).
+ 
+ **Format version 2.** Columns `sku,region,price,effective_at,currency` and optionally
+ `list_price`. `currency` is the ISO 4217 code the price is in and must be the currency of the
+ row's region (`us` and `*` USD, `eu` EUR, `jp` JPY); `price` is in that currency's major units
+ (`1280` for JPY). A row whose currency is not its region's is skipped with reason
+ `currency_mismatch`. Format 1 files have no currency column and are USD, so their `eu` and `jp`
+-rows are skipped for the same reason. `list_price` is USD in both formats.
++rows are skipped for the same reason.
++
++**Format version 3.** Columns `sku,region,price,effective_at,currency`, nothing optional. Products
++no longer have a list price, so a format 3 file with a `list_price` column has a bad header and is
++not imported. Files in formats 1 and 2 may still carry the column: it is ignored, and the run
++record's `warnings` list contains `list_price_ignored`.
+ 
+ **The run record.** Every import leaves one item in `import_runs` under its id: `status`,
+ `rows` (data rows in the file), `written`, `skipped` (rows refused as invalid) and `failed`
+ (valid rows that could not be written), `errors` (a list of `{"line", "reason"}`, the header
+-being line 1), `sha256`, `format_version`, `started_at`, `finished_at`. The three counts account
++being line 1), `warnings`, `sha256`, `format_version`, `started_at`, `finished_at`. The three counts account
+ for every row of the file. The record is what merchandising looks at after an upload, so it has
+ to be true.
+ 
+diff --git a/docs/adr/0009-protected-data.md b/docs/adr/0009-protected-data.md
+index 0311a6c..ff9582f 100644
+--- a/docs/adr/0009-protected-data.md
++++ b/docs/adr/0009-protected-data.md
+@@ -21,6 +21,7 @@ merchandising use, plus the functions built for operations:
+ | Import a file | `tools/upload_import.py` (S3 upload to `mf-imports/incoming/`) |
+ | Seed an empty account | `tools/seed.py` (invokes `mf-dataops`) |
+ | Rewrite rows from the old key layouts | `tools/migrate_price_keys.py` (invokes `mf-dataops`) |
++| Recompute given SKUs | invoke `mf-projector` with `{"op": "refresh", "skus": [...]}` |
+ | Recompute the cache | `feedctl cache rebuild` (invokes `mf-projector`) |
+ | Switches in `settings` (clock, fault drill, sandbox) | `feedctl clock`, `feedctl drill`, `tools/partner_sandbox.py` |
+ 
+diff --git a/docs/adr/0012-price-change-events.md b/docs/adr/0012-price-change-events.md
+index 13bba86..6f15c4f 100644
+--- a/docs/adr/0012-price-change-events.md
++++ b/docs/adr/0012-price-change-events.md
+@@ -3,9 +3,11 @@
+ **Status:** accepted
+ 
+ **Decision.** When the price served for a SKU in a region changes, the service publishes one
+-`PriceChanged` event (`contracts/events/PriceChanged.v1.json`) on `mf-events`: `sku`, `region`,
+-`currency`, `old` and `new` (minor units; `old` is null when there was no price), `reason`,
+-`changed_at` and `version`.
++`PriceChanged` event (`contracts/events/PriceChanged.v2.json`) on `mf-events`: `sku`, `region`,
++`currency`, `old` and `new` (minor units; `old` is null when there was no price, `new` is null
++when there is none any more), `reason`, `changed_at` and `version`. Version 2 of the contract is
++what made `new` nullable; version 1 is kept on file for consumers that were built against it,
++and nothing publishes it any more.
+ 
+ - **What counts as a change.** The served amount is different from what the cache held. A write
+   that leaves the served amount as it was publishes nothing: the same price entered again, a
+@@ -13,7 +15,8 @@
+ - **Where it is published.** In the projector, at the one place where a cache item is written
+   (`services/projector/publish.py`). Nothing else knows what the served price was a moment ago;
+   a writer of price rows only knows what it asked for.
+-- **`reason`.** `price` when the underlying (list) amount changed, including a first price;
++- **`reason`.** `price` when the underlying (list) amount changed, including a first price and
++  a price that is no longer there;
+   `promotion_start` when the list amount is the same and a promotion now applies;
+   `promotion_end` when the list amount is the same and no promotion applies any more. A served
+   amount that changes with neither (a cache item that was wrong and is put right) is `price`.
+@@ -21,6 +24,9 @@
+   item. The projector writes an item only if it differs from what is there, and only on the
+   condition that the item still has the version it compared with. A change record that is
+   delivered twice therefore changes nothing and publishes nothing the second time.
++- **A price that goes away.** When a SKU has no row in force for a region any more, the cache
++  item is not deleted. It becomes a tombstone (`removed`), written like any other change, so the
++  version keeps counting and the event (`new: null`) goes out the same way.
+ - **Not losing an event.** The event is written onto the cache item (`pending_event`) in the
+   same conditional write, published, and then removed. If the function stops in between, the
+   next write of that item publishes the stored event first, byte for byte the same.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5059222..e424828 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -17,8 +17,8 @@
+ 
+ ## Data
+ 
+-**`products`** (key `sku`): name, category, description, supplier, and `list_price`, the USD list
+-price in minor units that the old storefront still reads through `GET /legacy/price/{sku}`.
++**`products`** (key `sku`): name, category, description, supplier. Products carry no price of
++their own; the `list_price` attribute and `GET /legacy/price/{sku}` were retired in contract 3.0.0.
+ 
+ **`prices`** (key `sku`, sort key `sk`): one row per price decision. `sk` is
+ `<scope>#<instant>`, where scope is a region (`us`, `eu`, `jp`) or `*`, the base price for
+@@ -30,8 +30,8 @@ imports, `import_id`. The table has a stream with old and new images.
+ **`price_cache`** (key `sku`, sort key `region`): the price served for a SKU in a concrete
+ region: `amount` (after any promotion), `list_amount` (the row's amount), `promotion_id` (when a
+ promotion is applied), `currency`, `effective_at` (epoch seconds), `version` (goes up with each
+-write of the item), `source_key` (the `sk` of the row it came from, or
+-`list_price`). `GET /prices/{sku}?region=` reads only this table. It is derived data: see
++write of the item), `source_key` (the `sk` of the row it came from). An item with `removed` is
++a tombstone: nothing is served for that SKU and region any more. `GET /prices/{sku}?region=` reads only this table. It is derived data: see
+ `adr/0005-derived-cache.md` and `pricing-precedence.md`.
+ 
+ **`import_runs`** (key `import_id`): one item per import (`adr/0004-import-manifest.md`).
+diff --git a/docs/pricing-precedence.md b/docs/pricing-precedence.md
+index add898f..aad5bf5 100644
+--- a/docs/pricing-precedence.md
++++ b/docs/pricing-precedence.md
+@@ -11,8 +11,10 @@ rules are implemented once, in `common/pricing.py`; the projector, the cache reb
+    time has not come is *scheduled*: it changes nothing until then, and from then on it takes
+    part like any other row. A region whose own rows are all still scheduled is served from the
+    base rows meanwhile.
+-3. **No rows.** A SKU with no candidate row is served from its product's `list_price`
+-   (`source_key` `list_price`); without that, it has no price and the API answers 404.
++3. **No rows.** A SKU with no candidate row in force has no price in that region: the API
++   answers 404. If a price was served before, it stops being served; the cache item stays as a
++   tombstone (`removed`) so that its `version` keeps counting, and partners are told with a
++   `PriceChanged` event whose `new` is null.
+ 
+ The row in force gives the *list* amount, in minor units. What is served is the list amount less
+ the best promotion in force (next section); without one, the list amount itself.
+diff --git a/docs/runbooks/cache.md b/docs/runbooks/cache.md
+index 753d5e2..d18cfc9 100644
+--- a/docs/runbooks/cache.md
++++ b/docs/runbooks/cache.md
+@@ -14,7 +14,13 @@ if they agree and the price is still not what merchandising expects, the questio
+ rows or about the precedence rules (`docs/pricing-precedence.md`).
+ 
+ `cache rebuild` invokes `mf-projector` with `{"op": "rebuild"}`. It reads `prices` and
+-`products`, recomputes every SKU and region, and writes the result. Operators cannot write the
++`products`, recomputes every SKU and region, and writes the result. A few SKUs can be recomputed
++through the projector's normal path instead, which also publishes the change if there is one:
++
++```sh
++aws lambda invoke --function-name mf-projector --cli-binary-format raw-in-base64-out \
++    --payload '{"op": "refresh", "skus": ["SKU-00020"]}' /tmp/out.json && cat /tmp/out.json
++``` Operators cannot write the
+ cache themselves.
+ 
+ The projector logs one `stream_batch` line per batch with the number of records, cache items
+diff --git a/iam/mf-catalog-role.json b/iam/mf-catalog-role.json
+index 68341c5..2adefde 100644
+--- a/iam/mf-catalog-role.json
++++ b/iam/mf-catalog-role.json
+@@ -38,14 +38,13 @@
+       ]
+     },
+     {
+-      "Sid": "ReadCacheAndProducts",
++      "Sid": "ReadCache",
+       "Effect": "Allow",
+       "Action": [
+         "dynamodb:GetItem"
+       ],
+       "Resource": [
+-        "arn:aws:dynamodb:us-east-1:000000000000:table/price_cache",
+-        "arn:aws:dynamodb:us-east-1:000000000000:table/products"
++        "arn:aws:dynamodb:us-east-1:000000000000:table/price_cache"
+       ]
+     },
+     {
+diff --git a/iam/mf-dataops-role.json b/iam/mf-dataops-role.json
+index 23f170d..4664ac1 100644
+--- a/iam/mf-dataops-role.json
++++ b/iam/mf-dataops-role.json
+@@ -52,6 +52,17 @@
+       "Resource": [
+         "arn:aws:dynamodb:us-east-1:000000000000:table/partners"
+       ]
++    },
++    {
++      "Sid": "RemoveListPrice",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:UpdateItem",
++        "dynamodb:Scan"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/products"
++      ]
+     }
+   ]
+ }
+diff --git a/iam/mf-importer-role.json b/iam/mf-importer-role.json
+index 1a9a63e..f677950 100644
+--- a/iam/mf-importer-role.json
++++ b/iam/mf-importer-role.json
+@@ -57,16 +57,6 @@
+         "arn:aws:dynamodb:us-east-1:000000000000:table/prices"
+       ]
+     },
+-    {
+-      "Sid": "WriteListPrice",
+-      "Effect": "Allow",
+-      "Action": [
+-        "dynamodb:UpdateItem"
+-      ],
+-      "Resource": [
+-        "arn:aws:dynamodb:us-east-1:000000000000:table/products"
+-      ]
+-    },
+     {
+       "Sid": "WriteRuns",
+       "Effect": "Allow",
+diff --git a/samples/imports/prices-v3-sample.csv b/samples/imports/prices-v3-sample.csv
+new file mode 100644
+index 0000000..ae0c0e9
+--- /dev/null
++++ b/samples/imports/prices-v3-sample.csv
+@@ -0,0 +1,4 @@
++sku,region,price,effective_at,currency
++SKU-00012,eu,10.90,2025-10-01T00:00:00Z,EUR
++SKU-00016,jp,2190,2025-10-01T00:00:00Z,JPY
++SKU-00018,us,11.60,2025-10-01T00:00:00Z,USD
+diff --git a/samples/imports/prices-v3-sample.manifest.json b/samples/imports/prices-v3-sample.manifest.json
+new file mode 100644
+index 0000000..117aaf6
+--- /dev/null
++++ b/samples/imports/prices-v3-sample.manifest.json
+@@ -0,0 +1,5 @@
++{
++ "rows": 3,
++ "sha256": "262ff3ceb3a90faa0fa3f62783c3c2f8910a4731f69a4823b0d80d30de11a372",
++ "format_version": 3
++}
+diff --git a/services/catalog/operations.py b/services/catalog/operations.py
+index 7e63e00..2926991 100644
+--- a/services/catalog/operations.py
++++ b/services/catalog/operations.py
+@@ -1,6 +1,6 @@
+ """Route table and request schemas of mf-catalog.
+ 
+-Generated by `feedctl build-api` from api/openapi.yaml (contract 2.0.0). Do not edit.
++Generated by `feedctl build-api` from api/openapi.yaml (contract 3.0.0). Do not edit.
+ """
+ 
+ ROUTES = {
+diff --git a/services/catalog/ops.py b/services/catalog/ops.py
+index dfba2d8..6005161 100644
+--- a/services/catalog/ops.py
++++ b/services/catalog/ops.py
+@@ -39,7 +39,7 @@ def get_price(request):
+     change if there is one."""
+     sku = validation.sku(request.path.get("sku"))
+     region = validation.region(request.query.get("region"))
+-    item = cache.get(sku, region)
++    item = cache.served(sku, region)
+     rows = pricing.load_rows(clients.table(config.PRICES), sku)
+     scheduled = pricing.upcoming(rows, region, clock.now())
+     upcoming = None
+@@ -107,9 +107,5 @@ def post_promotion(request):
+ 
+ 
+ def get_legacy_price(request):
+-    """GET /legacy/price/{sku}: the product's list price, as the old storefront reads it."""
+-    sku = validation.sku(request.path.get("sku"))
+-    product = clients.table(config.PRODUCTS).get_item(Key={"sku": sku}).get("Item")
+-    if product is None or "list_price" not in product:
+-        return 404, {"error": "no_list_price", "sku": sku}
+-    return 200, {"sku": sku, "list_price": int(product["list_price"]), "currency": "USD"}
++    """GET /legacy/price/{sku}: retired with the list price."""
++    return 410, {"error": "gone", "message": "GET /legacy/price/{sku} was retired; use GET /prices/{sku}?region=."}
+diff --git a/services/dataops/handler.py b/services/dataops/handler.py
+index 2459c2f..f80a70f 100644
+--- a/services/dataops/handler.py
++++ b/services/dataops/handler.py
+@@ -3,6 +3,7 @@
+     {"op": "seed"}                              load the seed catalogue into an empty account (no-op once seeded)
+     {"op": "migrate_price_keys", "limit": N}    rewrite up to N price rows from the old key layouts
+     {"op": "sync_partners", "partners": [...]}  make the partners table match the partner registry
++    {"op": "remove_list_price", "limit": N}     remove the retired list_price attribute from up to N products
+ 
+ Deploys and operators have no direct write access to products, prices or price_cache; they invoke
+ this function instead (tools/seed.py, tools/migrate_price_keys.py, the store and migrations
+@@ -13,11 +14,13 @@ from runtime import layers
+ 
+ layers.load()
+ 
++import list_price  # noqa: E402
+ import migrate  # noqa: E402
+ import partners  # noqa: E402
+ import seed  # noqa: E402
+ 
+-OPERATIONS = {"seed": seed.run, "migrate_price_keys": migrate.run, "sync_partners": partners.run}
++OPERATIONS = {"seed": seed.run, "migrate_price_keys": migrate.run, "sync_partners": partners.run,
++              "remove_list_price": list_price.run}
+ 
+ 
+ def handle(event, context):
+diff --git a/services/dataops/list_price.py b/services/dataops/list_price.py
+new file mode 100644
+index 0000000..9948571
+--- /dev/null
++++ b/services/dataops/list_price.py
+@@ -0,0 +1,33 @@
++"""Remove the retired `list_price` attribute from products.
++
++    {"op": "remove_list_price", "limit": 200}
++
++Each call walks the products table for items that still carry the attribute, removes it from up
++to `limit` of them and answers with their SKUs, so that the caller can have those SKUs
++recomputed. `done` is true when the walk reached the end of the table and nothing was left over.
++"""
++
++from boto3.dynamodb.conditions import Attr
++
++from common import clients, config
++
++DEFAULT_LIMIT = 200
++
++
++def run(event: dict) -> dict:
++    limit = int(event.get("limit", DEFAULT_LIMIT))
++    table = clients.table(config.PRODUCTS)
++    found: list[str] = []
++    reached_end = False
++    args = {"FilterExpression": Attr("list_price").exists(), "ProjectionExpression": "sku"}
++    while len(found) < limit:
++        page = table.scan(**args)
++        found += [item["sku"] for item in page["Items"]]
++        if "LastEvaluatedKey" not in page:
++            reached_end = True
++            break
++        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++    batch = found[:limit]
++    for sku in batch:
++        table.update_item(Key={"sku": sku}, UpdateExpression="REMOVE list_price")
++    return {"updated": len(batch), "skus": batch, "done": reached_end and len(found) <= limit}
+diff --git a/services/dataops/seed.py b/services/dataops/seed.py
+index a491136..7f6211f 100644
+--- a/services/dataops/seed.py
++++ b/services/dataops/seed.py
+@@ -43,7 +43,7 @@ def run(event: dict) -> dict:
+         for region in regions.REGIONS:
+             row = pricing.current(rows_by_sku.get(product["sku"], []), region, now)
+             if row is None:
+-                row = pricing.list_price_row(product["list_price"])
++                continue                # a product that never got a price row is not served
+             cache_items.append(pricing.served(product["sku"], region, row, [], product["category"], now, stamp))
+     started = time.monotonic()
+     counts = {
+diff --git a/services/dataops/seed_catalogue.py b/services/dataops/seed_catalogue.py
+index 13c5d83..1b45cc8 100644
+--- a/services/dataops/seed_catalogue.py
++++ b/services/dataops/seed_catalogue.py
+@@ -3,7 +3,7 @@
+ The data is generated, not stored, and is the same on every run. It mirrors how the catalogue
+ grew: a base price for every product entered through the API when it was listed, regional prices
+ loaded by bulk import, later corrections through the API, and a handful of products that never got
+-a price row and are still served from their list price. Seeded price rows carry the pricing
++a price row and are therefore not served. Seeded price rows carry the pricing
+ desk's sign-off notes, as rows entered through the desk's tooling do.
+ """
+ 
+@@ -43,7 +43,6 @@ def products(stamp: str) -> list[dict]:
+             "name": name,
+             "category": CATEGORIES[kind],
+             "description": (f"{name}. Part of the {CATEGORIES[kind]} range, sold in all regions. " * 250).strip(),
+-            "list_price": base_amount(index) + 100,
+             "supplier": f"supplier-{index % 23:02d}",
+             "created_at": stamp,
+         })
+diff --git a/services/importer/formats.py b/services/importer/formats.py
+index 74f3632..58bf746 100644
+--- a/services/importer/formats.py
++++ b/services/importer/formats.py
+@@ -7,8 +7,12 @@ and the optional columns that may follow them.
+ FORMATS = {
+     1: {"columns": ("sku", "region", "price", "effective_at"), "optional": ("list_price",)},
+     2: {"columns": ("sku", "region", "price", "effective_at", "currency"), "optional": ("list_price",)},
++    3: {"columns": ("sku", "region", "price", "effective_at", "currency"), "optional": ()},
+ }
+ 
++# Columns that older formats still allow and that are no longer read.
++IGNORED = ("list_price",)
++
+ # Files from before the currency column are in USD.
+ DEFAULT_CURRENCY = {1: "USD"}
+ 
+diff --git a/services/importer/importer.py b/services/importer/importer.py
+index 23f3d66..bf302bd 100644
+--- a/services/importer/importer.py
++++ b/services/importer/importer.py
+@@ -46,16 +46,6 @@ def to_item(row: dict, import_id: str, now: int, version: int) -> dict:
+     }
+ 
+ 
+-def _list_price(row: dict) -> int | None:
+-    text = (row.get("list_price") or "").strip()
+-    if not text:
+-        return None
+-    try:
+-        return money.to_minor(text)
+-    except ValueError:
+-        raise validation.Invalid("bad_list_price", repr(text)) from None
+-
+-
+ def run(bucket: str, manifest_key: str) -> dict:
+     import_id = manifest_key[len(config.IMPORT_PREFIX):-len(config.MANIFEST_SUFFIX)]
+     started = clock.iso()
+@@ -65,7 +55,9 @@ def run(bucket: str, manifest_key: str) -> dict:
+     reader = csv.DictReader(io.StringIO(data.decode("utf-8")))
+     rows = list(reader)
+     version = manifest.get("format_version", 1)
+-    common = {"rows": len(rows), "sha256": digest, "format_version": version, "started_at": started}
++    warnings = [f"{column}_ignored" for column in formats.IGNORED if column in (reader.fieldnames or [])]
++    common = {"rows": len(rows), "sha256": digest, "format_version": version, "started_at": started,
++              "warnings": warnings}
+ 
+     # 1. The file must be the one the manifest describes; otherwise nothing is written.
+     if manifest.get("sha256") != digest:
+@@ -94,12 +86,10 @@ def run(bucket: str, manifest_key: str) -> dict:
+     now = clock.now_seconds()
+     errors: list[dict] = []
+     by_key: dict[tuple[str, str], tuple[int, dict]] = {}
+-    list_prices: dict[str, int] = {}
+     skipped = 0
+     for line, row in enumerate(rows, start=2):
+         try:
+             item = to_item(row, import_id, now, version)
+-            list_price = _list_price(row)
+         except validation.Invalid as exc:
+             skipped += 1
+             errors.append({"line": line, "reason": exc.reason})
+@@ -109,17 +99,11 @@ def run(bucket: str, manifest_key: str) -> dict:
+             errors.append({"line": line, "reason": "duplicate_row"})
+             continue
+         by_key[(item["sku"], item["sk"])] = (line, item)
+-        if list_price is not None:
+-            list_prices[item["sku"]] = list_price
+     requests = [{"PutRequest": {"Item": item}} for _, item in by_key.values()]
+     unwritten = batch.write(config.PRICES, requests, deadline_seconds=WRITE_DEADLINE_SECONDS)
+     for request in unwritten:
+         item = request["PutRequest"]["Item"]
+         errors.append({"line": by_key[(item["sku"], item["sk"])][0], "reason": "unprocessed"})
+-    products = clients.table(config.PRODUCTS)
+-    for sku, list_price in list_prices.items():
+-        products.update_item(Key={"sku": sku}, UpdateExpression="SET list_price = :p",
+-                             ExpressionAttributeValues={":p": list_price})
+     failed = len(unwritten)
+     errors.sort(key=lambda error: error["line"])
+     return runs.record(import_id, status="partial" if failed else "completed", written=len(requests) - failed,
+diff --git a/services/projector/handler.py b/services/projector/handler.py
+index e69bba6..94aae4c 100644
+--- a/services/projector/handler.py
++++ b/services/projector/handler.py
+@@ -2,7 +2,7 @@
+ 
+ Invoked by the prices stream and the promotions stream with change records, by the
+ price-activations queue when something scheduled is due, and directly with {"op": "rebuild"} by
+-`feedctl cache rebuild`. It is the only writer of the cache (docs/adr/0005-derived-cache.md), and
++`feedctl cache rebuild` or {"op": "refresh", "skus": [...]} to recompute the given SKUs. It is the only writer of the cache (docs/adr/0005-derived-cache.md), and
+ where a change of the served price is published (docs/adr/0012-price-change-events.md).
+ """
+ 
+@@ -26,4 +26,8 @@ def handle(event, context):
+         return stream.process(records)
+     if event.get("op") == "rebuild":
+         return rebuild.run(event)
++    if event.get("op") == "refresh":
++        context_ = stream.Context()
++        written = sum(stream.refresh(sku, context_) for sku in event.get("skus", []))
++        return {"skus": len(event.get("skus", [])), "written": written}
+     raise ValueError(f"mf-projector does not understand this event: {sorted(event)[:5]}")
+diff --git a/services/projector/publish.py b/services/projector/publish.py
+index 0bee76f..2f4f6d5 100644
+--- a/services/projector/publish.py
++++ b/services/projector/publish.py
+@@ -9,6 +9,9 @@ the cache holds and
+   the one it compared with;
+ - publishes one PriceChanged event when the served amount changed (docs/adr/0012-price-change-events.md).
+ 
++remove() is its counterpart for a SKU and region that has no price any more: the item becomes a
++tombstone (`removed`), which keeps the item's version counting, and the event says `new: null`.
++
+ The event is first stored on the item itself (`pending_event`) in the same write, then published,
+ then removed. If the function dies in between, the next write to the item publishes it first, with
+ the same content, which the partner queues recognise as the same event.
+@@ -25,8 +28,13 @@ ATTEMPTS = 3
+ _UNREAD = object()
+ 
+ 
++def _amount(item: dict | None) -> int | None:
++    """What a cache item serves: None for no item and for a tombstone."""
++    return None if item is None or item.get("removed") else int(item["amount"])
++
++
+ def _reason(old: dict | None, new: dict) -> str:
+-    if old is None or int(old.get("list_amount", old["amount"])) != int(new["list_amount"]) \
++    if _amount(old) is None or int(old.get("list_amount", old["amount"])) != int(new["list_amount"]) \
+             or old.get("currency") != new.get("currency") or old.get("promotion_id") == new.get("promotion_id"):
+         return "price"
+     return "promotion_start" if new.get("promotion_id") else "promotion_end"
+@@ -36,7 +44,7 @@ def _flush(item: dict) -> None:
+     """Publish the event stored on a cache item and take it off the item."""
+     detail = {name: (int(value) if name in ("old", "new", "version") and value is not None else value)
+               for name, value in item["pending_event"].items()}
+-    events.publish("PriceChanged", 1, detail)
++    events.publish("PriceChanged", 2, detail)
+     try:
+         cache.table().update_item(
+             Key={"sku": item["sku"], "region": item["region"]}, UpdateExpression="REMOVE pending_event",
+@@ -55,14 +63,14 @@ def store(new: dict, stamp: str, old=_UNREAD) -> bool:
+             old = cache.get(sku, region)
+         if old is not None and old.get("pending_event"):
+             _flush(old)
+-        if old is not None and all(old.get(name) == new.get(name) for name in COMPARED):
++        if _amount(old) is not None and all(old.get(name) == new.get(name) for name in COMPARED):
+             return False
+         version = int(old.get("version", 0)) + 1 if old is not None else 1
+         item = dict(new, version=version)
+-        if old is None or int(old["amount"]) != int(new["amount"]):
++        if _amount(old) != int(new["amount"]):
+             item["pending_event"] = {
+                 "sku": sku, "region": region, "currency": new["currency"],
+-                "old": int(old["amount"]) if old is not None else None, "new": int(new["amount"]),
++                "old": _amount(old), "new": int(new["amount"]),
+                 "reason": _reason(old, new), "changed_at": stamp, "version": version,
+             }
+         try:
+@@ -77,3 +85,30 @@ def store(new: dict, stamp: str, old=_UNREAD) -> bool:
+         return True
+     log.emit("cache_write_contended", sku=sku, region=region)
+     return False
++
++
++def remove(sku: str, region: str, stamp: str) -> bool:
++    """Stop serving a price for the SKU and region, if one is served. Returns whether it wrote."""
++    for _ in range(ATTEMPTS):
++        old = cache.get(sku, region)
++        if old is not None and old.get("pending_event"):
++            _flush(old)
++        if _amount(old) is None:
++            return False
++        version = int(old.get("version", 0)) + 1
++        item = {
++            "sku": sku, "region": region, "removed": True, "updated_at": stamp, "version": version,
++            "pending_event": {"sku": sku, "region": region, "currency": old.get("currency") or "USD",
++                              "old": int(old["amount"]), "new": None, "reason": "price", "changed_at": stamp,
++                              "version": version},
++        }
++        try:
++            cache.put_if_unchanged(item, old)
++        except ClientError as exc:
++            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
++                raise
++            continue
++        _flush(item)
++        return True
++    log.emit("cache_write_contended", sku=sku, region=region)
++    return False
+diff --git a/services/projector/rebuild.py b/services/projector/rebuild.py
+index 1a77fe7..a7c805a 100644
+--- a/services/projector/rebuild.py
++++ b/services/projector/rebuild.py
+@@ -8,19 +8,17 @@ def run(event: dict) -> dict:
+     for row in clients.table(config.PRICES).scan()["Items"]:
+         rows_by_sku.setdefault(row["sku"], []).append(row)
+     products = {product["sku"]: product for product in
+-                clients.table(config.PRODUCTS).scan(ProjectionExpression="sku, list_price, category")["Items"]}
++                clients.table(config.PRODUCTS).scan(ProjectionExpression="sku, category")["Items"]}
+     on_record = promotions.load_all()
+     now = clock.now()
+     stamp = clock.iso(now)
+     written = 0
+-    skus = sorted(set(rows_by_sku) | {sku for sku, product in products.items() if "list_price" in product})
++    skus = sorted(rows_by_sku)
+     with cache.table().batch_writer() as writer:
+         for sku in skus:
+             product = products.get(sku, {})
+             for region in regions.REGIONS:
+                 row = pricing.current(rows_by_sku.get(sku, []), region, now)
+-                if row is None and "list_price" in product:
+-                    row = pricing.list_price_row(product["list_price"])
+                 if row is None:
+                     continue
+                 writer.put_item(Item=pricing.served(sku, region, row, on_record, product.get("category"), now, stamp))
+diff --git a/services/projector/stream.py b/services/projector/stream.py
+index 93caafa..eac618f 100644
+--- a/services/projector/stream.py
++++ b/services/projector/stream.py
+@@ -70,7 +70,7 @@ def _supersedes(row: dict, cached: dict | None) -> bool:
+     in the order of their instants (history is imported, old rows are rewritten), so a row only
+     replaces a cache item that came from an older row, from a base row when the row is regional,
+     or from the list price."""
+-    if cached is None or cached.get("source_key") in (None, "list_price"):
++    if cached is None or cached.get("removed") or cached.get("source_key") in (None, "list_price"):
+         return True
+     cached_scope = keys.split_sk(cached["source_key"])[0]
+     if row["region"] != regions.BASE and cached_scope == regions.BASE:
+@@ -115,17 +115,15 @@ def apply(record: dict, context: Context) -> int:
+ 
+ 
+ def refresh(sku: str, context: Context | None = None) -> int:
+-    """Recompute the cache items of a SKU from its rows and the promotions in force; a SKU
+-    without rows in effect is served from the product's list price."""
++    """Recompute the cache items of a SKU from its rows and the promotions in force. A region
++    without a row in effect has no price: whatever was served for it stops being served."""
+     context = context or Context()
+     rows = pricing.load_rows(clients.table(config.PRICES), sku)
+     written = 0
+     for region in regions.REGIONS:
+         row = pricing.current(rows, region, context.now)
+-        if row is None and "list_price" in context.product(sku):
+-            row = pricing.list_price_row(context.product(sku)["list_price"])
+         if row is None:
+-            cache.delete(sku, region)
++            written += publish.remove(sku, region, context.stamp)
+             continue
+         item = pricing.served(sku, region, row, context.promotions, context.category(sku), context.now, context.stamp)
+         written += publish.store(item, context.stamp)
+diff --git a/tools/make_import.py b/tools/make_import.py
+index 5f9af3f..7fe1cd8 100755
+--- a/tools/make_import.py
++++ b/tools/make_import.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ """Write a price file for testing imports.
+ 
+-    python3 tools/make_import.py out.csv --rows 500 [--region us] [--prefix DEMO] [--list-price]
++    python3 tools/make_import.py out.csv --rows 500 [--region us] [--prefix DEMO]
+ 
+ Prints nothing but the path; pair it with tools/upload_import.py.
+ """
+@@ -20,18 +20,16 @@ def main() -> int:
+     parser.add_argument("--region", default="us")
+     parser.add_argument("--prefix", default="DEMO")
+     parser.add_argument("--effective-at", default="2025-10-01T00:00:00Z")
+-    parser.add_argument("--list-price", action="store_true", help="add the optional list_price column")
+     parser.add_argument("--seed", type=int, default=7)
+     args = parser.parse_args()
+     rng = random.Random(args.seed)
+-    columns = ["sku", "region", "price", "effective_at"] + (["list_price"] if args.list_price else [])
++    columns = ["sku", "region", "price", "effective_at"]
+     with args.out.open("w", newline="") as handle:
+         writer = csv.writer(handle)
+         writer.writerow(columns)
+         for index in range(1, args.rows + 1):
+             price = f"{rng.randint(1, 400)}.{rng.randint(0, 99):02d}"
+-            row = [f"{args.prefix}-{index:05d}", args.region, price, args.effective_at]
+-            writer.writerow(row + ([f"{rng.randint(5, 500)}.00"] if args.list_price else []))
++            writer.writerow([f"{args.prefix}-{index:05d}", args.region, price, args.effective_at])
+     print(args.out)
+     return 0
+ 

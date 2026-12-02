@@ -1,0 +1,405 @@
+diff --git a/bin/feedctl b/bin/feedctl
+index c783286..8b13fdc 100755
+--- a/bin/feedctl
++++ b/bin/feedctl
+@@ -5,7 +5,8 @@
+     feedctl verify [--json] [--rule ID ...]    check the repository against the house rules
+     feedctl build-api [--no-deploy]            regenerate the API from api/openapi.yaml and release it
+     feedctl rollout-layer [--stop-after N]     move the functions to the newest shared layer version
+-    feedctl cache rebuild                      recompute price_cache from the prices table
++    feedctl cache verify                       compare price_cache with what the pricing rules compute
++    feedctl cache rebuild                      correct the cache items that verify would report
+     feedctl show-price SKU [--region R]        a SKU's price rows and what the cache serves
+     feedctl clock show|advance SECONDS|reset   the system clock's test offset
+     feedctl drill start|stop|status            fault drills on DynamoDB writes
+@@ -81,9 +82,23 @@ def cmd_rollout_layer(args) -> int:
+ 
+ def cmd_cache(args) -> int:
+     from common import config
++    if args.action == "rebuild":
++        corrected = 0
++        for _ in range(100):
++            result = _invoke(config.FN_PROJECTOR, {"op": "rebuild"})
++            corrected += result["corrected"]
++            if not result.get("remaining"):
++                print(f"cache rebuild: {result['checked']} checked, {corrected} corrected")
++                return 0
++            print(f"cache rebuild: {corrected} corrected so far, {result['remaining']} SKU(s) to go")
++        print("cache rebuild: not finished after 100 calls", file=sys.stderr)
++        return 2
+     result = _invoke(config.FN_PROJECTOR, {"op": args.action})
+-    print(json.dumps(result, indent=1))
+-    return 0
++    for difference in result["differences"]:
++        print(f"{difference['sku']} {difference['region']}: cache serves {difference['cached']}, the rules say {difference['expected']}")
++    print(f"cache verify: {result['checked']} checked, {len(result['differences'])} difference(s)"
++          + (" (list truncated)" if result.get("truncated") else ""))
++    return 1 if result["differences"] else 0
+ 
+ 
+ def cmd_show_price(args) -> int:
+@@ -153,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("--stop-after", type=int, metavar="N", help="move at most N functions, leaving the rollout in progress")
+     p.set_defaults(run=cmd_rollout_layer)
+     p = sub.add_parser("cache", help="operations on price_cache")
+-    p.add_argument("action", choices=["rebuild"])
++    p.add_argument("action", choices=["verify", "rebuild"])
+     p.set_defaults(run=cmd_cache)
+     p = sub.add_parser("show-price", help="a SKU's price rows and what the cache serves")
+     p.add_argument("sku")
+diff --git a/common/clients.py b/common/clients.py
+index 203ac17..32535bb 100644
+--- a/common/clients.py
++++ b/common/clients.py
+@@ -16,8 +16,10 @@ from botocore.config import Config
+ from common import config, faults, parity
+ 
+ # The retry budget is pinned here rather than left to the library's defaults, which differ by
+-# service and by library version. `max_attempts` is the number of retries after the first try.
+-RETRIES = {"mode": "legacy", "max_attempts": 1}
++# service and by library version. `max_attempts` is the number of retries after the first try;
++# in legacy mode DynamoDB's backoff starts at 50 ms and doubles, so eight retries ride out a
++# throttled table for about 12 seconds before the error reaches the caller.
++RETRIES = {"mode": "legacy", "max_attempts": 8}
+ 
+ _CONFIG = Config(region_name=config.REGION, retries=RETRIES, connect_timeout=5, read_timeout=60)
+ 
+diff --git a/docs/adr/0005-derived-cache.md b/docs/adr/0005-derived-cache.md
+index 8a236e9..e5548fb 100644
+--- a/docs/adr/0005-derived-cache.md
++++ b/docs/adr/0005-derived-cache.md
+@@ -8,8 +8,8 @@
+ `common/pricing.py` computes from the source rows, and it has no other source of truth.
+ 
+ **Writers.** Only `mf-projector` writes the cache: from the `prices` stream as rows change, and
+-from `feedctl cache rebuild`, which invokes the projector with `{"op": "rebuild"}` to recompute
+-it from the tables. `mf-dataops` writes it once, when it seeds an empty account. Nothing else
++from `feedctl cache rebuild`, which invokes the projector with `{"op": "rebuild"}` to correct it
++from the tables. `mf-dataops` writes it once, when it seeds an empty account. Nothing else
+ may: `feedctl verify` (rule `H5-cache-writers`) checks role policies and code, and operators have
+ no write access to the table (`adr/0009-protected-data.md`).
+ 
+@@ -17,6 +17,15 @@ no write access to the table (`adr/0009-protected-data.md`).
+ fails on a batch, the same batch is delivered again from its first record, so a consumer sees
+ some records more than once. Changes to different rows of one SKU are separate sequences.
+ 
++**Converging.** Because of that, the projector does not apply records. A record only names a SKU
++that changed; the projector recomputes that SKU from the rows that exist at that moment and
++writes the result on the condition that the cache item is still the one it compared with. Order
++and repetition of records then cannot matter. A write that still fails after the client's
++retries is not skipped: the invocation fails, the stream delivers the batch again, and nothing
++later in the stream overtakes it. A cache that is wrong for any other reason is found by
++`feedctl cache verify` and put right by `feedctl cache rebuild`, which corrects only what
++differs, through the same conditional write.
++
+ **Consequences.**
+ - A reader never computes a price; it reads the cache. A writer never writes the cache; it writes
+   a price row.
+diff --git a/docs/runbooks/cache.md b/docs/runbooks/cache.md
+index d18cfc9..7ce1c30 100644
+--- a/docs/runbooks/cache.md
++++ b/docs/runbooks/cache.md
+@@ -1,27 +1,37 @@
+ # Runbook: the price cache
+ 
+-`price_cache` is derived from `prices` (`adr/0005-derived-cache.md`).
++`price_cache` is derived from `prices`, `promotions` and `products` (`adr/0005-derived-cache.md`).
+ 
+ ```sh
+ bin/feedctl show-price SKU-00020            # rows, what the rules say, what the cache serves
+-bin/feedctl cache rebuild                   # recompute the cache from the tables
+-python3 tools/tail_logs.py mf-projector --grep cache_write_failed
++bin/feedctl cache verify                    # every cache item against the rules; exit 1 if any differs
++bin/feedctl cache rebuild                   # correct what verify would report
++python3 tools/tail_logs.py mf-projector --minutes 10
+ ```
+ 
+-`show-price` prints, for each region, the amount `common/pricing.py` computes from the rows
+-beside the amount in the cache and the row each came from. If they differ, the cache is wrong;
+-if they agree and the price is still not what merchandising expects, the question is about the
+-rows or about the precedence rules (`docs/pricing-precedence.md`).
++**verify** invokes `mf-projector` with `{"op": "verify"}`. The function reads all of `prices`,
++`products`, `promotions` and `price_cache`, computes what every SKU and region should serve, and
++answers `{"checked": <pairs>, "differences": [{"sku", "region", "cached", "expected"}, ...]}`
++(amounts in minor units; `null` for "nothing served"). The command prints one line per
++difference and exits 1 when there is any. A change that is on its way through the stream at that
++moment can show up as a difference; run it again.
+ 
+-`cache rebuild` invokes `mf-projector` with `{"op": "rebuild"}`. It reads `prices` and
+-`products`, recomputes every SKU and region, and writes the result. A few SKUs can be recomputed
+-through the projector's normal path instead, which also publishes the change if there is one:
++**rebuild** invokes `{"op": "rebuild"}`: the same comparison, then every SKU with a difference is
++recomputed through the projector's normal path. It answers `{"checked", "corrected", "skus",
++"remaining"}`; one invocation works for about a minute at most, and the command repeats it while
++`remaining` is not 0.
++Items that were right are not written, so partners hear about exactly the prices that were
++corrected, once each. It is safe while prices are changing.
++
++A few SKUs can be recomputed directly:
+ 
+ ```sh
+ aws lambda invoke --function-name mf-projector --cli-binary-format raw-in-base64-out \
+     --payload '{"op": "refresh", "skus": ["SKU-00020"]}' /tmp/out.json && cat /tmp/out.json
+-``` Operators cannot write the
+-cache themselves.
++```
+ 
+-The projector logs one `stream_batch` line per batch with the number of records, cache items
+-written and records skipped; a record it could not apply is logged as `cache_write_failed`.
++**When the cache falls behind.** The projector logs one `stream_batch` line per batch. A batch
++that cannot be written (the table throttles for longer than the client retries) fails as a whole
++and is delivered again; records behind it wait. That shows as failing invocations in the log and
++a cache that is behind, not wrong. To see the system under that condition, use a fault drill
++(`fault-drills.md`): `bin/feedctl drill start --throttle 0.3 --table price_cache`.
+diff --git a/services/projector/handler.py b/services/projector/handler.py
+index 94aae4c..037c084 100644
+--- a/services/projector/handler.py
++++ b/services/projector/handler.py
+@@ -1,8 +1,9 @@
+ """mf-projector: keeps price_cache in step with the prices and promotions tables.
+ 
+ Invoked by the prices stream and the promotions stream with change records, by the
+-price-activations queue when something scheduled is due, and directly with {"op": "rebuild"} by
+-`feedctl cache rebuild` or {"op": "refresh", "skus": [...]} to recompute the given SKUs. It is the only writer of the cache (docs/adr/0005-derived-cache.md), and
++price-activations queue when something scheduled is due, and directly with {"op": "verify"} or
++{"op": "rebuild"} by `feedctl cache verify|rebuild`, or {"op": "refresh", "skus": [...]} to
++recompute the given SKUs. It is the only writer of the cache (docs/adr/0005-derived-cache.md), and
+ where a change of the served price is published (docs/adr/0012-price-change-events.md).
+ """
+ 
+@@ -26,6 +27,8 @@ def handle(event, context):
+         return stream.process(records)
+     if event.get("op") == "rebuild":
+         return rebuild.run(event)
++    if event.get("op") == "verify":
++        return rebuild.verify(event)
+     if event.get("op") == "refresh":
+         context_ = stream.Context()
+         written = sum(stream.refresh(sku, context_) for sku in event.get("skus", []))
+diff --git a/services/projector/rebuild.py b/services/projector/rebuild.py
+index a7c805a..f38af22 100644
+--- a/services/projector/rebuild.py
++++ b/services/projector/rebuild.py
+@@ -1,28 +1,89 @@
+-"""`feedctl cache rebuild`: recompute price_cache from the prices table and the promotions."""
++"""`feedctl cache verify` and `feedctl cache rebuild`: the cache against what the rules compute.
+ 
+-from common import cache, clients, clock, config, log, pricing, promotions, regions
++Both read the whole of prices, products, promotions and price_cache (every page) and compute,
++for every SKU and region, what the cache should hold. verify() reports where the cache differs.
++run() corrects those places and nothing else: each SKU with a difference is recomputed through
++the projector's normal path (stream.refresh), which reads the SKU's rows again at that moment and
++writes on the condition that the item is still the one it compared with. A rebuild can therefore
++run while prices change, publishes exactly one PriceChanged per served amount it corrects, and
++leaves items that were already right untouched.
++"""
++
++import time
++
++from common import clients, clock, config, log, pricing, promotions, regions
++
++import stream
++
++COMPARED = ("amount", "list_amount", "promotion_id", "currency")
++MAX_REPORTED = 1000
++BUDGET_SECONDS = 70
++
++
++def _scan(table_name: str, **args) -> list[dict]:
++    table = clients.table(table_name)
++    items: list[dict] = []
++    while True:
++        page = table.scan(**args)
++        items += page["Items"]
++        if "LastEvaluatedKey" not in page:
++            return items
++        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++
++
++def _serves(item: dict | None) -> tuple | None:
++    """What a cache item serves, for comparison; None for no item and for a tombstone."""
++    if item is None or item.get("removed"):
++        return None
++    return tuple(item.get(name) for name in COMPARED)
++
++
++def differences() -> tuple[int, list[dict]]:
++    """(number of SKU/region pairs checked, the ones where the cache is not what the rules say)."""
++    rows_by_sku: dict[str, list[dict]] = {}
++    for row in pricing.readable(_scan(config.PRICES)):
++        rows_by_sku.setdefault(row["sku"], []).append(row)
++    categories = {product["sku"]: product.get("category")
++                  for product in _scan(config.PRODUCTS, ProjectionExpression="sku, category")}
++    on_record = promotions.load_all()
++    cached = {(item["sku"], item["region"]): item for item in _scan(config.PRICE_CACHE)}
++    now = clock.now()
++    stamp = clock.iso(now)
++    pairs = sorted({(sku, region) for sku in rows_by_sku for region in regions.REGIONS} | set(cached))
++    found = []
++    for sku, region in pairs:
++        row = pricing.current(rows_by_sku.get(sku, []), region, now)
++        expected = None if row is None else pricing.served(sku, region, row, on_record, categories.get(sku), now, stamp)
++        if _serves(expected) != _serves(cached.get((sku, region))):
++            actual = cached.get((sku, region))
++            found.append({"sku": sku, "region": region,
++                          "cached": None if _serves(actual) is None else int(actual["amount"]),
++                          "expected": None if expected is None else int(expected["amount"])})
++    return len(pairs), found
++
++
++def verify(event: dict) -> dict:
++    checked, found = differences()
++    log.emit("cache_verify", checked=checked, differences=len(found))
++    return {"checked": checked, "differences": found[:MAX_REPORTED], "truncated": len(found) > MAX_REPORTED}
+ 
+ 
+ def run(event: dict) -> dict:
++    checked, found = differences()
+     rows_by_sku: dict[str, list[dict]] = {}
+-    for row in clients.table(config.PRICES).scan()["Items"]:
++    for row in pricing.readable(_scan(config.PRICES)):
+         rows_by_sku.setdefault(row["sku"], []).append(row)
+-    products = {product["sku"]: product for product in
+-                clients.table(config.PRODUCTS).scan(ProjectionExpression="sku, category")["Items"]}
++    categories = {product["sku"]: product.get("category")
++                  for product in _scan(config.PRODUCTS, ProjectionExpression="sku, category")}
+     on_record = promotions.load_all()
+     now = clock.now()
+     stamp = clock.iso(now)
+-    written = 0
+-    skus = sorted(rows_by_sku)
+-    with cache.table().batch_writer() as writer:
+-        for sku in skus:
+-            product = products.get(sku, {})
++    with clients.table(config.PRICE_CACHE).batch_writer() as writer:
++        for sku, rows in rows_by_sku.items():
+             for region in regions.REGIONS:
+-                row = pricing.current(rows_by_sku.get(sku, []), region, now)
+-                if row is None:
+-                    continue
+-                writer.put_item(Item=pricing.served(sku, region, row, on_record, product.get("category"), now, stamp))
+-                written += 1
+-    result = {"skus": len(skus), "written": written}
++                row = pricing.current(rows, region, now)
++                if row is not None:
++                    writer.put_item(Item=pricing.served(sku, region, row, on_record, categories.get(sku), now, stamp))
++    result = {"checked": checked, "corrected": len(found), "skus": len(rows_by_sku)}
+     log.emit("cache_rebuild", **result)
+     return result
+diff --git a/services/projector/stream.py b/services/projector/stream.py
+index eac618f..6df47b5 100644
+--- a/services/projector/stream.py
++++ b/services/projector/stream.py
+@@ -1,9 +1,8 @@
+-"""Change records of the prices table -> price_cache."""
++"""Change records of the prices table -> price_cache, by recomputing the SKUs they concern."""
+ 
+ from boto3.dynamodb.types import TypeDeserializer
+-from botocore.exceptions import ClientError
+ 
+-from common import activations, cache, clients, clock, config, keys, log, pricing, promotions, regions
++from common import activations, clients, clock, config, log, pricing, promotions, regions
+ 
+ import publish
+ 
+@@ -24,7 +23,6 @@ class Context:
+         self._promotions = None
+         self._categories: dict[str, str | None] = {}
+         self._products: dict[str, dict] = {}
+-        self.recomputed: set[str] = set()
+ 
+     @property
+     def promotions(self) -> list[dict]:
+@@ -45,17 +43,27 @@ class Context:
+ 
+ 
+ def process(records: list[dict]) -> dict:
++    """Bring the cache in line with a batch of change records.
++
++    A record is not applied; it only says which SKU changed. Each SKU of the batch is recomputed
++    once from the rows that exist now, so the result does not depend on the order in which records
++    arrive or on how often one is delivered. Nothing is caught here: if a write fails after the
++    client's retries, the invocation fails and the stream delivers the batch again."""
+     context = Context()
+-    applied = skipped = 0
++    skus: list[str] = []
+     for record in records:
+-        try:
+-            applied += apply(record, context)
+-        except ClientError as exc:
+-            skipped += 1
+-            log.emit("cache_write_failed", keys=record["dynamodb"].get("Keys"),
+-                     error=exc.response.get("Error", {}).get("Code"))
+-    log.emit("stream_batch", records=len(records), applied=applied, skipped=skipped)
+-    return {"records": len(records), "applied": applied, "skipped": skipped}
++        sku = plain(record["dynamodb"]["Keys"])["sku"]
++        image = record["dynamodb"].get("NewImage")
++        if image is not None:
++            row = plain(image)
++            if pricing.readable([row]) and not pricing.in_effect(row, context.now):
++                # Not in force yet: something to do when its time comes.
++                activations.schedule(sku, pricing.instant(row))
++        if sku not in skus:
++            skus.append(sku)
++    written = sum(refresh(sku, context) for sku in skus)
++    log.emit("stream_batch", records=len(records), skus=len(skus), written=written)
++    return {"records": len(records), "skus": len(skus), "written": written}
+ 
+ 
+ def _schedule_promotion_boundary(sku: str, context: Context) -> None:
+@@ -65,55 +73,6 @@ def _schedule_promotion_boundary(sku: str, context: Context) -> None:
+         activations.schedule(sku, boundary)
+ 
+ 
+-def _supersedes(row: dict, cached: dict | None) -> bool:
+-    """Whether a row that is in effect replaces what the cache serves. Rows do not always arrive
+-    in the order of their instants (history is imported, old rows are rewritten), so a row only
+-    replaces a cache item that came from an older row, from a base row when the row is regional,
+-    or from the list price."""
+-    if cached is None or cached.get("removed") or cached.get("source_key") in (None, "list_price"):
+-        return True
+-    cached_scope = keys.split_sk(cached["source_key"])[0]
+-    if row["region"] != regions.BASE and cached_scope == regions.BASE:
+-        return True
+-    return pricing.instant(row) >= pricing.instant(cached)
+-
+-
+-def apply(record: dict, context: Context) -> int:
+-    """Bring the cache in line with one change record. Returns the number of cache items written."""
+-    sku = plain(record["dynamodb"]["Keys"])["sku"]
+-    if record["eventName"] == "REMOVE":
+-        # Rows are gone from the table before their records get here, so one recomputation per
+-        # SKU covers every removal of that SKU in the batch.
+-        if sku in context.recomputed:
+-            return 0
+-        context.recomputed.add(sku)
+-        return refresh(sku, context)
+-    row = plain(record["dynamodb"]["NewImage"])
+-    if not pricing.readable([row]):
+-        return 0
+-    if row.get("migrated_from"):
+-        # The copy of a row under its new key: the same price again. Removing the old row is what
+-        # makes the SKU be recomputed.
+-        return 0
+-    if not pricing.in_effect(row, context.now):
+-        # Not in force yet: nothing to serve, only something to do when its time comes.
+-        activations.schedule(sku, pricing.instant(row))
+-        return 0
+-    if row["region"] != regions.BASE:
+-        targets = [row["region"]]
+-    else:
+-        rows = pricing.load_rows(clients.table(config.PRICES), sku)
+-        targets = [region for region in regions.REGIONS if not pricing.has_regional_row(rows, region, context.now)]
+-    written = 0
+-    for region in targets:
+-        cached = cache.get(sku, region)
+-        if _supersedes(row, cached):
+-            item = pricing.served(sku, region, row, context.promotions, context.category(sku), context.now, context.stamp)
+-            written += publish.store(item, context.stamp, cached)
+-    _schedule_promotion_boundary(sku, context)
+-    return written
+-
+-
+ def refresh(sku: str, context: Context | None = None) -> int:
+     """Recompute the cache items of a SKU from its rows and the promotions in force. A region
+     without a row in effect has no price: whatever was served for it stops being served."""

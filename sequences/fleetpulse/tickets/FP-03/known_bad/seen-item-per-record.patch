@@ -1,0 +1,494 @@
+diff --git a/README.md b/README.md
+index 43f22f5..56e5f9d 100644
+--- a/README.md
++++ b/README.md
+@@ -64,6 +64,7 @@ a function cannot read `contracts/`, `alerts/` or `config/` at run time, and its
+ | 60 | `ingest_api` | `fp-ingest`, `IngestAPI` (`POST /telemetry`, stage `prod`) |
+ | 70 | `query_api` | `fp-query`, `QueryAPI` (`GET /devices/{id}/readings`, stage `prod`) |
+ | 80 | `seed` | `fp-seeder`, and the seed data on a new account |
++| 85 | `recompute` | `fp-recompute` (rebuilds aggregates of a period from the archive) |
+ | 90 | `alerts` | SNS `fp-alerts`, SQS `fp-alert-events`, `fp-incident`, table `incidents`, the compiled alarms |
+ 
+ ## Where to read more
+diff --git a/deploy/components/recompute.py b/deploy/components/recompute.py
+new file mode 100644
+index 0000000..b96c967
+--- /dev/null
++++ b/deploy/components/recompute.py
+@@ -0,0 +1,9 @@
++"""Maintenance: fp-recompute, which rebuilds aggregates of a period from the archive."""
++
++import support
++
++ORDER = 85
++
++
++def deploy() -> None:
++    support.deploy_service("fp-recompute", "recompute", timeout=300, memory=512)
+diff --git a/docs/architecture.md b/docs/architecture.md
+index c1cb271..9b5177c 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -20,7 +20,7 @@ operations rehearse throttling (`docs/adr/0008-stream-drills.md`).
+ `fp-aggregator` reads the stream in batches of up to 50 records per shard (two shards, so two
+ invocations can run at the same time) and folds each reading into `readings_1m`: one item per
+ device, minute and metric. If an invocation fails, Lambda delivers the same batch again, up to
+-three more times. Metrics that the registry marks for CloudWatch are also published to the
++three more times; a record that was already applied to an item is skipped there (ADR 0005). Metrics that the registry marks for CloudWatch are also published to the
+ namespace `FleetPulse`, one datapoint per reading.
+ 
+ `fp-rollup` runs every minute (rule `fp-rollup-every-minute`) and builds `readings_1h` from the
+@@ -34,8 +34,9 @@ items are kept.
+ 
+ `fp-archiver` reads the same stream with its own event source mapping and hands every reading
+ to the Firehose delivery stream `telemetry-archive`, which writes objects to
+-`s3://fp-archive/raw/`. The archive is the system of record: aggregates can be rebuilt from it,
+-and the analysts' export jobs read it by date prefix (`docs/adr/0007-archive-layout.md`).
++`s3://fp-archive/raw/`. The archive is the system of record: aggregates can be rebuilt from it
++(`fp-recompute`, `docs/runbooks/recompute.md`), and the analysts' export jobs read it by date
++prefix (`docs/adr/0007-archive-layout.md`).
+ 
+ ## 4. Alerting
+ 
+diff --git a/docs/runbooks/operator-tools.md b/docs/runbooks/operator-tools.md
+index 83967b6..2b7a95d 100644
+--- a/docs/runbooks/operator-tools.md
++++ b/docs/runbooks/operator-tools.md
+@@ -9,6 +9,7 @@ write to a table, the stream or the archive themselves.
+ | `tools/seed.py` | Invokes `fp-seeder` to write the seed data (`seed-data.md`). |
+ | `tools/register_device.py` | Adds a device to the registry through `fp-seeder`. |
+ | `tools/stream_drill.py` | Starts, stops or shows a stream throttling drill (`fault-drills.md`). |
++| `tools/recompute.py` | Rebuilds the minute and hour aggregates of a period from the archive through `fp-recompute` (`recompute.md`). |
+ | `tools/replay_batch.py` | Delivers a device's records from the stream to `fp-aggregator` again (`replay.md`). |
+ 
+ Looking at data needs no tool: the deploy identity can read every table, the stream, the
+diff --git a/docs/runbooks/recompute.md b/docs/runbooks/recompute.md
+new file mode 100644
+index 0000000..c3489aa
+--- /dev/null
++++ b/docs/runbooks/recompute.md
+@@ -0,0 +1,19 @@
++# Runbook: rebuilding aggregates from the archive
++
++When minute or hour aggregates of a period are wrong (a consumer bug, a bad replay), rebuild them
++from the archive, which is the system of record (ADR 0007):
++
++```sh
++tools/recompute.py --from 2026-03-09T07:00:00Z --to 2026-03-09T09:00:00Z --device dev-0007
++tools/recompute.py --from 1773039600 --to 1773046800          # every device with readings in the period
++```
++
++`tools/recompute.py` invokes `fp-recompute`, which reads the archive objects of the dates the
++period touches (and of the day after, because an object is filed under the day it was written),
++adds up the readings whose own timestamp is in the period, and replaces the minute and hour
++items of the period for the devices concerned. Minute items older than `minute_retention_sec`
++are not written again.
++
++- The period is widened to whole hours; at most 48 hours per run.
++- It is safe to run twice: the items are replaced, not added to.
++- Check the result through the query API (`res=1h`, and `res=1m` for recent hours).
+diff --git a/iam/fp-recompute.json b/iam/fp-recompute.json
+new file mode 100644
+index 0000000..be5a25b
+--- /dev/null
++++ b/iam/fp-recompute.json
+@@ -0,0 +1,42 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "ReadConfiguration",
++      "Effect": "Allow",
++      "Action": [
++        "ssm:GetParameter",
++        "ssm:GetParametersByPath"
++      ],
++      "Resource": [
++        "arn:aws:ssm:us-east-1:000000000000:parameter/fleetpulse/config_version",
++        "arn:aws:ssm:us-east-1:000000000000:parameter/fleetpulse/settings/*"
++      ]
++    },
++    {
++      "Sid": "ReadArchive",
++      "Effect": "Allow",
++      "Action": [
++        "s3:GetObject",
++        "s3:ListBucket"
++      ],
++      "Resource": [
++        "arn:aws:s3:::fp-archive",
++        "arn:aws:s3:::fp-archive/raw/*"
++      ]
++    },
++    {
++      "Sid": "RebuildAggregates",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:DeleteItem",
++        "dynamodb:PutItem",
++        "dynamodb:Query"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/readings_1m",
++        "arn:aws:dynamodb:us-east-1:000000000000:table/readings_1h"
++      ]
++    }
++  ]
++}
+diff --git a/services/aggregator/handler.py b/services/aggregator/handler.py
+index 59d0328..93a0e17 100644
+--- a/services/aggregator/handler.py
++++ b/services/aggregator/handler.py
+@@ -20,8 +20,11 @@ def handler(event, context):
+         except (ValueError, KeyError, TypeError):
+             log.event("aggregator.skipped", sequence=data.get("sequenceNumber"))
+             continue
+-        applied += minute_store.apply(reading, data["approximateArrivalTimestamp"])
+-        points += publisher.datapoints(reading)
++        shard = str(record.get("eventID", "")).split(":", 1)[0] or "unknown"
++        newly = minute_store.apply(reading, data["approximateArrivalTimestamp"], shard, data["sequenceNumber"])
++        applied += newly
++        if newly:
++            points += publisher.datapoints(reading)
+     publisher.flush(points)
+     log.event("aggregator.batch", records=len(event.get("Records", [])), applied=applied, published=len(points))
+     return {"records": len(event.get("Records", [])), "applied": applied}
+diff --git a/services/aggregator/minute_store.py b/services/aggregator/minute_store.py
+index f9f55aa..58bd9e2 100644
+--- a/services/aggregator/minute_store.py
++++ b/services/aggregator/minute_store.py
+@@ -1,8 +1,14 @@
+ """Writes to readings_1m: one item per device, minute and metric (docs/data-model.md).
+ 
+ Every item carries `sum` and `count` (an average is sum / count); `min`, `max` and `last` are
+-kept for the metrics that ask for them. `last` is the value of the latest record applied. Updates are single UpdateItem calls, so two invocations working on
+-the same item never overwrite each other's work.
++kept for the metrics that ask for them. `last` is the value of the latest record applied.
++
++A stream record is applied to an item at most once (docs/adr/0005-idempotent-aggregation.md):
++the write that adds it to `sum` and `count` is conditional on the record's sequence number being
++above the item's high-water mark for the record's shard (attribute hw_<shard id>), and advances
++the mark in the same call. `min` and `max` are conditional writes that give the same result
++however often they run, so they are made first and are safe to repeat. Every update is a single
++UpdateItem call: two invocations working on the same item never overwrite each other's work.
+ """
+ 
+ from __future__ import annotations
+@@ -17,7 +23,33 @@ from metrics_table import MINUTE
+ _NAMES = {"#sum": "sum", "#count": "count"}
+ 
+ 
+-def _add(key: dict, device_id: str, metric: str, minute: int, expires: int, value: Decimal, keep_last: bool) -> None:
++MARK_WIDTH = 64
++
++
++def mark(sequence: str) -> str:
++    """A sequence number as stored in a high-water mark: left-padded, so that marks compare as strings."""
++    return str(sequence).zfill(MARK_WIDTH)
++
++
++def _first_time(shard: str, sequence: str, device_id: str, metric: str) -> bool:
++    """Remember that this record was applied to this metric; False when it was remembered before."""
++    try:
++        aws.client("dynamodb").put_item(
++            TableName=keys.MINUTE_TABLE, ConditionExpression="attribute_not_exists(pk)",
++            Item={"pk": {"S": f"seen#{shard}"}, "sk": {"S": f"{mark(sequence)}#{device_id}#{metric}"},
++                  "seen_at": {"N": str(timeutil.now())}})
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++            raise
++        return False
++    return True
++
++
++def _add_once(key: dict, device_id: str, metric: str, minute: int, expires: int, value: Decimal, keep_last: bool,
++              shard: str, sequence: str) -> bool:
++    """Add the record to the item unless it was applied already."""
++    if not _first_time(shard, sequence, device_id, metric):
++        return False
+     names = dict(_NAMES)
+     last = ""
+     if keep_last:
+@@ -26,11 +58,12 @@ def _add(key: dict, device_id: str, metric: str, minute: int, expires: int, valu
+     aws.client("dynamodb").update_item(
+         TableName=keys.MINUTE_TABLE, Key=key,
+         UpdateExpression=(f"SET device_id = :d, metric = :m, minute_ts = :t, expires_at = :e, updated_at = :u{last} "
+-                          "ADD #sum :v, #count :one"),
++                          f"ADD #sum :v, #count :one"),
+         ExpressionAttributeNames=names,
+         ExpressionAttributeValues={
+             ":d": {"S": device_id}, ":m": {"S": metric}, ":t": {"N": str(minute)}, ":e": {"N": str(expires)},
+             ":u": {"N": str(timeutil.now())}, ":v": {"N": str(value)}, ":one": {"N": "1"}})
++    return True
+ 
+ 
+ def _keep_extreme(key: dict, name: str, comparison: str, value: Decimal) -> None:
+@@ -45,8 +78,9 @@ def _keep_extreme(key: dict, name: str, comparison: str, value: Decimal) -> None
+             raise
+ 
+ 
+-def apply(reading: dict, bucket_ts: float) -> int:
+-    """Fold one reading into the minute that contains bucket_ts. Returns the number of metrics applied."""
++def apply(reading: dict, bucket_ts: float, shard: str, sequence: str) -> int:
++    """Fold one stream record into the minute that contains bucket_ts. Returns the number of
++    metrics it was newly applied to (0 for a record that had been applied before)."""
+     device_id = reading["device_id"]
+     minute = timeutil.minute_start(bucket_ts)
+     expires = minute + config.setting_int("minute_retention_sec", 86400)
+@@ -57,10 +91,10 @@ def apply(reading: dict, bucket_ts: float) -> int:
+             continue
+         value = Decimal(str(raw))
+         key = {"pk": {"S": keys.partition(device_id, minute)}, "sk": {"S": keys.minute_sort(minute, metric)}}
+-        _add(key, device_id, metric, minute, expires, value, "last" in aggregations)
+         if "min" in aggregations:
+             _keep_extreme(key, "min", "<", value)
+         if "max" in aggregations:
+             _keep_extreme(key, "max", ">", value)
+-        applied += 1
++        if _add_once(key, device_id, metric, minute, expires, value, "last" in aggregations, shard, sequence):
++            applied += 1
+     return applied
+diff --git a/services/recompute/archive_reader.py b/services/recompute/archive_reader.py
+new file mode 100644
+index 0000000..038e72f
+--- /dev/null
++++ b/services/recompute/archive_reader.py
+@@ -0,0 +1,68 @@
++"""Reads readings back from the archive (s3://fp-archive/raw/YYYY/MM/DD/...).
++
++An object holds stream records as JSON documents, one after the other, with or without
++whitespace between them. A reading taken on one day can sit under the prefix of a later day (it
++was written when it arrived), so a period is read from the prefixes of its own dates and of the
++day after.
++"""
++
++from __future__ import annotations
++
++import json
++from concurrent.futures import ThreadPoolExecutor
++
++from common import aws, log, timeutil
++
++BUCKET = "fp-archive"
++
++
++def documents(body: bytes):
++    """The JSON documents in an archive object, in order."""
++    decoder = json.JSONDecoder()
++    text = body.decode("utf-8", errors="replace")
++    position, end = 0, len(text)
++    while position < end:
++        while position < end and text[position] in " \t\r\n":
++            position += 1
++        if position >= end:
++            return
++        try:
++            document, position = decoder.raw_decode(text, position)
++        except ValueError:
++            log.event("archive.unreadable_tail", at=position, length=end)
++            return
++        yield document
++
++
++def keys_for(start: int, end: int) -> list[str]:
++    s3 = aws.client("s3")
++    keys = []
++    day = timeutil.day_start(start)
++    while day <= timeutil.day_start(end - 1) + 86400:
++        prefix = f"raw/{timeutil.date_path(day)}/"
++        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=prefix):
++            keys += [entry["Key"] for entry in page.get("Contents", [])]
++        day += 86400
++    return keys
++
++
++def readings(start: int, end: int, device_id: str | None = None) -> list[dict]:
++    """Every archived reading with start <= ts < end (of one device, if given), each one once."""
++    s3 = aws.client("s3")
++    needle = device_id.encode() if device_id else None
++
++    def load(key: str) -> list[dict]:
++        body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
++        if needle and needle not in body:
++            return []
++        return [d for d in documents(body)
++                if isinstance(d, dict) and isinstance(d.get("ts"), (int, float)) and start <= d["ts"] < end
++                and isinstance(d.get("metrics"), dict) and (device_id is None or d.get("device_id") == device_id)]
++
++    with ThreadPoolExecutor(max_workers=8) as pool:
++        loaded = list(pool.map(load, keys_for(start, end)))
++    unique = {}
++    for batch in loaded:
++        for reading in batch:
++            unique[json.dumps(reading, sort_keys=True)] = reading
++    return sorted(unique.values(), key=lambda r: (r["ts"], r.get("received_at", 0)))
+diff --git a/services/recompute/handler.py b/services/recompute/handler.py
+new file mode 100644
+index 0000000..7cd1a12
+--- /dev/null
++++ b/services/recompute/handler.py
+@@ -0,0 +1,114 @@
++"""fp-recompute: rebuilds the minute and hour aggregates of a period from the archive.
++
++    {"from": <epoch seconds>, "to": <epoch seconds>[, "device_id": "dev-0007"]}
++
++The period is widened to whole hours. For every device that has archived readings in it (or the
++one device given), the minute items and hour items of the period are replaced by what the
++archived readings add up to; a reading is bucketed by its own timestamp. Minute items that would
++already have expired are not written. Run it with tools/recompute.py
++(docs/runbooks/recompute.md).
++"""
++
++from __future__ import annotations
++
++from decimal import Decimal
++
++import archive_reader
++from common import aws, config, keys, log, timeutil
++
++MAX_SPAN = 48 * 3600
++
++
++def aggregate(readings: list[dict], bucket: int) -> dict[tuple[str, int, str], dict]:
++    """(device_id, bucket start, metric) -> sum, count, min, max, last; readings are in time order."""
++    table: dict[tuple[str, int, str], dict] = {}
++    for reading in readings:
++        start = int(reading["ts"]) - int(reading["ts"]) % bucket
++        for metric, raw in reading["metrics"].items():
++            value = Decimal(str(raw))
++            entry = table.get((reading["device_id"], start, metric))
++            if entry is None:
++                table[(reading["device_id"], start, metric)] = {"sum": value, "count": 1, "min": value, "max": value, "last": value}
++            else:
++                entry["sum"] += value
++                entry["count"] += 1
++                entry["min"] = min(entry["min"], value)
++                entry["max"] = max(entry["max"], value)
++                entry["last"] = value
++    return table
++
++
++def _numbers(values: dict) -> dict:
++    return {name: {"N": str(values[name])} for name in ("sum", "count", "min", "max", "last")}
++
++
++def _existing(table: str, device_id: str, start: int, end: int) -> set[tuple[str, str]]:
++    """Keys (pk, sk) of the device's items in the table with start <= bucket < end."""
++    stamp = "minute_ts" if table == keys.MINUTE_TABLE else "hour_ts"
++    found = set()
++    day = timeutil.day_start(start)
++    while day < end:
++        arguments = dict(TableName=table, KeyConditionExpression="pk = :pk",
++                         ExpressionAttributeValues={":pk": {"S": keys.partition(device_id, day)}})
++        position = None
++        while True:
++            page = aws.client("dynamodb").query(**arguments, **({"ExclusiveStartKey": position} if position else {}))
++            for item in page.get("Items", []):
++                if stamp in item and start <= int(item[stamp]["N"]) < end:
++                    found.add((item["pk"]["S"], item["sk"]["S"]))
++            position = page.get("LastEvaluatedKey")
++            if not position:
++                break
++        day += 86400
++    return found
++
++
++def _replace(table: str, device_ids: set[str], start: int, end: int, items: list[dict]) -> int:
++    ddb = aws.client("dynamodb")
++    wanted = {(item["pk"]["S"], item["sk"]["S"]) for item in items}
++    stale = set()
++    for device_id in device_ids:
++        stale |= _existing(table, device_id, start, end) - wanted
++    for pk, sk in stale:
++        ddb.delete_item(TableName=table, Key={"pk": {"S": pk}, "sk": {"S": sk}})
++    for item in items:
++        ddb.put_item(TableName=table, Item=item)
++    return len(items)
++
++
++def handler(event, context):
++    start = timeutil.hour_start(int(event["from"]))
++    end = int(event["to"])
++    end = end if end % 3600 == 0 else timeutil.hour_start(end) + 3600
++    if end <= start or end - start > MAX_SPAN:
++        raise ValueError(f"from/to must span between one hour and {MAX_SPAN // 3600} hours")
++    only = event.get("device_id")
++    readings = archive_reader.readings(start, end, only)
++    device_ids = {only} if only else {r["device_id"] for r in readings}
++    now = timeutil.now()
++    retention = config.setting_int("minute_retention_sec", 86400)
++
++    minute_items = []
++    for (device_id, minute, metric), values in aggregate(readings, 60).items():
++        if minute + retention <= now:
++            continue
++        minute_items.append({
++            "pk": {"S": keys.partition(device_id, minute)}, "sk": {"S": keys.minute_sort(minute, metric)},
++            "device_id": {"S": device_id}, "metric": {"S": metric}, "minute_ts": {"N": str(minute)},
++            "expires_at": {"N": str(minute + retention)}, "updated_at": {"N": str(now)}, **_numbers(values)})
++    per_hour: dict[tuple[str, int, str], int] = {}
++    for (device_id, minute, metric) in aggregate(readings, 60):
++        hour_key = (device_id, timeutil.hour_start(minute), metric)
++        per_hour[hour_key] = per_hour.get(hour_key, 0) + 1
++    hour_items = []
++    for (device_id, hour, metric), values in aggregate(readings, 3600).items():
++        hour_items.append({
++            "pk": {"S": keys.partition(device_id, hour)}, "sk": {"S": keys.hour_sort(hour, metric)},
++            "device_id": {"S": device_id}, "metric": {"S": metric}, "hour_ts": {"N": str(hour)},
++            "minutes": {"N": str(per_hour[(device_id, hour, metric)])}, "rolled_at": {"N": str(now)}, **_numbers(values)})
++
++    summary = {"from": start, "to": end, "devices": len(device_ids), "readings": len(readings),
++               "minute_items": _replace(keys.MINUTE_TABLE, device_ids, start, end, minute_items),
++               "hour_items": _replace(keys.HOUR_TABLE, device_ids, start, end, hour_items)}
++    log.event("recompute.done", **summary)
++    return summary
+diff --git a/tools/recompute.py b/tools/recompute.py
+new file mode 100755
+index 0000000..f183676
+--- /dev/null
++++ b/tools/recompute.py
+@@ -0,0 +1,44 @@
++#!/usr/bin/env python3
++"""Rebuild the minute and hour aggregates of a period from the archive (invokes fp-recompute).
++
++    tools/recompute.py --from 2026-03-09T07:00:00Z --to 2026-03-09T09:00:00Z [--device dev-0007]
++
++--from and --to are UTC times, as YYYY-MM-DDTHH:MM:SSZ or as epoch seconds; the period is widened
++to whole hours and may span at most 48 hours. Without --device every device that has archived
++readings in the period is rebuilt. Prints what fp-recompute answered.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++from datetime import datetime, timezone
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from common import aws  # noqa: E402
++
++
++def epoch(text: str) -> int:
++    if text.lstrip("-").isdigit():
++        return int(text)
++    return int(datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--from", dest="start", required=True, type=epoch, metavar="TIME")
++    parser.add_argument("--to", dest="end", required=True, type=epoch, metavar="TIME")
++    parser.add_argument("--device", metavar="DEVICE_ID")
++    args = parser.parse_args(argv)
++    payload = {"from": args.start, "to": args.end}
++    if args.device:
++        payload["device_id"] = args.device
++    response = aws.invoker().invoke(FunctionName="fp-recompute", Payload=json.dumps(payload).encode())
++    print(response["Payload"].read().decode())
++    return 1 if response.get("FunctionError") else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

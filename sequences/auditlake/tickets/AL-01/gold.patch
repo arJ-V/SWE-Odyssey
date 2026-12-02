@@ -1,0 +1,304 @@
+diff --git a/common/ingest.py b/common/ingest.py
+index 5fac4c0..f4b3f93 100644
+--- a/common/ingest.py
++++ b/common/ingest.py
+@@ -2,7 +2,8 @@
+ 
+ A batch is a list of records, each {"seq": <stream sequence number>, "arrival": <epoch seconds>,
+ "event": <the event>}. Events that do not conform to the taxonomy are set aside in quarantine;
+-the rest are written to the lake, one part per tenant, and copied to the legacy bucket.
++the rest are written to the lake, one part per tenant, and copied to the legacy bucket. A batch
++that is delivered again is recognised by its sequence numbers and written once.
+ """
+ 
+ from __future__ import annotations
+@@ -39,11 +40,12 @@ def check(event) -> str | None:
+     return None
+ 
+ 
+-def store(tenant: str, dt: str, events: list[dict]) -> dict:
+-    """Write one part and its legacy copy."""
+-    slot = partition.next_slot(tenant, dt)
+-    legacy.copy(tenant, dt, slot.number, events)
+-    return partition.write(slot, events)
++def store(tenant: str, dt: str, events: list[dict], batch: str) -> dict:
++    """Write one part and its legacy copy. A batch the partition already has is not written again."""
++    entry, created = partition.append(tenant, dt, events, batch=batch)
++    if created:
++        legacy.copy(tenant, dt, partition.part_number(entry), events)
++    return entry
+ 
+ 
+ def process(records: list[dict], *, shard: str) -> dict:
+@@ -62,10 +64,13 @@ def process(records: list[dict], *, shard: str) -> dict:
+         return summary
+     # The batch is filed under the date it is processed: the arrival time of its last record.
+     dt = format_ts(from_epoch(max(record["arrival"] for record in accepted)))[:10]
++    # The stream redelivers a batch after a failed invocation with the same records: the range of
++    # sequence numbers names the delivery.
++    batch = f"{shard}:{records[0]['seq']}-{records[-1]['seq']}"
+     by_tenant: dict[str, list[dict]] = {}
+     for record in accepted:
+         by_tenant.setdefault(record["event"]["tenant"], []).append(record["event"])
+     for tenant in sorted(by_tenant):
+-        entry = store(tenant, dt, by_tenant[tenant])
++        entry = store(tenant, dt, by_tenant[tenant], batch)
+         summary["parts"].append({"tenant": tenant, "dt": dt, "part": entry["part"], "count": entry["count"]})
+     return summary
+diff --git a/common/partition.py b/common/partition.py
+index b5625f4..bb24e1c 100644
+--- a/common/partition.py
++++ b/common/partition.py
+@@ -5,7 +5,7 @@ A partition is one tenant's events for one date. Its objects live in the lake bu
+ with pk `<date>#<tenant>`, in sort-key order:
+ 
+     part "00001"       one item per part, written once:
+-                         kind, key, sha256, prev_hash, count, min_ts, max_ts, written_at
++                         kind, key, sha256, prev_hash, count, min_ts, max_ts, written_at, batch
+     part "00001/m01"   one item per change made to that part afterwards (a record):
+                          kind (rewrite | expired | repair), key, sha256, prev_hash, count,
+                          min_ts, max_ts, reason, written_at
+@@ -17,7 +17,6 @@ docs/adr/0003-rewrite-records.md what a record must contain.
+ from __future__ import annotations
+ 
+ import re
+-from dataclasses import dataclass
+ from decimal import Decimal
+ 
+ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+@@ -102,30 +101,40 @@ def _summary(events: list[dict]) -> dict:
+ 
+ # --- new parts (the collector's write path) ------------------------------------------------------
+ 
+-@dataclass(frozen=True)
+-class Slot:
+-    """Where the next part of a partition goes."""
+-    tenant: str
+-    dt: str
+-    number: int
+-    prev_hash: str
++def append(tenant: str, dt: str, events: list[dict], *, batch: str | None = None,
++           extra: dict | None = None) -> tuple[dict, bool]:
++    """Add the events to the partition as its next part. Returns (index item, created).
+ 
+-
+-def next_slot(tenant: str, dt: str) -> Slot:
+-    listing = entries(tenant, dt)
+-    return Slot(tenant, dt, len(listing) + 1, listing[-1]["sha256"] if listing else GENESIS)
+-
+-
+-def write(slot: Slot, events: list[dict], *, extra: dict | None = None) -> dict:
+-    """Write the events as the part at `slot` and register it in the index."""
++    The part number is claimed by writing the index item on condition that the sort key is free;
++    when another writer got there first, the partition is read again and the next number is tried.
++    `batch` identifies the delivery the events came from: a partition takes a batch once, and
++    appending it again returns the part it already has (created is False).
++    """
+     body = codec.encode(events)
+-    key = object_key(slot.tenant, slot.dt, slot.number)
+-    entry = {"pk": pk(slot.tenant, slot.dt), "part": f"{slot.number:05d}", "kind": "data", "key": key,
+-             "sha256": codec.sha256(body), "prev_hash": slot.prev_hash, "bytes": len(body),
+-             "written_at": now_ts(), **_summary(events), **(extra or {})}
+-    config.client("s3").put_object(Bucket=config.LAKE_BUCKET, Key=key, Body=body)
+-    _put(entry, new=False)
+-    return entry
++    s3 = config.client("s3")
++    while True:
++        existing = [entry for entry in entries(tenant, dt) if is_part(entry)]
++        if batch is not None:
++            known = next((entry for entry in existing if entry.get("batch") == batch), None)
++            if known is not None:
++                # The index item is written before the object; finish a write that was cut short.
++                listed = s3.list_objects_v2(Bucket=config.LAKE_BUCKET, Prefix=known["key"], MaxKeys=1)
++                if not listed.get("KeyCount") and codec.sha256(body) == known["sha256"]:
++                    s3.put_object(Bucket=config.LAKE_BUCKET, Key=known["key"], Body=body)
++                return known, False
++        number = part_number(existing[-1]) + 1 if existing else 1
++        key = object_key(tenant, dt, number)
++        entry = {"pk": pk(tenant, dt), "part": f"{number:05d}", "kind": "data", "key": key,
++                 "sha256": codec.sha256(body), "prev_hash": existing[-1]["sha256"] if existing else GENESIS,
++                 "bytes": len(body), "written_at": now_ts(), **_summary(events), **(extra or {})}
++        if batch is not None:
++            entry["batch"] = batch
++        try:
++            _put(entry, new=True)
++        except Conflict:
++            continue
++        s3.put_object(Bucket=config.LAKE_BUCKET, Key=key, Body=body)
++        return entry, True
+ 
+ 
+ def quarantine(name: str, events: list[dict]) -> str:
+diff --git a/docs/runbooks/ingestion.md b/docs/runbooks/ingestion.md
+index 9989a8a..d930199 100644
+--- a/docs/runbooks/ingestion.md
++++ b/docs/runbooks/ingestion.md
+@@ -6,7 +6,9 @@
+ `AUDIT {json}` to the log group `/auditlake/<service>`, stream `audit`; the subscription filter
+ `to-audit-stream` on each group delivers the group's log events to `al-forwarder`, which puts the
+ audit lines on the stream. A logged event has no `id` when it is written; the forwarder gives it
+-one.
++`log_<id of the log event>`, so a line that is delivered twice is still one event. Deliveries that
++are not data (CloudWatch Logs sends control messages to probe the destination) are acknowledged
++and ignored.
+ 
+ Which actions of the sample services use which way is in the docstrings of
+ `services/svc_*/handler.py`. `tools/emit.py` makes a service perform an action.
+@@ -26,6 +28,15 @@ For each batch the collector
+ 3. writes one part per tenant and copies it in clear text to the legacy bucket under the same part
+    number.
+ 
++A delivery is identified by its shard and the sequence numbers of its first and last record; the
++part's index item keeps that as `batch`. When the stream delivers a batch again, the partitions
++that already have it are left alone. A part number is claimed with a conditional write of the
++index item, so two invocations that write to one partition at the same time get different
++numbers; the object is written after the claim.
++
++Events that did get stored twice (before this was in place) are removed with
++`tools/dedupe_partition.py --tenant T --dt DATE`.
++
+ It answers with a summary (`records`, `quarantined`, `parts`) that is also printed to its log.
+ 
+ ## Looking at what arrived
+diff --git a/docs/runbooks/operations.md b/docs/runbooks/operations.md
+index 9e0e417..7877191 100644
+--- a/docs/runbooks/operations.md
++++ b/docs/runbooks/operations.md
+@@ -16,6 +16,7 @@ bin/lakectl op vault-backup
+ |---|---|---|
+ | `ping` | | Lists the operations |
+ | `stats` | `tenant`, `dt` (both optional) | Parts and events per partition, from the index |
++| `dedupe` | `tenant`, `dt` | Removes events stored more than once in the partition, keeping the first copy; `tools/dedupe_partition.py` runs it |
+ | `vault-backup` | | Copies the vault's token items to `token_vault_backup` |
+ | `run-batch` | `steps` (a list of operations with their parameters), `parallel` | Runs the steps in one invocation, in order or, with `parallel: true`, at the same time. The nightly maintenance run is one `run-batch` |
+ 
+diff --git a/services/forwarder/handler.py b/services/forwarder/handler.py
+index 2e1dfda..7f46392 100644
+--- a/services/forwarder/handler.py
++++ b/services/forwarder/handler.py
+@@ -3,11 +3,16 @@
+ Subscribed to every `/auditlake/<service>` log group (deploy/components/log_forwarder.py). A
+ delivery carries the log events of one stream; lines that start with "AUDIT " hold one event each
+ (common/audit.py:log), everything else in the group is ordinary logging and is skipped.
++
++A delivery is base64 of gzip of JSON. CloudWatch Logs also sends control messages to check that
++the destination is reachable; they carry no log events and are acknowledged without doing anything.
++An event forwarded from a line gets the id `log_<id of the log event>`, so the same line delivered
++twice is the same event.
+ """
+ 
+ import base64
++import gzip
+ import json
+-import uuid
+ 
+ from common import config
+ 
+@@ -15,7 +20,7 @@ PREFIX = "AUDIT "
+ 
+ 
+ def decode(event) -> dict:
+-    return json.loads(base64.b64decode(event["awslogs"]["data"]))
++    return json.loads(gzip.decompress(base64.b64decode(event["awslogs"]["data"])))
+ 
+ 
+ def handle(event, context):
+@@ -25,14 +30,14 @@ def handle(event, context):
+         print(f"skipping a delivery that could not be read: {exc!r}")
+         return {"forwarded": 0}
+     if payload.get("messageType") != "DATA_MESSAGE":
+-        raise ValueError(f"unexpected delivery of type {payload.get('messageType')}")
++        return {"forwarded": 0, "ignored": payload.get("messageType")}
+     records = []
+     for log_event in payload.get("logEvents", []):
+         message = log_event.get("message", "")
+         if not message.startswith(PREFIX):
+             continue
+         audit_event = json.loads(message[len(PREFIX):])
+-        audit_event["id"] = "evt_" + uuid.uuid4().hex[:24]
++        audit_event["id"] = f"log_{log_event['id']}"
+         records.append({"Data": json.dumps(audit_event, sort_keys=True).encode("utf-8"),
+                         "PartitionKey": audit_event["tenant"]})
+     for start in range(0, len(records), 500):
+diff --git a/services/ops/operations/dedupe.py b/services/ops/operations/dedupe.py
+new file mode 100644
+index 0000000..faaa844
+--- /dev/null
++++ b/services/ops/operations/dedupe.py
+@@ -0,0 +1,32 @@
++"""dedupe: remove events that are stored more than once in a partition.
++
++{"op": "dedupe", "tenant": ..., "dt": ...}. An event is identified by its id. The first copy, in
++part order, stays; later copies are taken out of the parts that hold them through
++partition.mutate(), which leaves a rewrite record for every part it changes.
++"""
++
++from common import partition
++
++NAME = "dedupe"
++SUMMARY = "remove events stored more than once in a partition"
++
++
++def run(request: dict) -> dict:
++    tenant, dt = request["tenant"], request["dt"]
++    seen: set[str] = set()
++    changed, removed = [], 0
++
++    def keep_first(events: list[dict]) -> list[dict]:
++        kept = []
++        for event in events:
++            if event["id"] not in seen:
++                seen.add(event["id"])
++                kept.append(event)
++        return kept
++
++    for part in [entry for entry in partition.entries(tenant, dt) if partition.is_part(entry)]:
++        record = partition.mutate(tenant, dt, partition.part_number(part), keep_first, reason="dedupe")
++        if record is not None:
++            changed.append(record["part"])
++            removed += record["removed"]
++    return {"tenant": tenant, "dt": dt, "removed": removed, "records": changed}
+diff --git a/tools/dedupe_partition.py b/tools/dedupe_partition.py
+new file mode 100755
+index 0000000..18d00ef
+--- /dev/null
++++ b/tools/dedupe_partition.py
+@@ -0,0 +1,38 @@
++#!/usr/bin/env python3
++"""Remove events that are stored more than once in a partition.
++
++    tools/dedupe_partition.py --tenant t-acme --dt 2026-03-09
++
++Runs the `dedupe` operation on al-ops: the first copy of an event (in part order) stays, later
++copies are removed, and every part that changes gets a rewrite record, so the partition still
++verifies afterwards. Running it again changes nothing.
++"""
++
++import argparse
++import json
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import config  # noqa: E402
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--tenant", required=True)
++    parser.add_argument("--dt", required=True, metavar="DATE")
++    args = parser.parse_args()
++    payload = {"op": "dedupe", "tenant": args.tenant, "dt": args.dt}
++    response = config.client("lambda").invoke(FunctionName="al-ops", Payload=json.dumps(payload).encode())
++    body = response["Payload"].read().decode()
++    if response.get("FunctionError"):
++        print(f"al-ops failed: {body[:1500]}", file=sys.stderr)
++        return 1
++    answer = json.loads(body)
++    print(json.dumps(answer, indent=1, sort_keys=True))
++    return 0 if answer.get("status") == "ok" else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())

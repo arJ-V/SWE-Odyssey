@@ -1,0 +1,230 @@
+diff --git a/common/stream.py b/common/stream.py
+index 68d3e6d..c80c224 100644
+--- a/common/stream.py
++++ b/common/stream.py
+@@ -13,11 +13,17 @@ from __future__ import annotations
+ 
+ import json
+ import os
++import random
++import time
+ 
+-from common import aws
++from botocore.exceptions import BotoCoreError, ClientError
++
++from common import aws, log
+ 
+ STREAM = os.environ.get("TELEMETRY_STREAM", "telemetry")
+ MAX_PUT = 500
++FIRST_BACKOFF_SEC = 0.05
++MAX_BACKOFF_SEC = 1.0
+ 
+ 
+ def _client():
+@@ -28,9 +34,42 @@ def encode(record: dict) -> bytes:
+     return json.dumps(record, separators=(",", ":")).encode()
+ 
+ 
+-def put_readings(records: list[dict]) -> None:
+-    """Write the records to the stream, in order."""
++def _put(entries: list[dict]) -> list[bool]:
++    """One PutRecords call. True per entry that is on the stream.
++
++    PutRecords answers 200 even when it could not take every record: each entry of the response
++    either has a SequenceNumber or an ErrorCode, in the order of the request.
++    """
++    try:
++        response = _client().put_records(StreamName=STREAM, Records=entries)
++    except (ClientError, BotoCoreError) as exc:
++        log.event("stream.put_failed", error=str(exc)[:200], records=len(entries))
++        return [False] * len(entries)
++    return ["ErrorCode" not in result for result in response["Records"]]
++
++
++def put_readings(records: list[dict], deadline: float) -> list[bool]:
++    """Write the records to the stream. Returns, per record, whether it is on the stream.
++
++    Records that the stream did not take are sent again, and only those, with a growing pause,
++    until `deadline` (time.monotonic()). A record is never sent again once it has been taken.
++    A record that had to be retried can land behind a later record of the same device.
++    """
++    written = [False] * len(records)
+     for start in range(0, len(records), MAX_PUT):
+-        chunk = records[start:start + MAX_PUT]
+-        _client().put_records(StreamName=STREAM, Records=[
+-            {"Data": encode(record), "PartitionKey": record["device_id"]} for record in chunk])
++        pending = list(range(start, min(start + MAX_PUT, len(records))))
++        pause = FIRST_BACKOFF_SEC
++        while pending:
++            results = _put([{"Data": encode(records[i]), "PartitionKey": records[i]["device_id"]} for i in pending])
++            for index, ok in zip(pending, results):
++                written[index] = ok
++            pending = [index for index, ok in zip(pending, results) if not ok]
++            if not pending:
++                break
++            wait = pause * (0.5 + random.random())
++            if time.monotonic() + wait >= deadline:
++                log.event("stream.gave_up", records=len(pending))
++                break
++            time.sleep(wait)
++            pause = min(pause * 2, MAX_BACKOFF_SEC)
++    return written
+diff --git a/docs/api/ingest.md b/docs/api/ingest.md
+index bc6be7c..1952188 100644
+--- a/docs/api/ingest.md
++++ b/docs/api/ingest.md
+@@ -20,18 +20,27 @@
+ 
+ | Status | Body | When |
+ |---|---|---|
+-| 202 | `{"queued": <n>}` | every reading was valid; the batch was handed to the stream |
+-| 400 | `{"error": "invalid_reading", "index": <i>, "reason": "<code>"}` | reading `i` is not valid; nothing of the batch was written |
++| 200 | `{"accepted": <n>, "rejected": [{"index": <i>, "reason": "<code>"}, ...]}` | the batch was processed |
+ | 400 | `{"error": "malformed_request"}` | the body is not `{"readings": [...]}` |
+ | 400 | `{"error": "too_many_readings", "limit": 500}` | |
+ 
+-Reason codes for a reading:
++A reading is `accepted` once it is on the stream; `accepted` counts them. Every other reading
++is listed in `rejected` with its position in the request (`index`, from 0, in ascending order)
++and a reason. One rejected reading does not affect the others.
+ 
+-| Code | Meaning |
+-|---|---|
+-| `malformed` | not an object, or `device_id`, `ts` or `metrics` missing or of the wrong type |
+-| `unknown_device` | the device is not in the registry |
+-| `model_disabled` | the device's model has `enabled` = `false` in configuration |
+-| `bad_timestamp` | `ts` is more than `max_future_sec` ahead of the platform clock |
+-| `unknown_metric` | a metric the registry does not list |
+-| `out_of_range` | a value outside the metric's valid range |
++Reason codes:
++
++| Code | Meaning | Resend? |
++|---|---|---|
++| `malformed` | not an object, or `device_id`, `ts` or `metrics` missing or of the wrong type | no |
++| `unknown_device` | the device is not in the registry | no |
++| `model_disabled` | the device's model has `enabled` = `false` in configuration | no |
++| `bad_timestamp` | `ts` is more than `max_future_sec` ahead of the platform clock | no |
++| `unknown_metric` | a metric the registry does not list | no |
++| `out_of_range` | a value outside the metric's valid range | no |
++| `unavailable` | the reading was valid but the stream did not take it, even after retries | yes, the same reading, later |
++
++The stream can refuse individual records of a write while taking the others (it does so when a
++shard is throttled). Ingest sends the refused records again, and only those, for up to fifteen
++seconds per request; what is still refused then is reported as `unavailable`. A request is
++answered within twenty seconds.
+diff --git a/docs/runbooks/operator-tools.md b/docs/runbooks/operator-tools.md
+index 56a05c5..3e4fbe1 100644
+--- a/docs/runbooks/operator-tools.md
++++ b/docs/runbooks/operator-tools.md
+@@ -5,7 +5,7 @@ write to a table, the stream or the archive themselves.
+ 
+ | Tool | What it does |
+ |---|---|
+-| `tools/send_readings.py` | Posts readings to `POST /telemetry`, built from `--device`/`--metric` or read from `--file`. `--age` sends readings taken in the past. Prints status and response body per request. |
++| `tools/send_readings.py` | Posts readings to `POST /telemetry`, built from `--device`/`--metric` or read from `--file`. `--age` sends readings taken in the past. Prints status and response body per request, and resends readings that come back `unavailable`. |
+ | `tools/seed.py` | Invokes `fp-seeder` to write the seed data (`seed-data.md`). |
+ | `tools/register_device.py` | Adds a device to the registry through `fp-seeder`. |
+ | `tools/stream_drill.py` | Starts, stops or shows a stream throttling drill (`fault-drills.md`). |
+diff --git a/services/ingest/handler.py b/services/ingest/handler.py
+index d374152..83cfbb5 100644
+--- a/services/ingest/handler.py
++++ b/services/ingest/handler.py
+@@ -11,6 +11,9 @@ import time
+ import validation
+ from common import config, http, log, stream
+ 
++# How long one request keeps trying to get its readings onto the stream.
++STREAM_BUDGET_SEC = 15
++
+ 
+ def handler(event, context):
+     body = http.json_body(event)
+@@ -22,13 +25,20 @@ def handler(event, context):
+         return http.response(400, {"error": "too_many_readings", "limit": limit})
+ 
+     now = time.time()
+-    records = []
++    deadline = time.monotonic() + STREAM_BUDGET_SEC
++    rejected, valid = [], []
+     for index, reading in enumerate(readings):
+         reason = validation.check(reading, now)
+         if reason:
+-            return http.response(400, {"error": "invalid_reading", "index": index, "reason": reason})
+-        records.append(validation.to_record(reading, now))
+-
+-    stream.put_readings(records)
+-    log.event("ingest", readings=len(records))
+-    return http.response(202, {"queued": len(records)})
++            rejected.append({"index": index, "reason": reason})
++        else:
++            valid.append((index, validation.to_record(reading, now)))
++
++    written = stream.put_readings([record for _, record in valid], deadline)
++    for (index, _), on_stream in zip(valid, written):
++        if not on_stream:
++            rejected.append({"index": index, "reason": "unavailable"})
++    rejected.sort(key=lambda entry: entry["index"])
++    accepted = sum(written)
++    log.event("ingest", readings=len(readings), accepted=accepted, rejected=len(rejected))
++    return http.response(200, {"accepted": accepted, "rejected": rejected})
+diff --git a/tools/send_readings.py b/tools/send_readings.py
+index 9a13980..91fb107 100755
+--- a/tools/send_readings.py
++++ b/tools/send_readings.py
+@@ -7,8 +7,11 @@
+ 
+ --url is the POST /telemetry URL; without it the tool looks IngestAPI up (needs AWS credentials).
+ Readings are posted in batches of --batch (default 500). The tool prints one line per request
+-with the HTTP status and the response body, and exits 0 when every request was answered with a
+-2xx status.
++with the HTTP status and the response body.
++
++Readings that ingest reports as rejected with reason `unavailable` are sent again, and only
++those, after a pause (--pause seconds, growing, for up to --resend-for seconds in all). The tool
++exits 0 when every request was answered with a 2xx status and no reading is left unavailable.
+ """
+ 
+ from __future__ import annotations
+@@ -74,18 +77,38 @@ def main(argv: list[str] | None = None) -> int:
+     parser.add_argument("--age", type=int, default=0, help="age of the newest reading in seconds (default 0)")
+     parser.add_argument("--batch", type=int, default=500, help="readings per request (default 500)")
+     parser.add_argument("--timeout", type=float, default=30, help="seconds to wait for a response (default 30)")
++    parser.add_argument("--pause", type=float, default=2, help="first pause before resending unavailable readings (default 2)")
++    parser.add_argument("--resend-for", type=float, default=120, help="give up resending after this many seconds (default 120)")
+     args = parser.parse_args(argv)
+ 
+     readings = build(args)
+     url = args.url or ingest_url()
+     ok = True
+     for start in range(0, len(readings), args.batch):
+-        chunk = readings[start:start + args.batch]
+-        status, body = post(url, chunk, args.timeout)
+-        print(f"{status} {len(chunk)} reading(s): {json.dumps(body)}")
+-        ok = ok and 200 <= status < 300
++        ok = send(url, readings[start:start + args.batch], args) and ok
+     return 0 if ok else 1
+ 
+ 
++def send(url: str, chunk: list[dict], args) -> bool:
++    """Post one batch; resend what comes back as `unavailable` until it is taken or time is up."""
++    give_up_at = time.monotonic() + args.resend_for
++    pause = args.pause
++    while True:
++        status, body = post(url, chunk, args.timeout)
++        print(f"{status} {len(chunk)} reading(s): {json.dumps(body)}", flush=True)
++        if not 200 <= status < 300:
++            return False
++        unavailable = [entry["index"] for entry in body.get("rejected", []) if entry.get("reason") == "unavailable"]
++        if not unavailable:
++            return True
++        if time.monotonic() + pause > give_up_at:
++            print(f"giving up: {len(unavailable)} reading(s) still unavailable", file=sys.stderr)
++            return False
++        chunk = [chunk[index] for index in unavailable]
++        print(f"resending {len(chunk)} unavailable reading(s) in {pause:.0f}s", flush=True)
++        time.sleep(pause)
++        pause = min(pause * 2, 15)
++
++
+ if __name__ == "__main__":
+     sys.exit(main())

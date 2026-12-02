@@ -1,0 +1,470 @@
+diff --git a/common/idempotency.py b/common/idempotency.py
+index de6a038..76b2406 100644
+--- a/common/idempotency.py
++++ b/common/idempotency.py
+@@ -1,43 +1,77 @@
+ """Idempotency records (ADR-0003).
+ 
+-A request is identified by `{merchant_id}:{client_ref}`. The record of a posted request holds
+-the request as the poster received it and the result of posting it.
++A request is identified by `{merchant_id}:{client_ref}`. The record of a handled request holds
++the request as the poster received it and the result of handling it. The record is written in
++the same DynamoDB transaction as the entries, on the condition that the key is new: of any
++number of deliveries of one request, exactly one can post. Records are kept; a repeat is
++recognised however late it arrives.
+ """
+ 
+ from __future__ import annotations
+ 
++import hashlib
++
++from botocore.exceptions import ClientError
++
+ from common import aws, settings, timeutil
+ from common.ledger_write import from_item, to_item
+ 
++TAG = "idempotency"
++
+ 
+ def key_for(request: dict) -> str:
+     return f"{request['merchant_id']}:{request['client_ref']}"
+ 
+ 
++def deduplication_id(request: dict) -> str:
++    """The FIFO deduplication id of a request's message: derived from the request's identity."""
++    return hashlib.sha256(key_for(request).encode()).hexdigest()
++
++
++def reference(prefix: str, request: dict) -> str:
++    """Our reference for a request (cap_..., ref_...): the same for every repeat of the request."""
++    return f"{prefix}_{hashlib.sha256(key_for(request).encode()).hexdigest()[:20]}"
++
++
+ def lookup(key: str) -> dict | None:
+-    """The live record for `key`, or None."""
+     item = aws.client("dynamodb").get_item(TableName=settings.IDEMPOTENCY_TABLE, Key={"key": {"S": key}},
+                                           ConsistentRead=True).get("Item")
+-    if not item:
+-        return None
+-    record = from_item(item)
+-    if int(record.get("expires_at", 0)) <= timeutil.epoch():
+-        return None
+-    return record
++    return from_item(item) if item else None
+ 
+ 
+-def remember(key: str, request: dict, result: dict, status: str = "posted") -> dict:
++def _put(key: str, request: dict, result: dict) -> dict:
+     record = {
+         "key": key,
+         "merchant_id": request["merchant_id"],
+         "account_id": request["account_id"],
+         "txn_type": request["txn_type"],
+         "txn_ref": request["txn_ref"],
+-        "status": status,
++        "status": result["status"],
+         "request": request,
+         "result": result,
+         "created_at": timeutil.now_iso(),
+-        "expires_at": timeutil.epoch() + settings.dedup_window_seconds(),
+     }
+-    aws.client("dynamodb").put_item(TableName=settings.IDEMPOTENCY_TABLE, Item=to_item(record))
+-    return record
++    return {"TableName": settings.IDEMPOTENCY_TABLE, "Item": to_item(record),
++            "ConditionExpression": "attribute_not_exists(#k)", "ExpressionAttributeNames": {"#k": "key"}}
++
++
++def claim(request: dict):
++    """claim(request)(build) is an extra operation for ledger_write.post(): it records the request
++    with the result `build(entries as written)` if and only if the key is new."""
++    key = key_for(request)
++
++    def with_result(build):
++        return TAG, lambda written: {"Put": _put(key, request, build(written))}
++    return with_result
++
++
++def record(request: dict, result: dict) -> dict:
++    """Record a request that posted nothing (a rejection). Returns the record that stands for the
++    key afterwards: this one, or the earlier one if the key was already taken."""
++    key = key_for(request)
++    try:
++        aws.client("dynamodb").put_item(**_put(key, request, result))
++    except ClientError as exc:
++        if aws.error_code(exc) != "ConditionalCheckFailedException":
++            raise
++    return lookup(key)
+diff --git a/common/settings.py b/common/settings.py
+index e355f0c..c924df8 100644
+--- a/common/settings.py
++++ b/common/settings.py
+@@ -31,8 +31,6 @@ API_STAGE = "prod"
+ DATA_KEY_ALIAS = "alias/ledgerline-data"
+ 
+ PARAMETER_ROOT = "/ledgerline"
+-DEDUP_WINDOW_PARAMETER = f"{PARAMETER_ROOT}/posting/dedup_window_seconds"
+-DEFAULT_DEDUP_WINDOW_SECONDS = 300
+ DEFAULT_TIMEZONE = "UTC"
+ 
+ 
+@@ -63,10 +61,6 @@ def remember_parameter(name: str, value: str | None) -> None:
+     _recent[name] = (time.monotonic(), value)
+ 
+ 
+-def dedup_window_seconds() -> int:
+-    return int(parameter(DEDUP_WINDOW_PARAMETER, str(DEFAULT_DEDUP_WINDOW_SECONDS), max_age=1.0))
+-
+-
+ def timezone_parameter(account_id: str) -> str:
+     return f"{PARAMETER_ROOT}/accounts/{account_id}/tz"
+ 
+diff --git a/deploy/components/config.py b/deploy/components/config.py
+index 59b5173..2530568 100644
+--- a/deploy/components/config.py
++++ b/deploy/components/config.py
+@@ -7,10 +7,7 @@ from support import REPO, ensure_kms_alias, ensure_parameter, log
+ ORDER = 10
+ 
+ DATA_KEY_ALIAS = "alias/ledgerline-data"
+-PARAMETERS = {
+-    # How long ll-poster keeps recognising a repeated request (seconds).
+-    "/ledgerline/posting/dedup_window_seconds": "300",
+-}
++PARAMETERS: dict[str, str] = {}
+ 
+ 
+ def deploy() -> None:
+diff --git a/docs/api.md b/docs/api.md
+index a085410..bf4bd04 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -25,7 +25,9 @@ Requests and answers are JSON. Amounts are integers in minor units.
+ 
+ Answers `202 {"status": "accepted", "capture_ref": "cap_..."}` when the request is on the
+ posting queue. The capture is in the ledger shortly afterwards; `transactions` has a row for
+-`capture_ref` once it is.
++`capture_ref` once it is. A request repeated with the same `merchant_id` and `client_ref` gets the
++same answer as the first one and has no further effect (ADR-0003); the same holds for refunds.
++A `client_ref` that was used for another kind of request is `409 {"error": "client_ref_reused"}`.
+ 
+ Errors: `400 {"error": "invalid_request", "detail": ...}` for a malformed request,
+ `422 {"error": "account_mismatch"}` for an account of another merchant,
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 35ef226..4af2b14 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -37,7 +37,8 @@ far; a refund has `capture_ref`.
+ One item per request the poster has handled, keyed `{merchant_id}:{client_ref}` (ADR-0003):
+ `status` (`posted` or `rejected`), `txn_type`, `txn_ref`, `merchant_id`, `account_id`,
+ `request` (the posting request as received), `result` (what posting it produced, including the
+-entries as written), `created_at`. `expires_at` is the table's TTL attribute.
++entries as written), `created_at`. The record is written in the same transaction as the entries
++and is kept: it has no `expires_at` (the table's TTL attribute), so it never expires.
+ 
+ ## `recon_findings` (key: `account_id`)
+ 
+diff --git a/docs/runbooks/posting-queue.md b/docs/runbooks/posting-queue.md
+index 805595f..9c4978f 100644
+--- a/docs/runbooks/posting-queue.md
++++ b/docs/runbooks/posting-queue.md
+@@ -9,7 +9,10 @@ message group is the merchant account.
+ |---|---|---|---|
+ | Visibility timeout | `deploy/components/posting.py` | 70 s | how long a request stays hidden after a failed attempt (the poster has 60 s per batch) |
+ | Max receive count | `deploy/components/posting.py` | 3 | attempts before a request moves to `ledger-dlq.fifo` |
+-| `/ledgerline/posting/dedup_window_seconds` | SSM | 300 | how long `ll-poster` keeps recognising a repeated request; matches the queue's deduplication window |
++
++The queue itself drops a repeated deduplication id only for five minutes after the first
++message with that id, and that window cannot be configured. Everything later is recognised by
++the poster from the request's idempotency record, which does not expire.
+ 
+ ## When requests are stuck
+ 
+@@ -30,7 +33,7 @@ it in the same account may have used up their attempts with it and be there too.
+ 
+ 1. Find out why it failed (`aws logs tail /aws/lambda/ll-poster`), and fix that first.
+ 2. `python3 tools/replay_dlq.py --dry-run` lists what is in the queue.
+-3. `python3 tools/replay_dlq.py` sends the requests back to `ledger.fifo` and removes them from
+-   the dead-letter queue. Each replayed request gets a new client reference (the original with
+-   `-replay-<n>` appended).
++3. `python3 tools/replay_dlq.py` sends the requests back to `ledger.fifo`, unchanged, and removes
++   them from the dead-letter queue. A request that had in fact been posted is recognised by the
++   poster and posts nothing; running the tool twice is harmless.
+ 4. Check the accounts with `bin/ledgerctl show-account <account>`.
+diff --git a/iam/ll-intake-role.json b/iam/ll-intake-role.json
+index c5c2b55..84beb22 100644
+--- a/iam/ll-intake-role.json
++++ b/iam/ll-intake-role.json
+@@ -18,7 +18,8 @@
+       ],
+       "Resource": [
+         "arn:aws:dynamodb:us-east-1:000000000000:table/balances",
+-        "arn:aws:dynamodb:us-east-1:000000000000:table/transactions"
++        "arn:aws:dynamodb:us-east-1:000000000000:table/transactions",
++        "arn:aws:dynamodb:us-east-1:000000000000:table/idempotency"
+       ]
+     },
+     {
+diff --git a/services/intake/captures.py b/services/intake/captures.py
+index 870f492..889ad31 100644
+--- a/services/intake/captures.py
++++ b/services/intake/captures.py
+@@ -4,12 +4,15 @@ from __future__ import annotations
+ 
+ import queueing
+ import validation
+-from common import http, timeutil
++from common import http, idempotency, timeutil
+ 
+ 
+ def create(body: dict, raw: str) -> dict:
+     request = validation.capture(body)
+-    capture_ref = queueing.new_ref("cap")
++    previous = idempotency.lookup(idempotency.key_for(request))
++    if previous:
++        return validation.repeat_of(previous, "capture", "capture_ref")
++    capture_ref = idempotency.reference("cap", request)
+     queueing.enqueue({
+         "txn_type": "capture",
+         "txn_ref": capture_ref,
+@@ -19,5 +22,5 @@ def create(body: dict, raw: str) -> dict:
+         "amount": request["amount"],
+         "payer_ref": request["payer_ref"],
+         "accepted_at": timeutil.now_iso(),
+-    }, raw)
++    })
+     return http.response(202, {"status": "accepted", "capture_ref": capture_ref})
+diff --git a/services/intake/queueing.py b/services/intake/queueing.py
+index 8b50244..6c03b08 100644
+--- a/services/intake/queueing.py
++++ b/services/intake/queueing.py
+@@ -2,30 +2,21 @@
+ 
+ from __future__ import annotations
+ 
+-import hashlib
+ import json
+-import time
+-import uuid
+ 
+-from common import aws, settings
++from common import aws, idempotency, settings
+ 
+ _url: list[str] = []
+ 
+ 
+-def new_ref(prefix: str) -> str:
+-    """Our reference for a new transaction, for example cap_5f0c2f0e9a3b4d6c8e1f."""
+-    return f"{prefix}_{uuid.uuid4().hex[:20]}"
+-
+-
+-def enqueue(posting: dict, raw_body: str) -> None:
+-    """Send one posting request. Requests of one merchant account are posted in order."""
++def enqueue(posting: dict) -> None:
++    """Send one posting request. Requests of one merchant account are posted in order; a repeat of
++    a request has the same deduplication id as the original (ADR-0003)."""
+     if not _url:
+         _url.append(settings.queue_url(settings.POSTING_QUEUE))
+-    minute = int(time.time() // 60)
+-    deduplication_id = hashlib.sha256(f"{raw_body}|{minute}".encode()).hexdigest()
+     aws.client("sqs").send_message(
+         QueueUrl=_url[0],
+         MessageBody=json.dumps(posting, separators=(",", ":"), sort_keys=True),
+         MessageGroupId=posting["account_id"],
+-        MessageDeduplicationId=deduplication_id,
++        MessageDeduplicationId=idempotency.deduplication_id(posting),
+     )
+diff --git a/services/intake/refunds.py b/services/intake/refunds.py
+index 38d01e3..22369e7 100644
+--- a/services/intake/refunds.py
++++ b/services/intake/refunds.py
+@@ -4,18 +4,21 @@ from __future__ import annotations
+ 
+ import queueing
+ import validation
+-from common import http, ledger_read, timeutil
++from common import http, idempotency, ledger_read, timeutil
+ 
+ 
+ def create(body: dict, raw: str) -> dict:
+     request = validation.refund(body)
++    previous = idempotency.lookup(idempotency.key_for(request))
++    if previous:
++        return validation.repeat_of(previous, "refund", "refund_ref")
+     capture = ledger_read.transaction(request["capture_ref"])
+     if not capture or capture.get("txn_type") != "capture" or capture.get("merchant_id") != request["merchant_id"]:
+         raise validation.Invalid(404, "capture_not_found", f"no capture {request['capture_ref']} for this merchant")
+     if int(capture.get("refunded", 0)) + request["amount"] > int(capture["amount"]):
+         raise validation.Invalid(409, "refund_exceeds_capture",
+                                  "the refunds of a capture cannot add up to more than the capture")
+-    refund_ref = queueing.new_ref("ref")
++    refund_ref = idempotency.reference("ref", request)
+     queueing.enqueue({
+         "txn_type": "refund",
+         "txn_ref": refund_ref,
+@@ -25,5 +28,5 @@ def create(body: dict, raw: str) -> dict:
+         "amount": request["amount"],
+         "capture_ref": request["capture_ref"],
+         "accepted_at": timeutil.now_iso(),
+-    }, raw)
++    })
+     return http.response(202, {"status": "accepted", "refund_ref": refund_ref})
+diff --git a/services/intake/validation.py b/services/intake/validation.py
+index 207feee..94dfe51 100644
+--- a/services/intake/validation.py
++++ b/services/intake/validation.py
+@@ -2,7 +2,7 @@
+ 
+ from __future__ import annotations
+ 
+-from common import accounts, ledger_read, money
++from common import accounts, http, ledger_read, money
+ 
+ 
+ class Invalid(Exception):
+@@ -60,3 +60,13 @@ def refund(body: dict) -> dict:
+         "capture_ref": _text(body, "capture_ref", 64),
+         "amount": amount(body),
+     }
++
++
++def repeat_of(previous: dict, txn_type: str, ref_name: str) -> dict:
++    """The answer to a request that has been handled before: what the first attempt was told."""
++    if previous.get("txn_type") != txn_type:
++        raise Invalid(409, "client_ref_reused", f"client_ref was already used for a {previous.get('txn_type')}")
++    if previous.get("status") == "rejected":
++        reason = (previous.get("result") or {}).get("reason", "rejected")
++        raise Invalid(404 if reason == "capture_not_found" else 409 if reason == "refund_exceeds_capture" else 422, reason)
++    return http.response(202, {"status": "accepted", ref_name: previous["txn_ref"]})
+diff --git a/services/poster/capture.py b/services/poster/capture.py
+index 632b6b7..60c16c6 100644
+--- a/services/poster/capture.py
++++ b/services/poster/capture.py
+@@ -55,7 +55,7 @@ def result_of(request: dict, written: list[dict], **extra) -> dict:
+     return dict({"status": "posted", "txn_ref": request["txn_ref"], "entries": written}, **extra)
+ 
+ 
+-def post(request: dict):
++def post(request: dict, claim):
+     for name in ("amount", "payer_ref"):
+         if name not in request:
+             raise posting_rules.RuleError(f"a capture request needs {name}")
+@@ -79,6 +79,7 @@ def post(request: dict):
+     })
+     detail.pop("version")
+     written = ledger_write.post(entries_for(request, legs),
+-                                extra_ops=[("transaction", header(request, fee=fee))],
++                                extra_ops=[("transaction", header(request, fee=fee)),
++                                           claim(lambda entries: result_of(request, entries, fee=fee))],
+                                 account_attrs=account_attrs(request))
+     return result_of(request, written, fee=fee), ("EntryPosted", detail)
+diff --git a/services/poster/posting.py b/services/poster/posting.py
+index 866aeed..5930c24 100644
+--- a/services/poster/posting.py
++++ b/services/poster/posting.py
+@@ -7,13 +7,15 @@ import logging
+ import capture
+ import refund
+ from errors import Rejected
+-from common import events, idempotency, posting_rules, registry, schema
++from common import events, idempotency, ledger_write, posting_rules, registry, schema
+ 
+ log = logging.getLogger()
+ 
+ 
+-# transaction type -> function(request) returning (result, event) where event is
+-# (detail-type, detail) or None. Every type here needs a rule in contracts/posting_rules.yaml.
++# transaction type -> function(request, claim) returning (result, event) where event is
++# (detail-type, detail) or None. `claim` (idempotency.claim) gives the handler the operation that
++# records the request; the handler passes it to ledger_write.post() with its entries.
++# Every type here needs a rule in contracts/posting_rules.yaml.
+ HANDLERS = {
+     "capture": capture.post,
+     "refund": refund.post,
+@@ -35,10 +37,16 @@ def process(request: dict) -> dict:
+         return previous["result"]
+ 
+     try:
+-        result, event = handler(request)
++        result, event = handler(request, idempotency.claim(request))
+     except Rejected as exc:
+-        result, event = {"status": "rejected", "reason": exc.reason, "txn_ref": request["txn_ref"]}, None
+-    idempotency.remember(key, request, result, status=result["status"])
++        rejected = {"status": "rejected", "reason": exc.reason, "txn_ref": request["txn_ref"]}
++        return idempotency.record(request, rejected)["result"]
++    except ledger_write.TransactionRejected as exc:
++        if idempotency.TAG not in exc.rejected:
++            raise
++        # Another delivery of the same request got there first.
++        log.info("request %s was posted by another delivery", key)
++        return idempotency.lookup(key)["result"]
+     if event:
+         events.publish(*event)
+     return result
+diff --git a/services/poster/refund.py b/services/poster/refund.py
+index 1835d9a..f6bb53f 100644
+--- a/services/poster/refund.py
++++ b/services/poster/refund.py
+@@ -15,7 +15,7 @@ def _payer_of(original: dict) -> str:
+     return ""
+ 
+ 
+-def post(request: dict):
++def post(request: dict, claim):
+     for name in ("amount", "capture_ref"):
+         if name not in request:
+             raise posting_rules.RuleError(f"a refund request needs {name}")
+@@ -59,7 +59,8 @@ def post(request: dict):
+         written = ledger_write.post(
+             entries,
+             extra_ops=[("refund_limit", guard),
+-                       ("transaction", capture.header(request, fee=fee, capture_ref=request["capture_ref"]))],
++                       ("transaction", capture.header(request, fee=fee, capture_ref=request["capture_ref"])),
++                       claim(lambda entries: capture.result_of(request, entries, fee=fee))],
+             account_attrs=capture.account_attrs(request))
+     except ledger_write.TransactionRejected as exc:
+         if "refund_limit" in exc.rejected:
+diff --git a/tools/replay_dlq.py b/tools/replay_dlq.py
+index 1e10005..fd66b65 100755
+--- a/tools/replay_dlq.py
++++ b/tools/replay_dlq.py
+@@ -5,10 +5,10 @@
+ 
+ A request lands in the dead-letter queue after ll-poster failed on it three times. Once the
+ cause is fixed, this puts the requests back on the posting queue, in the order they are read,
+-and removes them from the dead-letter queue. A replayed request is sent under a new client
+-reference (the original with `-replay-<n>` appended), so that the poster takes it as new work
+-rather than as a repeat of the attempt that failed. Prints one JSON line per request and a
+-summary.
++and removes them from the dead-letter queue. A request is replayed exactly as it was: its
++identity (`{merchant_id}:{client_ref}`) is what tells the poster whether it still has to be
++posted, so replaying a request that was in fact posted, or replaying twice, changes nothing.
++Prints one JSON line per request and a summary.
+ """
+ 
+ from __future__ import annotations
+@@ -17,7 +17,6 @@ import argparse
+ import json
+ import sys
+ from pathlib import Path
+-import uuid
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from common import aws, settings
+@@ -45,11 +44,13 @@ def main(argv=None) -> int:
+             if args.dry_run:
+                 print(json.dumps({"would_replay": request["txn_ref"], "client_ref": original}))
+                 continue
+-            request["client_ref"] = f"{original}-replay-{replayed}"
+-            sqs.send_message(QueueUrl=target, MessageBody=json.dumps(request, separators=(",", ":"), sort_keys=True),
+-                             MessageGroupId=request["account_id"], MessageDeduplicationId=f"replay-{uuid.uuid4().hex}")
++            # The message keeps its body. The deduplication id is per dead letter, not per request:
++            # the queue would silently drop the request's own id for five minutes after the
++            # original was sent, which is exactly when a replay tends to happen.
++            sqs.send_message(QueueUrl=target, MessageBody=message["Body"], MessageGroupId=request["account_id"],
++                             MessageDeduplicationId=f"replay-{message['MessageId']}")
+             sqs.delete_message(QueueUrl=source, ReceiptHandle=message["ReceiptHandle"])
+-            print(json.dumps({"replayed": request["txn_ref"], "client_ref": request["client_ref"]}))
++            print(json.dumps({"replayed": request["txn_ref"], "client_ref": original}))
+         if args.dry_run:
+             break
+     print(json.dumps({"summary": "dry run" if args.dry_run else "replayed", "requests": replayed}))

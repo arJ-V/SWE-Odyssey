@@ -1,0 +1,362 @@
+diff --git a/common/manifest.py b/common/manifest.py
+index eb20bb8..809d5d2 100644
+--- a/common/manifest.py
++++ b/common/manifest.py
+@@ -37,19 +37,44 @@ def entry(path, op, etag=None):
+     return record
+ 
+ 
+-def append(entries):
+-    """Add entries to the end of the manifest. Safe against concurrent appenders."""
+-    if not entries:
+-        return
++def _behind(current, entries, in_place):
++    """Entries for objects that are in place although the manifest's last word on them says otherwise."""
++    last = {record["path"]: record for record in current}
++    written = {record["path"] for record in entries}
++    missing = []
++    for key, etag in sorted(in_place.items()):
++        if key in written:
++            continue
++        known = last.get(key)
++        if etag is None:
++            if known is not None and known.get("op") != "delete":
++                missing.append(entry(key, "delete"))
++        elif known is None or known.get("op") != "put" or known.get("etag") != etag:
++            missing.append(entry(key, "put", etag))
++    return missing
++
++
++def append(entries, in_place=None):
++    """Add entries to the end of the manifest. Safe against concurrent appenders.
++
++    in_place: {key: ETag, or None for "absent"} for objects a writer found already as they should
++    be. No entry is added for them unless the manifest's last entry for the key disagrees.
++    Returns the number of entries added.
++    """
++    if not entries and not in_place:
++        return 0
+     s3 = aws.client("s3")
+     for attempt in range(_RETRIES):
+         current, etag = read()
+-        body = json.dumps({"entries": current + list(entries)}, separators=(",", ":")).encode()
++        added = _behind(current, entries, in_place or {}) + list(entries)
++        if not added:
++            return 0
++        body = json.dumps({"entries": current + added}, separators=(",", ":")).encode()
+         condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
+         try:
+             s3.put_object(Bucket=config.SITE_BUCKET, Key=paths.MANIFEST_KEY, Body=body,
+                           ContentType="application/json", **condition)
+-            return
++            return len(added)
+         except ClientError as exc:
+             if exc.response["Error"]["Code"] not in ("PreconditionFailed", "ConditionalRequestConflict"):
+                 raise
+diff --git a/common/revisions.py b/common/revisions.py
+index 002c487..c2affc1 100644
+--- a/common/revisions.py
++++ b/common/revisions.py
+@@ -1,14 +1,68 @@
+ """What each consumer last applied, per article: the render_state table.
+ 
+-One item per (article, consumer). A consumer records the revision of the event it has just
+-applied, together with whatever it needs to remember about its own output.
++One item per (article, consumer). Before a consumer applies an event it claims the event's
++revision; the claim succeeds only when the revision is newer than the one the item holds, so
++events that arrive late or twice are skipped. After applying, the consumer records the revision
++together with whatever it needs to remember about its own output.
+ """
+ 
++from botocore.exceptions import ClientError
++
+ from common import aws, config, ddb, timeutil
+ 
++MAX_ACTIONS = 100     # DynamoDB's limit for one transaction
++
++
++def claim(consumer, article_id, revision, *, again=False):
++    """Claim `revision` of the article for `consumer`.
++
++    Returns None when the event must be skipped. Otherwise the claim is made and the answer is
++    the revision the consumer held for the article before: 0 when it has never seen the article.
++
++    A revision is claimed when it is newer than the stored one, or equal to it while the stored
++    one was claimed but never recorded as applied (a crash between claim and apply: the
++    redelivery finishes the job). again=True (operator re-render) also re-claims an applied
++    revision; it never claims an older one.
++    """
++    condition = "attribute_not_exists(revision) OR revision < :r OR (revision = :r AND pending = :yes)"
++    if again:
++        condition = "attribute_not_exists(revision) OR revision <= :r"
++    try:
++        response = aws.client("dynamodb").update_item(
++            TableName=config.RENDER_STATE_TABLE,
++            Key={"article_id": {"S": article_id}, "consumer": {"S": consumer}},
++            UpdateExpression="SET revision = :r, pending = :yes, claimed_at = :now",
++            ConditionExpression=condition,
++            ExpressionAttributeValues={":r": {"N": str(int(revision))}, ":yes": {"BOOL": True},
++                                       ":now": {"S": timeutil.now_iso()}},
++            ReturnValues="UPDATED_OLD")
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
++            return None
++        raise
++    return int(response.get("Attributes", {}).get("revision", {}).get("N", 0))
++
++
++def _item(consumer, article_id, revision, details):
++    return {"article_id": article_id, "consumer": consumer, "revision": int(revision), "pending": False,
++            "applied_at": timeutil.now_iso(), **details}
++
+ 
+ def record(consumer, article_id, revision, **details):
+     """Remember that `consumer` applied `revision` of the article."""
+-    item = {"article_id": article_id, "consumer": consumer, "revision": int(revision),
+-            "applied_at": timeutil.now_iso(), **details}
+-    aws.client("dynamodb").put_item(TableName=config.RENDER_STATE_TABLE, Item=ddb.to_item(item))
++    aws.client("dynamodb").put_item(TableName=config.RENDER_STATE_TABLE,
++                                    Item=ddb.to_item(_item(consumer, article_id, revision, details)))
++
++
++def record_all(consumer, applied):
++    """Remember everything one invocation applied: [(article_id, revision, details), ...] in the
++    order applied (the last entry of an article wins). Written together, after the work is done:
++    if the invocation dies first, the claims stay pending and the redelivery applies them again."""
++    latest = {}
++    for article_id, revision, details in applied:
++        latest[article_id] = (revision, details)
++    puts = [{"Put": {"TableName": config.RENDER_STATE_TABLE,
++                     "Item": ddb.to_item(_item(consumer, article_id, revision, details))}}
++            for article_id, (revision, details) in latest.items()]
++    for start in range(0, len(puts), MAX_ACTIONS):
++        aws.client("dynamodb").transact_write_items(TransactItems=puts[start:start + MAX_ACTIONS])
+diff --git a/common/site.py b/common/site.py
+index f1ac9f8..6b0cece 100644
+--- a/common/site.py
++++ b/common/site.py
+@@ -9,10 +9,32 @@ the invocation commits, so the manifest gets one append per invocation rather th
+     site.commit()
+ """
+ 
++import hashlib
++
+ from botocore.exceptions import ClientError
+ 
+ from common import aws, config, manifest
+ 
++CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json"}
++
++
++def content_type(key):
++    for suffix, kind in CONTENT_TYPES.items():
++        if key.endswith(suffix):
++            return kind
++    return "application/octet-stream"
++
++
++def stat(key):
++    """(etag, content type) of the object, or (None, None) when there is no such object."""
++    try:
++        head = aws.client("s3").head_object(Bucket=config.SITE_BUCKET, Key=key)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("NoSuchKey", "404", "NotFound"):
++            return None, None
++        raise
++    return head["ETag"].strip('"'), head.get("ContentType")
++
+ 
+ def read(key):
+     """The object's bytes, or None when there is no such object."""
+@@ -35,17 +57,51 @@ def list_keys(prefix=""):
+ class SiteWriter:
+     def __init__(self):
+         self._entries = []
++        self._in_place = {}     # key -> ETag of an object found as it should be (None: found absent)
+ 
+-    def put(self, key, body):
+-        data = body.encode("utf-8") if isinstance(body, str) else body
+-        response = aws.client("s3").put_object(Bucket=config.SITE_BUCKET, Key=key, Body=data)
++    def _written(self, key, response):
++        self._in_place.pop(key, None)
+         self._entries.append(manifest.entry(key, "put", response["ETag"].strip('"')))
++        return True
++
++    def put(self, key, body, *, fresh=False):
++        """Write the object unless it is already there with these bytes and this content type.
++        Returns True when something was written.
++
++        fresh: the caller has reason to think the object does not exist yet (an article rendered
++        for the first time). The object is then created on the condition that it is absent, which
++        saves the look at what is there; if it does exist after all, it is compared as usual.
++        """
++        data = body.encode("utf-8") if isinstance(body, str) else body
++        kind = content_type(key)
++        s3 = aws.client("s3")
++        if fresh:
++            try:
++                return self._written(key, s3.put_object(Bucket=config.SITE_BUCKET, Key=key, Body=data,
++                                                        ContentType=kind, IfNoneMatch="*"))
++            except ClientError as exc:
++                if exc.response["Error"]["Code"] not in ("PreconditionFailed", "ConditionalRequestConflict"):
++                    raise
++        digest = hashlib.md5(data).hexdigest()
++        if stat(key) == (digest, kind):
++            self._in_place[key] = digest
++            return False
++        return self._written(key, s3.put_object(Bucket=config.SITE_BUCKET, Key=key, Body=data, ContentType=kind))
+ 
+     def delete(self, key):
++        """Remove the object if it exists. Returns True when something was removed."""
++        if stat(key)[0] is None:
++            self._in_place[key] = None
++            return False
+         aws.client("s3").delete_object(Bucket=config.SITE_BUCKET, Key=key)
++        self._in_place.pop(key, None)
+         self._entries.append(manifest.entry(key, "delete"))
++        return True
+ 
+     def commit(self):
+-        entries, self._entries = self._entries, []
+-        manifest.append(entries)
+-        return len(entries)
++        """Record what this writer changed. Objects it found already in place are passed along too:
++        if a writer died between changing an object and recording it, the manifest is behind, and
++        the redelivery that finds the object in place is what brings it up to date."""
++        entries, in_place = self._entries, self._in_place
++        self._entries, self._in_place = [], {}
++        return manifest.append(entries, in_place=in_place)
+diff --git a/services/indexer/handler.py b/services/indexer/handler.py
+index 176bfe2..f1735ac 100644
+--- a/services/indexer/handler.py
++++ b/services/indexer/handler.py
+@@ -10,10 +10,17 @@ import search
+ from common import events, http, log, revisions
+ 
+ 
+-def apply(event):
+-    """Make the index reflect the article an ArticlePublished event carries."""
+-    terms = index.replace_article(event["article"])
+-    revisions.record("indexer", event["article_id"], event["revision"], terms=terms)
++def apply(event, applied):
++    """Make the index reflect the article an ArticlePublished event carries. False when the event
++    is not newer than what is already indexed. What was applied is added to `applied` for the
++    handler to record."""
++    previous = revisions.claim("indexer", event["article_id"], event["revision"], again=False)
++    if previous is None:
++        log.info("skipped stale event", article_id=event["article_id"], revision=event["revision"])
++        return False
++    terms = index.replace_article(event["article"], known=previous > 0)
++    applied.append((event["article_id"], event["revision"], {"terms": terms}))
++    return True
+ 
+ 
+ def handler(event, context):
+@@ -22,13 +29,13 @@ def handler(event, context):
+             return search.handle(event)
+         except http.ApiError as exc:
+             return http.error(exc)
+-    applied = 0
++    count, applied = 0, []
+     for record in events.records(event):
+         content_event = events.parse_record(record)
+         if content_event.get("event") != events.PUBLISHED:
+             log.warning("ignored event", event=content_event.get("event"))
+             continue
+-        apply(content_event)
+-        applied += 1
+-    log.info("indexed", count=applied)
+-    return {"indexed": applied}
++        count += apply(content_event, applied)
++    revisions.record_all("indexer", applied)
++    log.info("indexed", count=count)
++    return {"indexed": count}
+diff --git a/services/indexer/index.py b/services/indexer/index.py
+index d0c9b7d..045604b 100644
+--- a/services/indexer/index.py
++++ b/services/indexer/index.py
+@@ -65,13 +65,14 @@ def remove_terms(article_id, terms):
+     _transact([_delete(article_id, term) for term in terms])
+ 
+ 
+-def replace_article(article):
+-    """Make the article's index entries exactly those of this document. Returns the number of terms."""
++def replace_article(article, *, known=True):
++    """Make the article's index entries exactly those of this document. Returns the number of terms.
++    known=False: the indexer has never indexed this article, so there is nothing to compare with."""
+     scores = term_scores(article)
+     row = {"article_id": article["article_id"], "title": article["title"], "section": article["section"],
+            "published_at": article["published_at"], "url": paths.public_url(paths.article_dir_of(article))}
+     wanted = {term: {**row, "term": term, "score": score} for term, score in scores.items()}
+-    current = indexed_rows(article["article_id"])
++    current = indexed_rows(article["article_id"]) if known else {}
+     # Only what differs is written, and removals and additions go in together, so a search never
+     # sees an article half indexed and indexing an unchanged article again costs one query.
+     actions = [_delete(article["article_id"], term) for term in sorted(current) if term not in wanted]
+diff --git a/services/renderer/handler.py b/services/renderer/handler.py
+index 18c7143..fd574c4 100644
+--- a/services/renderer/handler.py
++++ b/services/renderer/handler.py
+@@ -8,25 +8,34 @@ import pages
+ from common import events, log, revisions, site
+ 
+ 
+-def apply(event, writer):
+-    """Render the article an ArticlePublished event carries. Returns the directory written."""
++def apply(event, writer, applied):
++    """Render the article an ArticlePublished event carries. Returns the directory written, or
++    None when the event is not newer than what is already rendered. What was applied is added to
++    `applied` for the handler to record."""
++    previous = revisions.claim("renderer", event["article_id"], event["revision"], again=False)
++    if previous is None:
++        log.info("skipped stale event", article_id=event["article_id"], revision=event["revision"])
++        return None
+     article = event["article"]
+-    directory = pages.write_article(article, writer)
+-    revisions.record("renderer", event["article_id"], event["revision"], path=directory)
++    directory = pages.write_article(article, writer, fresh=previous == 0)
++    applied.append((event["article_id"], event["revision"], {"path": directory}))
+     return directory
+ 
+ 
+ def handler(event, context):
+     writer = site.SiteWriter()
+-    rendered = []
++    rendered, applied = [], []
+     try:
+         for record in events.records(event):
+             content_event = events.parse_record(record)
+             if content_event.get("event") != events.PUBLISHED:
+                 log.warning("ignored event", event=content_event.get("event"))
+                 continue
+-            rendered.append(apply(content_event, writer))
++            directory = apply(content_event, writer, applied)
++            if directory is not None:
++                rendered.append(directory)
+     finally:
+         writer.commit()
++    revisions.record_all("renderer", applied)
+     log.info("rendered", count=len(rendered))
+     return {"rendered": rendered}
+diff --git a/services/renderer/pages.py b/services/renderer/pages.py
+index 8081432..43fdf60 100644
+--- a/services/renderer/pages.py
++++ b/services/renderer/pages.py
+@@ -50,11 +50,12 @@ def article_json(article):
+     return json.dumps(document, indent=1, sort_keys=True) + "\n"
+ 
+ 
+-def write_article(article, writer):
+-    """Write everything an article renders to. Returns its directory."""
++def write_article(article, writer, *, fresh=False):
++    """Write everything an article renders to. Returns its directory.
++    fresh: the renderer has not rendered this article before (see SiteWriter.put)."""
+     directory = paths.article_dir_of(article)
+-    writer.put(paths.html_key(directory), article_html(article))
+-    writer.put(paths.json_key(directory), article_json(article))
++    writer.put(paths.html_key(directory), article_html(article), fresh=fresh)
++    writer.put(paths.json_key(directory), article_json(article), fresh=fresh)
+     if article.get("amp_enabled"):
+-        writer.put(paths.html_key(paths.amp_dir(directory)), amp.article_html(article))
++        writer.put(paths.html_key(paths.amp_dir(directory)), amp.article_html(article), fresh=fresh)
+     return directory

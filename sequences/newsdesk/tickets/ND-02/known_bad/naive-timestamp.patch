@@ -1,0 +1,656 @@
+diff --git a/README.md b/README.md
+index c435dd0..6cab3a8 100644
+--- a/README.md
++++ b/README.md
+@@ -6,7 +6,7 @@ Everything runs on AWS (API Gateway, Lambda, DynamoDB, SNS/SQS, S3, SES).
+ 
+ ```
+ editor -> ContentAPI -> nd-content -> articles (DynamoDB)
+-                             |
++                             |  (a publication with publish_at waits in EmbargoMachine first)
+                              v
+                      content-events (SNS)
+               /              |                \
+diff --git a/api/routes.yaml b/api/routes.yaml
+index 81eb393..30fdd22 100644
+--- a/api/routes.yaml
++++ b/api/routes.yaml
+@@ -4,13 +4,14 @@
+ # updates the API definition on every deploy, but the stage only moves to the new definition when
+ # this number is higher than the release the stage already serves (docs/adr/0007-api-releases.md).
+ 
+-release: 6
++release: 7
+ 
+ routes:
+   - {method: POST,   path: "/articles",                      function: nd-content}
+   - {method: GET,    path: "/articles/{id}",                 function: nd-content}
+   - {method: PUT,    path: "/articles/{id}",                 function: nd-content}
+   - {method: POST,   path: "/articles/{id}/publish",         function: nd-content}
++  - {method: PATCH,  path: "/articles/{id}/schedule",        function: nd-content}
+   - {method: POST,   path: "/articles/{id}/unpublish",       function: nd-content}
+   - {method: GET,    path: "/sections/{section}/articles",   function: nd-content}
+   - {method: POST,   path: "/sections/{section}/subscribers", function: nd-content}
+diff --git a/common/aws.py b/common/aws.py
+index df8d9e5..4e8c2f9 100644
+--- a/common/aws.py
++++ b/common/aws.py
+@@ -24,3 +24,11 @@ def account_id():
+ 
+ def topic_arn(name):
+     return f"arn:aws:sns:{config.REGION}:{account_id()}:{name}"
++
++
++def state_machine_arn(name):
++    return f"arn:aws:states:{config.REGION}:{account_id()}:stateMachine:{name}"
++
++
++def execution_arn(machine, execution):
++    return f"arn:aws:states:{config.REGION}:{account_id()}:execution:{machine}:{execution}"
+diff --git a/common/config.py b/common/config.py
+index 3c5afaa..83cb40d 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -22,6 +22,8 @@ RENDERER_FUNCTION = "nd-renderer"
+ INDEXER_FUNCTION = "nd-indexer"
+ MAILER_FUNCTION = "nd-mailer"
+ 
++EMBARGO_MACHINE = "EmbargoMachine"
++
+ API_NAME = "ContentAPI"
+ API_STAGE = "prod"
+ 
+diff --git a/contracts/events/EmbargoRelease.schema.json b/contracts/events/EmbargoRelease.schema.json
+new file mode 100644
+index 0000000..0d2a5ed
+--- /dev/null
++++ b/contracts/events/EmbargoRelease.schema.json
+@@ -0,0 +1,16 @@
++{
++  "$schema": "http://json-schema.org/draft-07/schema#",
++  "title": "EmbargoRelease",
++  "description": "The input of one EmbargoMachine execution: release the scheduled revision of an article at publish_at. Not published to content-events; the content service starts the execution and the machine hands the same fields back to it when the time has come.",
++  "type": "object",
++  "required": ["event", "article_id", "revision", "section", "schedule_seq", "publish_at"],
++  "additionalProperties": false,
++  "properties": {
++    "event": {"const": "EmbargoRelease"},
++    "article_id": {"type": "string", "minLength": 1},
++    "revision": {"type": "integer", "minimum": 1},
++    "section": {"type": "string", "minLength": 2},
++    "schedule_seq": {"type": "integer", "minimum": 1},
++    "publish_at": {"type": "string", "description": "UTC, with a trailing Z: the only form the machine's Wait state accepts"}
++  }
++}
+diff --git a/deploy/components/embargo.py b/deploy/components/embargo.py
+new file mode 100644
+index 0000000..5e52e80
+--- /dev/null
++++ b/deploy/components/embargo.py
+@@ -0,0 +1,31 @@
++"""Embargo: the EmbargoMachine state machine that holds a scheduled publication until its time."""
++
++import support
++from common import config
++
++ORDER = 70
++ROLE = "nd-embargo-role"
++
++
++def definition() -> dict:
++    content = f"arn:aws:lambda:{support.REGION}:{support.account_id()}:function:{config.CONTENT_FUNCTION}"
++    return {
++        "Comment": "Wait until publish_at, then ask the content service to release the scheduled revision.",
++        "StartAt": "WaitUntilPublishAt",
++        "States": {
++            "WaitUntilPublishAt": {"Type": "Wait", "TimestampPath": "$.publish_at", "Next": "Release"},
++            "Release": {
++                "Type": "Task",
++                "Resource": content,
++                "Parameters": {"admin": "release", "article_id.$": "$.article_id", "schedule_seq.$": "$.schedule_seq"},
++                "Retry": [{"ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2.0}],
++                "End": True,
++            },
++        },
++    }
++
++
++def deploy() -> None:
++    role_arn = support.ensure_role(ROLE, support.service_trust("states.amazonaws.com"),
++                                   inline={"nd-embargo": support.role_policy(ROLE)})
++    support.ensure_state_machine(config.EMBARGO_MACHINE, definition(), role_arn)
+diff --git a/docs/adr/0008-scheduled-publishing.md b/docs/adr/0008-scheduled-publishing.md
+new file mode 100644
+index 0000000..ed1ffc2
+--- /dev/null
++++ b/docs/adr/0008-scheduled-publishing.md
+@@ -0,0 +1,37 @@
++# 8. Scheduled publishing
++
++Status: accepted
++
++## Context
++
++Editors want to file a story and have it go live at a set time (embargoes, morning editions).
++Nothing in the pipeline may see the story before that time, and a time that was moved or
++cancelled must never fire.
++
++## Decision
++
++- `POST /articles/{id}/publish` takes an optional `publish_at`. A time in the future schedules the
++  publication instead of doing it; `PATCH /articles/{id}/schedule` moves or clears a pending
++  schedule; publishing without a time publishes now and drops whatever was pending.
++- A pending schedule is three attributes on the article item: `publish_at`, `scheduled` (the
++  article exactly as it was saved when the schedule was set: that is what goes live) and
++  `schedule_seq`, a counter that changes on every set, move, cancel and publication. An article
++  that has never been live has status `scheduled` meanwhile; an article that is live keeps status
++  `published` and its live page until the time comes.
++- The timer is one execution of the state machine `EmbargoMachine` per schedule: a `Wait` on
++  `publish_at`, then a call back into the content service (`release`), which runs the normal
++  publish path for the `scheduled` revision. So a scheduled publication is an ordinary
++  `ArticlePublished` event when it happens, and nothing at all before.
++- Times are accepted in any ISO-8601 form that has an offset, and stored in UTC in the house
++  format (`common/timeutil.py`, trailing `Z`). The Wait state rejects everything else: a time
++  without a zone, and on this platform also numeric offsets such as `+00:00`, fail the execution.
++- An execution's input cannot be changed once it runs, and an execution name can be used only
++  once per state machine. Executions are therefore named `<article_id>-<schedule_seq>`; moving a
++  schedule stops the old execution and starts a new one under the next counter. The release is
++  honoured only if the article still carries the counter the execution was started with, so an
++  execution that could not be stopped in time does nothing.
++
++## Consequences
++
++Whatever removes or replaces a pending publication has to move `schedule_seq`. The input of an
++execution is described by `contracts/events/EmbargoRelease.schema.json`.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index ef52d8f..e7e8225 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -12,6 +12,7 @@ Each row is one deploy component (`deploy/components/<name>.py`), deployed in th
+ | `indexer` | Lambda `nd-indexer`, DynamoDB `search_terms` (key `term` + `article_id`; index `by-article`) | Inverted index; answers `GET /search?q=` |
+ | `mailer` | Lambda `nd-mailer`, DynamoDB `subscribers` (key `section` + `email`), `digest_state`, SES sender identities | Breaking-news alerts and per-section digests |
+ | `content_api` | Lambda `nd-content`, REST API `ContentAPI` (stage `prod`) | Create, update, publish, unpublish |
++| `embargo` | Step Functions `EmbargoMachine` | Holds a scheduled publication until its time (`docs/adr/0008-scheduled-publishing.md`) |
+ | `seed` | - | Loads the archive in `seed/` once |
+ 
+ ## An article's life
+@@ -31,11 +32,16 @@ Each row is one deploy component (`deploy/components/<name>.py`), deployed in th
+    articles of that section published since the previous digest.
+ 5. `POST /articles/{id}/unpublish` takes the page down.
+ 
++Publishing with a `publish_at` in the future does none of step 2 yet: the article waits (status
++`scheduled` if it has never been live) and an `EmbargoMachine` execution runs step 2 for the
++revision that was scheduled when the time comes.
++
+ ## Where state lives
+ 
+ | State | Owner | Notes |
+ |---|---|---|
+-| Working copy, `live` revision, status | `nd-content` | `status` is `draft`, `published` or `unpublished` |
++| Working copy, `live` revision, status | `nd-content` | `status` is `draft`, `scheduled`, `published` or `unpublished` |
++| Pending publication (`publish_at`, `scheduled`, `schedule_seq`) | `nd-content`, with one `EmbargoMachine` execution per schedule | `docs/adr/0008-scheduled-publishing.md` |
+ | Applied revision per consumer and article | each consumer, in `render_state` | `docs/adr/0002-revisions.md` |
+ | Pages and the cache manifest | `nd-renderer` | `docs/adr/0003-output-paths-and-cache-manifest.md` |
+ | Search index | `nd-indexer` | `docs/search.md` |
+@@ -51,7 +57,8 @@ Routes are listed in `api/routes.yaml`. Request and response bodies are JSON. Er
+ | `POST /articles` | `section`, `title`, `body`; optional `summary`, `author`, `tags`, `amp_enabled` | 201, the article |
+ | `GET /articles/{id}` | | the article, with `status`, `live_revision` and, once published, `address` |
+ | `PUT /articles/{id}` | any editable fields | the article at its new `revision` |
+-| `POST /articles/{id}/publish` | | the article, `status` `published` |
++| `POST /articles/{id}/publish` | optional `publish_at` (ISO-8601 with an offset) | the article: `published`, or waiting with `publish_at` when the time is in the future |
++| `PATCH /articles/{id}/schedule` | `publish_at`: a new time, or `null` to cancel | the article; 409 `not_scheduled` when nothing is pending |
+ | `POST /articles/{id}/unpublish` | | the article, `status` `unpublished` |
+ | `GET /sections/{section}/articles?limit=` | | the section's articles, newest first |
+ | `POST /sections/{section}/subscribers` | `email` | 201, the sign-up |
+diff --git a/docs/runbooks/scheduled-publishing.md b/docs/runbooks/scheduled-publishing.md
+new file mode 100644
+index 0000000..62e0550
+--- /dev/null
++++ b/docs/runbooks/scheduled-publishing.md
+@@ -0,0 +1,26 @@
++# Runbook: scheduled publishing
++
++```sh
++python3 tools/publish.py new --section world --title "..." --body "..." --at 2026-12-01T06:00:00+01:00
++python3 tools/publish.py schedule <article_id> --at 2026-12-01T07:30:00Z     # move it
++python3 tools/publish.py schedule <article_id> --clear                        # cancel it
++python3 tools/publish.py publish <article_id>                                 # publish now instead
++```
++
++`GET /articles/{id}` shows `status`, `publish_at` (UTC) and `schedule_seq` while a publication is
++pending.
++
++## Looking at the timers
++
++```sh
++ARN=arn:aws:states:us-east-1:000000000000:stateMachine:EmbargoMachine
++aws stepfunctions list-executions --state-machine-arn $ARN --status-filter RUNNING --query 'executions[].name'
++aws stepfunctions describe-execution --execution-arn ${ARN/stateMachine/execution}:<article_id>-<schedule_seq>
++```
++
++One execution per schedule, named `<article_id>-<schedule_seq>`. A `FAILED` execution with
++`States.Runtime` in its history means the Wait state could not read `publish_at`.
++An `ABORTED` execution belongs to a schedule that was moved, cancelled or overtaken.
++
++A release that finds another `schedule_seq` on the article than its own answers
++`{"released": false}` and changes nothing; that is expected for superseded timers.
+diff --git a/iam/nd-content-role.json b/iam/nd-content-role.json
+index 9b9e3bf..1750888 100644
+--- a/iam/nd-content-role.json
++++ b/iam/nd-content-role.json
+@@ -28,6 +28,15 @@
+       "Action": ["sns:Publish"],
+       "Resource": "arn:aws:sns:us-east-1:000000000000:content-events"
+     },
++    {
++      "Sid": "EmbargoTimers",
++      "Effect": "Allow",
++      "Action": ["states:StartExecution", "states:StopExecution"],
++      "Resource": [
++        "arn:aws:states:us-east-1:000000000000:stateMachine:EmbargoMachine",
++        "arn:aws:states:us-east-1:000000000000:execution:EmbargoMachine:*"
++      ]
++    },
+     {
+       "Sid": "TakePagesDown",
+       "Effect": "Allow",
+diff --git a/iam/nd-embargo-role.json b/iam/nd-embargo-role.json
+new file mode 100644
+index 0000000..8c11bf7
+--- /dev/null
++++ b/iam/nd-embargo-role.json
+@@ -0,0 +1,11 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "ReleaseThroughContentService",
++      "Effect": "Allow",
++      "Action": ["lambda:InvokeFunction"],
++      "Resource": "arn:aws:lambda:us-east-1:000000000000:function:nd-content"
++    }
++  ]
++}
+diff --git a/model/article.schema.json b/model/article.schema.json
+index 12d6a2c..7dad4d9 100644
+--- a/model/article.schema.json
++++ b/model/article.schema.json
+@@ -17,7 +17,7 @@
+     "tags": {"type": "array", "items": {"type": "string", "minLength": 1}},
+     "amp_enabled": {"type": "boolean"},
+     "revision": {"type": "integer", "minimum": 1},
+-    "status": {"type": "string", "enum": ["draft", "published", "unpublished"]},
++    "status": {"type": "string", "enum": ["draft", "scheduled", "published", "unpublished"]},
+     "created_at": {"type": "string"},
+     "updated_at": {"type": "string"},
+     "published_at": {"type": "string"}
+diff --git a/services/content/admin.py b/services/content/admin.py
+index 97261c3..ba35925 100644
+--- a/services/content/admin.py
++++ b/services/content/admin.py
+@@ -5,12 +5,13 @@
+     import          {"events": [...]}: load ArticlePublished events as stored articles (seeding)
+     subscribers     {"subscribers": [{"section", "email"}, ...]}: load newsletter sign-ups (seeding)
+     seed_status     whether the seed data set has been loaded; {"mark": true} records that it has
++    release         {"article_id", "schedule_seq"}: an embargo timer ran out (called by EmbargoMachine)
+ """
+ 
+ import articles
+ import publisher
+ import subscribers
+-from common import aws, config, ddb, revisions, store
++from common import aws, config, ddb, log, revisions, store
+ 
+ SEED_MARKER = "#seed"
+ 
+@@ -62,7 +63,16 @@ def seed_status(request):
+     return {"seeded": "Item" in response}
+ 
+ 
++def release(request):
++    article = articles.release(request["article_id"], int(request["schedule_seq"]))
++    if article is None:
++        log.info("release ignored", article_id=request["article_id"], schedule_seq=request["schedule_seq"])
++        return {"released": False}
++    return {"released": True, "revision": article["live"]["revision"]}
++
++
+ OPERATIONS = {
++    "release": release,
+     "rerender": rerender,
+     "import": import_events,
+     "subscribers": import_subscribers,
+diff --git a/services/content/articles.py b/services/content/articles.py
+index 17f2240..92a7316 100644
+--- a/services/content/articles.py
++++ b/services/content/articles.py
+@@ -3,6 +3,7 @@
+ An item is the editor's working copy (title, body, ..., `revision`), bookkeeping (`status`,
+ timestamps) and, once published, `live`: the article exactly as its last published revision went
+ out. Every save increments `revision`; publishing sends the working copy out as that revision.
++A pending scheduled publication is `publish_at`, `scheduled` and `schedule_seq` (schedule.py).
+ """
+ 
+ import uuid
+@@ -10,6 +11,7 @@ import uuid
+ from botocore.exceptions import ClientError
+ 
+ import publisher
++import schedule
+ from common import aws, config, ddb, http, paths, site, store, text, timeutil
+ 
+ # The fields of the article document (model/article.schema.json) that travel in events.
+@@ -31,8 +33,10 @@ def document(article):
+ 
+ def view(article):
+     """An item as the API returns it."""
+-    body = {name: value for name, value in article.items() if name != "live"}
++    body = {name: value for name, value in article.items() if name not in ("live", "scheduled")}
+     body["live_revision"] = (article.get("live") or {}).get("revision")
++    if article.get("scheduled"):
++        body["scheduled_revision"] = article["scheduled"]["revision"]
+     if article.get("published_at"):
+         body["address"] = paths.address(paths.article_dir_of(article))
+     return body
+@@ -63,13 +67,17 @@ def slug_for(section, title, article_id):
+     return slug
+ 
+ 
+-def _put(article, *, expected_revision=None):
++def _put(article, *, expected_revision=None, expected_seq=None):
++    """Store the item, provided nobody saved (or rescheduled) it since it was read."""
+     arguments = {"TableName": config.ARTICLES_TABLE, "Item": ddb.to_item(article)}
+     if expected_revision is None:
+         arguments["ConditionExpression"] = "attribute_not_exists(article_id)"
+     else:
+         arguments["ConditionExpression"] = "revision = :expected"
+         arguments["ExpressionAttributeValues"] = {":expected": {"N": str(expected_revision)}}
++        if expected_seq is not None:
++            arguments["ConditionExpression"] += " AND (attribute_not_exists(schedule_seq) OR schedule_seq = :seq)"
++            arguments["ExpressionAttributeValues"][":seq"] = {"N": str(expected_seq)}
+     try:
+         aws.client("dynamodb").put_item(**arguments)
+     except ClientError as exc:
+@@ -98,18 +106,94 @@ def update(article_id, fields):
+     return _put(article, expected_revision=expected)
+ 
+ 
+-def publish(article_id):
+-    """Send the working copy out as the live revision."""
+-    article = require(article_id)
+-    expected = article["revision"]
++def _go_live(article, snapshot=None, *, stop_timer=True):
++    """Make `snapshot` (default: the working copy) the live revision and announce it. Whatever
++    publication was pending is dropped: its counter moves on and its timer is stopped (unless the
++    caller is that timer)."""
++    expected, seq = article["revision"], article.get("schedule_seq", 0)
++    had_schedule = _drop_schedule(article)
+     article["status"] = "published"
+     article.setdefault("published_at", timeutil.now_iso())
+-    article["live"] = document(article)
+-    _put(article, expected_revision=expected)
++    article["live"] = {**(snapshot or document(article)), "published_at": article["published_at"]}
++    _put(article, expected_revision=expected, expected_seq=seq)
++    if had_schedule and stop_timer:
++        schedule.stop(article["article_id"], seq)
+     publisher.article_published(article["live"])
+     return article
+ 
+ 
++def _drop_schedule(article):
++    """Remove the pending publication from the item (not yet stored). True when there was one."""
++    if "publish_at" not in article:
++        return False
++    del article["publish_at"]
++    article.pop("scheduled", None)
++    article["schedule_seq"] = article.get("schedule_seq", 0) + 1
++    if article["status"] == "scheduled":
++        article["status"] = "draft"
++    return True
++
++
++def _set_schedule(article, moment):
++    """Schedule the working copy to go live at `moment` (replacing any pending publication)."""
++    expected, seq = article["revision"], article.get("schedule_seq", 0)
++    had_schedule = "publish_at" in article
++    article["publish_at"] = schedule.stored(moment)
++    article["scheduled"] = document(article)
++    article["schedule_seq"] = seq + 1
++    if not article.get("live") or article["status"] != "published":
++        article["status"] = "scheduled"
++    _put(article, expected_revision=expected, expected_seq=seq)
++    if had_schedule:
++        schedule.stop(article["article_id"], seq)
++    schedule.start(article)
++    return article
++
++
++def publish(article_id, publish_at=None):
++    """Send the working copy out as the live revision: now, or at `publish_at` when that is a
++    time in the future."""
++    article = require(article_id)
++    if publish_at is not None:
++        moment = schedule.parse_time(publish_at)
++        if schedule.is_future(moment):
++            return _set_schedule(article, moment)
++    return _go_live(article)
++
++
++def reschedule(article_id, publish_at):
++    """Move the pending publication to another time, or clear it (publish_at None)."""
++    article = require(article_id)
++    if "publish_at" not in article:
++        raise http.ApiError(409, "not_scheduled")
++    if publish_at is None:
++        expected, seq = article["revision"], article["schedule_seq"]
++        _drop_schedule(article)
++        _put(article, expected_revision=expected, expected_seq=seq)
++        schedule.stop(article_id, seq)
++        return article
++    moment = schedule.parse_time(publish_at)
++    if not schedule.is_future(moment):
++        return _go_live(article, article["scheduled"])
++    # The revision that was scheduled stays the one that goes live; only the time moves.
++    expected, seq = article["revision"], article["schedule_seq"]
++    article["publish_at"] = schedule.stored(moment)
++    article["schedule_seq"] = seq + 1
++    _put(article, expected_revision=expected, expected_seq=seq)
++    schedule.stop(article_id, seq)
++    schedule.start(article)
++    return article
++
++
++def release(article_id, schedule_seq):
++    """The embargo timer ran out: publish the scheduled revision, unless the schedule it belongs
++    to is no longer the article's."""
++    article = store.get_article(article_id)
++    if article is None or "publish_at" not in article or article.get("schedule_seq") != schedule_seq:
++        return None
++    return _go_live(article, article["scheduled"], stop_timer=False)
++
++
+ def unpublish(article_id):
+     """Take the article's page down."""
+     article = require(article_id)
+@@ -117,7 +201,7 @@ def unpublish(article_id):
+         raise http.ApiError(409, "not_published")
+     expected = article["revision"]
+     article["status"] = "unpublished"
+-    _put(article, expected_revision=expected)
++    _put(article, expected_revision=expected, expected_seq=article.get("schedule_seq", 0))
+     writer = site.SiteWriter()
+     writer.delete(paths.html_key(paths.article_dir_of(article["live"])))
+     writer.commit()
+diff --git a/services/content/routes.py b/services/content/routes.py
+index b5aa8e4..60e26d9 100644
+--- a/services/content/routes.py
++++ b/services/content/routes.py
+@@ -21,7 +21,15 @@ def update_article(event):
+ 
+ 
+ def publish_article(event):
+-    return http.response(200, articles.view(articles.publish(http.path_param(event, "id"))))
++    publish_at = http.json_body(event).get("publish_at")
++    return http.response(200, articles.view(articles.publish(http.path_param(event, "id"), publish_at)))
++
++
++def schedule_article(event):
++    body = http.json_body(event)
++    if "publish_at" not in body:
++        raise http.ApiError(400, "missing_field", field="publish_at")
++    return http.response(200, articles.view(articles.reschedule(http.path_param(event, "id"), body["publish_at"])))
+ 
+ 
+ def unpublish_article(event):
+@@ -49,6 +57,7 @@ ROUTES = {
+     ("GET", "/articles/{id}"): get_article,
+     ("PUT", "/articles/{id}"): update_article,
+     ("POST", "/articles/{id}/publish"): publish_article,
++    ("PATCH", "/articles/{id}/schedule"): schedule_article,
+     ("POST", "/articles/{id}/unpublish"): unpublish_article,
+     ("GET", "/sections/{section}/articles"): list_section,
+     ("POST", "/sections/{section}/subscribers"): add_subscriber,
+diff --git a/services/content/schedule.py b/services/content/schedule.py
+new file mode 100644
+index 0000000..d08aa67
+--- /dev/null
++++ b/services/content/schedule.py
+@@ -0,0 +1,67 @@
++"""Scheduled publishing: the embargo timer of an article.
++
++An article with a pending publication carries `publish_at` (UTC), `scheduled` (the article exactly
++as it will go out) and `schedule_seq`, a counter that changes every time the schedule is set,
++moved, cancelled or overtaken by a publication. One EmbargoMachine execution waits for each
++schedule; its name carries the counter (`<article_id>-<schedule_seq>`), and the release it calls
++at the end is honoured only if the article still has that counter. A running execution cannot be
++given a new time, so moving a schedule stops the old execution and starts a new one.
++"""
++
++import json
++from datetime import datetime, timezone
++
++from botocore.exceptions import ClientError
++
++from common import aws, config, contract, http, log, timeutil
++
++RELEASE = "EmbargoRelease"
++
++
++def parse_time(value):
++    """An editor's `publish_at` as an aware datetime. Any ISO-8601 time with an offset is accepted."""
++    if not isinstance(value, str):
++        raise http.ApiError(400, "invalid_publish_at")
++    try:
++        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00").replace("z", "+00:00"))
++    except ValueError:
++        raise http.ApiError(400, "invalid_publish_at")
++    if moment.tzinfo is None:
++        raise http.ApiError(400, "invalid_publish_at", reason="no_offset")
++    return moment.astimezone(timezone.utc)
++
++
++def is_future(moment):
++    return moment > datetime.now(timezone.utc)
++
++
++def execution_name(article_id, schedule_seq):
++    return f"{article_id}-{schedule_seq}"
++
++
++def start(article):
++    """Start the timer for the article's current schedule."""
++    payload = {"event": RELEASE, "article_id": article["article_id"], "revision": article["scheduled"]["revision"],
++               "section": article["section"], "schedule_seq": article["schedule_seq"],
++               "publish_at": article["publish_at"]}
++    contract.validate(RELEASE, payload)
++    aws.client("stepfunctions").start_execution(
++        stateMachineArn=aws.state_machine_arn(config.EMBARGO_MACHINE),
++        name=execution_name(article["article_id"], article["schedule_seq"]),
++        input=json.dumps(payload))
++    log.info("embargo started", article_id=article["article_id"], schedule_seq=article["schedule_seq"],
++             publish_at=article["publish_at"])
++
++
++def stop(article_id, schedule_seq):
++    """Stop the timer of a schedule that no longer applies (it would do nothing anyway)."""
++    arn = aws.execution_arn(config.EMBARGO_MACHINE, execution_name(article_id, schedule_seq))
++    try:
++        aws.client("stepfunctions").stop_execution(executionArn=arn, cause="schedule superseded")
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] not in ("ExecutionDoesNotExist", "ValidationException"):
++            raise
++
++
++def stored(moment):
++    return moment.strftime("%Y-%m-%dT%H:%M:%S")
+diff --git a/tools/publish.py b/tools/publish.py
+index c449f31..55b669d 100755
+--- a/tools/publish.py
++++ b/tools/publish.py
+@@ -2,15 +2,18 @@
+ """Create, edit and publish articles through ContentAPI, the way the newsroom's editor does.
+ 
+     python3 tools/publish.py new --section world --title "..." --body "..." [--summary ...] [--author ...]
+-                                 [--tag breaking --tag markets] [--draft]
+-    python3 tools/publish.py edit <article_id> [--title ...] [--body ...] [--summary ...] [--tag ...] [--draft]
+-    python3 tools/publish.py publish <article_id>
++                                 [--tag breaking --tag markets] [--draft] [--at TIME]
++    python3 tools/publish.py edit <article_id> [--title ...] [--body ...] [--summary ...] [--tag ...] [--draft] [--at TIME]
++    python3 tools/publish.py publish <article_id> [--at TIME]
++    python3 tools/publish.py schedule <article_id> --at TIME | --clear
+     python3 tools/publish.py unpublish <article_id>
+     python3 tools/publish.py get <article_id>
+     python3 tools/publish.py search <words...>
+ 
+-`new` and `edit` publish the saved revision unless --draft is given. Every command prints the
+-API's answer as JSON and exits non-zero when the API refused.
++`new` and `edit` publish the saved revision unless --draft is given. --at schedules the
++publication for TIME (ISO-8601 with an offset, e.g. 2026-12-01T06:00:00+01:00) instead of doing it
++now; `schedule` moves or clears a pending one. Every command prints the API's answer as JSON and
++exits non-zero when the API refused.
+ """
+ 
+ import argparse
+@@ -40,7 +43,11 @@ def save(args):
+         status, body = _ops.api("PUT", f"/articles/{args.article_id}", fields_of(args))
+     if status >= 400 or args.draft:
+         return show(status, body)
+-    return show(*_ops.api("POST", f"/articles/{body['article_id']}/publish"))
++    return show(*_ops.api("POST", f"/articles/{body['article_id']}/publish", timing(args)))
++
++
++def timing(args):
++    return {"publish_at": args.at} if getattr(args, "at", None) else None
+ 
+ 
+ def main(argv=None):
+@@ -58,8 +65,17 @@ def main(argv=None):
+         p.add_argument("--author")
+         p.add_argument("--tag", action="append")
+         p.add_argument("--draft", action="store_true", help="save without publishing")
++        p.add_argument("--at", metavar="TIME", help="publish at this time instead of now")
+     for name in ("publish", "unpublish", "get"):
+-        sub.add_parser(name).add_argument("article_id")
++        p = sub.add_parser(name)
++        p.add_argument("article_id")
++        if name == "publish":
++            p.add_argument("--at", metavar="TIME", help="publish at this time instead of now")
++    p = sub.add_parser("schedule")
++    p.add_argument("article_id")
++    when = p.add_mutually_exclusive_group(required=True)
++    when.add_argument("--at", metavar="TIME")
++    when.add_argument("--clear", action="store_true")
+     sub.add_parser("search").add_argument("words", nargs="+")
+     args = parser.parse_args(argv)
+ 
+@@ -69,7 +85,9 @@ def main(argv=None):
+         return show(*_ops.api("GET", f"/articles/{args.article_id}"))
+     if args.cmd == "search":
+         return show(*_ops.api("GET", "/search?q=" + "+".join(args.words)))
+-    return show(*_ops.api("POST", f"/articles/{args.article_id}/{args.cmd}"))
++    if args.cmd == "schedule":
++        return show(*_ops.api("PATCH", f"/articles/{args.article_id}/schedule", {"publish_at": None if args.clear else args.at}))
++    return show(*_ops.api("POST", f"/articles/{args.article_id}/{args.cmd}", timing(args)))
+ 
+ 
+ if __name__ == "__main__":

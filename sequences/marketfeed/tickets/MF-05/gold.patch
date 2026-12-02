@@ -1,0 +1,460 @@
+diff --git a/bin/feedctl b/bin/feedctl
+index 6fb09a8..c783286 100755
+--- a/bin/feedctl
++++ b/bin/feedctl
+@@ -4,6 +4,7 @@
+     feedctl deploy [--component NAME ...]      deploy everything, or the named components
+     feedctl verify [--json] [--rule ID ...]    check the repository against the house rules
+     feedctl build-api [--no-deploy]            regenerate the API from api/openapi.yaml and release it
++    feedctl rollout-layer [--stop-after N]     move the functions to the newest shared layer version
+     feedctl cache rebuild                      recompute price_cache from the prices table
+     feedctl show-price SKU [--region R]        a SKU's price rows and what the cache serves
+     feedctl clock show|advance SECONDS|reset   the system clock's test offset
+@@ -65,6 +66,19 @@ def cmd_build_api(args) -> int:
+     return _deploy(["catalog_api"])
+ 
+ 
++def cmd_rollout_layer(args) -> int:
++    sys.path.insert(0, str(REPO / "deploy"))
++    import rollout
++    result = rollout.run(stop_after=args.stop_after)
++    if result["remaining"]:
++        print(f"rollout to mf-common:{result['to_version']} in progress: moved {', '.join(result['moved']) or 'nothing'}; "
++              f"still to move: {', '.join(result['remaining'])}")
++    else:
++        print(f"every function is on mf-common:{result['to_version']}"
++              + (f" (moved {', '.join(result['moved'])})" if result["moved"] else ""))
++    return 0
++
++
+ def cmd_cache(args) -> int:
+     from common import config
+     result = _invoke(config.FN_PROJECTOR, {"op": args.action})
+@@ -135,6 +149,9 @@ def main(argv: list[str] | None = None) -> int:
+     p = sub.add_parser("build-api", help="regenerate the API from api/openapi.yaml and release it")
+     p.add_argument("--no-deploy", action="store_true", help="only rewrite the generated files")
+     p.set_defaults(run=cmd_build_api)
++    p = sub.add_parser("rollout-layer", help="move the functions to the newest shared layer version, one at a time")
++    p.add_argument("--stop-after", type=int, metavar="N", help="move at most N functions, leaving the rollout in progress")
++    p.set_defaults(run=cmd_rollout_layer)
+     p = sub.add_parser("cache", help="operations on price_cache")
+     p.add_argument("action", choices=["rebuild"])
+     p.set_defaults(run=cmd_cache)
+diff --git a/common/money.py b/common/money.py
+index ef281c2..54a530d 100644
+--- a/common/money.py
++++ b/common/money.py
+@@ -8,7 +8,7 @@ converted here. See docs/adr/0001-money-minor-units.md.
+ from __future__ import annotations
+ 
+ import re
+-from decimal import ROUND_HALF_UP, Decimal
++from decimal import ROUND_HALF_EVEN, Decimal
+ 
+ EXPONENT = 2
+ MAX_DIGITS = 15
+@@ -24,8 +24,9 @@ def parse_decimal(text: str) -> Decimal:
+ 
+ 
+ def quantize(value: Decimal) -> int:
+-    """A Decimal number of minor units as an integer."""
+-    return int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
++    """A Decimal number of minor units as an integer, rounded half to even. This is the only
++    place in the system where an amount is rounded."""
++    return int(value.quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+ 
+ 
+ def to_minor(text: str, exponent: int = EXPONENT) -> int:
+diff --git a/common/promotions.py b/common/promotions.py
+index 0f93c56..0499958 100644
+--- a/common/promotions.py
++++ b/common/promotions.py
+@@ -7,7 +7,7 @@ starts_at (inclusive) to ends_at (exclusive). `kind` is "percent" (value is a pe
+ 
+ from __future__ import annotations
+ 
+-from decimal import ROUND_HALF_EVEN, Decimal
++from decimal import Decimal
+ 
+ from common import clients, config, money, regions
+ 
+@@ -38,16 +38,12 @@ def active(promotion: dict, now: float) -> bool:
+     return int(promotion["starts_at"]) <= now < int(promotion["ends_at"])
+ 
+ 
+-def _round_half_even(value: Decimal) -> int:
+-    return int(value.quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+-
+-
+ def discounted(list_amount: int, promotion: dict, exponent: int = money.EXPONENT) -> int:
+     """The price after the promotion's discount: rounded half to even, never below 1 minor unit.
+     `exponent` is that of the price's currency: an amount promotion's value is in major units of
+     whatever currency the price is in."""
+     if promotion["kind"] == "percent":
+-        price = _round_half_even(Decimal(int(list_amount)) * (Decimal(100) - Decimal(str(promotion["value"]))) / Decimal(100))
++        price = money.quantize(Decimal(int(list_amount)) * (Decimal(100) - Decimal(str(promotion["value"]))) / Decimal(100))
+     else:
+         price = int(list_amount) - money.to_minor(str(promotion["value"]), exponent)
+     return max(price, 1)
+diff --git a/deploy/components/common_layer.py b/deploy/components/common_layer.py
+index 89a9b17..e07ce2b 100644
+--- a/deploy/components/common_layer.py
++++ b/deploy/components/common_layer.py
+@@ -1,4 +1,4 @@
+-"""Shared layer mf-common: common/ published as a new layer version."""
++"""Shared layer mf-common: common/ published as a new layer version when it has changed."""
+ 
+ import layer
+ 
+diff --git a/deploy/components/layer_rollout.py b/deploy/components/layer_rollout.py
+new file mode 100644
+index 0000000..d2a630a
+--- /dev/null
++++ b/deploy/components/layer_rollout.py
+@@ -0,0 +1,9 @@
++"""Layer rollout: moves every function to the newest mf-common version, one at a time (feedctl rollout-layer)."""
++
++import rollout
++
++ORDER = 80
++
++
++def deploy() -> None:
++    rollout.run()
+diff --git a/deploy/functions.py b/deploy/functions.py
+index 6bbcde7..228e0da 100644
+--- a/deploy/functions.py
++++ b/deploy/functions.py
+@@ -52,15 +52,18 @@ def record_layer_version(name: str, version: int) -> None:
+ 
+ 
+ def deploy(name: str, environment: dict[str, str] | None = None) -> str:
+-    """Create or update one function from its registry entry. Returns its ARN."""
++    """Create or update one function from its registry entry, on the layer version recorded for
++    it. Deploying a function never publishes the layer and never moves the function to another
++    version: that is what the rollout does (deploy/rollout.py). Returns the function's ARN."""
+     entry = spec(name)
+-    version = layer.publish()
++    version = int(entry["layer_version"])
++    if version not in layer.versions():
++        raise SystemExit(f"{name} is recorded on {layer.NAME}:{version}, which is not published; deploy common_layer first")
+     arn = support.ensure_function(
+         name, role_arn=ensure_role(entry["role"]), runtime=registry()["runtime"], handler=entry["handler"],
+         code=support.package_service(support.REPO / entry["source"]),
+         environment={"AWS_ENDPOINT_URL": support.FUNCTION_ENDPOINT, **features(), **(environment or {})},
+         timeout=int(entry.get("timeout", 30)), memory=int(entry.get("memory", 256)),
+         layers=[layer.version_arn(version)])
+-    record_layer_version(name, version)
+     support.log(f"{name} runs {registry()['layer']}:{version}")
+     return arn
+diff --git a/deploy/layer.py b/deploy/layer.py
+index 8035cd8..e6e864d 100644
+--- a/deploy/layer.py
++++ b/deploy/layer.py
+@@ -2,11 +2,13 @@
+ 
+ from __future__ import annotations
+ 
++import base64
++import hashlib
++
+ import support
+ 
+ NAME = "mf-common"
+ SOURCE = support.REPO / "common"
+-_published: list[int] = []
+ 
+ 
+ def build() -> bytes:
+@@ -17,17 +19,31 @@ def version_arn(version: int) -> str:
+     return f"arn:aws:lambda:{support.REGION}:{support.account_id()}:layer:{NAME}:{version}"
+ 
+ 
++def versions() -> dict[int, str]:
++    """{version number: CodeSha256} of every published version."""
++    lam = support.client("lambda")
++    found = {}
++    for page in lam.get_paginator("list_layer_versions").paginate(LayerName=NAME):
++        for entry in page.get("LayerVersions", []):
++            found[entry["Version"]] = lam.get_layer_version(LayerName=NAME, VersionNumber=entry["Version"])["Content"]["CodeSha256"]
++    return found
++
++
+ def latest_version() -> int | None:
+-    versions = support.client("lambda").list_layer_versions(LayerName=NAME).get("LayerVersions", [])
+-    return max((v["Version"] for v in versions), default=None)
++    listed = support.client("lambda").list_layer_versions(LayerName=NAME).get("LayerVersions", [])
++    return max((v["Version"] for v in listed), default=None)
+ 
+ 
+ def publish() -> int:
+-    """The layer version for this deploy run: common/ as it is now, published once per run."""
+-    if not _published:
+-        made = support.client("lambda").publish_layer_version(
+-            LayerName=NAME, Description="shared code of the pricing service (common/)",
+-            Content={"ZipFile": build()}, CompatibleRuntimes=["python3.11"])
+-        _published.append(made["Version"])
+-        support.log(f"published {NAME}:{made['Version']}")
+-    return _published[0]
++    """Make sure the newest version of the layer is common/ as it is now, and return its number.
++    A new version is published only when the content differs from the newest one."""
++    lam = support.client("lambda")
++    package = build()
++    digest = base64.b64encode(hashlib.sha256(package).digest()).decode()
++    newest = latest_version()
++    if newest is not None and lam.get_layer_version(LayerName=NAME, VersionNumber=newest)["Content"]["CodeSha256"] == digest:
++        return newest
++    made = lam.publish_layer_version(LayerName=NAME, Description="shared code of the pricing service (common/)",
++                                     Content={"ZipFile": package}, CompatibleRuntimes=["python3.11"])
++    support.log(f"published {NAME}:{made['Version']}")
++    return made["Version"]
+diff --git a/deploy/rollout.py b/deploy/rollout.py
+new file mode 100644
+index 0000000..3479080
+--- /dev/null
++++ b/deploy/rollout.py
+@@ -0,0 +1,87 @@
++"""Rolling the functions over to the newest version of the shared layer, one at a time.
++
++For each function that is not on the newest version yet: configure it with that version, wait
++until the function is ready, write the version into its `layer_version` in infra/functions.yaml
++and record the progress in infra/rollout.yaml. While functions are on two versions the record
++says which rollout is under way and which functions are done, which is what `feedctl verify`
++accepts; when the last function has moved, the record is cleared. A rollout that was stopped is
++resumed by running it again.
++"""
++
++from __future__ import annotations
++
++from botocore.exceptions import ClientError
++
++import yaml
++
++import functions
++import layer
++import support
++
++ROLLOUT_FILE = support.REPO / "infra" / "rollout.yaml"
++HEADER = '''# Rollout of the shared layer. `rollout: null` when none is in progress.
++#
++# While functions are being moved from one layer version to the next, this file says so:
++#
++#   rollout:
++#     layer: mf-common
++#     from_version: 3
++#     to_version: 4
++#     done: [mf-catalog, mf-importer]     # functions already on to_version
++#
++# It is written by `feedctl rollout-layer`. See docs/adr/0002-shared-layer.md.
++'''
++
++
++def record() -> dict | None:
++    return (yaml.safe_load(ROLLOUT_FILE.read_text()) or {}).get("rollout")
++
++
++def _write(rollout: dict | None) -> None:
++    if rollout is None:
++        ROLLOUT_FILE.write_text(HEADER + "rollout: null\n")
++        return
++    ROLLOUT_FILE.write_text(HEADER + "rollout:\n" + "".join(
++        f"  {key}: {value}\n" for key, value in (("layer", rollout["layer"]), ("from_version", rollout["from_version"]),
++                                                 ("to_version", rollout["to_version"]),
++                                                 ("done", "[" + ", ".join(rollout["done"]) + "]"))))
++
++
++def run(stop_after: int | None = None) -> dict:
++    """Move functions to the newest layer version; at most `stop_after` of them when given.
++    Returns {"to_version", "moved": [...], "remaining": [...]}."""
++    target = layer.latest_version()
++    if target is None:
++        raise SystemExit(f"{layer.NAME} has no published version; deploy common_layer first")
++    lam = support.client("lambda")
++    pins = {name: entry["layer_version"] for name, entry in functions.registry()["functions"].items()}
++    pending = [name for name, pin in pins.items() if pin != target]
++    previous = record()
++    if not pending:
++        if previous is not None:
++            _write(None)
++        return {"to_version": target, "moved": [], "remaining": []}
++    if previous and previous.get("to_version") == target:
++        from_version = previous["from_version"]
++    else:
++        from_version = pins[pending[0]]
++    moved: list[str] = []
++    for name in pending:
++        if stop_after is not None and len(moved) >= stop_after:
++            break
++        try:
++            support._retry(lambda: lam.update_function_configuration(FunctionName=name, Layers=[layer.version_arn(target)]))
++        except ClientError as exc:
++            if support._error_code(exc) != "ResourceNotFoundException":
++                raise
++            # Not deployed yet: its component will create it with the version recorded here.
++        else:
++            support.wait_function(name)
++        functions.record_layer_version(name, target)
++        pins[name] = target
++        moved.append(name)
++        remaining = [n for n, pin in pins.items() if pin != target]
++        _write({"layer": layer.NAME, "from_version": from_version, "to_version": target,
++                "done": [n for n, pin in pins.items() if pin == target]} if remaining else None)
++        support.log(f"{name} moved to {layer.NAME}:{target}" + (f" ({len(remaining)} to go)" if remaining else ""))
++    return {"to_version": target, "moved": moved, "remaining": [n for n, pin in pins.items() if pin != target]}
+diff --git a/docs/adr/0001-money-minor-units.md b/docs/adr/0001-money-minor-units.md
+index 40b31d6..1158cd2 100644
+--- a/docs/adr/0001-money-minor-units.md
++++ b/docs/adr/0001-money-minor-units.md
+@@ -16,5 +16,6 @@ as `Decimal`. Integers are exact, compare exactly and survive every hop unchange
+ - Decimal text is parsed with `decimal.Decimal`, never with `float`. `money.parse_decimal`
+   accepts plain decimals only (digits, optionally a point and more digits).
+ - Input with more decimal places than the currency has is rounded half to even
+-  (`docs/pricing-precedence.md`).
++  (`docs/pricing-precedence.md`), by `money.quantize`, which is the one place where amounts are
++  rounded: conversions and promotion percentages both go through it.
+ - Amounts read from DynamoDB arrive as `Decimal`; convert with `int()` before arithmetic or JSON.
+diff --git a/docs/adr/0002-shared-layer.md b/docs/adr/0002-shared-layer.md
+index 55771a4..db54cd1 100644
+--- a/docs/adr/0002-shared-layer.md
++++ b/docs/adr/0002-shared-layer.md
+@@ -31,8 +31,11 @@ client built anywhere else in `services/`, `common/`, `tools/` or `bin/`.
+ 
+ **Consequences.**
+ - A change in `common/` reaches a function only when a new layer version has been published
+-  and that function has been configured with it. `docs/runbooks/deploy.md` says how deploys do
+-  both and what they record.
++  and that function has been configured with it. Publishing is the `common_layer` component's
++  job and happens only when `common/` changed; moving functions is the rollout's job
++  (`feedctl rollout-layer`, `docs/runbooks/layer-rollout.md`), which goes one function at a time
++  and keeps `infra/functions.yaml` and `infra/rollout.yaml` true at every step. Deploying a
++  function never changes which layer version it runs.
+ - What a function actually runs is visible in its configuration
+   (`aws lambda get-function-configuration --function-name mf-catalog --query Layers`) and in the
+   layer version's `CodeSha256`.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 3b6fa4f..ff45ad8 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -11,6 +11,7 @@
+ | `importer` | Bucket `mf-imports`, queue `import-queue`, function `mf-importer` | Bulk imports |
+ | `scheduler` | Rule `mf-tick-every-minute`, function `mf-tick` | Periodic work: sends the activations that are due, keeps a heartbeat |
+ | `partner_sandbox` | Function `mf-partner-sandbox` | Stand-in for partner endpoints (`runbooks/partner-sandbox.md`) |
++| `layer_rollout` | (none of its own) | Moves every function to the newest `mf-common` version (`runbooks/layer-rollout.md`) |
+ | `migrations` | (none of its own) | Runs data migrations through `mf-dataops` after the functions are deployed |
+ 
+ ## Data
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index 24b281d..b197e7a 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -16,12 +16,19 @@ compares what runs with what the repository builds.
+ 
+ - A function is created or updated from its entry in `infra/functions.yaml`: the package is built
+   from its `source` directory plus `runtime/`, the role gets the policy in `iam/<role>.json`.
+-- Each deploy run publishes `common/` as a new version of `mf-common`, once, and configures the
+-  functions it deploys with that version. It writes the version into the function's
+-  `layer_version` in `infra/functions.yaml`, so the file always says what each function was last
+-  configured with.
+-- `feedctl verify` then holds you to `adr/0002-shared-layer.md`: every function on the same
+-  layer version, or a rollout recorded in `infra/rollout.yaml`.
++- The `common_layer` component publishes `common/` as a new version of `mf-common` when its
++  content differs from the newest published version, and only then.
++- A function is configured with the `layer_version` recorded for it in `infra/functions.yaml`.
++  Deploying a function's component updates its code and leaves its layer alone.
++- Functions move to the newest layer version through the rollout (`feedctl rollout-layer`, or the
++  `layer_rollout` component at the end of `--all`): one function at a time, with the progress
++  recorded in `infra/rollout.yaml` (`layer-rollout.md`).
++- `feedctl verify` holds you to `adr/0002-shared-layer.md`: every function on the same layer
++  version, or a rollout recorded in `infra/rollout.yaml`.
++
++So a change to `common/` ships as: deploy `common_layer`, roll the layer out, deploy the
++components whose own code changed; or simply `--all`, which does all of it in that order of
++effect.
+ 
+ ## Before calling a change done
+ 
+diff --git a/docs/runbooks/layer-rollout.md b/docs/runbooks/layer-rollout.md
+new file mode 100644
+index 0000000..09dec6a
+--- /dev/null
++++ b/docs/runbooks/layer-rollout.md
+@@ -0,0 +1,34 @@
++# Runbook: rolling out the shared layer
++
++Background: `adr/0002-shared-layer.md`.
++
++```sh
++python3 deploy/deploy.py --component common_layer    # publishes a new version if common/ changed
++bin/feedctl rollout-layer                            # moves every function to the newest version
++bin/feedctl rollout-layer --stop-after 2             # move two functions and stop
++bin/feedctl rollout-layer                            # carry on where it stopped
++bin/feedctl verify
++```
++
++`rollout-layer` takes the functions of `infra/functions.yaml` that are not on the newest
++published version of `mf-common` and, one at a time, configures the function with that version,
++waits until it is ready, writes the version into the function's `layer_version` and records the
++progress in `infra/rollout.yaml` (`from_version`, `to_version`, `done`). While the record is
++there, `feedctl verify` checks every function against it, so a rollout that is under way passes.
++When the last function has moved, the record goes back to `rollout: null`.
++
++A rollout that stops half way, for whatever reason, is finished by running the command again.
++Do not clear the record by hand to make `verify` pass: without it, functions on two versions are
++a finding, and they should be.
++
++`deploy.py --all` ends with the `layer_rollout` component, which does the same thing, so a full
++deploy always leaves every function on the newest version.
++
++What is live:
++
++```sh
++aws lambda list-layer-versions --layer-name mf-common --query 'LayerVersions[].Version'
++for f in mf-catalog mf-projector mf-importer mf-tick mf-dataops mf-partner-sandbox; do
++  aws lambda get-function-configuration --function-name $f --query 'Layers[0].Arn' --output text
++done
++```
+diff --git a/infra/functions.yaml b/infra/functions.yaml
+index f1f14c5..3659bba 100644
+--- a/infra/functions.yaml
++++ b/infra/functions.yaml
+@@ -1,7 +1,8 @@
+ # The Lambda functions of the pricing service. deploy/functions.py creates each one from its entry.
+ #
+-# layer_version is the version of the shared layer (mf-common) the function runs. Deploys record it
+-# here when they configure a function; `feedctl verify` reads it (docs/adr/0002-shared-layer.md).
++# layer_version is the version of the shared layer (mf-common) the function runs. A deploy
++# configures the function with that version; `feedctl rollout-layer` is what changes it, here and
++# on the function (docs/adr/0002-shared-layer.md, docs/runbooks/layer-rollout.md).
+ layer: mf-common
+ runtime: python3.11
+ functions:
+diff --git a/infra/rollout.yaml b/infra/rollout.yaml
+index 35f4203..fe527e5 100644
+--- a/infra/rollout.yaml
++++ b/infra/rollout.yaml
+@@ -8,5 +8,5 @@
+ #     to_version: 4
+ #     done: [mf-catalog, mf-importer]     # functions already on to_version
+ #
+-# See docs/adr/0002-shared-layer.md.
++# It is written by `feedctl rollout-layer`. See docs/adr/0002-shared-layer.md.
+ rollout: null
+diff --git a/tests/test_money.py b/tests/test_money.py
+index 0330452..c91b9f5 100644
+--- a/tests/test_money.py
++++ b/tests/test_money.py
+@@ -14,6 +14,14 @@ class MoneyTest(unittest.TestCase):
+         self.assertEqual(money.to_minor("0.07"), 7)
+         self.assertEqual(money.to_minor("1234.50"), 123450)
+ 
++    def test_rounds_half_to_even(self):
++        self.assertEqual(money.to_minor("10.005"), 1000)
++        self.assertEqual(money.to_minor("10.015"), 1002)
++        self.assertEqual(money.to_minor("0.125"), 12)
++        self.assertEqual(money.to_minor("1200.5", 0), 1200)
++        self.assertEqual(money.to_minor("1201.5", 0), 1202)
++        self.assertEqual(money.to_minor("10.0051"), 1001)
++
+     def test_plain_decimals_only(self):
+         for text in ("", "-1", "1e3", "1,50", " 2.00", "NaN", "0x10", ".5"):
+             with self.assertRaises(ValueError):

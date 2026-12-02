@@ -1,0 +1,628 @@
+diff --git a/README.md b/README.md
+index 56e5f9d..cf41d8d 100644
+--- a/README.md
++++ b/README.md
+@@ -65,6 +65,7 @@ a function cannot read `contracts/`, `alerts/` or `config/` at run time, and its
+ | 70 | `query_api` | `fp-query`, `QueryAPI` (`GET /devices/{id}/readings`, stage `prod`) |
+ | 80 | `seed` | `fp-seeder`, and the seed data on a new account |
+ | 85 | `recompute` | `fp-recompute` (rebuilds aggregates of a period from the archive) |
++| 86 | `archive_repair` | `fp-archive-repair` (rewrites the archive objects of a day into the layout rule) |
+ | 90 | `alerts` | SNS `fp-alerts`, SQS `fp-alert-events`, `fp-incident`, table `incidents`, the compiled alarms |
+ 
+ ## Where to read more
+diff --git a/common/archive.py b/common/archive.py
+new file mode 100644
+index 0000000..70e8b5b
+--- /dev/null
++++ b/common/archive.py
+@@ -0,0 +1,98 @@
++"""The archive, s3://fp-archive/raw/YYYY/MM/DD/... (docs/adr/0007-archive-layout.md).
++
++An object holds stream records as JSON documents. Objects written since the framing fix are
++newline-delimited, one reading per line; older objects have the documents back to back with
++nothing (or stray whitespace) between them. `documents` reads both.
++
++A reading belongs under the prefix of the date of its own `ts`. Objects from before that rule
++was enforced are filed under the day they were written, so a reading can sit under the day after
++it was taken until that day has been repaired (tools/archive_repair.py); readers therefore look
++at the day after a period as well and select by `ts`.
++"""
++
++from __future__ import annotations
++
++import json
++from concurrent.futures import ThreadPoolExecutor
++
++from common import aws, timeutil
++
++BUCKET = "fp-archive"
++
++
++class Unreadable(ValueError):
++    """Part of an object is not JSON; `position` is where the readable part ends."""
++
++    def __init__(self, position: int):
++        super().__init__(f"not JSON at character {position}")
++        self.position = position
++
++
++def spans(text: str) -> list[tuple[int, int, object]]:
++    """(start, end, document) for every JSON document in the text, in order. Raises Unreadable."""
++    decoder = json.JSONDecoder()
++    position, end, found = 0, len(text), []
++    while position < end:
++        if text[position] in " \t\r\n":
++            position += 1
++            continue
++        try:
++            document, stop = decoder.raw_decode(text, position)
++        except ValueError as exc:
++            raise Unreadable(position) from exc
++        found.append((position, stop, document))
++        position = stop
++    return found
++
++
++def documents(body: bytes, *, strict: bool = False) -> list:
++    """The JSON documents in an archive object. With strict=False an unreadable tail is dropped."""
++    text = body.decode("utf-8", errors="replace")
++    try:
++        return [document for _, _, document in spans(text)]
++    except Unreadable as exc:
++        if strict:
++            raise
++        return [document for _, _, document in spans(text[:exc.position])]
++
++
++def is_reading(document) -> bool:
++    return (isinstance(document, dict) and isinstance(document.get("device_id"), str)
++            and isinstance(document.get("ts"), (int, float)) and not isinstance(document.get("ts"), bool)
++            and isinstance(document.get("metrics"), dict))
++
++
++def keys_of_day(day: int) -> list[str]:
++    """Keys under raw/YYYY/MM/DD/ of the day that contains `day` (epoch seconds)."""
++    keys = []
++    prefix = f"raw/{timeutil.date_path(day)}/"
++    for page in aws.client("s3").get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=prefix):
++        keys += [entry["Key"] for entry in page.get("Contents", [])]
++    return keys
++
++
++def readings(start: int, end: int, device_id: str | None = None) -> list[dict]:
++    """Every archived reading with start <= ts < end (of one device, if given), each one once,
++    in time order."""
++    s3 = aws.client("s3")
++    needle = device_id.encode() if device_id else None
++    keys = []
++    day = timeutil.day_start(start)
++    while day <= timeutil.day_start(end - 1) + 86400:
++        keys += keys_of_day(day)
++        day += 86400
++
++    def load(key: str) -> list[dict]:
++        body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
++        if needle and needle not in body:
++            return []
++        return [d for d in documents(body) if is_reading(d) and start <= d["ts"] < end
++                and (device_id is None or d["device_id"] == device_id)]
++
++    with ThreadPoolExecutor(max_workers=8) as pool:
++        loaded = list(pool.map(load, keys))
++    unique = {}
++    for batch in loaded:
++        for reading in batch:
++            unique[json.dumps(reading, sort_keys=True)] = reading
++    return sorted(unique.values(), key=lambda r: (r["ts"], r.get("received_at", 0)))
+diff --git a/deploy/components/archive_repair.py b/deploy/components/archive_repair.py
+new file mode 100644
+index 0000000..54a8b7f
+--- /dev/null
++++ b/deploy/components/archive_repair.py
+@@ -0,0 +1,9 @@
++"""Maintenance: fp-archive-repair, which rewrites the archive objects of a day into the layout rule."""
++
++import support
++
++ORDER = 86
++
++
++def deploy() -> None:
++    support.deploy_service("fp-archive-repair", "archive_repair", timeout=600, memory=512)
+diff --git a/docs/adr/0007-archive-layout.md b/docs/adr/0007-archive-layout.md
+index 9919156..01e1bae 100644
+--- a/docs/adr/0007-archive-layout.md
++++ b/docs/adr/0007-archive-layout.md
+@@ -16,11 +16,24 @@ readings themselves, by day.
+   which batches them into objects. The delivery stream names an object after the time it writes
+   it: `raw/YYYY/MM/DD/HH/telemetry-archive-<time>-<id>`. A reading of any other day is written by
+   `fp-archiver` itself under the date it was taken: `raw/YYYY/MM/DD/late/fp-archiver-<time>-<id>`.
++- An object is newline-delimited JSON: one reading per line, every line ends with a newline.
++  The delivery stream joins the records it is handed without adding anything, so `fp-archiver`
++  ends every record with the newline itself.
+ - An archived reading is the stream record, unchanged: fields that later become obsolete (a
+   retired metric, for example) stay as they were written.
+ - Nothing rewrites or deletes archive objects except a reviewed maintenance function
+   (ADR 0006).
+ 
++## Repair
++
++Objects written before these rules held are not uniform: readings back to back with nothing
++between them, objects filed under the day they were written rather than the day of the readings,
++fields that are no longer written. `fp-archive-repair` (`tools/archive_repair.py --date`)
++rewrites the objects filed under one day: readings keep their exact text, go to
++`raw/<date of the reading>/repaired/<digest>.ndjson`, and the original is deleted only after the
++new objects have been read back and a manifest (`manifests/repair/<date>/<digest>.json`) has been
++written. An object that cannot be read completely is left alone and reported.
++
+ ## Consequences
+ 
+ Rebuilding aggregates for a period means reading the objects of the dates it covers.
+diff --git a/docs/api/query.md b/docs/api/query.md
+index 2300ce4..12265a4 100644
+--- a/docs/api/query.md
++++ b/docs/api/query.md
+@@ -13,6 +13,16 @@ No credentials are needed.
+ | `res` | optional | `1m` (default) or `1h` |
+ | `from`, `to` | optional | epoch seconds; a bucket is returned when `from <= t < to`. Default: the last hour for `1m`, the last 48 hours for `1h`. At most 6 hours for `1m` and 8 days for `1h`. |
+ 
++With `res=raw` the API returns the device's readings themselves, read from the archive:
++`GET /devices/{id}/readings?res=raw&from=<epoch>&to=<epoch>` (`from` and `to` required, at most
++24 hours apart; no `metric` or `agg`). The answer is
++`{"device_id": ..., "res": "raw", "from": ..., "to": ..., "readings": [{"ts": ..., "metrics": {...}}, ...]}`,
++every archived reading with `from <= ts < to` once, oldest first. It reaches back as far as the
++archive does, long after minute aggregates have expired.
++
++A minute aggregate is served until it expires (`minute_retention_sec` after its minute); the API
++never returns an expired one, even while the table still holds it.
++
+ ## Metrics
+ 
+ | Metric | Unit | Per minute (`res=1m`) | Per hour (`res=1h`) | Status |
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 96422d9..d90da3f 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -63,7 +63,9 @@ a new ALARM after the incident was closed opens a new row.
+ Objects are written by the delivery stream `telemetry-archive` as
+ `raw/YYYY/MM/DD/HH/telemetry-archive-<time>-<id>` (readings of the current day), and by
+ `fp-archiver` as `raw/YYYY/MM/DD/late/fp-archiver-<time>-<id>` (readings that arrive on a later
+-day than they were taken). Either way the date in the key is the date of the readings. An object holds stream records
++day than they were taken). Either way the date in the key is the date of the readings, and an object is newline-delimited
++JSON, one reading per line. Days that have been repaired also have
++`raw/YYYY/MM/DD/repaired/<digest>.ndjson`; the manifests of repairs are under `manifests/repair/`. An object holds stream records
+ (`common/stream.py`): `device_id`, `model`, `ts`, `metrics`, `received_at`.
+ See `docs/adr/0007-archive-layout.md`.
+ 
+diff --git a/docs/runbooks/archive.md b/docs/runbooks/archive.md
+index e2351a8..cc6bda2 100644
+--- a/docs/runbooks/archive.md
++++ b/docs/runbooks/archive.md
+@@ -10,3 +10,20 @@ aws s3 cp s3://fp-archive/raw/2026/03/09/14/<object> - | head -c 600
+ - The daily export reads one day by prefix: `raw/YYYY/MM/DD/`.
+ - The deploy identity can read the bucket but not write to it or delete from it.
+ - `aws logs tail /aws/lambda/fp-archiver --since 10m` shows the batches.
++
++## Repairing a day
++
++Objects from before the layout rules were enforced (ADR 0007) are repaired day by day:
++
++```sh
++tools/archive_repair.py --date 2026-03-09
++```
++
++It invokes `fp-archive-repair` for the objects filed under `raw/2026/03/09/`. Readings taken on
++another day (uploads after midnight are filed under the next day) move to their own day, so to
++complete a day, repair the day after it as well. The answer lists how many objects were
++rewritten or left unchanged and which were skipped because they could not be read completely;
++those stay where they are for a person to look at. Running it again changes nothing.
++
++The raw readings of a device are also available through the query API (`res=raw`,
++`docs/api/query.md`).
+diff --git a/docs/runbooks/operator-tools.md b/docs/runbooks/operator-tools.md
+index 2b7a95d..80563f7 100644
+--- a/docs/runbooks/operator-tools.md
++++ b/docs/runbooks/operator-tools.md
+@@ -9,6 +9,7 @@ write to a table, the stream or the archive themselves.
+ | `tools/seed.py` | Invokes `fp-seeder` to write the seed data (`seed-data.md`). |
+ | `tools/register_device.py` | Adds a device to the registry through `fp-seeder`. |
+ | `tools/stream_drill.py` | Starts, stops or shows a stream throttling drill (`fault-drills.md`). |
++| `tools/archive_repair.py` | Rewrites the archive objects filed under one day into the layout rule through `fp-archive-repair` (`archive.md`). |
+ | `tools/recompute.py` | Rebuilds the minute and hour aggregates of a period from the archive through `fp-recompute` (`recompute.md`). |
+ | `tools/replay_batch.py` | Delivers a device's records from the stream to `fp-aggregator` again (`replay.md`). |
+ 
+diff --git a/iam/fp-archive-repair.json b/iam/fp-archive-repair.json
+new file mode 100644
+index 0000000..f1e3cb2
+--- /dev/null
++++ b/iam/fp-archive-repair.json
+@@ -0,0 +1,37 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "ListArchive",
++      "Effect": "Allow",
++      "Action": [
++        "s3:ListBucket"
++      ],
++      "Resource": [
++        "arn:aws:s3:::fp-archive"
++      ]
++    },
++    {
++      "Sid": "RewriteArchiveObjects",
++      "Effect": "Allow",
++      "Action": [
++        "s3:DeleteObject",
++        "s3:GetObject",
++        "s3:PutObject"
++      ],
++      "Resource": [
++        "arn:aws:s3:::fp-archive/raw/*"
++      ]
++    },
++    {
++      "Sid": "WriteRepairManifests",
++      "Effect": "Allow",
++      "Action": [
++        "s3:PutObject"
++      ],
++      "Resource": [
++        "arn:aws:s3:::fp-archive/manifests/repair/*"
++      ]
++    }
++  ]
++}
+diff --git a/iam/fp-query.json b/iam/fp-query.json
+index 51361b8..38ff927 100644
+--- a/iam/fp-query.json
++++ b/iam/fp-query.json
+@@ -22,6 +22,18 @@
+         "arn:aws:dynamodb:us-east-1:000000000000:table/readings_1m",
+         "arn:aws:dynamodb:us-east-1:000000000000:table/readings_1h"
+       ]
++    },
++    {
++      "Sid": "ReadArchive",
++      "Effect": "Allow",
++      "Action": [
++        "s3:GetObject",
++        "s3:ListBucket"
++      ],
++      "Resource": [
++        "arn:aws:s3:::fp-archive",
++        "arn:aws:s3:::fp-archive/raw/*"
++      ]
+     }
+   ]
+ }
+diff --git a/services/archive_repair/handler.py b/services/archive_repair/handler.py
+new file mode 100644
+index 0000000..7fc50f7
+--- /dev/null
++++ b/services/archive_repair/handler.py
+@@ -0,0 +1,93 @@
++"""fp-archive-repair: brings the archive objects filed under one day in line with the layout rule.
++
++    {"date": "YYYY-MM-DD"}
++
++Every object under raw/YYYY/MM/DD/ of that date is looked at. An object is fine when it is
++newline-delimited JSON, one reading per line, and all its readings were taken on that date; it is
++left alone. Any other object is rewritten:
++
++1. its readings are grouped by the date of their own `ts`, each kept as the exact text it had;
++2. one object per date is written, newline-delimited, as
++   raw/<date of the readings>/repaired/<digest of the original key>.ndjson
++   (the name depends only on the original key, so a repeated run writes the same objects);
++3. the new objects are read back and compared with what was to be written;
++4. a manifest is written to manifests/repair/<date>/<digest>.json;
++5. only then is the original deleted.
++
++An object that cannot be read completely (cut off, not JSON) is not touched and is reported
++under "skipped". Nothing is lost when the function stops half-way: the original is still there
++and the next run repeats the same steps.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++from datetime import datetime, timezone
++
++from common import archive, aws, log, timeutil
++
++
++def _day(date: str) -> int:
++    return int(datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
++
++
++def _is_fine(text: str, day: int) -> bool:
++    """Newline-delimited, one reading per line, every reading taken on `day`."""
++    if not text or not text.endswith("\n"):
++        return False
++    for line in text[:-1].split("\n"):
++        try:
++            document = json.loads(line)
++        except ValueError:
++            return False
++        if not archive.is_reading(document) or timeutil.day_start(document["ts"]) != day:
++            return False
++    return True
++
++
++def repair_object(key: str, day: int) -> dict:
++    s3 = aws.client("s3")
++    original = s3.get_object(Bucket=archive.BUCKET, Key=key)
++    text = original["Body"].read().decode("utf-8", errors="replace")
++    if _is_fine(text, day):
++        return {"key": key, "action": "unchanged"}
++    by_day: dict[int, list[str]] = {}
++    count = 0
++    for line in text.replace("}{", "}\n{").split("\n"):
++        if not line.strip():
++            continue
++        count += 1
++        try:
++            target_day = timeutil.day_start(json.loads(line)["ts"])
++        except (ValueError, KeyError, TypeError):
++            target_day = day
++        by_day.setdefault(target_day, []).append(line)
++    found = [None] * count
++    digest = hashlib.sha256(key.encode()).hexdigest()[:24]
++    targets = []
++    for target_day, lines in sorted(by_day.items()):
++        target = f"raw/{timeutil.date_path(target_day)}/repaired/{digest}.ndjson"
++        body = ("\n".join(lines) + "\n").encode()
++        s3.put_object(Bucket=archive.BUCKET, Key=target, Body=body)
++        if s3.get_object(Bucket=archive.BUCKET, Key=target)["Body"].read() != body:
++            raise RuntimeError(f"{target} does not read back as written; {key} was left in place")
++        targets.append({"key": target, "readings": len(lines)})
++    s3.put_object(Bucket=archive.BUCKET, Key=f"manifests/repair/{timeutil.date_path(day)}/{digest}.json",
++                  Body=json.dumps({"source": key, "etag": original.get("ETag"), "readings": len(found), "targets": targets,
++                                   "repaired_at": timeutil.iso(timeutil.now())}, indent=1).encode())
++    s3.delete_object(Bucket=archive.BUCKET, Key=key)
++    return {"key": key, "action": "rewritten", "readings": len(found), "targets": [t["key"] for t in targets]}
++
++
++def handler(event, context):
++    date = event["date"]
++    day = _day(date)
++    results = [repair_object(key, day) for key in sorted(archive.keys_of_day(day))]
++    summary = {"date": date, "objects": len(results),
++               "rewritten": sum(1 for r in results if r["action"] == "rewritten"),
++               "unchanged": sum(1 for r in results if r["action"] == "unchanged"),
++               "readings": sum(r.get("readings", 0) for r in results),
++               "skipped": [{"key": r["key"], "reason": r["reason"]} for r in results if r["action"] == "skipped"]}
++    log.event("archive_repair.done", **summary)
++    return summary
+diff --git a/services/archiver/encoding.py b/services/archiver/encoding.py
+index 58c5304..0a6a945 100644
+--- a/services/archiver/encoding.py
++++ b/services/archiver/encoding.py
+@@ -1,4 +1,8 @@
+-"""How a reading is written to the archive: the stream record as compact JSON."""
++"""How a reading is written to the archive: the stream record as compact JSON on a line of its own.
++
++The delivery stream joins the records of a batch without adding anything, so the newline has to
++be part of every record: an object is then newline-delimited JSON, one reading per line.
++"""
+ 
+ from __future__ import annotations
+ 
+@@ -6,4 +10,4 @@ import json
+ 
+ 
+ def encode(reading: dict) -> bytes:
+-    return json.dumps(reading, separators=(",", ":"), sort_keys=True).encode()
++    return json.dumps(reading, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+diff --git a/services/query/handler.py b/services/query/handler.py
+index 242ab83..91ded33 100644
+--- a/services/query/handler.py
++++ b/services/query/handler.py
+@@ -1,6 +1,7 @@
+ """fp-query: GET /devices/{id}/readings on QueryAPI.
+ 
+     ?metric=temperature_c&agg=avg&res=1m|1h[&from=<epoch>&to=<epoch>]
++    ?res=raw&from=<epoch>&to=<epoch>          the readings themselves, from the archive
+ 
+ Contract: docs/api/query.md
+ """
+@@ -8,7 +9,7 @@ Contract: docs/api/query.md
+ from __future__ import annotations
+ 
+ import series
+-from common import devices, http, keys, timeutil
++from common import archive, devices, http, keys, timeutil
+ from metrics_table import HOUR, MINUTE, RETIRED
+ 
+ RESOLUTIONS = {
+@@ -26,10 +27,28 @@ def _int(text, default: int) -> int | None:
+         return None
+ 
+ 
++RAW_MAX_SPAN = 86400
++
++
++def raw(device_id: str, params: dict):
++    """res=raw: the device's readings themselves, from the archive."""
++    start, end = _int(params.get("from"), None), _int(params.get("to"), None)
++    if start is None or end is None or start >= end:
++        return http.response(400, {"error": "bad_range"})
++    if end - start > RAW_MAX_SPAN:
++        return http.response(400, {"error": "range_too_large", "max_seconds": RAW_MAX_SPAN})
++    if devices.get(device_id) is None:
++        return http.response(404, {"error": "unknown_device", "device_id": device_id})
++    readings = [{"ts": r["ts"], "metrics": r["metrics"]} for r in archive.readings(start, end, device_id)]
++    return http.response(200, {"device_id": device_id, "res": "raw", "from": start, "to": end, "readings": readings})
++
++
+ def handler(event, context):
+     device_id = (event.get("pathParameters") or {}).get("id")
+     params = event.get("queryStringParameters") or {}
+     metric, aggregation, resolution = params.get("metric"), params.get("agg"), params.get("res", "1m")
++    if resolution == "raw":
++        return raw(device_id, params)
+     if resolution not in RESOLUTIONS:
+         return http.response(400, {"error": "unsupported_resolution", "supported": sorted(RESOLUTIONS)})
+     spec = RESOLUTIONS[resolution]
+diff --git a/services/query/series.py b/services/query/series.py
+index 966be73..ba29f94 100644
+--- a/services/query/series.py
++++ b/services/query/series.py
+@@ -34,11 +34,14 @@ def points(table: str, stamp: str, device_id: str, metric: str, aggregation: str
+     `stamp` is the item attribute holding the bucket start (minute_ts or hour_ts).
+     """
+     found = []
++    now = timeutil.now()
+     day = timeutil.day_start(start)
+     while day < end:
+         for item in _query(table, keys.partition(device_id, day), "00", "24"):
+             if keys.metric_of(item["sk"]["S"]) != metric:
+                 continue
++            if "expires_at" in item and int(item["expires_at"]["N"]) <= now:
++                continue                           # expired; DynamoDB removes such items some time later
+             bucket = int(item[stamp]["N"])
+             value = _value(item, aggregation)
+             if start <= bucket < end and value is not None:
+diff --git a/services/recompute/archive_reader.py b/services/recompute/archive_reader.py
+deleted file mode 100644
+index 038e72f..0000000
+--- a/services/recompute/archive_reader.py
++++ /dev/null
+@@ -1,68 +0,0 @@
+-"""Reads readings back from the archive (s3://fp-archive/raw/YYYY/MM/DD/...).
+-
+-An object holds stream records as JSON documents, one after the other, with or without
+-whitespace between them. A reading taken on one day can sit under the prefix of a later day (it
+-was written when it arrived), so a period is read from the prefixes of its own dates and of the
+-day after.
+-"""
+-
+-from __future__ import annotations
+-
+-import json
+-from concurrent.futures import ThreadPoolExecutor
+-
+-from common import aws, log, timeutil
+-
+-BUCKET = "fp-archive"
+-
+-
+-def documents(body: bytes):
+-    """The JSON documents in an archive object, in order."""
+-    decoder = json.JSONDecoder()
+-    text = body.decode("utf-8", errors="replace")
+-    position, end = 0, len(text)
+-    while position < end:
+-        while position < end and text[position] in " \t\r\n":
+-            position += 1
+-        if position >= end:
+-            return
+-        try:
+-            document, position = decoder.raw_decode(text, position)
+-        except ValueError:
+-            log.event("archive.unreadable_tail", at=position, length=end)
+-            return
+-        yield document
+-
+-
+-def keys_for(start: int, end: int) -> list[str]:
+-    s3 = aws.client("s3")
+-    keys = []
+-    day = timeutil.day_start(start)
+-    while day <= timeutil.day_start(end - 1) + 86400:
+-        prefix = f"raw/{timeutil.date_path(day)}/"
+-        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=prefix):
+-            keys += [entry["Key"] for entry in page.get("Contents", [])]
+-        day += 86400
+-    return keys
+-
+-
+-def readings(start: int, end: int, device_id: str | None = None) -> list[dict]:
+-    """Every archived reading with start <= ts < end (of one device, if given), each one once."""
+-    s3 = aws.client("s3")
+-    needle = device_id.encode() if device_id else None
+-
+-    def load(key: str) -> list[dict]:
+-        body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
+-        if needle and needle not in body:
+-            return []
+-        return [d for d in documents(body)
+-                if isinstance(d, dict) and isinstance(d.get("ts"), (int, float)) and start <= d["ts"] < end
+-                and isinstance(d.get("metrics"), dict) and (device_id is None or d.get("device_id") == device_id)]
+-
+-    with ThreadPoolExecutor(max_workers=8) as pool:
+-        loaded = list(pool.map(load, keys_for(start, end)))
+-    unique = {}
+-    for batch in loaded:
+-        for reading in batch:
+-            unique[json.dumps(reading, sort_keys=True)] = reading
+-    return sorted(unique.values(), key=lambda r: (r["ts"], r.get("received_at", 0)))
+diff --git a/services/recompute/handler.py b/services/recompute/handler.py
+index 7cd1a12..e36cef7 100644
+--- a/services/recompute/handler.py
++++ b/services/recompute/handler.py
+@@ -13,8 +13,7 @@ from __future__ import annotations
+ 
+ from decimal import Decimal
+ 
+-import archive_reader
+-from common import aws, config, keys, log, timeutil
++from common import archive, aws, config, keys, log, timeutil
+ 
+ MAX_SPAN = 48 * 3600
+ 
+@@ -83,7 +82,7 @@ def handler(event, context):
+     if end <= start or end - start > MAX_SPAN:
+         raise ValueError(f"from/to must span between one hour and {MAX_SPAN // 3600} hours")
+     only = event.get("device_id")
+-    readings = archive_reader.readings(start, end, only)
++    readings = archive.readings(start, end, only)
+     device_ids = {only} if only else {r["device_id"] for r in readings}
+     now = timeutil.now()
+     retention = config.setting_int("minute_retention_sec", 86400)
+diff --git a/tools/archive_repair.py b/tools/archive_repair.py
+new file mode 100755
+index 0000000..57dd870
+--- /dev/null
++++ b/tools/archive_repair.py
+@@ -0,0 +1,38 @@
++#!/usr/bin/env python3
++"""Repair the archive objects filed under one day (invokes fp-archive-repair).
++
++    tools/archive_repair.py --date 2026-03-09
++
++Afterwards every reading that was in an object under raw/2026/03/09/ is in a newline-delimited
++object under the prefix of the date it was taken, exactly once. Safe to run again. Objects that
++could not be read completely are left in place and listed under "skipped"; the tool exits 0 when
++the function ran, and prints its answer (docs/runbooks/archive.md).
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++from datetime import datetime
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from common import aws  # noqa: E402
++
++
++def date(text: str) -> str:
++    return datetime.strptime(text, "%Y-%m-%d").strftime("%Y-%m-%d")
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--date", required=True, type=date, metavar="YYYY-MM-DD")
++    args = parser.parse_args(argv)
++    response = aws.invoker().invoke(FunctionName="fp-archive-repair", Payload=json.dumps({"date": args.date}).encode())
++    print(response["Payload"].read().decode())
++    return 1 if response.get("FunctionError") else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

@@ -1,0 +1,576 @@
+diff --git a/common/keys.py b/common/keys.py
+index bc86919..2bdbdda 100644
+--- a/common/keys.py
++++ b/common/keys.py
+@@ -11,6 +11,8 @@ from common import timeutil
+ MINUTE_TABLE = "readings_1m"
+ HOUR_TABLE = "readings_1h"
+ DEVICE_TABLE = "devices"
++# readings_1h also holds the rollup's work list: pk = "dirty", sk = <device_id>#<hour start>.
++DIRTY_PARTITION = "dirty"
+ INCIDENT_TABLE = "incidents"
+ 
+ 
+diff --git a/common/stream.py b/common/stream.py
+index c80c224..2b46fac 100644
+--- a/common/stream.py
++++ b/common/stream.py
+@@ -5,6 +5,9 @@ A stream record is the reading as accepted by ingest:
+     {"device_id": "dev-0007", "model": "tk-200", "ts": 1764054000,
+      "metrics": {"temperature_c": 21.5, ...}, "received_at": 1764054002.113}
+ 
++A record that ingest took after the late window carries "archive_only": true: it is archived,
++not aggregated (docs/adr/0003-device-time.md).
++
+ Writers reach the stream at STREAM_ENDPOINT_URL when it is set (docs/runbooks/fault-drills.md),
+ otherwise at the account endpoint.
+ """
+diff --git a/deploy/components/archive.py b/deploy/components/archive.py
+index 662cbd4..e351696 100644
+--- a/deploy/components/archive.py
++++ b/deploy/components/archive.py
+@@ -13,7 +13,7 @@ def deploy() -> None:
+     role_arn = support.ensure_role("fp-archive-delivery-role", support.service_trust("firehose.amazonaws.com"),
+                                    inline={"access": policy})
+     support.ensure_delivery_stream(DELIVERY_STREAM, bucket_arn=bucket_arn, role_arn=role_arn, prefix="raw/")
+-    support.deploy_service("fp-archiver", "archiver", environment={"ARCHIVE_DELIVERY_STREAM": DELIVERY_STREAM})
++    support.deploy_service("fp-archiver", "archiver", environment={"ARCHIVE_DELIVERY_STREAM": DELIVERY_STREAM, "ARCHIVE_BUCKET": BUCKET})
+     stream_arn = support.ensure_stream("telemetry", shards=2)
+     support.ensure_mapping("fp-archiver", stream_arn, batch_size=50, StartingPosition="TRIM_HORIZON",
+                            MaximumBatchingWindowInSeconds=1, MaximumRetryAttempts=3)
+diff --git a/docs/adr/0003-device-time.md b/docs/adr/0003-device-time.md
+index 9ae1dce..27b4420 100644
+--- a/docs/adr/0003-device-time.md
++++ b/docs/adr/0003-device-time.md
+@@ -17,6 +17,16 @@ The time a reading reaches the platform says little about when it was taken.
+ - A device clock may run ahead of the platform by at most `max_future_sec`; beyond that the
+   reading is rejected.
+ 
++## How it is done
++
++- Ingest decides: a reading older than the late window is written to the stream with
++  `"archive_only": true` and reported to the device with the note `archived_only`.
++- The aggregator buckets by `ts`, skips `archive_only` records, keeps `last` by device time
++  (`last_ts`), and marks every hour it changes for the rollup.
++- The rollup rolls up marked hours however old they are, besides the hour in progress.
++- The archiver files a reading under the date of `ts`. The delivery stream can only file under
++  the time of writing, so readings of another day are written by the archiver itself.
++
+ ## Consequences
+ 
+ Aggregates of a recent minute or hour can still change for `late_window_sec` after it ended.
+diff --git a/docs/adr/0007-archive-layout.md b/docs/adr/0007-archive-layout.md
+index 110cc55..9919156 100644
+--- a/docs/adr/0007-archive-layout.md
++++ b/docs/adr/0007-archive-layout.md
+@@ -12,9 +12,10 @@ readings themselves, by day.
+ - Every reading that ingest accepts is archived, whether or not it is aggregated.
+ - The archive is `s3://fp-archive/raw/`, with the date in the key: `raw/YYYY/MM/DD/...`. A job
+   that needs a day reads the objects under that day's prefix.
+-- `fp-archiver` hands readings to the delivery stream `telemetry-archive`, which batches them
+-  into objects. The delivery stream names an object after the time it writes it:
+-  `raw/YYYY/MM/DD/HH/telemetry-archive-<time>-<id>`.
++- `fp-archiver` hands readings of the current day to the delivery stream `telemetry-archive`,
++  which batches them into objects. The delivery stream names an object after the time it writes
++  it: `raw/YYYY/MM/DD/HH/telemetry-archive-<time>-<id>`. A reading of any other day is written by
++  `fp-archiver` itself under the date it was taken: `raw/YYYY/MM/DD/late/fp-archiver-<time>-<id>`.
+ - An archived reading is the stream record, unchanged: fields that later become obsolete (a
+   retired metric, for example) stay as they were written.
+ - Nothing rewrites or deletes archive objects except a reviewed maintenance function
+diff --git a/docs/api/ingest.md b/docs/api/ingest.md
+index 1952188..1f708f1 100644
+--- a/docs/api/ingest.md
++++ b/docs/api/ingest.md
+@@ -20,7 +20,7 @@
+ 
+ | Status | Body | When |
+ |---|---|---|
+-| 200 | `{"accepted": <n>, "rejected": [{"index": <i>, "reason": "<code>"}, ...]}` | the batch was processed |
++| 200 | `{"accepted": <n>, "rejected": [{"index": <i>, "reason": "<code>"}, ...], "notes": [{"index": <i>, "note": "<code>"}, ...]}` | the batch was processed |
+ | 400 | `{"error": "malformed_request"}` | the body is not `{"readings": [...]}` |
+ | 400 | `{"error": "too_many_readings", "limit": 500}` | |
+ 
+@@ -28,6 +28,13 @@ A reading is `accepted` once it is on the stream; `accepted` counts them. Every
+ is listed in `rejected` with its position in the request (`index`, from 0, in ascending order)
+ and a reason. One rejected reading does not affect the others.
+ 
++`notes` says something about accepted readings, in ascending order of `index` (`[]` when there
++is nothing to say):
++
++| Note | Meaning |
++|---|---|
++| `archived_only` | the reading is older than `late_window_sec`: it is archived but not aggregated |
++
+ Reason codes:
+ 
+ | Code | Meaning | Resend? |
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 9b5177c..a4782b9 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -24,7 +24,7 @@ three more times; a record that was already applied to an item is skipped there
+ namespace `FleetPulse`, one datapoint per reading.
+ 
+ `fp-rollup` runs every minute (rule `fp-rollup-every-minute`) and builds `readings_1h` from the
+-minute items. Minute items expire (`minute_retention_sec`, DynamoDB TTL on `expires_at`); hour
++minute items: the hour in progress, and every older hour the aggregator has marked as changed. Minute items expire (`minute_retention_sec`, DynamoDB TTL on `expires_at`); hour
+ items are kept.
+ 
+ `fp-query` serves both tables: `GET /devices/{id}/readings` on `QueryAPI`
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 6629f32..081a7ee 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -21,7 +21,7 @@ All times are UTC. A timestamp is epoch seconds unless stated otherwise.
+ | `device_id`, `metric` | | |
+ | `minute_ts` | | start of the minute |
+ | `sum`, `count` | | over the readings of the minute; the average is `sum / count` |
+-| `min`, `max`, `last` | | present for metrics whose registry entry asks for them; `last` is the value of the latest record applied |
++| `min`, `max`, `last` | | present for metrics whose registry entry asks for them; `last` is the value of the reading with the latest device time, `last_ts` |
+ | `hw_<shard id>` | | one attribute per shard that fed the item (for example `hw_shardId-000000000001`): the sequence number of the last record of that shard applied to this item (`docs/adr/0005-idempotent-aggregation.md`) |
+ | `expires_at` | TTL | `minute_ts + minute_retention_sec` |
+ | `updated_at` | | |
+@@ -40,6 +40,10 @@ Nothing else is stored in this table: no markers, no per-record items.
+ | `min`, `max`, `last` | | present for metrics whose registry entry asks for them |
+ | `minutes`, `rolled_at` | | how many minute items went in, and when |
+ 
++The table also carries the rollup's work list: items with `pk` = `dirty` and
++`sk` = `<device_id>#<hour start>`, written by the aggregator for every hour it changes and
++removed by `fp-rollup` when it has rolled the hour up.
++
+ ## incidents: one item per incident
+ 
+ | Attribute | | |
+@@ -54,7 +58,9 @@ Nothing else is stored in this table: no markers, no per-record items.
+ ## The archive: s3://fp-archive/raw/
+ 
+ Objects are written by the delivery stream `telemetry-archive` as
+-`raw/YYYY/MM/DD/HH/telemetry-archive-<time>-<id>`. An object holds stream records
++`raw/YYYY/MM/DD/HH/telemetry-archive-<time>-<id>` (readings of the current day), and by
++`fp-archiver` as `raw/YYYY/MM/DD/late/fp-archiver-<time>-<id>` (readings that arrive on a later
++day than they were taken). Either way the date in the key is the date of the readings. An object holds stream records
+ (`common/stream.py`): `device_id`, `model`, `ts`, `metrics`, `received_at`.
+ See `docs/adr/0007-archive-layout.md`.
+ 
+diff --git a/iam/fp-aggregator.json b/iam/fp-aggregator.json
+index 5e6d201..561058d 100644
+--- a/iam/fp-aggregator.json
++++ b/iam/fp-aggregator.json
+@@ -47,6 +47,16 @@
+       "Resource": [
+         "*"
+       ]
++    },
++    {
++      "Sid": "MarkChangedHours",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:PutItem"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/readings_1h"
++      ]
+     }
+   ]
+ }
+diff --git a/iam/fp-archiver.json b/iam/fp-archiver.json
+index 4d8a965..1754085 100644
+--- a/iam/fp-archiver.json
++++ b/iam/fp-archiver.json
+@@ -24,6 +24,16 @@
+       "Resource": [
+         "arn:aws:firehose:us-east-1:000000000000:deliverystream/telemetry-archive"
+       ]
++    },
++    {
++      "Sid": "FileLateReadings",
++      "Effect": "Allow",
++      "Action": [
++        "s3:PutObject"
++      ],
++      "Resource": [
++        "arn:aws:s3:::fp-archive/raw/*"
++      ]
+     }
+   ]
+ }
+diff --git a/iam/fp-rollup.json b/iam/fp-rollup.json
+index 5d2e526..2bfb279 100644
+--- a/iam/fp-rollup.json
++++ b/iam/fp-rollup.json
+@@ -31,6 +31,17 @@
+       "Resource": [
+         "arn:aws:dynamodb:us-east-1:000000000000:table/readings_1h"
+       ]
++    },
++    {
++      "Sid": "WorkThroughChangedHours",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:DeleteItem",
++        "dynamodb:Query"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/readings_1h"
++      ]
+     }
+   ]
+ }
+diff --git a/services/aggregator/handler.py b/services/aggregator/handler.py
+index 93a0e17..51ba624 100644
+--- a/services/aggregator/handler.py
++++ b/services/aggregator/handler.py
+@@ -7,24 +7,31 @@ import json
+ 
+ import minute_store
+ import publisher
+-from common import log
++from common import log, timeutil
+ 
+ 
+ def handler(event, context):
+     points, applied = [], 0
++    dirty: set[tuple[str, int]] = set()
+     for record in event.get("Records", []):
+         data = record["kinesis"]
+         try:
+             reading = json.loads(base64.b64decode(data["data"]))
+-            reading["device_id"], reading["metrics"]
++            reading["device_id"], reading["metrics"], int(reading["ts"])
+         except (ValueError, KeyError, TypeError):
+             log.event("aggregator.skipped", sequence=data.get("sequenceNumber"))
+             continue
++        if reading.get("archive_only"):
++            continue                                   # beyond the late window: archived, not aggregated
+         shard = str(record.get("eventID", "")).split(":", 1)[0] or "unknown"
+-        newly = minute_store.apply(reading, data["approximateArrivalTimestamp"], shard, data["sequenceNumber"])
++        newly = minute_store.apply(reading, shard, data["sequenceNumber"])
+         applied += newly
++        # Marked even when the record had been applied before: the attempt that applied it may
++        # have died before it got here.
++        dirty.add((reading["device_id"], timeutil.hour_start(int(reading["ts"]))))
+         if newly:
+             points += publisher.datapoints(reading)
++    minute_store.mark_dirty(dirty)
+     publisher.flush(points)
+     log.event("aggregator.batch", records=len(event.get("Records", [])), applied=applied, published=len(points))
+     return {"records": len(event.get("Records", [])), "applied": applied}
+diff --git a/services/aggregator/minute_store.py b/services/aggregator/minute_store.py
+index 57f6151..3b0454e 100644
+--- a/services/aggregator/minute_store.py
++++ b/services/aggregator/minute_store.py
+@@ -1,18 +1,21 @@
+ """Writes to readings_1m: one item per device, minute and metric (docs/data-model.md).
+ 
+-Every item carries `sum` and `count` (an average is sum / count); `min`, `max` and `last` are
+-kept for the metrics that ask for them. `last` is the value of the latest record applied.
++A reading belongs to the minute of its own timestamp (docs/adr/0003-device-time.md). Every item
++carries `sum` and `count` (an average is sum / count); `min`, `max` and `last` are kept for the
++metrics that ask for them. `last` is the value of the reading with the latest device time
++(`last_ts`), whatever the order of arrival.
+ 
+ A stream record is applied to an item at most once (docs/adr/0005-idempotent-aggregation.md):
+ the write that adds it to `sum` and `count` is conditional on the record's sequence number being
+ above the item's high-water mark for the record's shard (attribute hw_<shard id>), and advances
+-the mark in the same call. `min` and `max` are conditional writes that give the same result
+-however often they run, so they are made first and are safe to repeat. Every update is a single
+-UpdateItem call: two invocations working on the same item never overwrite each other's work.
++the mark in the same call. `min`, `max` and `last` are conditional writes that give the same
++result however often they run, so they are made first and are safe to repeat. Every update is a
++single UpdateItem call: two invocations working on the same item never overwrite each other's work.
+ """
+ 
+ from __future__ import annotations
+ 
++import uuid
+ from decimal import Decimal
+ 
+ from botocore.exceptions import ClientError
+@@ -31,20 +34,16 @@ def mark(sequence: str) -> str:
+     return str(sequence).zfill(MARK_WIDTH)
+ 
+ 
+-def _add_once(key: dict, device_id: str, metric: str, minute: int, expires: int, value: Decimal, keep_last: bool,
++def _add_once(key: dict, device_id: str, metric: str, minute: int, expires: int, value: Decimal,
+               shard: str, sequence: str) -> bool:
+     """Add the record to the item unless it (or a later record of its shard) was applied already."""
+     names = dict(_NAMES)
+     names["#hw"] = f"hw_{shard}"
+-    last = ""
+-    if keep_last:
+-        names["#last"] = "last"
+-        last = ", #last = :v"
+     try:
+         aws.client("dynamodb").update_item(
+             TableName=keys.MINUTE_TABLE, Key=key,
+-            UpdateExpression=(f"SET device_id = :d, metric = :m, minute_ts = :t, expires_at = :e, updated_at = :u, "
+-                              f"#hw = :seq{last} ADD #sum :v, #count :one"),
++            UpdateExpression=("SET device_id = :d, metric = :m, minute_ts = :t, expires_at = :e, updated_at = :u, "
++                              "#hw = :seq ADD #sum :v, #count :one"),
+             ConditionExpression="attribute_not_exists(#hw) OR #hw < :seq",
+             ExpressionAttributeNames=names,
+             ExpressionAttributeValues={
+@@ -58,6 +57,20 @@ def _add_once(key: dict, device_id: str, metric: str, minute: int, expires: int,
+     return True
+ 
+ 
++def _keep_latest(key: dict, value: Decimal, ts: int) -> None:
++    """Set `last` to value unless the item already has the value of a reading taken at the same
++    time or later (of two readings with the same timestamp the first to arrive stays)."""
++    try:
++        aws.client("dynamodb").update_item(
++            TableName=keys.MINUTE_TABLE, Key=key, UpdateExpression="SET #last = :v, last_ts = :ts",
++            ConditionExpression="attribute_not_exists(last_ts) OR last_ts < :ts",
++            ExpressionAttributeNames={"#last": "last"},
++            ExpressionAttributeValues={":v": {"N": str(value)}, ":ts": {"N": str(ts)}})
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++            raise
++
++
+ def _keep_extreme(key: dict, name: str, comparison: str, value: Decimal) -> None:
+     """Set `name` to value when the item has none yet or value is beyond it (`<` for min, `>` for max)."""
+     try:
+@@ -70,11 +83,11 @@ def _keep_extreme(key: dict, name: str, comparison: str, value: Decimal) -> None
+             raise
+ 
+ 
+-def apply(reading: dict, bucket_ts: float, shard: str, sequence: str) -> int:
+-    """Fold one stream record into the minute that contains bucket_ts. Returns the number of
+-    metrics it was newly applied to (0 for a record that had been applied before)."""
+-    device_id = reading["device_id"]
+-    minute = timeutil.minute_start(bucket_ts)
++def apply(reading: dict, shard: str, sequence: str) -> int:
++    """Fold one stream record into the minute of its own timestamp. Returns the number of metrics
++    it was newly applied to (0 for a record that had been applied before)."""
++    device_id, ts = reading["device_id"], int(reading["ts"])
++    minute = timeutil.minute_start(ts)
+     expires = minute + config.setting_int("minute_retention_sec", 86400)
+     applied = 0
+     for metric, raw in reading.get("metrics", {}).items():
+@@ -87,6 +100,18 @@ def apply(reading: dict, bucket_ts: float, shard: str, sequence: str) -> int:
+             _keep_extreme(key, "min", "<", value)
+         if "max" in aggregations:
+             _keep_extreme(key, "max", ">", value)
+-        if _add_once(key, device_id, metric, minute, expires, value, "last" in aggregations, shard, sequence):
++        if "last" in aggregations:
++            _keep_latest(key, value, ts)
++        if _add_once(key, device_id, metric, minute, expires, value, shard, sequence):
+             applied += 1
+     return applied
++
++
++def mark_dirty(hours: set[tuple[str, int]]) -> None:
++    """Tell the rollup which hours of which devices have changed (items pk = "dirty" in readings_1h).
++    Every mark gets a new token, so the rollup can tell a mark it has handled from a newer one."""
++    for device_id, hour in sorted(hours):
++        aws.client("dynamodb").put_item(TableName=keys.HOUR_TABLE, Item={
++            "pk": {"S": keys.DIRTY_PARTITION}, "sk": {"S": f"{device_id}#{hour}"},
++            "device_id": {"S": device_id}, "dirty_hour": {"N": str(hour)},
++            "marked_at": {"S": f"{timeutil.now()}-{uuid.uuid4().hex[:12]}"}})
+diff --git a/services/archiver/handler.py b/services/archiver/handler.py
+index 5972d2d..b60e1cc 100644
+--- a/services/archiver/handler.py
++++ b/services/archiver/handler.py
+@@ -1,31 +1,60 @@
+-"""fp-archiver: consumes the telemetry stream and hands every reading to the delivery stream
+-telemetry-archive, which writes them to s3://fp-archive/raw/ (docs/adr/0007-archive-layout.md)."""
++"""fp-archiver: consumes the telemetry stream and archives every reading under the date it was
++taken: s3://fp-archive/raw/YYYY/MM/DD/... (docs/adr/0007-archive-layout.md).
++
++The delivery stream telemetry-archive files an object under the time it writes it, so it can
++only take readings of the current day. Readings of any other day (late uploads) are written by
++this function itself, as one object per day and batch under raw/YYYY/MM/DD/late/, in the same
++format.
++"""
+ 
+ from __future__ import annotations
+ 
+ import base64
+ import json
+ import os
++import uuid
++from datetime import datetime, timezone
+ 
+ import encoding
+-from common import aws, log
++from common import aws, log, timeutil
+ 
+ DELIVERY_STREAM = os.environ.get("ARCHIVE_DELIVERY_STREAM", "telemetry-archive")
++BUCKET = os.environ.get("ARCHIVE_BUCKET", "fp-archive")
+ MAX_BATCH = 500
+ 
+ 
+-def handler(event, context):
+-    readings = []
+-    for record in event.get("Records", []):
+-        try:
+-            readings.append(json.loads(base64.b64decode(record["kinesis"]["data"])))
+-        except ValueError:
+-            log.event("archiver.skipped", sequence=record["kinesis"].get("sequenceNumber"))
++def deliver(readings: list[dict]) -> None:
+     for start in range(0, len(readings), MAX_BATCH):
+         chunk = readings[start:start + MAX_BATCH]
+         result = aws.client("firehose").put_record_batch(
+             DeliveryStreamName=DELIVERY_STREAM, Records=[{"Data": encoding.encode(reading)} for reading in chunk])
+         if result.get("FailedPutCount"):
+             raise RuntimeError(f"{result['FailedPutCount']} of {len(chunk)} records were not accepted by {DELIVERY_STREAM}")
+-    log.event("archiver.batch", records=len(readings))
+-    return {"archived": len(readings)}
++
++
++def file_late(day: int, readings: list[dict]) -> str:
++    written = datetime.now(timezone.utc)
++    key = (f"raw/{timeutil.date_path(day)}/late/fp-archiver-{written:%Y-%m-%d-%H-%M-%S}-{uuid.uuid4()}")
++    aws.client("s3").put_object(Bucket=BUCKET, Key=key, Body=b"".join(encoding.encode(reading) for reading in readings))
++    return key
++
++
++def handler(event, context):
++    today = timeutil.day_start(timeutil.now())
++    current, other_days = [], {}
++    for record in event.get("Records", []):
++        try:
++            reading = json.loads(base64.b64decode(record["kinesis"]["data"]))
++            day = timeutil.day_start(int(reading["ts"]))
++        except (ValueError, KeyError, TypeError):
++            log.event("archiver.skipped", sequence=record["kinesis"].get("sequenceNumber"))
++            continue
++        if day == today:
++            current.append(reading)
++        else:
++            other_days.setdefault(day, []).append(reading)
++    deliver(current)
++    for day, readings in sorted(other_days.items()):
++        file_late(day, readings)
++    log.event("archiver.batch", records=len(current), late_records=sum(len(r) for r in other_days.values()))
++    return {"archived": len(current) + sum(len(r) for r in other_days.values())}
+diff --git a/services/ingest/handler.py b/services/ingest/handler.py
+index 83cfbb5..a683696 100644
+--- a/services/ingest/handler.py
++++ b/services/ingest/handler.py
+@@ -33,6 +33,7 @@ def handler(event, context):
+             rejected.append({"index": index, "reason": reason})
+         else:
+             valid.append((index, validation.to_record(reading, now)))
++    late = {index for index, record in valid if record.get("archive_only")}
+ 
+     written = stream.put_readings([record for _, record in valid], deadline)
+     for (index, _), on_stream in zip(valid, written):
+@@ -40,5 +41,7 @@ def handler(event, context):
+             rejected.append({"index": index, "reason": "unavailable"})
+     rejected.sort(key=lambda entry: entry["index"])
+     accepted = sum(written)
+-    log.event("ingest", readings=len(readings), accepted=accepted, rejected=len(rejected))
+-    return http.response(200, {"accepted": accepted, "rejected": rejected})
++    notes = [{"index": index, "note": "archived_only"}
++             for (index, _), on_stream in zip(valid, written) if on_stream and index in late]
++    log.event("ingest", readings=len(readings), accepted=accepted, rejected=len(rejected), archived_only=len(notes))
++    return http.response(200, {"accepted": accepted, "rejected": rejected, "notes": notes})
+diff --git a/services/ingest/validation.py b/services/ingest/validation.py
+index 1722774..5dcd3e8 100644
+--- a/services/ingest/validation.py
++++ b/services/ingest/validation.py
+@@ -42,7 +42,15 @@ def check(reading, now: float) -> str | None:
+     return None
+ 
+ 
++def too_late(reading: dict, now: float) -> bool:
++    """True for a reading older than the late window: it is archived but not aggregated (ADR 0003)."""
++    return now - reading["ts"] > config.setting_int("late_window_sec", 300)
++
++
+ def to_record(reading: dict, now: float) -> dict:
+     """The stream record for a valid reading (common/stream.py)."""
+-    return {"device_id": reading["device_id"], "model": devices.get(reading["device_id"])["model"],
+-            "ts": int(reading["ts"]), "metrics": dict(reading["metrics"]), "received_at": round(now, 3)}
++    record = {"device_id": reading["device_id"], "model": devices.get(reading["device_id"])["model"],
++              "ts": int(reading["ts"]), "metrics": dict(reading["metrics"]), "received_at": round(now, 3)}
++    if too_late(reading, now):
++        record["archive_only"] = True
++    return record
+diff --git a/services/rollup/handler.py b/services/rollup/handler.py
+index 746f490..915c0fa 100644
+--- a/services/rollup/handler.py
++++ b/services/rollup/handler.py
+@@ -1,13 +1,18 @@
+ """fp-rollup: runs every minute (rule fp-rollup-every-minute) and keeps readings_1h current.
+ 
+-Each run rolls up the hour in progress for every registered device and, during the first minutes
+-of an hour, the hour that has just ended.
++Each run rolls up
++- every hour the aggregator has marked as changed since it was last rolled up, however old (a
++  late reading changes a minute of an hour that was finished long ago), and
++- the hour in progress for every registered device and, during the first minutes of an hour,
++  the hour that has just ended.
+ """
+ 
+ from __future__ import annotations
+ 
++from botocore.exceptions import ClientError
++
+ import hourly
+-from common import devices, log, timeutil
++from common import aws, devices, keys, log, timeutil
+ 
+ CLOSING_MINUTES = 5
+ 
+@@ -19,13 +24,41 @@ def hours_to_roll(now: int) -> list[int]:
+     return [current]
+ 
+ 
++def dirty_marks() -> list[dict]:
++    arguments = dict(TableName=keys.HOUR_TABLE, KeyConditionExpression="pk = :pk", ConsistentRead=True,
++                     ExpressionAttributeValues={":pk": {"S": keys.DIRTY_PARTITION}})
++    marks, start = [], None
++    while True:
++        page = aws.client("dynamodb").query(**arguments, **({"ExclusiveStartKey": start} if start else {}))
++        marks += page.get("Items", [])
++        start = page.get("LastEvaluatedKey")
++        if not start:
++            return marks
++
++
++def clear_mark(mark: dict) -> None:
++    """Remove a mark, unless the aggregator has marked the hour again since we read it."""
++    try:
++        aws.client("dynamodb").delete_item(
++            TableName=keys.HOUR_TABLE, Key={"pk": mark["pk"], "sk": mark["sk"]},
++            ConditionExpression="marked_at = :m", ExpressionAttributeValues={":m": mark["marked_at"]})
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++            raise
++
++
+ def handler(event, context):
+     now = timeutil.now()
+-    hours = hours_to_roll(now)
++    current = timeutil.hour_start(now)
++    hours = [current - 3600, current]
+     written = 0
+-    fleet = devices.all_devices()
+-    for device in fleet:
++    fleet = {device["device_id"] for device in devices.all_devices()}
++    marks = dirty_marks()
++    fleet |= {mark["device_id"]["S"] for mark in marks}
++    for device_id in sorted(fleet):
+         for hour_ts in hours:
+-            written += hourly.roll(device["device_id"], hour_ts)
++            written += hourly.roll(device_id, hour_ts)
++    for mark in marks:
++        clear_mark(mark)
+     log.event("rollup.run", devices=len(fleet), hours=[timeutil.iso(h) for h in hours], written=written)
+     return {"devices": len(fleet), "hours": hours, "written": written}
+diff --git a/services/rollup/hourly.py b/services/rollup/hourly.py
+index a0977b6..27e8578 100644
+--- a/services/rollup/hourly.py
++++ b/services/rollup/hourly.py
+@@ -60,6 +60,8 @@ def roll(device_id: str, hour_ts: int) -> int:
+             latest = [m for m in sorted(minutes, key=lambda m: m["sk"]["S"]) if "last" in m]
+             if latest:
+                 item["last"] = latest[-1]["last"]
++                if "last_ts" in latest[-1]:
++                    item["last_ts"] = latest[-1]["last_ts"]
+         aws.client("dynamodb").put_item(TableName=keys.HOUR_TABLE, Item=item)
+         written += 1
+     return written

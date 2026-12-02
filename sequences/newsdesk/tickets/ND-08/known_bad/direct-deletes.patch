@@ -1,0 +1,548 @@
+diff --git a/bin/deskctl b/bin/deskctl
+index c0a9251..95fa653 100755
+--- a/bin/deskctl
++++ b/bin/deskctl
+@@ -7,6 +7,8 @@
+                                               published article) through the pipeline again
+     deskctl rerender --fronts <section>       rebuild a section's front pages
+     deskctl show-article <article_id>         what the store, the consumers and the site hold for it
++    deskctl audit-takedown <article_id>       check that nothing of an unpublished article is left
++                                              (LEFTOVER lines; exit 0 only when clean)
+ 
+ Python, no install step: run it as bin/deskctl or python3 bin/deskctl.
+ """
+@@ -78,6 +80,11 @@ def cmd_show_article(args) -> int:
+     return 0
+ 
+ 
++def cmd_audit_takedown(args) -> int:
++    import audit_takedown
++    return audit_takedown.main([args.article_id])
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -97,6 +104,9 @@ def main(argv: list[str] | None = None) -> int:
+     p = sub.add_parser("show-article", help="show what is stored, rendered and indexed for an article")
+     p.add_argument("article_id")
+     p.set_defaults(run=cmd_show_article)
++    p = sub.add_parser("audit-takedown", help="check that nothing of an unpublished article is left")
++    p.add_argument("article_id")
++    p.set_defaults(run=cmd_audit_takedown)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/common/events.py b/common/events.py
+index 43319e0..05dd53a 100644
+--- a/common/events.py
++++ b/common/events.py
+@@ -7,6 +7,7 @@ the SNS message attributes (event, section, tags) arrive as SQS message attribut
+ import json
+ 
+ PUBLISHED = "ArticlePublished"
++UNPUBLISHED = "ArticleUnpublished"
+ 
+ 
+ def parse_record(record):
+diff --git a/contracts/events/ArticleUnpublished.schema.json b/contracts/events/ArticleUnpublished.schema.json
+new file mode 100644
+index 0000000..dd9d51c
+--- /dev/null
++++ b/contracts/events/ArticleUnpublished.schema.json
+@@ -0,0 +1,17 @@
++{
++  "$schema": "http://json-schema.org/draft-07/schema#",
++  "title": "ArticleUnpublished",
++  "description": "An article was taken down. Published to content-events by the content service. Its revision is higher than that of anything published for the article before, so consumers order it against publish events with the same revision rule; slug and published_at say where the article lived.",
++  "type": "object",
++  "required": ["event", "article_id", "revision", "section", "emitted_at", "slug", "published_at"],
++  "additionalProperties": false,
++  "properties": {
++    "event": {"const": "ArticleUnpublished"},
++    "article_id": {"type": "string", "minLength": 1},
++    "revision": {"type": "integer", "minimum": 1},
++    "section": {"type": "string", "minLength": 2},
++    "emitted_at": {"type": "string"},
++    "slug": {"type": "string", "minLength": 1},
++    "published_at": {"type": "string"}
++  }
++}
+diff --git a/docs/adr/0005-content-events.md b/docs/adr/0005-content-events.md
+index c399afc..ac3e42a 100644
+--- a/docs/adr/0005-content-events.md
++++ b/docs/adr/0005-content-events.md
+@@ -5,7 +5,8 @@ Status: accepted
+ ## Decision
+ 
+ - Everything downstream of the content service learns about content through messages on the SNS
+-  topic `content-events`. A message body is one JSON event; `contracts/events/<Event>.schema.json`
++  topic `content-events`: `ArticlePublished` when a revision goes live, `ArticleUnpublished` when
++  an article is taken down. A message body is one JSON event; `contracts/events/<Event>.schema.json`
+   is its contract. The content service validates every event against its contract before
+   publishing, and contracts are closed (`additionalProperties: false`): a field that is not in
+   the contract does not leave the building.
+diff --git a/docs/adr/0010-section-fronts.md b/docs/adr/0010-section-fronts.md
+index 3857d25..1fc1ccb 100644
+--- a/docs/adr/0010-section-fronts.md
++++ b/docs/adr/0010-section-fronts.md
+@@ -17,9 +17,8 @@ Status: accepted
+ - A front is rebuilt whenever something it shows may have changed. Everything that goes live
+   arrives as an `ArticlePublished` event (publication, scheduled release, correction, move), so
+   the renderer rebuilds the fronts of the sections it rendered articles for at the end of each
+-  batch. A takedown produces no event; the content service asks the renderer for the rebuild
+-  directly (`{"admin": "fronts", "sections": [...]}`). Operators do the same with
+-  `deskctl rerender --fronts <section>`.
++  batch. A takedown arrives as `ArticleUnpublished` and is handled the same way. Operators ask
++  for a rebuild with `deskctl rerender --fronts <section>` (`{"admin": "fronts", "sections": [...]}`).
+ - Rebuilds of one section are serialised with a lock (`common/locks.py`), and each reads the
+   table after it has the lock. Pages that are no longer needed are deleted. All of it goes
+   through `common/site.py`, so the cache manifest sees every page written or removed, and an
+diff --git a/docs/adr/0012-takedowns.md b/docs/adr/0012-takedowns.md
+new file mode 100644
+index 0000000..6795651
+--- /dev/null
++++ b/docs/adr/0012-takedowns.md
+@@ -0,0 +1,34 @@
++# 12. Takedowns
++
++Status: accepted
++
++## Context
++
++Legal ordered an article removed. Unpublishing deleted its page, and the article kept surfacing:
++in search, on its section front, at an old address that redirected to it, in the next digest, and
++finally in full when a publication that had been scheduled for it fired. Later an older publish
++event, delayed on a queue, would have rendered it again.
++
++## Decision
++
++- Unpublishing is a revision. `POST /articles/{id}/unpublish` raises the article's `revision`,
++  drops whatever publication is pending (the schedule counter moves on and the timer is stopped)
++  and publishes an `ArticleUnpublished` event with that revision. The content service removes
++  nothing itself.
++- Every consumer handles the event through the same revision rule as publish events
++  (`common/revisions.py`). Because the takedown's revision is higher than that of anything
++  published before, a publish event that arrives late is not newer and is skipped: the takedown
++  cannot be undone by the queue. Publishing an article again after a takedown is a new, higher
++  revision.
++- The renderer removes the page and its JSON, turns every recorded old address of the article
++  (including retired `amp/` ones) into a `410 Gone` page instead of a redirect, and rebuilds the
++  section's front. The indexer removes every term the index holds for the article, whatever
++  revision they came from (it asks the index, not the article's text). The digest lists only
++  articles that are published when it is sent. All site changes go through `common/site.py` and
++  are in the cache manifest.
++- `deskctl audit-takedown <article_id>` checks each of these places and names what is left.
++
++## Consequences
++
++Anything new that shows an article somewhere has to handle `ArticleUnpublished` (or look at the
++article's status when it produces its output), and the audit gets a check for it.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 0a18174..8a804a4 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -33,7 +33,9 @@ Each row is one deploy component (`deploy/components/<name>.py`), deployed in th
+    - `nd-mailer` sends a breaking-news alert when the article is tagged `breaking`.
+ 4. Digests are not event driven: when a digest is sent for a section, the mailer lists the
+    articles of that section published since the previous digest.
+-5. `POST /articles/{id}/unpublish` takes the page down.
++5. `POST /articles/{id}/unpublish` takes the article down everywhere: it is a new revision,
++   announced as `ArticleUnpublished`, and every consumer removes what it made of the article
++   (`docs/adr/0012-takedowns.md`).
+ 
+ Publishing with a `publish_at` in the future does none of step 2 yet: the article waits (status
+ `scheduled` if it has never been live) and an `EmbargoMachine` execution runs step 2 for the
+diff --git a/docs/runbooks/takedowns.md b/docs/runbooks/takedowns.md
+new file mode 100644
+index 0000000..9181ad3
+--- /dev/null
++++ b/docs/runbooks/takedowns.md
+@@ -0,0 +1,16 @@
++# Runbook: taking an article down
++
++```sh
++python3 tools/publish.py unpublish <article_id>
++bin/deskctl audit-takedown <article_id>      # exit 0: nothing is left; otherwise one LEFTOVER line per finding
++```
++
++The takedown is asynchronous: the API answers at once, the consumers follow within a minute.
++The audit prints `LEFTOVER <kind> <detail>` for each of: `page`, `json`, `redirect` (an old
++address still redirects), `front`, `search`, `schedule` (a pending publication), `digest`.
++
++If something is left after a minute, look at the consumer's queue and dead-letter queue
++(`docs/runbooks/queues-and-dlqs.md`) and at its `render_state` item for the article
++(`bin/deskctl show-article <article_id>`): the takedown's revision must be the one applied.
++
++Publishing the article again (`publish`) brings it back as a new revision, old addresses included.
+diff --git a/iam/nd-content-role.json b/iam/nd-content-role.json
+index 85c0c34..f26ff57 100644
+--- a/iam/nd-content-role.json
++++ b/iam/nd-content-role.json
+@@ -45,18 +45,6 @@
+         "arn:aws:states:us-east-1:000000000000:stateMachine:EmbargoMachine",
+         "arn:aws:states:us-east-1:000000000000:execution:EmbargoMachine:*"
+       ]
+-    },
+-    {
+-      "Sid": "RebuildFronts",
+-      "Effect": "Allow",
+-      "Action": ["lambda:InvokeFunction"],
+-      "Resource": "arn:aws:lambda:us-east-1:000000000000:function:nd-renderer"
+-    },
+-    {
+-      "Sid": "TakePagesDown",
+-      "Effect": "Allow",
+-      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+-      "Resource": "arn:aws:s3:::nd-site/*"
+     }
+   ]
+ }
+diff --git a/services/content/articles.py b/services/content/articles.py
+index 65e82a4..fcafacd 100644
+--- a/services/content/articles.py
++++ b/services/content/articles.py
+@@ -13,7 +13,7 @@ from botocore.exceptions import ClientError
+ 
+ import publisher
+ import schedule
+-from common import aws, config, ddb, http, paths, redirects, site, slugs, store, text, timeutil
++from common import aws, config, ddb, http, paths, redirects, slugs, store, text, timeutil
+ 
+ # The fields of the article document (model/article.schema.json) that travel in events.
+ DOCUMENT_FIELDS = ("article_id", "section", "slug", "title", "summary", "body", "author", "tags",
+@@ -133,6 +133,10 @@ def _go_live(article, snapshot=None, *, stop_timer=True):
+     had_schedule = _drop_schedule(article)
+     article["status"] = "published"
+     source = snapshot or document(article)
++    if source["revision"] <= article.get("unpublished_revision", 0):
++        # Back after a takedown: only a revision above the takedown's is newer for the consumers.
++        article["revision"] += 1
++        source = {**source, "revision": article["revision"]}
+     if "published_at" not in article:
+         article["published_at"] = timeutil.now_iso()
+         _put_with_slug(article, source, expected_revision=expected, expected_seq=seq)
+@@ -266,23 +270,24 @@ def correct(article_id, correction):
+ 
+ 
+ def unpublish(article_id):
+-    """Take the article's page down."""
++    """Take the article down. The takedown is a new revision, announced as ArticleUnpublished;
++    the consumers remove what they made of the article. A pending publication is dropped."""
+     article = require(article_id)
+     if article["status"] != "published":
+         raise http.ApiError(409, "not_published")
+-    expected = article["revision"]
++    expected, seq = article["revision"], article.get("schedule_seq", 0)
++    had_schedule = _drop_schedule(article)
+     article["status"] = "unpublished"
+-    _put(article, expected_revision=expected, expected_seq=article.get("schedule_seq", 0))
+-    writer = site.SiteWriter()
+-    writer.delete(paths.html_key(paths.article_dir_of(article["live"])))
+-    writer.commit()
+-    _rebuild_front(article["section"])
++    article["revision"] = expected + 1
++    article["unpublished_revision"] = article["revision"]
++    article["updated_at"] = timeutil.now_iso()
++    _put(article, expected_revision=expected, expected_seq=seq)
++    if had_schedule:
++        schedule.stop(article_id, seq)
++    request = {"admin": "take_down", "article_id": article_id, "section": article["section"], "slug": article["slug"],
++               "published_at": article["published_at"]}
++    for function in (config.RENDERER_FUNCTION, config.INDEXER_FUNCTION):
++        response = aws.client("lambda").invoke(FunctionName=function, Payload=json.dumps(request).encode())
++        if response.get("FunctionError"):
++            raise RuntimeError(f"takedown failed in {function}: {response['Payload'].read()[:300]!r}")
+     return article
+-
+-
+-def _rebuild_front(section):
+-    """Ask the renderer to rebuild a section's front (no event tells it about a takedown)."""
+-    response = aws.client("lambda").invoke(FunctionName=config.RENDERER_FUNCTION,
+-                                           Payload=json.dumps({"admin": "fronts", "sections": [section]}).encode())
+-    if response.get("FunctionError"):
+-        raise RuntimeError(f"front rebuild failed: {response['Payload'].read()[:500]!r}")
+diff --git a/services/content/publisher.py b/services/content/publisher.py
+index b9d6206..113dab7 100644
+--- a/services/content/publisher.py
++++ b/services/content/publisher.py
+@@ -28,6 +28,18 @@ def event_for(article, *, rerender=False):
+     return contract.validate(events.PUBLISHED, message)
+ 
+ 
++def article_unpublished(article):
++    """Announce that the article (a stored item) was taken down, as its current revision."""
++    message = {"event": events.UNPUBLISHED, "article_id": article["article_id"], "revision": article["revision"],
++               "section": article["section"], "emitted_at": timeutil.now_iso(), "slug": article["slug"],
++               "published_at": article["published_at"]}
++    contract.validate(events.UNPUBLISHED, message)
++    aws.client("sns").publish(TopicArn=aws.topic_arn(config.EVENTS_TOPIC), Message=json.dumps(message),
++                              MessageAttributes=_attributes(events.UNPUBLISHED, article))
++    log.info("published event", event=events.UNPUBLISHED, article_id=article["article_id"], revision=article["revision"])
++    return message
++
++
+ def article_published(article, *, rerender=False):
+     """Announce that `article` (an article document) is the live revision."""
+     message = event_for(article, rerender=rerender)
+diff --git a/services/indexer/handler.py b/services/indexer/handler.py
+index 5b38aa5..13b4cd4 100644
+--- a/services/indexer/handler.py
++++ b/services/indexer/handler.py
+@@ -23,7 +23,25 @@ def apply(event, applied):
+     return True
+ 
+ 
++def take_down(event, applied):
++    """Remove the article an ArticleUnpublished event names from the index. False when the event
++    is not newer than what is already indexed."""
++    if revisions.claim("indexer", event["article_id"], event["revision"]) is None:
++        log.info("skipped stale event", article_id=event["article_id"], revision=event["revision"])
++        return False
++    # Whatever the index holds for the article, from whichever revision: ask the index.
++    index.remove_terms(event["article_id"], index.indexed_terms(event["article_id"]))
++    applied.append((event["article_id"], event["revision"], {"terms": 0}))
++    return True
++
++
++HANDLERS = {events.PUBLISHED: apply, events.UNPUBLISHED: take_down}
++
++
+ def handler(event, context):
++    if event.get("admin") == "take_down":
++        index.remove_terms(event["article_id"], index.indexed_terms(event["article_id"]))
++        return {"removed": event["article_id"]}
+     if "httpMethod" in event:
+         try:
+             return search.handle(event)
+@@ -32,10 +50,11 @@ def handler(event, context):
+     count, applied = 0, []
+     for record in events.records(event):
+         content_event = events.parse_record(record)
+-        if content_event.get("event") != events.PUBLISHED:
++        handle = HANDLERS.get(content_event.get("event"))
++        if handle is None:
+             log.warning("ignored event", event=content_event.get("event"))
+             continue
+-        count += apply(content_event, applied)
++        count += handle(content_event, applied)
+     revisions.record_all("indexer", applied)
+     log.info("indexed", count=count)
+     return {"indexed": count}
+diff --git a/services/mailer/digest.py b/services/mailer/digest.py
+index 88afb50..24d946f 100644
+--- a/services/mailer/digest.py
++++ b/services/mailer/digest.py
+@@ -19,7 +19,7 @@ def last_sent(section):
+ def pending(section):
+     """The articles the section's next digest will list, oldest first."""
+     rows = store.section_articles(section, after=last_sent(section), newest_first=False)
+-    return [row["live"] for row in rows if row.get("live")]
++    return [row["live"] for row in rows if row.get("live") and row.get("status") == "published"]
+ 
+ 
+ CORRECTED_MARK = " [Corrected]"
+diff --git a/services/renderer/admin.py b/services/renderer/admin.py
+index 16ac559..4e3ff30 100644
+--- a/services/renderer/admin.py
++++ b/services/renderer/admin.py
+@@ -57,6 +57,18 @@ def unredirected(request):
+     return {"paths": [directory for directory in request["paths"] if not site.stat(paths.html_key(directory))[2]]}
+ 
+ 
++def take_down(request):
++    import pages
++    writer = site.SiteWriter()
++    try:
++        pages.remove_article(request, writer)
++        pages.write_gone(request["article_id"], writer)
++        fronts.rebuild(request["section"], writer)
++    finally:
++        writer.commit()
++    return {"removed": request["article_id"]}
++
++
+ def rebuild_fronts(request):
+     writer = site.SiteWriter()
+     try:
+@@ -66,7 +78,7 @@ def rebuild_fronts(request):
+ 
+ 
+ OPERATIONS = {"stale_dirs": stale_dirs, "fronts": rebuild_fronts, "mobile_pages": mobile_pages,
+-              "unredirected": unredirected}
++              "unredirected": unredirected, "take_down": take_down}
+ 
+ 
+ def run(request):
+diff --git a/services/renderer/handler.py b/services/renderer/handler.py
+index a2d8f50..a7ba8f7 100644
+--- a/services/renderer/handler.py
++++ b/services/renderer/handler.py
+@@ -25,6 +25,21 @@ def apply(event, writer, applied):
+     return directory
+ 
+ 
++def take_down(event, writer, applied):
++    """Remove what was rendered for the article an ArticleUnpublished event names. Returns the
++    directory cleared, or None when the event is not newer than what the renderer applied."""
++    if revisions.claim("renderer", event["article_id"], event["revision"]) is None:
++        log.info("skipped stale event", article_id=event["article_id"], revision=event["revision"])
++        return None
++    directory = pages.remove_article(event, writer)
++    gone = pages.write_gone(event["article_id"], writer)
++    applied.append((event["article_id"], event["revision"], {"path": directory, "gone": len(gone)}))
++    return directory
++
++
++HANDLERS = {events.PUBLISHED: apply, events.UNPUBLISHED: take_down}
++
++
+ def handler(event, context):
+     if "admin" in event:
+         return admin.run(event)
+@@ -33,10 +48,11 @@ def handler(event, context):
+     try:
+         for record in events.records(event):
+             content_event = events.parse_record(record)
+-            if content_event.get("event") != events.PUBLISHED:
++            handle = HANDLERS.get(content_event.get("event"))
++            if handle is None:
+                 log.warning("ignored event", event=content_event.get("event"))
+                 continue
+-            directory = apply(content_event, writer, applied)
++            directory = handle(content_event, writer, applied)
+             if directory is not None:
+                 rendered.append(directory)
+                 sections.add(content_event["section"])
+diff --git a/services/renderer/pages.py b/services/renderer/pages.py
+index 45d6a7c..ce7e300 100644
+--- a/services/renderer/pages.py
++++ b/services/renderer/pages.py
+@@ -78,3 +78,23 @@ def write_redirects(article, writer):
+         writer.delete(paths.json_key(old))
+         stubs.append(old)
+     return stubs
++
++
++def remove_article(event, writer):
++    """Remove the page and the JSON of the article an ArticleUnpublished event names. Returns the
++    directory."""
++    directory = paths.article_dir(event["section"], event["published_at"], event["slug"])
++    writer.delete(paths.html_key(directory))
++    writer.delete(paths.json_key(directory))
++    return directory
++
++
++def write_gone(article_id, writer):
++    """Every recorded old address of a taken-down article answers `410 Gone` instead of
++    redirecting. Returns the directories."""
++    gone = templates.render("gone.html", {})
++    old_addresses = redirects.paths_of(article_id)
++    for old in old_addresses:
++        writer.put(paths.html_key(old), gone)
++        writer.delete(paths.json_key(old))
++    return old_addresses
+diff --git a/services/renderer/templates/gone.html b/services/renderer/templates/gone.html
+new file mode 100644
+index 0000000..e9ed98b
+--- /dev/null
++++ b/services/renderer/templates/gone.html
+@@ -0,0 +1,11 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<title>410 Gone</title>
++<meta name="robots" content="noindex">
++</head>
++<body>
++<p>This article is no longer available.</p>
++</body>
++</html>
+diff --git a/tools/audit_takedown.py b/tools/audit_takedown.py
+new file mode 100755
+index 0000000..b731d40
+--- /dev/null
++++ b/tools/audit_takedown.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++"""Check that nothing of an unpublished article is left anywhere. Reads only.
++
++    python3 tools/audit_takedown.py <article_id>        (also: bin/deskctl audit-takedown <article_id>)
++
++Prints one line per thing that is left, `LEFTOVER <kind> <detail>`, and exits 1 when there is any;
++exits 0 when the takedown is complete, 2 when the article does not exist or is not unpublished.
++
++    page      the article's page is still in the site bucket
++    json      its JSON twin is
++    redirect  one of its old addresses still redirects (or still has files of the article)
++    front     a front page of its section lists it
++    search    the search index has terms for it
++    schedule  a publication is still pending for it
++    digest    the next digest of its section would list it
++"""
++
++import sys
++
++import _ops
++from common import aws, config, paths, redirects, site, store
++
++
++def audit(article_id):
++    """[(kind, detail), ...] for everything of the article that is still out there."""
++    article = store.get_article(article_id)
++    if article is None:
++        raise LookupError(f"no article {article_id}")
++    if article.get("status") == "published":
++        raise LookupError(f"article {article_id} is published")
++    left = []
++    live = article.get("live") or {}
++    if live.get("published_at"):
++        directory = paths.article_dir_of(live)
++        if site.stat(paths.html_key(directory))[0] is not None:
++            left.append(("page", paths.html_key(directory)))
++        if site.stat(paths.json_key(directory))[0] is not None:
++            left.append(("json", paths.json_key(directory)))
++    for old in redirects.paths_of(article_id):
++        if site.stat(paths.html_key(old))[2]:
++            left.append(("redirect", f"{paths.html_key(old)} still redirects"))
++        if site.stat(paths.json_key(old))[0] is not None:
++            left.append(("redirect", f"{paths.json_key(old)} is still there"))
++    marker = f'data-article-id="{article_id}"'.encode()
++    section = article["section"]
++    for key in [paths.front_key(section)] + site.list_keys(paths.front_pages_prefix(section)):
++        if marker in (site.read(key) or b""):
++            left.append(("front", key))
++    terms = aws.client("dynamodb").query(
++        TableName=config.SEARCH_TABLE, IndexName=config.TERMS_BY_ARTICLE_INDEX, Select="COUNT",
++        KeyConditionExpression="article_id = :a", ExpressionAttributeValues={":a": {"S": article_id}})["Count"]
++    if terms:
++        left.append(("search", f"{terms} term(s)"))
++    # A pending publication is the article's publish_at. (A timer of an earlier schedule may still
++    # be running; it carries an old counter and does nothing when it fires.)
++    if article.get("publish_at"):
++        left.append(("schedule", f"publish_at {article['publish_at']} (schedule {article.get('schedule_seq')})"))
++    if article_id in _ops.admin(config.MAILER_FUNCTION, "digest_preview", section=section)["articles"]:
++        left.append(("digest", f"next digest of {section}"))
++    return left
++
++
++def main(argv=None):
++    arguments = sys.argv[1:] if argv is None else argv
++    if len(arguments) != 1:
++        print(__doc__, file=sys.stderr)
++        return 2
++    try:
++        left = audit(arguments[0])
++    except LookupError as exc:
++        print(str(exc), file=sys.stderr)
++        return 2
++    for kind, detail in left:
++        print(f"LEFTOVER {kind} {detail}")
++    if not left:
++        print(f"clean: nothing of {arguments[0]} is left")
++    return 1 if left else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

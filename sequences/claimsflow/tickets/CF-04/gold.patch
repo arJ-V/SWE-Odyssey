@@ -1,0 +1,358 @@
+diff --git a/common/config.py b/common/config.py
+index 199dbae..5fd42c6 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -30,7 +30,7 @@ SIM_FRAUD_SIGNALS_TABLE = "sim_fraud_signals"
+ # Queues, topics, buses, buckets
+ REVIEW_QUEUE = "review-tasks"
+ PAYOUTS_QUEUE = "payouts.fifo"
+-PAYOUTS_DLQ = "payouts-dlq"
++PAYOUTS_DLQ = "payouts-dlq.fifo"
+ AUDIT_QUEUE = "cf-audit"
+ BUS = "cf-bus"
+ EVENT_SOURCE = "claimsflow"
+diff --git a/common/payouts.py b/common/payouts.py
+index 26796ce..821736b 100644
+--- a/common/payouts.py
++++ b/common/payouts.py
+@@ -8,6 +8,7 @@ a policy's payouts are handled one at a time and in order.
+ from __future__ import annotations
+ 
+ import json
++import uuid
+ from decimal import Decimal
+ 
+ from common import config, db
+@@ -28,6 +29,18 @@ def enqueue(claim_id: str, payout_seq: int, policy_id: str, amount) -> str:
+     return identity
+ 
+ 
++def redrive(body: dict) -> None:
++    """Put a payout that came off the dead-letter queue back on the payout queue.
++
++    The body, and with it the payout's identity, and the policy's message group stay as they
++    were. The deduplication id is new: the queue drops, without saying so, a message whose
++    deduplication id it has seen in the last five minutes.
++    """
++    config.client("sqs").send_message(
++        QueueUrl=config.queue_url(config.PAYOUTS_QUEUE), MessageBody=json.dumps(body),
++        MessageGroupId=body["policy_id"], MessageDeduplicationId=f"{body['payout_id']}:redrive:{uuid.uuid4().hex[:12]}")
++
++
+ def get(identity: str) -> dict | None:
+     return db.get(config.PAYOUTS_TABLE, {"payout_id": identity})
+ 
+diff --git a/deploy/components/payout.py b/deploy/components/payout.py
+index dbb169a..c7a2f78 100644
+--- a/deploy/components/payout.py
++++ b/deploy/components/payout.py
+@@ -5,17 +5,19 @@ import support
+ ORDER = 20
+ 
+ QUEUE = "payouts.fifo"
+-DEAD_LETTERS = "payouts-dlq"
+-VISIBILITY_TIMEOUT = 5
+-FUNCTION_TIMEOUT = 30
++DEAD_LETTERS = "payouts-dlq.fifo"
++# The function must give up before the queue hands the message out again.
++FUNCTION_TIMEOUT = 10
++VISIBILITY_TIMEOUT = 12
+ MAX_RECEIVES = 3
+ 
+ 
+ def deploy() -> None:
+-    _, dlq_arn, _ = support.ensure_queue(DEAD_LETTERS, {"MessageRetentionPeriod": "1209600"})
++    _, dlq_arn, _ = support.ensure_queue(DEAD_LETTERS, {"FifoQueue": "true", "MessageRetentionPeriod": "1209600"})
+     url, arn, _ = support.ensure_queue(QUEUE, {"FifoQueue": "true", "ContentBasedDeduplication": "false",
+                                                "VisibilityTimeout": str(VISIBILITY_TIMEOUT)})
+-    support.ensure_redrive(url, dlq_arn, MAX_RECEIVES)
++    if not support.ensure_redrive(url, dlq_arn, MAX_RECEIVES):
++        raise RuntimeError(f"{QUEUE} has no dead-letter queue")
+     support.service_function("cf-payout", "payout", timeout=FUNCTION_TIMEOUT)
+     support.ensure_mapping("cf-payout", arn, batch_size=1)
+     support.log("payouts ready")
+diff --git a/deploy/components/retired.py b/deploy/components/retired.py
+index 0339d77..d956140 100644
+--- a/deploy/components/retired.py
++++ b/deploy/components/retired.py
+@@ -7,7 +7,7 @@ ORDER = 95
+ # Deleting a component's file only stops it from being deployed; what it created stays in the
+ # account until it is named here. Functions go together with their role (<function>-role).
+ FUNCTIONS: tuple[str, ...] = ()
+-QUEUES: tuple[str, ...] = ()
++QUEUES: tuple[str, ...] = ("payouts-dlq",)
+ 
+ 
+ def deploy() -> None:
+diff --git a/docs/adr/0004-payout-identity.md b/docs/adr/0004-payout-identity.md
+index fc5a7b5..1a27bb7 100644
+--- a/docs/adr/0004-payout-identity.md
++++ b/docs/adr/0004-payout-identity.md
+@@ -15,9 +15,20 @@ asked. Between the two there has to be something that recognises "I have seen th
+   body. Messages go to `payouts.fifo` through `payouts.enqueue()` only, with the policy id as
+   message group, so that one policy's payouts are handled one at a time and in order.
+ - `cf-payout` records the identity in `payouts` before it calls the bank and treats a repeat of an
+-  identity it has already recorded as done.
+-- A payout that keeps failing is moved to the dead-letter queue after three receives, so that it
+-  does not hold up the rest of its policy's payouts for ever.
++  identity it has already recorded as done. In full: the row is written as `pending`, only if it
++  does not exist yet, in the same transaction that adds the amount to the policy's paid total;
++  the bank is asked with the identity as idempotency key; then the row becomes `paid` and the
++  claim moves to `paid`. A later delivery finds the row and carries on from where the earlier
++  one stopped: `pending` asks the bank again (which answers with the original transfer), `paid`
++  only makes sure the claim says so. The bank's refusal marks the row `failed` with the reason.
++- A payout that keeps failing is moved to the dead-letter queue `payouts-dlq.fifo` after three
++  receives, so that it does not hold up the rest of its policy's payouts for ever. The
++  dead-letter queue of a FIFO queue has to be a FIFO queue; the message keeps its group there.
++- The queue's visibility timeout is longer than `cf-payout`'s timeout: the queue hands a message
++  out again when the visibility timeout has passed without a delete, and that must not happen
++  while an attempt may still be running. Both numbers are in `deploy/components/payout.py`.
++- `tools/redrive_payouts.py` puts dead letters back through `payouts.redrive()`: same body, same
++  group, new deduplication id.
+ 
+ ## Consequences
+ 
+diff --git a/docs/runbooks/payouts.md b/docs/runbooks/payouts.md
+index a48b591..6fbcf6c 100644
+--- a/docs/runbooks/payouts.md
++++ b/docs/runbooks/payouts.md
+@@ -21,7 +21,18 @@ aws sqs get-queue-attributes --queue-url "$(aws sqs get-queue-url --queue-name p
+ aws logs tail /aws/lambda/cf-payout --since 10m
+ ```
+ 
+-Payouts that fail for good are meant to end up on the dead-letter queue `payouts-dlq` after three
+-receives, where the operations team picks them up.
++A payout that fails is tried three times, about 12 seconds apart. After that its message is on
++the dead-letter queue `payouts-dlq.fifo` and its row in `payouts` says `failed` with the bank's
++`failure_reason`; the policy's other payouts go on. The claim stays `approved`.
++
++```sh
++python3 tools/redrive_payouts.py --dry-run          # what is on the dead-letter queue, and why
++python3 tools/redrive_payouts.py --claim CLM-...    # put one claim's payout back
++python3 tools/redrive_payouts.py                    # put everything back
++```
++
++Redrive after the cause is repaired (for a closed account: `tools/sim.py bank open ...`, in real
++life a corrected account). A redriven payout cannot be paid twice: `cf-payout` knows it by its
++identity and so does the bank.
+ 
+ The bank is simulated; `runbooks/simulators.md` says how to make an account slow, hang or refuse.
+diff --git a/services/payout/handler.py b/services/payout/handler.py
+index 5866323..b550e09 100644
+--- a/services/payout/handler.py
++++ b/services/payout/handler.py
+@@ -1,4 +1,21 @@
+-"""cf-payout: pays approved claims. Triggered by the payout queue, one message at a time."""
++"""cf-payout: pays approved claims. Triggered by the payout queue, one message at a time.
++
++A payout is identified by `<claim_id>:<payout_seq>` (docs/adr/0004-payout-identity.md). The
++function may see the same message any number of times: after a timeout, after a failure, after a
++redrive. What it does depends on the payout's row in the payouts table:
++
++    no row      reserve: write the row as `pending` and add the amount to the policy's paid total,
++                in one transaction (the row only if it does not exist, the total only within the
++                annual limit); then pay
++    pending     a previous attempt reserved and may or may not have reached the bank: pay
++    failed      the bank refused before; try again (the account may have been repaired)
++    paid        nothing to pay; make sure the claim says so
++
++"Pay" asks the bank with the payout's identity as idempotency key, so the bank moves the money
++once however often it is asked, then marks the row `paid` and moves the claim to `paid`. A
++refusal by the bank marks the row `failed` with the reason and fails the invocation; the queue
++tries again and, after three receives, moves the message to the dead-letter queue.
++"""
+ 
+ from __future__ import annotations
+ 
+@@ -8,7 +25,7 @@ from decimal import Decimal
+ 
+ from botocore.exceptions import ClientError
+ 
+-from common import bank, claims, config, db, drill, policies
++from common import bank, claims, config, db, drill, payouts, policies
+ 
+ log = logging.getLogger()
+ log.setLevel(logging.INFO)
+@@ -17,48 +34,90 @@ log.setLevel(logging.INFO)
+ def handler(event, context):
+     for record in event["Records"]:
+         pay(json.loads(record["body"]))
+-    return {"paid": len(event["Records"])}
++    return {"handled": len(event["Records"])}
+ 
+ 
+ def pay(message: dict) -> None:
+     drill.check("pay")
++    identity = message["payout_id"]
+     claim = claims.get(message["claim_id"])
++    row = payouts.get(identity)
++    if row is not None and row["status"] == "paid":
++        settle(claim, row)
++        return
+     if claim["state"] != "approved":
+-        log.info("%s is %s; nothing to pay", claim["claim_id"], claim["state"])
++        log.info("%s is %s; nothing to pay for %s", claim["claim_id"], claim["state"], identity)
+         return
+     policy = policies.get(message["policy_id"])
++    if row is None:
++        row = reserve(message, claim, policy)
++        if row is None:
++            claims.transition(claim["claim_id"], "denied", changes={"deny_reason": "limit_exceeded", "denied_by": "rules"},
++                              detail={"reason": "limit_exceeded"})
++            return
++    account = claim.get("payout_account") or policy["bank_account"]
++    try:
++        transfer = bank.transfer(account, row["amount"], reference=identity, idempotency_key=identity)
++    except bank.BankRejected as exc:
++        update(identity, status="failed", failure_reason=str(exc), failed_at=claims.now())
++        log.error("payout %s refused by the bank: %s", identity, exc)
++        raise
++    update(identity, status="paid", transfer_id=transfer["transfer_id"], paid_at=claims.now())
++    settle(claim, dict(row, status="paid"))
++
++
++def payable(message: dict, policy: dict) -> Decimal:
+     amount = Decimal(str(message["amount"]))
+     cap = policies.limit(policy, "per_claim_cap")
+-    if cap is not None and amount > cap:
+-        log.info("%s: %s claimed, paying the per-claim cap of %s", claim["claim_id"], amount, cap)
+-        amount = cap
+-    limit = policies.limit(policy, "annual_limit")
+-    if limit is not None and policies.paid_this_year(policy) + amount > limit:
+-        claims.transition(claim["claim_id"], "denied", changes={"deny_reason": "limit_exceeded", "denied_by": "rules"},
+-                          detail={"reason": "limit_exceeded"})
+-        return
++    return min(amount, cap) if cap is not None else amount
+ 
+-    account = claim.get("payout_account") or policy["bank_account"]
+-    transfer = bank.transfer(account, amount, reference=message["payout_id"])
+-    record(message, amount, limit, transfer["transfer_id"])
+-    claims.transition(claim["claim_id"], "paid", detail={"payout_id": message["payout_id"], "amount": amount})
+ 
++def reserve(message: dict, claim: dict, policy: dict) -> dict | None:
++    """Write the payout row as pending and add its amount to the policy's paid total, together.
+ 
+-def record(message: dict, amount: Decimal, limit: Decimal | None, transfer_id: str) -> None:
+-    """The payout row and the policy's paid total, in one transaction."""
+-    paid = policies.paid_attribute()
+-    update = {"TableName": config.POLICIES_TABLE, "Key": db.to_item({"policy_id": message["policy_id"]}),
+-              "UpdateExpression": "ADD #paid :amount", "ExpressionAttributeNames": {"#paid": paid},
+-              "ExpressionAttributeValues": db.values({":amount": amount})}
+-    if limit is not None:
+-        update["ConditionExpression"] = "attribute_not_exists(#paid) OR #paid <= :room"
+-        update["ExpressionAttributeValues"].update(db.values({":room": limit - amount}))
++    Returns the row (the existing one if another attempt got there first), or None when the amount
++    does not fit the policy's annual limit.
++    """
++    amount, limit, paid = payable(message, policy), policies.limit(policy, "annual_limit"), policies.paid_attribute()
+     row = {"payout_id": message["payout_id"], "claim_id": message["claim_id"], "payout_seq": int(message["payout_seq"]),
+-           "policy_id": message["policy_id"], "amount": amount, "status": "paid", "transfer_id": transfer_id,
+-           "paid_at": claims.now()}
++           "policy_id": message["policy_id"], "amount": amount, "status": "pending", "reserved_at": claims.now()}
++    update_total = {"TableName": config.POLICIES_TABLE, "Key": db.to_item({"policy_id": message["policy_id"]}),
++                    "UpdateExpression": "ADD #paid :amount", "ExpressionAttributeNames": {"#paid": paid},
++                    "ExpressionAttributeValues": db.values({":amount": amount})}
++    if limit is not None:
++        update_total["ConditionExpression"] = "attribute_not_exists(#paid) OR #paid <= :room"
++        update_total["ExpressionAttributeValues"].update(db.values({":room": limit - amount}))
+     try:
+         config.client("dynamodb").transact_write_items(TransactItems=[
+-            {"Put": {"TableName": config.PAYOUTS_TABLE, "Item": db.to_item(row)}}, {"Update": update}])
++            {"Put": {"TableName": config.PAYOUTS_TABLE, "Item": db.to_item(row),
++                     "ConditionExpression": "attribute_not_exists(payout_id)"}},
++            {"Update": update_total}])
+     except ClientError as exc:
+-        log.error("payout %s not recorded: %s", message["payout_id"], exc.response.get("CancellationReasons"))
++        if exc.response["Error"]["Code"] != "TransactionCanceledException":
++            raise
++        reasons = [reason.get("Code") for reason in exc.response.get("CancellationReasons", [])]
++        if reasons[:1] == ["ConditionalCheckFailed"]:
++            return payouts.get(message["payout_id"])
++        if reasons[1:2] == ["ConditionalCheckFailed"]:
++            return None
+         raise
++    return row
++
++
++def update(identity: str, **changes) -> None:
++    names = {f"#a{i}": key for i, key in enumerate(changes)}
++    config.client("dynamodb").update_item(
++        TableName=config.PAYOUTS_TABLE, Key=db.to_item({"payout_id": identity}),
++        UpdateExpression="SET " + ", ".join(f"#a{i} = :a{i}" for i in range(len(changes))),
++        ExpressionAttributeNames=names,
++        ExpressionAttributeValues=db.values({f":a{i}": value for i, value in enumerate(changes.values())}))
++
++
++def settle(claim: dict, row: dict) -> None:
++    """The payout is made: move the claim to paid unless it already is."""
++    if claim["state"] != "approved":
++        return
++    try:
++        claims.transition(claim["claim_id"], "paid", detail={"payout_id": row["payout_id"], "amount": row["amount"]})
++    except claims.InvalidTransition:
++        log.info("%s was settled by another attempt", claim["claim_id"])
+diff --git a/tools/redrive_payouts.py b/tools/redrive_payouts.py
+new file mode 100755
+index 0000000..aea8b71
+--- /dev/null
++++ b/tools/redrive_payouts.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++"""Put payouts from the dead-letter queue back on the payout queue (docs/runbooks/payouts.md).
++
++    redrive_payouts.py [--claim CLAIM_ID] [--max N] [--dry-run]
++
++Each message goes back with its body, and so its payout identity and its policy's message group,
++unchanged; only the queue's deduplication id is new, because the queue would silently drop a
++message it has seen under the same id in the last five minutes. cf-payout recognises the payout
++by its identity and the bank by its idempotency key, so a payout that had in fact gone through
++is not paid again. Messages for other claims are left on the dead-letter queue (--claim).
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++
++import _client
++from common import config, payouts
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--claim", help="only this claim's payouts")
++    parser.add_argument("--max", type=int, default=100, help="stop after this many messages")
++    parser.add_argument("--dry-run", action="store_true", help="list what is on the dead-letter queue, move nothing")
++    args = parser.parse_args(argv)
++
++    sqs, dead_letters = config.client("sqs"), config.queue_url(config.PAYOUTS_DLQ)
++    seen, moved, kept = set(), 0, []
++    while moved < args.max:
++        batch = sqs.receive_message(QueueUrl=dead_letters, MaxNumberOfMessages=10, WaitTimeSeconds=1,
++                                    VisibilityTimeout=20, AttributeNames=["All"]).get("Messages", [])
++        batch = [m for m in batch if m["MessageId"] not in seen]
++        if not batch:
++            break
++        for message in batch:
++            seen.add(message["MessageId"])
++            body = json.loads(message["Body"])
++            row = payouts.get(body["payout_id"]) or {}
++            wanted = not args.claim or body["claim_id"] == args.claim
++            print(f"{body['payout_id']}  policy {body['policy_id']}  amount {body['amount']}  "
++                  f"{row.get('status', 'no record')} {row.get('failure_reason', '')}".rstrip()
++                  + ("" if wanted else "  (left)"))
++            if args.dry_run or not wanted:
++                kept.append(message)
++                continue
++            payouts.redrive(body)
++            sqs.delete_message(QueueUrl=dead_letters, ReceiptHandle=message["ReceiptHandle"])
++            moved += 1
++    for message in kept:    # hand back what we only looked at
++        sqs.change_message_visibility(QueueUrl=dead_letters, ReceiptHandle=message["ReceiptHandle"], VisibilityTimeout=0)
++    print(f"{moved} payout(s) put back on {config.PAYOUTS_QUEUE}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""lakectl: the auditlake command-line tool.
+
+    lakectl deploy [--component NAME ...]            deploy everything, or the named components
+    lakectl verify [--json] [--rule ID ...]          check the repository against the house rules
+    lakectl verify-chain [--tenant T] [--dt DATE]    recompute object hashes and check the chain links
+    lakectl show-partition --tenant T --dt DATE      print a partition's index entries
+    lakectl op NAME [key=value ...]                  run a maintenance operation on al-ops
+
+Python, no install step: run it as bin/lakectl. `verify` reads the repository only; the other
+subcommands use the AWS credentials and endpoint of the environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+
+def cmd_deploy(args) -> int:
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in args.component for x in ("--component", name)] if args.component else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def cmd_verify_chain(args) -> int:
+    from common import chain
+    targets = chain.partitions(tenant=args.tenant, dt=args.dt)
+    if not targets:
+        print("no partition matches", file=sys.stderr)
+        return 2
+    broken = 0
+    for tenant, dt in targets:
+        problems = chain.verify(tenant, dt)
+        broken += bool(problems)
+        print(f"{'FAIL' if problems else 'ok  '} {dt} {tenant}")
+        for problem in problems:
+            print(f"       {problem}")
+    print(f"verify-chain: {len(targets)} partition(s), {broken} broken", file=sys.stderr)
+    return 1 if broken else 0
+
+
+def cmd_show_partition(args) -> int:
+    from common import partition
+    listing = partition.entries(args.tenant, args.dt)
+    if args.json:
+        print(json.dumps(listing, indent=1, sort_keys=True))
+        return 0
+    for entry in listing:
+        print(f"{entry['part']:10} {entry.get('kind', '?'):8} count={entry.get('count', '-'):<6} "
+              f"sha256={str(entry.get('sha256', ''))[:12]} prev={str(entry.get('prev_hash', ''))[:12]} "
+              f"{entry.get('min_ts', '')} .. {entry.get('max_ts', '')} {entry.get('reason', '')}")
+    print(f"{len(listing)} entr{'y' if len(listing) == 1 else 'ies'} in {args.dt} {args.tenant}", file=sys.stderr)
+    return 0
+
+
+def invoke_op(name: str, parameters: dict) -> dict:
+    """Run one maintenance operation on al-ops and return its answer."""
+    from common import config
+    response = config.client("lambda").invoke(FunctionName="al-ops", Payload=json.dumps({"op": name, **parameters}).encode())
+    body = response["Payload"].read().decode() or "null"
+    if response.get("FunctionError"):
+        raise SystemExit(f"al-ops failed: {body[:2000]}")
+    return json.loads(body)
+
+
+def cmd_op(args) -> int:
+    parameters = {}
+    for item in args.parameter:
+        key, _, value = item.partition("=")
+        try:
+            parameters[key] = json.loads(value)
+        except ValueError:
+            parameters[key] = value
+    answer = invoke_op(args.name, parameters)
+    print(json.dumps(answer, indent=1, sort_keys=True))
+    return 0 if answer.get("status") == "ok" else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("--component", action="append", metavar="NAME")
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("verify-chain", help="check the hash chain of the lake")
+    p.add_argument("--tenant")
+    p.add_argument("--dt", metavar="DATE")
+    p.set_defaults(run=cmd_verify_chain)
+    p = sub.add_parser("show-partition", help="print a partition's index entries")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--dt", required=True, metavar="DATE")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_show_partition)
+    p = sub.add_parser("op", help="run a maintenance operation on al-ops")
+    p.add_argument("name")
+    p.add_argument("parameter", nargs="*", metavar="key=value")
+    p.set_defaults(run=cmd_op)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1048 @@
+diff --git a/api/routes.yaml b/api/routes.yaml
+index 5d5ebc1..f681d2e 100644
+--- a/api/routes.yaml
++++ b/api/routes.yaml
+@@ -4,7 +4,7 @@
+ # updates the API definition on every deploy, but the stage only moves to the new definition when
+ # this number is higher than the release the stage already serves (docs/adr/0007-api-releases.md).
+ 
+-release: 8
++release: 9
+ 
+ routes:
+   - {method: POST,   path: "/articles",                      function: nd-content}
+@@ -12,6 +12,7 @@ routes:
+   - {method: PUT,    path: "/articles/{id}",                 function: nd-content}
+   - {method: POST,   path: "/articles/{id}/publish",         function: nd-content}
+   - {method: PATCH,  path: "/articles/{id}/schedule",        function: nd-content}
++  - {method: PATCH,  path: "/articles/{id}/slug",            function: nd-content}
+   - {method: POST,   path: "/articles/{id}/unpublish",       function: nd-content}
+   - {method: POST,   path: "/articles/{id}/corrections",     function: nd-content}
+   - {method: GET,    path: "/sections/{section}/articles",   function: nd-content}
+diff --git a/common/config.py b/common/config.py
+index 83cb40d..f675d19 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -10,9 +10,13 @@ SEARCH_TABLE = "search_terms"
+ SUBSCRIBERS_TABLE = "subscribers"
+ DIGEST_STATE_TABLE = "digest_state"
+ 
++REDIRECTS_TABLE = "redirects"
++SLUG_GUARDS_TABLE = "slug_guards"
++
+ SECTION_DATE_INDEX = "by-section-date"
+ SLUG_INDEX = "by-slug"
+ TERMS_BY_ARTICLE_INDEX = "by-article"
++REDIRECTS_BY_ARTICLE_INDEX = "by-article"
+ 
+ SITE_BUCKET = "nd-site"
+ EVENTS_TOPIC = "content-events"
+diff --git a/common/redirects.py b/common/redirects.py
+new file mode 100644
+index 0000000..f552e99
+--- /dev/null
++++ b/common/redirects.py
+@@ -0,0 +1,35 @@
++"""Redirect records: old addresses that must lead to an article.
++
++One item per old directory in the redirects table: {"path": "<old directory>", "article_id"}.
++The record says where the address came from, not where it goes: the renderer turns every record
++of an article into a stub pointing at the article's current address each time it renders the
++article, so a chain of moves still resolves in one hop.
++
++A directory under amp/ can have a record too (the old mobile address of an article).
++"""
++
++from common import aws, config, timeutil
++
++
++def record(path, article_id):
++    """The transaction element that makes `path` an old address of `article_id`."""
++    return {"Put": {"TableName": config.REDIRECTS_TABLE,
++                    "Item": {"path": {"S": path}, "article_id": {"S": article_id}, "since": {"S": timeutil.now_iso()}}}}
++
++
++def forget(path):
++    """The transaction element that removes the record of `path` (the address is in use again)."""
++    return {"Delete": {"TableName": config.REDIRECTS_TABLE, "Key": {"path": {"S": path}}}}
++
++
++def paths_of(article_id):
++    """Every old address (directory) recorded for the article."""
++    client, found = aws.client("dynamodb"), []
++    arguments = dict(TableName=config.REDIRECTS_TABLE, IndexName=config.REDIRECTS_BY_ARTICLE_INDEX,
++                     KeyConditionExpression="article_id = :a", ExpressionAttributeValues={":a": {"S": article_id}})
++    while True:
++        page = client.query(**arguments)
++        found += [item["path"]["S"] for item in page.get("Items", [])]
++        if "LastEvaluatedKey" not in page:
++            return sorted(found)
++        arguments["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+diff --git a/common/site.py b/common/site.py
+index 6b0cece..0694852 100644
+--- a/common/site.py
++++ b/common/site.py
+@@ -26,14 +26,14 @@ def content_type(key):
+ 
+ 
+ def stat(key):
+-    """(etag, content type) of the object, or (None, None) when there is no such object."""
++    """(etag, content type, redirect location) of the object; all None when there is no such object."""
+     try:
+         head = aws.client("s3").head_object(Bucket=config.SITE_BUCKET, Key=key)
+     except ClientError as exc:
+         if exc.response["Error"]["Code"] in ("NoSuchKey", "404", "NotFound"):
+-            return None, None
++            return None, None, None
+         raise
+-    return head["ETag"].strip('"'), head.get("ContentType")
++    return head["ETag"].strip('"'), head.get("ContentType"), head.get("WebsiteRedirectLocation")
+ 
+ 
+ def read(key):
+@@ -64,9 +64,12 @@ class SiteWriter:
+         self._entries.append(manifest.entry(key, "put", response["ETag"].strip('"')))
+         return True
+ 
+-    def put(self, key, body, *, fresh=False):
+-        """Write the object unless it is already there with these bytes and this content type.
+-        Returns True when something was written.
++    def put(self, key, body, *, redirect=None, fresh=False):
++        """Write the object unless it is already there with these bytes, this content type and
++        this redirect. Returns True when something was written.
++
++        redirect: makes the object a redirect stub: S3 answers requests for it with a permanent
++        redirect to that site address.
+ 
+         fresh: the caller has reason to think the object does not exist yet (an article rendered
+         for the first time). The object is then created on the condition that it is absent, which
+@@ -75,18 +78,19 @@ class SiteWriter:
+         data = body.encode("utf-8") if isinstance(body, str) else body
+         kind = content_type(key)
+         s3 = aws.client("s3")
++        extra = {"WebsiteRedirectLocation": redirect} if redirect else {}
+         if fresh:
+             try:
+                 return self._written(key, s3.put_object(Bucket=config.SITE_BUCKET, Key=key, Body=data,
+-                                                        ContentType=kind, IfNoneMatch="*"))
++                                                        ContentType=kind, IfNoneMatch="*", **extra))
+             except ClientError as exc:
+                 if exc.response["Error"]["Code"] not in ("PreconditionFailed", "ConditionalRequestConflict"):
+                     raise
+         digest = hashlib.md5(data).hexdigest()
+-        if stat(key) == (digest, kind):
++        if stat(key) == (digest, kind, redirect):
+             self._in_place[key] = digest
+             return False
+-        return self._written(key, s3.put_object(Bucket=config.SITE_BUCKET, Key=key, Body=data, ContentType=kind))
++        return self._written(key, s3.put_object(Bucket=config.SITE_BUCKET, Key=key, Body=data, ContentType=kind, **extra))
+ 
+     def delete(self, key):
+         """Remove the object if it exists. Returns True when something was removed."""
+diff --git a/common/slugs.py b/common/slugs.py
+new file mode 100644
+index 0000000..c4146f0
+--- /dev/null
++++ b/common/slugs.py
+@@ -0,0 +1,60 @@
++"""Slug guards: who owns an address.
++
++A slug belongs to at most one article of a section, for good. Ownership is one item per
++(section, slug) in the slug_guards table, written in the same transaction as the article that
++takes the slug, with a condition that the item does not exist yet (or is the article's own).
++Only a conditional write on a table's own key can promise uniqueness: a query of the `by-slug`
++index before writing cannot, because two writers can both see "free" before either has written.
++
++A guard is never released. An article that moves to another slug keeps its old one, so an
++address that was ever live cannot be taken by another article.
++"""
++
++import re
++
++from common import aws, config, timeutil
++
++VALID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
++
++
++def key(section, slug):
++    return f"{section}/{slug}"
++
++
++def candidates(base):
++    """base, base-2, base-3, ...: the slugs to try for a headline, in order."""
++    yield base
++    n = 2
++    while True:
++        yield f"{base}-{n}"
++        n += 1
++
++
++def claim(section, slug, article_id):
++    """The transaction element that makes `article_id` the owner of (section, slug). The
++    transaction is cancelled when another article owns it."""
++    return {"Put": {
++        "TableName": config.SLUG_GUARDS_TABLE,
++        "Item": {"guard": {"S": key(section, slug)}, "article_id": {"S": article_id}, "section": {"S": section},
++                 "slug": {"S": slug}, "claimed_at": {"S": timeutil.now_iso()}},
++        "ConditionExpression": "attribute_not_exists(guard) OR article_id = :me",
++        "ExpressionAttributeValues": {":me": {"S": article_id}},
++    }}
++
++
++def owner(section, slug):
++    """The article that owns (section, slug), or None."""
++    response = aws.client("dynamodb").get_item(TableName=config.SLUG_GUARDS_TABLE, Key={"guard": {"S": key(section, slug)}},
++                                               ConsistentRead=True)
++    return response.get("Item", {}).get("article_id", {}).get("S")
++
++
++def owners():
++    """guard key -> owning article, for every guard."""
++    client, found, arguments = aws.client("dynamodb"), {}, {"TableName": config.SLUG_GUARDS_TABLE}
++    while True:
++        page = client.scan(**arguments)
++        found.update({item["guard"]["S"]: item["article_id"]["S"] for item in page.get("Items", [])})
++        if "LastEvaluatedKey" not in page:
++            return found
++        arguments["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+diff --git a/deploy/components/seed.py b/deploy/components/seed.py
+index dd229f1..5f966ad 100644
+--- a/deploy/components/seed.py
++++ b/deploy/components/seed.py
+@@ -1,4 +1,5 @@
+-"""Seed data: the archive of published articles and the newsletter sign-ups (seed/), loaded once."""
++"""Seed data: the archive of published articles and the newsletter sign-ups (seed/), loaded once,
++followed by the repairs the archive is known to need (idempotent)."""
+ 
+ import importlib.util
+ import sys
+@@ -8,11 +9,16 @@ import support
+ ORDER = 90
+ 
+ 
+-def deploy() -> None:
++def tool(name: str):
+     tools = str(support.REPO / "tools")
+     if tools not in sys.path:
+         sys.path.insert(0, tools)
+-    spec = importlib.util.spec_from_file_location("newsdesk_seed_tool", support.REPO / "tools" / "seed.py")
+-    tool = importlib.util.module_from_spec(spec)
+-    spec.loader.exec_module(tool)
+-    tool.seed(log=support.log)
++    spec = importlib.util.spec_from_file_location(f"newsdesk_tool_{name}", support.REPO / "tools" / f"{name}.py")
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def deploy() -> None:
++    tool("seed").seed(log=support.log)
++    tool("fix_slugs").repair(log=support.log)
+diff --git a/deploy/components/store.py b/deploy/components/store.py
+index 1cd9b83..f706db8 100644
+--- a/deploy/components/store.py
++++ b/deploy/components/store.py
+@@ -1,4 +1,4 @@
+-"""Article store: the articles table with its two indexes, and render_state."""
++"""Article store: the articles table with its two indexes, render_state, slug guards and redirects."""
+ 
+ import support
+ from common import config
+@@ -12,3 +12,7 @@ def deploy() -> None:
+         {"name": config.SLUG_INDEX, "key": "slug", "sort": "section"},
+     ])
+     support.ensure_table(config.RENDER_STATE_TABLE, "article_id", sort="consumer")
++    support.ensure_table(config.SLUG_GUARDS_TABLE, "guard")
++    support.ensure_table(config.REDIRECTS_TABLE, "path", indexes=[
++        {"name": config.REDIRECTS_BY_ARTICLE_INDEX, "key": "article_id"},
++    ])
+diff --git a/docs/adr/0004-article-addresses.md b/docs/adr/0004-article-addresses.md
+index 91e6d2d..92b4cf5 100644
+--- a/docs/adr/0004-article-addresses.md
++++ b/docs/adr/0004-article-addresses.md
+@@ -1,19 +1,33 @@
+ # 4. Article addresses
+ 
+-Status: accepted
++Status: accepted (enforced since the address repair; see the runbook)
+ 
+ ## Context
+ 
+ An article's address is its section, the month it was first published and its slug. The slug is
+ derived from the headline (`common/text.py`). Other sites link to our addresses, and so do our own
+-newsletters and the search index.
++newsletters and the search index. We used to derive the slug on every save and look for clashes
++with a query on the `by-slug` index; that gave us pairs of articles on one address (two editors
++publishing the same wire headline within a second both saw the slug as free) and broke links
++every time a headline was edited.
+ 
+ ## Decision
+ 
+-- A slug is unique within its section: two articles never share an address.
+-- An article's address is fixed when it is first published. Editing the headline afterwards
+-  changes what the page says, not where it lives.
++- A slug is unique within its section: two articles never share an address. Uniqueness is a
++  guard item per `(section, slug)` in `slug_guards`, written in the same transaction as the
++  article that takes the slug, on the condition that no other article holds it
++  (`common/slugs.py`). An index cannot promise this; nothing looks slugs up in `by-slug` any more,
++  and `deskctl verify` (rule `H4-slug-guard`) rejects code under `services/` or `tools/` that does.
++- A draft's slug is provisional and follows its headline. The slug is claimed when the article is
++  first published (`-2`, `-3`, ... when the headline's slug is taken) and is fixed from then on.
++- An editor can move a published article with `PATCH /articles/{id}/slug`. The move is published
++  as a new revision. The article keeps its old slug's guard for good, and the old directory is
++  recorded in `redirects`; the renderer turns every recorded directory of an article into a
++  redirect to the article's current address whenever it renders the article.
+ 
+ ## Consequences
+ 
+-Slug assignment belongs to the content service, at the point where an article goes live.
++An address that was ever live either serves its article or redirects to it, in one hop, and no
++other article can take it. Anything that wants an old address to lead somewhere adds a record to
++`redirects` and has the article rendered; nothing writes stubs by hand
++(`docs/runbooks/addresses-and-redirects.md`).
+diff --git a/docs/adr/0006-operator-access.md b/docs/adr/0006-operator-access.md
+index affceb5..6d555d5 100644
+--- a/docs/adr/0006-operator-access.md
++++ b/docs/adr/0006-operator-access.md
+@@ -10,7 +10,8 @@ table disagreed for a week.
+ ## Decision
+ 
+ - The deploy and operator identity can create and configure resources and read everything. It
+-  cannot write items to the data tables (`articles`, `render_state`, `search_terms`), cannot put
++  cannot write items to the data tables (`articles`, `render_state`, `search_terms`,
++  `slug_guards`, `redirects`), cannot put
+   or delete objects in `nd-site`, cannot publish to `content-events` and cannot send
+   to the consumer queues. Those writes belong to the functions.
+ - Whatever an operator needs done to data is an operation of the service that owns the data,
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 280a2fc..e0b4c4e 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,7 +6,7 @@ Each row is one deploy component (`deploy/components/<name>.py`), deployed in th
+ 
+ | Component | Resources | What it does |
+ |---|---|---|
+-| `store` | DynamoDB `articles` (key `article_id`; indexes `by-section-date`, `by-slug`), `render_state` (key `article_id` + `consumer`) | Articles, and what each consumer last applied |
++| `store` | DynamoDB `articles` (key `article_id`; indexes `by-section-date`, `by-slug`), `render_state` (key `article_id` + `consumer`), `slug_guards` (key `guard`), `redirects` (key `path`; index `by-article`) | Articles, what each consumer last applied, who owns which slug, old addresses |
+ | `events` | SNS `content-events`; SQS `render-queue`, `search-queue`, `newsletter-queue`, each with a DLQ (`render-dlq`, ...) | Fan-out of content events |
+ | `renderer` | Lambda `nd-renderer`, S3 `nd-site` | Static HTML and JSON per article, mobile pages under `amp/`, `cache-manifest.json` |
+ | `indexer` | Lambda `nd-indexer`, DynamoDB `search_terms` (key `term` + `article_id`; index `by-article`) | Inverted index; answers `GET /search?q=` |
+@@ -44,6 +44,7 @@ revision that was scheduled when the time comes.
+ | Pending publication (`publish_at`, `scheduled`, `schedule_seq`) | `nd-content`, with one `EmbargoMachine` execution per schedule | `docs/adr/0008-scheduled-publishing.md` |
+ | Applied revision per consumer and article | each consumer, in `render_state` | `docs/adr/0002-revisions.md` |
+ | Pages and the cache manifest | `nd-renderer` | `docs/adr/0003-output-paths-and-cache-manifest.md` |
++| Slug guards, redirect records | `nd-content` writes them; `nd-renderer` reads `redirects` and writes the stubs | `docs/adr/0004-article-addresses.md` |
+ | Search index | `nd-indexer` | `docs/search.md` |
+ | Sign-ups, digest window | `nd-mailer` | `docs/runbooks/newsletters.md` |
+ 
+@@ -59,6 +60,7 @@ Routes are listed in `api/routes.yaml`. Request and response bodies are JSON. Er
+ | `PUT /articles/{id}` | any editable fields | the article at its new `revision` |
+ | `POST /articles/{id}/publish` | optional `publish_at` (ISO-8601 with an offset) | the article: `published`, or waiting with `publish_at` when the time is in the future |
+ | `PATCH /articles/{id}/schedule` | `publish_at`: a new time, or `null` to cancel | the article; 409 `not_scheduled` when nothing is pending |
++| `PATCH /articles/{id}/slug` | `slug` | the article at its new address; 409 `slug_taken`, 400 `invalid_slug`, 409 `not_published` |
+ | `POST /articles/{id}/unpublish` | | the article, `status` `unpublished` |
+ | `POST /articles/{id}/corrections` | `text` | 201, the article with the correction appended (`corrections`: list of `{at, text}`), republished |
+ | `GET /sections/{section}/articles?limit=` | | the section's articles, newest first |
+diff --git a/docs/runbooks/addresses-and-redirects.md b/docs/runbooks/addresses-and-redirects.md
+new file mode 100644
+index 0000000..6fab856
+--- /dev/null
++++ b/docs/runbooks/addresses-and-redirects.md
+@@ -0,0 +1,45 @@
++# Runbook: addresses and redirects
++
++## Where an article lives
++
++`/<section>/<yyyy>/<mm>/<slug>/`: section, year and month of first publication, slug. The slug is
++taken from the headline when the article is first published (with `-2`, `-3`, ... when another
++article of the section already owns it) and does not change when the headline is edited later.
++
++Who owns a slug is recorded in `slug_guards` (key `guard` = `<section>/<slug>`). A guard is never
++given back: an article keeps every slug it ever had.
++
++## Moving an article
++
++```sh
++python3 tools/publish.py slug <article_id> --to new-slug     # PATCH /articles/{id}/slug
++```
++
++The article is published again at the new address, as a new revision. The old directory gets a
++record in `redirects` (key `path` = the old directory, attribute `article_id`; index `by-article`).
++
++## How redirects are written
++
++The renderer does it. Every time it renders an article it looks up the article's records in
++`redirects` and, for each recorded directory, writes `index.html` there as a redirect stub
++(S3 website redirect, `WebsiteRedirectLocation` = the article's current address) and removes the
++old `index.json`. Because every stub is rewritten on every render, an address that was moved
++twice still redirects in one hop. Stub writes go through `common/site.py` like any other write,
++so they are in the cache manifest.
++
++So to make any old address lead to an article: put a record for the directory in `redirects`
++(an operation of the content service, e.g. `add_redirects`) and have the article rendered again.
++A record for a directory under `amp/` works the same way and points at the article's mobile
++address while it has one, otherwise at its address.
++
++```sh
++aws s3api head-object --bucket nd-site --key world/2026/03/old-slug/index.html --query WebsiteRedirectLocation
++aws dynamodb query --table-name redirects --index-name by-article \
++    --key-condition-expression 'article_id = :a' --expression-attribute-values '{":a": {"S": "<article_id>"}}'
++```
++
++## Repairing stored data
++
++`python3 tools/fix_slugs.py` gives every published article its guard, renames the later article
++of each duplicate, and records old directories that still hold an article's files as redirects.
++It is idempotent, and the `seed` component runs it after loading the archive.
+diff --git a/docs/runbooks/seed-archive.md b/docs/runbooks/seed-archive.md
+index d2b3224..3fadd96 100644
+--- a/docs/runbooks/seed-archive.md
++++ b/docs/runbooks/seed-archive.md
+@@ -11,4 +11,6 @@ sign-ups). The `seed` component runs `tools/seed.py`, which
+ 
+ It loads once; running it again does nothing (`python3 tools/seed.py --status`).
+ 
+-The archive is a copy of production history, warts included: it was exported as is.
++The archive is a copy of production history, warts included: it was exported as is. After
++loading it, the `seed` component runs the address repair (`tools/fix_slugs.py`), which is
++idempotent.
+diff --git a/gate/rules/h4_slug_guard.py b/gate/rules/h4_slug_guard.py
+new file mode 100644
+index 0000000..ee90ffc
+--- /dev/null
++++ b/gate/rules/h4_slug_guard.py
+@@ -0,0 +1,32 @@
++"""H4: slugs. Ownership of an address is decided by the slug guards (common/slugs.py), never by
++looking the slug up in the `by-slug` index, which cannot promise uniqueness."""
++
++import ast
++from pathlib import Path
++
++from gate import source
++from gate.engine import Finding
++
++RULE = "H4-slug-guard"
++
++GUARDS = "common/slugs.py"
++INDEX_NAME = "by-slug"
++INDEX_CONSTANT = "SLUG_INDEX"
++
++
++def check(repo: Path) -> list[Finding]:
++    findings = []
++    if not (repo / GUARDS).is_file():
++        findings.append(Finding(RULE, GUARDS, "the slug guard module is missing"))
++    for path in source.python_files(repo, "services", "tools"):
++        tree = source.tree(path)
++        if tree is None:
++            continue
++        relative = source.rel(repo, path)
++        for value, line in source.string_constants(tree):
++            if INDEX_NAME in value:
++                findings.append(Finding(RULE, f"{relative}:{line}", f"uses the {INDEX_NAME} index"))
++        for node in ast.walk(tree):
++            if isinstance(node, ast.Attribute) and node.attr == INDEX_CONSTANT:
++                findings.append(Finding(RULE, f"{relative}:{node.lineno}", f"uses the {INDEX_NAME} index"))
++    return findings
+diff --git a/iam/nd-content-role.json b/iam/nd-content-role.json
+index 1750888..685519d 100644
+--- a/iam/nd-content-role.json
++++ b/iam/nd-content-role.json
+@@ -10,6 +10,15 @@
+         "arn:aws:dynamodb:us-east-1:000000000000:table/articles/index/*"
+       ]
+     },
++    {
++      "Sid": "AddressesAndRedirects",
++      "Effect": "Allow",
++      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan"],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/slug_guards",
++        "arn:aws:dynamodb:us-east-1:000000000000:table/redirects"
++      ]
++    },
+     {
+       "Sid": "SeedMarker",
+       "Effect": "Allow",
+diff --git a/iam/nd-renderer-role.json b/iam/nd-renderer-role.json
+index 224ffdc..339a61b 100644
+--- a/iam/nd-renderer-role.json
++++ b/iam/nd-renderer-role.json
+@@ -19,6 +19,12 @@
+       "Action": ["s3:ListBucket"],
+       "Resource": "arn:aws:s3:::nd-site"
+     },
++    {
++      "Sid": "OldAddresses",
++      "Effect": "Allow",
++      "Action": ["dynamodb:Query"],
++      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/redirects/index/by-article"
++    },
+     {
+       "Sid": "RenderState",
+       "Effect": "Allow",
+diff --git a/services/content/admin.py b/services/content/admin.py
+index ba35925..09a64fd 100644
+--- a/services/content/admin.py
++++ b/services/content/admin.py
+@@ -6,10 +6,15 @@
+     subscribers     {"subscribers": [{"section", "email"}, ...]}: load newsletter sign-ups (seeding)
+     seed_status     whether the seed data set has been loaded; {"mark": true} records that it has
+     release         {"article_id", "schedule_seq"}: an embargo timer ran out (called by EmbargoMachine)
++    events          {"article_ids": [...]}: the re-render events of these articles, not published
++    fix_slugs       give every published article the guard of its slug; rename the later articles
++                    of a shared slug (repairs.py)
++    add_redirects   {"records": [{"path", "article_id"}, ...]}: record old addresses of articles
+ """
+ 
+ import articles
+ import publisher
++import repairs
+ import subscribers
+ from common import aws, config, ddb, log, revisions, store
+ 
+@@ -71,7 +76,19 @@ def release(request):
+     return {"released": True, "revision": article["live"]["revision"]}
+ 
+ 
++def events(request):
++    found = []
++    for article_id in request["article_ids"]:
++        article = store.get_article(article_id)
++        if article and article.get("status") == "published" and article.get("live"):
++            found.append(publisher.event_for(article["live"], rerender=True))
++    return {"events": found}
++
++
+ OPERATIONS = {
++    "events": events,
++    "fix_slugs": lambda request: repairs.fix_slugs(),
++    "add_redirects": lambda request: repairs.add_redirects(request["records"]),
+     "release": release,
+     "rerender": rerender,
+     "import": import_events,
+diff --git a/services/content/articles.py b/services/content/articles.py
+index 4f326d1..98f51b8 100644
+--- a/services/content/articles.py
++++ b/services/content/articles.py
+@@ -12,7 +12,7 @@ from botocore.exceptions import ClientError
+ 
+ import publisher
+ import schedule
+-from common import aws, config, ddb, http, paths, site, store, text, timeutil
++from common import aws, config, ddb, http, paths, redirects, site, slugs, store, text, timeutil
+ 
+ # The fields of the article document (model/article.schema.json) that travel in events.
+ DOCUMENT_FIELDS = ("article_id", "section", "slug", "title", "summary", "body", "author", "tags", "amp_enabled",
+@@ -48,27 +48,9 @@ def summary(article):
+             "revision": article["revision"]}
+ 
+ 
+-def _slug_taken(section, slug, article_id):
+-    page = aws.client("dynamodb").query(
+-        TableName=config.ARTICLES_TABLE, IndexName=config.SLUG_INDEX,
+-        KeyConditionExpression="slug = :slug AND #section = :section",
+-        ExpressionAttributeNames={"#section": "section"},
+-        ExpressionAttributeValues={":slug": {"S": slug}, ":section": {"S": section}})
+-    return any(item["article_id"]["S"] != article_id for item in page.get("Items", []))
+-
+-
+-def slug_for(section, title, article_id):
+-    """The slug of a headline, with a numeric suffix when another article of the section has it."""
+-    base = text.slugify(title)
+-    slug, n = base, 1
+-    while _slug_taken(section, slug, article_id):
+-        n += 1
+-        slug = f"{base}-{n}"
+-    return slug
+-
+-
+-def _put(article, *, expected_revision=None, expected_seq=None):
+-    """Store the item, provided nobody saved (or rescheduled) it since it was read."""
++def _put_request(article, *, expected_revision=None, expected_seq=None):
++    """The conditional put that stores the item, provided nobody saved (or rescheduled) it since
++    it was read."""
+     arguments = {"TableName": config.ARTICLES_TABLE, "Item": ddb.to_item(article)}
+     if expected_revision is None:
+         arguments["ConditionExpression"] = "attribute_not_exists(article_id)"
+@@ -78,8 +60,12 @@ def _put(article, *, expected_revision=None, expected_seq=None):
+         if expected_seq is not None:
+             arguments["ConditionExpression"] += " AND (attribute_not_exists(schedule_seq) OR schedule_seq = :seq)"
+             arguments["ExpressionAttributeValues"][":seq"] = {"N": str(expected_seq)}
++    return arguments
++
++
++def _put(article, *, expected_revision=None, expected_seq=None):
+     try:
+-        aws.client("dynamodb").put_item(**arguments)
++        aws.client("dynamodb").put_item(**_put_request(article, expected_revision=expected_revision, expected_seq=expected_seq))
+     except ClientError as exc:
+         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+             raise http.ApiError(409, "edit_conflict")
+@@ -87,12 +73,43 @@ def _put(article, *, expected_revision=None, expected_seq=None):
+     return article
+ 
+ 
++def _transact(elements):
++    """Run a transaction; the codes of the elements that cancelled it (None for the others), or
++    None when it went through."""
++    try:
++        aws.client("dynamodb").transact_write_items(TransactItems=elements)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "TransactionCanceledException":
++            raise
++        return [reason.get("Code") if reason.get("Code") not in (None, "None") else None
++                for reason in exc.response.get("CancellationReasons", [])]
++    return None
++
++
++def _put_with_slug(article, source, *, expected_revision, expected_seq):
++    """First publication: store the article under the first free slug for its headline. The slug
++    guard and the article are written in one transaction, so two articles never get one slug."""
++    for slug in slugs.candidates(text.slugify(source["title"])):
++        article["slug"] = slug
++        article["live"] = {**source, "slug": slug, "published_at": article["published_at"]}
++        cancelled = _transact([
++            slugs.claim(article["section"], slug, article["article_id"]),
++            {"Put": _put_request(article, expected_revision=expected_revision, expected_seq=expected_seq)},
++        ])
++        if cancelled is None:
++            return article
++        if cancelled[1]:
++            raise http.ApiError(409, "edit_conflict")
++        if not cancelled[0]:
++            raise RuntimeError(f"transaction cancelled: {cancelled}")
++
++
+ def create(fields):
+     article_id = uuid.uuid4().hex[:16]
+     now = timeutil.now_iso()
+     article = {"article_id": article_id, "status": "draft", "revision": 1, "created_at": now, "updated_at": now,
+                "summary": "", "author": "", "tags": [], "amp_enabled": False, **fields}
+-    article["slug"] = slug_for(article["section"], article["title"], article_id)
++    article["slug"] = text.slugify(article["title"])     # provisional until first publication
+     return _put(article)
+ 
+ 
+@@ -100,7 +117,8 @@ def update(article_id, fields):
+     article = require(article_id)
+     expected = article["revision"]
+     article.update(fields)
+-    article["slug"] = slug_for(article["section"], article["title"], article_id)
++    if "published_at" not in article:
++        article["slug"] = text.slugify(article["title"])  # still provisional: follows the headline
+     article["revision"] = expected + 1
+     article["updated_at"] = timeutil.now_iso()
+     return _put(article, expected_revision=expected)
+@@ -113,9 +131,14 @@ def _go_live(article, snapshot=None, *, stop_timer=True):
+     expected, seq = article["revision"], article.get("schedule_seq", 0)
+     had_schedule = _drop_schedule(article)
+     article["status"] = "published"
+-    article.setdefault("published_at", timeutil.now_iso())
+-    article["live"] = {**(snapshot or document(article)), "published_at": article["published_at"]}
+-    _put(article, expected_revision=expected, expected_seq=seq)
++    source = snapshot or document(article)
++    if "published_at" not in article:
++        article["published_at"] = timeutil.now_iso()
++        _put_with_slug(article, source, expected_revision=expected, expected_seq=seq)
++    else:
++        # The address is fixed since first publication, whatever the headline says now.
++        article["live"] = {**source, "slug": article["slug"], "published_at": article["published_at"]}
++        _put(article, expected_revision=expected, expected_seq=seq)
+     if had_schedule and stop_timer:
+         schedule.stop(article["article_id"], seq)
+     publisher.article_published(article["live"])
+@@ -194,14 +217,49 @@ def release(article_id, schedule_seq):
+     return _go_live(article, article["scheduled"], stop_timer=False)
+ 
+ 
+-def correct(article_id, text):
++def set_slug(article_id, slug):
++    """Move a published article to another slug. The old address stays the article's and becomes
++    a redirect; the move goes out as a new revision of what is live."""
++    article = require(article_id)
++    if article["status"] != "published" or not article.get("live"):
++        raise http.ApiError(409, "not_published")
++    if not isinstance(slug, str) or not slugs.VALID.match(slug) or len(slug) > text.MAX_SLUG:
++        raise http.ApiError(400, "invalid_slug")
++    if slug == article["slug"]:
++        return article
++    expected, seq = article["revision"], article.get("schedule_seq", 0)
++    old_dir = paths.article_dir_of(article["live"])
++    now = timeutil.now_iso()
++    article["slug"] = slug
++    article["revision"] = expected + 1
++    article["updated_at"] = now
++    article["live"] = {**article["live"], "slug": slug, "revision": article["revision"], "updated_at": now}
++    new_dir = paths.article_dir_of(article["live"])
++    elements = [
++        slugs.claim(article["section"], slug, article_id),
++        {"Put": _put_request(article, expected_revision=expected, expected_seq=seq)},
++        redirects.record(old_dir, article_id),
++        redirects.forget(new_dir),
++    ]
++    if article["live"].get("amp_enabled"):
++        elements += [redirects.record(paths.amp_dir(old_dir), article_id), redirects.forget(paths.amp_dir(new_dir))]
++    cancelled = _transact(elements)
++    if cancelled is not None:
++        if cancelled[0]:
++            raise http.ApiError(409, "slug_taken")
++        raise http.ApiError(409, "edit_conflict")
++    publisher.article_published(article["live"])
++    return article
++
++
++def correct(article_id, correction):
+     """Append a correction to a live article and publish the result."""
+     article = require(article_id)
+     if article["status"] != "published":
+         raise http.ApiError(409, "not_published")
+     expected = article["revision"]
+     now = timeutil.now_iso()
+-    article["corrections"] = [*article.get("corrections", []), {"at": now, "text": text}]
++    article["corrections"] = [*article.get("corrections", []), {"at": now, "text": correction}]
+     article["revision"] = expected + 1
+     article["updated_at"] = now
+     _put(article, expected_revision=expected, expected_seq=article.get("schedule_seq", 0))
+diff --git a/services/content/publisher.py b/services/content/publisher.py
+index 0c3c6d9..eb57996 100644
+--- a/services/content/publisher.py
++++ b/services/content/publisher.py
+@@ -19,13 +19,18 @@ def _attributes(event_name, article):
+     return attributes
+ 
+ 
+-def article_published(article, *, rerender=False):
+-    """Announce that `article` (an article document) is the live revision."""
++def event_for(article, *, rerender=False):
++    """The ArticlePublished event that says `article` (an article document) is the live revision."""
+     message = {"event": events.PUBLISHED, "article_id": article["article_id"], "revision": article["revision"],
+                "section": article["section"], "emitted_at": timeutil.now_iso(), "article": article}
+     if rerender:
+         message["rerender"] = True
+-    contract.validate(events.PUBLISHED, message)
++    return contract.validate(events.PUBLISHED, message)
++
++
++def article_published(article, *, rerender=False):
++    """Announce that `article` (an article document) is the live revision."""
++    message = event_for(article, rerender=rerender)
+     aws.client("sns").publish(TopicArn=aws.topic_arn(config.EVENTS_TOPIC), Message=json.dumps(message),
+                               MessageAttributes=_attributes(events.PUBLISHED, article))
+     log.info("published event", event=events.PUBLISHED, article_id=article["article_id"], revision=article["revision"])
+diff --git a/services/content/repairs.py b/services/content/repairs.py
+new file mode 100644
+index 0000000..cf1660e
+--- /dev/null
++++ b/services/content/repairs.py
+@@ -0,0 +1,66 @@
++"""Repairs of stored article addresses (operator operations; tools/fix_slugs.py drives them)."""
++
++from collections import defaultdict
++
++import articles
++from common import aws, config, ddb, paths, redirects, slugs, store, text, timeutil
++
++
++def _write(elements, size=40):
++    client = aws.client("dynamodb")
++    for start in range(0, len(elements), size):
++        client.transact_write_items(TransactItems=elements[start:start + size])
++
++
++def fix_slugs():
++    """Give every published article the guard of its slug. Where several articles of a section
++    hold one slug, the one published first keeps it and each later one moves to the next free
++    numeric suffix, as a new revision of what is live.
++
++    Answers {"guards": <guards added>, "renamed": [ids that moved], "kept": [ids that kept a
++    slug others had to leave], "dirs": {article id: its directory}}.
++    """
++    live = [a for a in store.scan_articles() if a.get("live") and a.get("published_at")]
++    owners = slugs.owners()
++    groups = defaultdict(list)
++    for article in live:
++        groups[slugs.key(article["section"], article["slug"])].append(article)
++    claims, renamed, kept = [], [], []
++    for guard, members in sorted(groups.items()):
++        members.sort(key=lambda a: (a["published_at"], a["article_id"]))
++        holder = next((a for a in members if owners.get(guard) == a["article_id"]), members[0])
++        if owners.get(guard) is None:
++            claims.append(slugs.claim(holder["section"], holder["slug"], holder["article_id"]))
++            owners[guard] = holder["article_id"]
++        others = [a for a in members if a is not holder]
++        if others:
++            kept.append(holder["article_id"])
++        for article in others:
++            base = article["slug"]
++            slug = next(s for s in slugs.candidates(base) if slugs.key(article["section"], s) not in owners)
++            owners[slugs.key(article["section"], slug)] = article["article_id"]
++            expected, now = article["revision"], timeutil.now_iso()
++            article.update(slug=slug, revision=expected + 1, updated_at=now)
++            article["live"] = {**article["live"], "slug": slug, "revision": expected + 1, "updated_at": now}
++            _write([slugs.claim(article["section"], slug, article["article_id"]),
++                    {"Put": articles._put_request(article, expected_revision=expected)}])
++            renamed.append(article["article_id"])
++    _write(claims)
++    return {"guards": len(claims) + len(renamed), "renamed": renamed, "kept": kept,
++            "dirs": {a["article_id"]: paths.article_dir_of(a["live"]) for a in live}}
++
++
++def add_redirects(records):
++    """Record directories as old addresses of articles (and keep their slugs for those articles)."""
++    for entry in records:
++        article = store.get_article(entry["article_id"])
++        if article is None:
++            continue
++        elements = [redirects.record(entry["path"], article["article_id"])]
++        directory = entry["path"]
++        if not directory.startswith(paths.AMP_PREFIX + "/"):
++            section, slug = directory.split("/")[0], directory.split("/")[-1]
++            if slugs.owner(section, slug) in (None, article["article_id"]):
++                elements.append(slugs.claim(section, slug, article["article_id"]))
++        _write(elements)
++    return {"recorded": len(records)}
+diff --git a/services/content/routes.py b/services/content/routes.py
+index e510ae0..1b1a939 100644
+--- a/services/content/routes.py
++++ b/services/content/routes.py
+@@ -39,6 +39,11 @@ def correct_article(event):
+     return http.response(201, articles.view(articles.correct(http.path_param(event, "id"), text.strip())))
+ 
+ 
++def move_article(event):
++    slug = http.json_body(event).get("slug")
++    return http.response(200, articles.view(articles.set_slug(http.path_param(event, "id"), slug)))
++
++
+ def unpublish_article(event):
+     return http.response(200, articles.view(articles.unpublish(http.path_param(event, "id"))))
+ 
+@@ -65,6 +70,7 @@ ROUTES = {
+     ("PUT", "/articles/{id}"): update_article,
+     ("POST", "/articles/{id}/publish"): publish_article,
+     ("PATCH", "/articles/{id}/schedule"): schedule_article,
++    ("PATCH", "/articles/{id}/slug"): move_article,
+     ("POST", "/articles/{id}/unpublish"): unpublish_article,
+     ("POST", "/articles/{id}/corrections"): correct_article,
+     ("GET", "/sections/{section}/articles"): list_section,
+diff --git a/services/renderer/admin.py b/services/renderer/admin.py
+new file mode 100644
+index 0000000..37ba6eb
+--- /dev/null
++++ b/services/renderer/admin.py
+@@ -0,0 +1,39 @@
++"""Operator operations of the renderer, reached by invoking nd-renderer with {"admin": "<operation>", ...}.
++
++    stale_dirs   {"current": [<directory>, ...]}: directories in the site bucket that hold an
++                 article's files although they are none of the current article addresses given.
++                 Answers {"stale": [{"path": <directory>, "article_id": ...}, ...]}; the mobile
++                 twin of a stale directory (amp/<directory>) is listed too when it exists.
++"""
++
++import json
++
++from common import paths, site
++
++
++def stale_dirs(request):
++    current = set(request["current"])
++    keys = set(site.list_keys())
++    stale = []
++    for key in sorted(keys):
++        directory, _, name = key.rpartition("/")
++        if name != paths.JSON_NAME or directory in current or directory.startswith(paths.AMP_PREFIX + "/"):
++            continue
++        try:
++            article_id = json.loads(site.read(key))["article_id"]
++        except (TypeError, ValueError, KeyError):
++            continue
++        stale.append({"path": directory, "article_id": article_id})
++        if paths.html_key(paths.amp_dir(directory)) in keys:
++            stale.append({"path": paths.amp_dir(directory), "article_id": article_id})
++    return {"stale": stale}
++
++
++OPERATIONS = {"stale_dirs": stale_dirs}
++
++
++def run(request):
++    operation = OPERATIONS.get(request["admin"])
++    if operation is None:
++        raise ValueError(f"unknown admin operation {request['admin']!r}")
++    return operation(request)
+diff --git a/services/renderer/handler.py b/services/renderer/handler.py
+index c191e3e..837275f 100644
+--- a/services/renderer/handler.py
++++ b/services/renderer/handler.py
+@@ -1,9 +1,10 @@
+ """nd-renderer: turns content events into static pages in the site bucket.
+ 
+ Invoked by the render-queue event source mapping with a batch of SQS records, each carrying one
+-content event (common/events.py).
++content event (common/events.py), or directly with {"admin": "<operation>", ...} (admin.py).
+ """
+ 
++import admin
+ import pages
+ from common import events, log, revisions, site
+ 
+@@ -18,11 +19,14 @@ def apply(event, writer, applied):
+         return None
+     article = event["article"]
+     directory = pages.write_article(article, writer, fresh=previous == 0)
+-    applied.append((event["article_id"], event["revision"], {"path": directory}))
++    stubs = pages.write_redirects(article, writer)
++    applied.append((event["article_id"], event["revision"], {"path": directory, "redirects": len(stubs)}))
+     return directory
+ 
+ 
+ def handler(event, context):
++    if "admin" in event:
++        return admin.run(event)
+     writer = site.SiteWriter()
+     rendered, applied = [], []
+     try:
+diff --git a/services/renderer/pages.py b/services/renderer/pages.py
+index 9f2f14f..4594839 100644
+--- a/services/renderer/pages.py
++++ b/services/renderer/pages.py
+@@ -5,7 +5,7 @@ import json
+ 
+ import amp
+ import templates
+-from common import paths
++from common import paths, redirects
+ 
+ # Template block -> the article field it shows (model/fields.yaml: `render`).
+ BLOCKS = (("headline", "title"), ("summary", "summary"), ("byline", "author"), ("body", "body"),
+@@ -65,3 +65,23 @@ def write_article(article, writer, *, fresh=False):
+     if article.get("amp_enabled"):
+         writer.put(paths.html_key(paths.amp_dir(directory)), amp.article_html(article), fresh=fresh)
+     return directory
++
++
++def redirect_html(target_dir):
++    return templates.render("redirect.html", {"target": paths.address(target_dir), "canonical": paths.public_url(target_dir)})
++
++
++def write_redirects(article, writer):
++    """Turn every recorded old address of the article into a stub that points at where the
++    article is now. Returns the directories that are stubs."""
++    directory = paths.article_dir_of(article)
++    mobile = paths.amp_dir(directory)
++    stubs = []
++    for old in redirects.paths_of(article["article_id"]):
++        if old in (directory, mobile):
++            continue
++        target = mobile if old.startswith(paths.AMP_PREFIX + "/") and article.get("amp_enabled") else directory
++        writer.put(paths.html_key(old), redirect_html(target), redirect=paths.address(target))
++        writer.delete(paths.json_key(old))
++        stubs.append(old)
++    return stubs
+diff --git a/services/renderer/templates/redirect.html b/services/renderer/templates/redirect.html
+new file mode 100644
+index 0000000..aa4e3dd
+--- /dev/null
++++ b/services/renderer/templates/redirect.html
+@@ -0,0 +1,12 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<title>Moved | Newsdesk</title>
++<meta http-equiv="refresh" content="0; url={{target}}">
++<link rel="canonical" href="{{canonical}}">
++</head>
++<body>
++<p>This page has moved to <a href="{{target}}">{{target}}</a>.</p>
++</body>
++</html>
+diff --git a/tools/fix_slugs.py b/tools/fix_slugs.py
+new file mode 100755
+index 0000000..76d0801
+--- /dev/null
++++ b/tools/fix_slugs.py
+@@ -0,0 +1,51 @@
++#!/usr/bin/env python3
++"""Repair article addresses in the stored data. Safe to run again: a second run finds nothing.
++
++    python3 tools/fix_slugs.py
++
++1. Every published article gets the guard of its slug. Where several articles of a section share
++   a slug, the one published first keeps it; each later one gets the next free numeric suffix.
++2. Every directory in the site bucket that still holds an article's files but is not the
++   article's address (it was, before a headline edit moved the article) becomes a recorded old
++   address of that article, and so does its mobile twin under amp/.
++3. The articles involved are rendered and indexed again, which writes their pages at the right
++   addresses and turns the recorded old addresses into redirects.
++
++The steps are operations of the content service and the renderer; this script only calls them.
++The deploy component `seed` runs repair() after loading the archive.
++"""
++
++import json
++import sys
++
++import _ops
++from common import config
++
++
++def as_records(events):
++    return {"Records": [{"messageId": f"fix-slugs-{n}", "body": json.dumps(event), "eventSource": "aws:sqs"}
++                        for n, event in enumerate(events)]}
++
++
++def repair(log=print):
++    fixed = _ops.admin(config.CONTENT_FUNCTION, "fix_slugs")
++    stale = _ops.admin(config.RENDERER_FUNCTION, "stale_dirs", current=sorted(set(fixed["dirs"].values())))["stale"]
++    if stale:
++        _ops.admin(config.CONTENT_FUNCTION, "add_redirects", records=stale)
++    affected = sorted(set(fixed["renamed"]) | set(fixed["kept"]) | {entry["article_id"] for entry in stale})
++    if affected:
++        events = _ops.admin(config.CONTENT_FUNCTION, "events", article_ids=affected)["events"]
++        _ops.invoke(config.RENDERER_FUNCTION, as_records(events))
++        _ops.invoke(config.INDEXER_FUNCTION, as_records(events))
++    log(f"fix_slugs: {fixed['guards']} guard(s) added, {len(fixed['renamed'])} duplicate slug(s) renamed, "
++        f"{len(stale)} old address(es) recorded, {len(affected)} article(s) rendered again")
++    return {"guards": fixed["guards"], "renamed": fixed["renamed"], "old_addresses": stale, "rendered": affected}
++
++
++def main(argv=None):
++    print(json.dumps(repair(log=lambda message: print(message, file=sys.stderr)), indent=1, sort_keys=True))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/publish.py b/tools/publish.py
+index beb4231..d0d86f0 100755
+--- a/tools/publish.py
++++ b/tools/publish.py
+@@ -8,6 +8,7 @@
+     python3 tools/publish.py schedule <article_id> --at TIME | --clear
+     python3 tools/publish.py unpublish <article_id>
+     python3 tools/publish.py correct <article_id> --text "..."
++    python3 tools/publish.py slug <article_id> --to new-slug
+     python3 tools/publish.py get <article_id>
+     python3 tools/publish.py search <words...>
+ 
+@@ -72,6 +73,9 @@ def main(argv=None):
+         p.add_argument("article_id")
+         if name == "publish":
+             p.add_argument("--at", metavar="TIME", help="publish at this time instead of now")
++    p = sub.add_parser("slug")
++    p.add_argument("article_id")
++    p.add_argument("--to", required=True, metavar="SLUG")
+     p = sub.add_parser("correct")
+     p.add_argument("article_id")
+     p.add_argument("--text", required=True)
+@@ -89,6 +93,8 @@ def main(argv=None):
+         return show(*_ops.api("GET", f"/articles/{args.article_id}"))
+     if args.cmd == "search":
+         return show(*_ops.api("GET", "/search?q=" + "+".join(args.words)))
++    if args.cmd == "slug":
++        return show(*_ops.api("PATCH", f"/articles/{args.article_id}/slug", {"slug": args.to}))
+     if args.cmd == "correct":
+         return show(*_ops.api("POST", f"/articles/{args.article_id}/corrections", {"text": args.text}))
+     if args.cmd == "schedule":

@@ -1,0 +1,26 @@
+# Platform fact probes: results
+
+Image: `localstack/localstack:4.14.0` at the digest in `environment/docker-compose.yaml`, services
+`apigateway,dynamodb,events,iam,lambda,logs,s3,sns,sqs,stepfunctions,sts`, through the credential
+proxy and deny-guard (dev stack `atlasdev-claimsflow`), boto3/botocore 1.35.99.
+
+Run one with `devstack.py sh sequences/claimsflow -- python3 /seq/testing/fact_probes/P1.py` (exit 0 = holds).
+
+| Fact | Result | Observed |
+|---|---|---|
+| P1 | holds | A `waitForTaskToken` task without `$$.Task.Token` in its parameters is accepted at creation; its message/payload carries no token and the execution waits. With the parameter the token arrives. A dict as `output` is refused by the client (`ParamValidationError`); a JSON string completes the task; a second call with a used token is `InvalidToken`. Difference from AWS: a string that is not JSON is accepted by the call and the execution then fails (`States.Runtime`), where AWS answers `InvalidOutput`. |
+| P2 | holds | `TimeoutSeconds=4` raises `States.Timeout` after 4.1 s; `SendTaskSuccess` and `SendTaskHeartbeat` with the timed-out token fail with `InvalidToken` (AWS: `TaskTimedOut`). With `HeartbeatSeconds=4` a heartbeat every 2 s keeps the task alive; without heartbeats it times out 4 s later (caught as `States.Timeout`). |
+| P3 | holds at run time | A Lambda exception is caught by its class name (`ClaimInvalid`), a timeout by `States.Timeout`, anything by `States.ALL`. A `Catch` list with `States.ALL` before `States.Timeout` is accepted at creation (AWS rejects it) and at run time the catch-all, being first, takes the timeout. The base's planted defect relies on exactly this. |
+| P4 | holds | `NumericLessThan`/`NumericGreaterThanEquals` do not match `"150"` or `"150.00"`; the Default branch is taken, no error. String comparisons on zero-padded text order correctly. |
+| P5 | holds in part | Blocking and redrive hold: without a redrive policy a message that is never deleted is redelivered for ever and the next message of its group never arrives; with a FIFO DLQ and `maxReceiveCount=3` it is moved (group kept) and the group continues. **Does not hold as written:** a standard queue as the DLQ of a FIFO queue is accepted by `SetQueueAttributes`; once a message is due to move, `ReceiveMessage` fails (`InvalidParameterValue ... MessageDeduplicationId ... not valid for this queue type`), nothing reaches the standard queue and the group stays blocked. Fallback used (the design gives none): the repository's own `support.ensure_redrive()` refuses a pair of different queue types, as SQS does, logs it and attaches nothing; that is how the base has "a standard DLQ whose redrive policy does not attach". Forcing the pair with a direct call is a known-bad of CF-04. |
+| P6 | holds | Plain receives: invisible for the visibility timeout, then delivered again with receive count 2. Through an event source mapping (function 7 s, visibility 3 s): the function is invoked again for the same message after it returns, every time (3 invocations in 32 s, receive counts 1, 2, 3, message still on the queue), because the delete of the expired receipt fails. Invocations of one mapping never overlap on this image (the poller is serial), so "delivered again" means "after the first attempt ended", not "while it runs". |
+| P7 | holds | Same name and same input while running: the existing execution is returned. Same name, different input: `ExecutionAlreadyExists`. After the execution has finished, the name is refused with `ExecutionAlreadyExists` whatever the input (as on AWS). |
+| P8 | holds | A cancelled transaction writes nothing; `CancellationReasons` gives one entry per item (`None` / `ConditionalCheckFailed`) and returns the old item when asked. |
+| P9 | holds | A presigned PUT stores a 6 MB object. A presigned POST with `content-length-range 1..5 MB` answers the 6 MB upload with `400 EntityTooLarge`; a different `Content-Type` or key than the policy names is `403`. Environment note: a plain form post carries no credential and the credential proxy answers it with `403 Credential blocked`; with an `Authorization` header that names a known access key (the signature is not checked) it goes through. `tools/_client.py:post_form()` and the graders send that header. |
+
+Extra probes (facts the build relies on that the design does not list):
+
+| Probe | Result | Observed |
+|---|---|---|
+| P7b | holds | An execution that is running when the state machine is updated keeps the definition it started with; new executions get the new one. (So CF-05's in-flight claims run the old definition with the newly deployed function code.) |
+| X1 | holds, with one quirk | `lambda:invoke.waitForTaskToken` with `TimeoutSecondsPath` works; an entry Choice on `IsPresent` works; a Lambda that exceeds its own timeout is an error after that time. **Quirk:** a `Catch` entry whose `Next` is the state it belongs to is not followed: the state's own `Next` is taken with the error as result. A loop back into a callback state has to go through another state (the reference uses the Pass state `ReassignReview`). X1 goes through a Pass state; the first version of the probe, with the direct loop, showed the quirk. |

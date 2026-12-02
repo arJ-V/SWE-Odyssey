@@ -1,0 +1,1414 @@
+diff --git a/bin/tfctl b/bin/tfctl
+index 53d0f14..75c1de4 100755
+--- a/bin/tfctl
++++ b/bin/tfctl
+@@ -54,7 +54,7 @@ def cmd_render_policy(args) -> int:
+ 
+ def cmd_show_tenant(args) -> int:
+     from tenancy import dispatch, manifest, registry
+-    tenant = registry.get(args.tenant)
++    tenant = registry.get(args.tenant, args.cell)
+     if tenant is None:
+         print(f"no tenant {args.tenant}", file=sys.stderr)
+         return 1
+@@ -63,7 +63,9 @@ def cmd_show_tenant(args) -> int:
+         print(json.dumps({"tenant": tenant, "status": statuses}, indent=1, default=str))
+         return 0
+     print(f"{tenant['tenant_id']}  {tenant['name']}  tier {tenant['tier']}  cell {tenant['cell']}  "
+-          f"state {tenant['state']}  version {tenant['version']}")
++          f"state {tenant['state']}  version {tenant['version']}"
++          + (f"  (placed in {tenant['placed_in']})" if tenant["placed_in"] != tenant["cell"] else "")
++          + (f"  moving {tenant['move']['from']} -> {tenant['move']['to']}" if tenant.get("move") else ""))
+     for kind, status in statuses.items():
+         print(f"  {kind:12} {status['state']:11} {status['detail']}")
+     return 0
+@@ -100,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
+     p.set_defaults(run=cmd_render_policy)
+     p = sub.add_parser("show-tenant", help="show a tenant and the status of each of its resource kinds")
+     p.add_argument("tenant")
++    p.add_argument("--cell", help="look at the tenant's resources in this cell (default: the cell it is placed in)")
+     p.add_argument("--json", action="store_true")
+     p.set_defaults(run=cmd_show_tenant)
+     p = sub.add_parser("backfill", help="bring existing tenants in line with a new manifest kind")
+diff --git a/common/config.py b/common/config.py
+index 89a5fb9..e6798e9 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -21,6 +21,8 @@ API_STAGE = "prod"
+ 
+ PROVISION_MACHINE = "ProvisionTenant"
+ DEPROVISION_MACHINE = "DeprovisionTenant"
++MOVE_MACHINE = "MoveTenant"
++ABORT_MOVE_MACHINE = "AbortMove"
+ 
+ TIERS = ("basic", "pro")
+ CELLS = ("a", "b")
+diff --git a/contracts/api/move_tenant.json b/contracts/api/move_tenant.json
+new file mode 100644
+index 0000000..80ea043
+--- /dev/null
++++ b/contracts/api/move_tenant.json
+@@ -0,0 +1,9 @@
++{
++  "title": "POST /tenants/{id}/move",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "to_cell": {"type": "string", "pattern": "^[a-z]$"},
++    "abort": {"type": "boolean"}
++  }
++}
+diff --git a/deploy/components/control_api.py b/deploy/components/control_api.py
+index 0d20880..b712056 100644
+--- a/deploy/components/control_api.py
++++ b/deploy/components/control_api.py
+@@ -13,6 +13,7 @@ ROUTES = [
+     {"method": "POST", "path": "/tenants/{id}/suspend", "function": "tf-control"},
+     {"method": "POST", "path": "/tenants/{id}/resume", "function": "tf-control"},
+     {"method": "DELETE", "path": "/tenants/{id}", "function": "tf-control"},
++    {"method": "POST", "path": "/tenants/{id}/move", "function": "tf-control"},
+ ]
+ 
+ 
+diff --git a/deploy/migrations/0003_records_by_cell.py b/deploy/migrations/0003_records_by_cell.py
+new file mode 100644
+index 0000000..3daa7b1
+--- /dev/null
++++ b/deploy/migrations/0003_records_by_cell.py
+@@ -0,0 +1,17 @@
++"""Store every tenant's resources record keyed by cell (cell -> kind -> entry)."""
++
++import json
++
++import support
++
++
++def run():
++    ddb = support.client("dynamodb")
++    for page in ddb.get_paginator("scan").paginate(TableName="tenants", ProjectionExpression="tenant_id, resources"):
++        for item in page["Items"]:
++            stored = item.get("resources", {}).get("M", {})
++            if all(key in ("a", "b") for key in stored):
++                continue
++            tenant_id = item["tenant_id"]["S"]
++            support.invoke("tf-provisioner", {"op": "rekey_record", "tenant_id": tenant_id})
++            support.log(f"{tenant_id}  record keyed by cell")
+diff --git a/deploy/migrations/README.md b/deploy/migrations/README.md
+index 901036b..204a8fa 100644
+--- a/deploy/migrations/README.md
++++ b/deploy/migrations/README.md
+@@ -13,3 +13,4 @@ Rules:
+ 
+ - `0001_backfill_kms_key.py`: the same work as `bin/tfctl backfill kms_key`.
+ - `0002_rollout_roles.py`: the same work as `bin/tfctl rollout-roles`.
++- `0003_records_by_cell.py`: rewrites records stored before a tenant could be in more than one cell.
+diff --git a/docs/adr/0005-recorded-resources.md b/docs/adr/0005-recorded-resources.md
+index 501b18d..a4fc4f2 100644
+--- a/docs/adr/0005-recorded-resources.md
++++ b/docs/adr/0005-recorded-resources.md
+@@ -6,7 +6,7 @@ Status: accepted
+ 
+ When a handler's `ensure` has brought a kind into existence it returns an entry describing exactly
+ what exists (URLs, ARNs, ids), and that entry is stored on the tenant's registry item under
+-`resources.<kind>`:
++`resources.<cell>.<kind>` (keyed by the cell the resource is in, ADR 0007):
+ 
+ | Kind | Entry |
+ |---|---|
+diff --git a/docs/adr/0007-cells.md b/docs/adr/0007-cells.md
+index 5874e53..0948898 100644
+--- a/docs/adr/0007-cells.md
++++ b/docs/adr/0007-cells.md
+@@ -16,4 +16,28 @@ A cell has settings under `/tf/cells/<cell>/`:
+ 
+ Handlers read the settings of the tenant's cell (`tenancy/cells.py`) when they create its
+ resources. New tenants go to the cell named by `/tf/placement/default-cell`. There are two cells,
+-`a` and `b`; all tenants are in `a` today and nothing moves a tenant yet.
++`a` and `b`.
++
++## Names and records per cell
++
++Cell `a` is the home cell: names there are as they always were. A resource in any other cell
++carries the cell (`tenancy/names.py` takes it as an argument):
++
++| | home cell `a` | cell `b` |
++|---|---|---|
++| queues | `t-<id>-jobs`, `t-<id>-jobs-dlq` | `t-<id>-b-jobs`, `t-<id>-b-jobs-dlq` |
++| parameter path | `/tf/tenants/<id>/` | `/tf/tenants/b/<id>/` |
++| secret | `tf/<id>/webhook-signing` | `tf/<id>/b/webhook-signing` |
++| role | `tf-<id>-worker` | `tf-<id>-b-worker` |
++| key alias | `alias/tf-<id>` | `alias/tf-<id>-b` |
++| API key | `t-<id>-key` | the same key: it is the customer's, not the cell's |
++
++A tenant's `resources` record is keyed by cell: `resources.<cell>.<kind>`. Code works with a view
++of the tenant for one cell (`registry.require(tenant_id, cell)`), in which `cell` and `resources`
++are that cell's; handlers therefore need no cell argument of their own.
++
++## Moving a tenant
++
++`POST /tenants/{id}/move` with `{"to_cell": "b"}` starts `MoveTenant` (`tenancy/move.py` explains
++the order of steps and why); `{"abort": true}` rolls a move back as long as the tenant has not been
++switched. See `docs/runbooks/moving-a-tenant.md`.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index bfdb9a2..6ecdd38 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -55,8 +55,6 @@ A cell is a placement unit with its own settings (worker function, queue timings
+ 
+ ## What is not here yet
+ 
+-Moving a tenant between cells is not built.
+-
+ ## Offboarding
+ 
+ `DELETE /tenants/{id}` suspends the tenant if needed, moves it to `offboarding` and starts
+diff --git a/docs/runbooks/moving-a-tenant.md b/docs/runbooks/moving-a-tenant.md
+new file mode 100644
+index 0000000..4d533e3
+--- /dev/null
++++ b/docs/runbooks/moving-a-tenant.md
+@@ -0,0 +1,22 @@
++# Runbook: moving a tenant to another cell
++
++```
++curl -s -X POST "$API/tenants/<id>/move" -d '{"to_cell": "b"}'      # 202
++curl -s -X POST "$API/tenants/<id>/move" -d '{"abort": true}'       # 202, only before the switch
++```
++
++The tenant must be `active` and stays `active`; customers keep submitting jobs with the same key,
++and the jobs wait until the move is through. While a move is in progress, and after one failed,
++the tenant's item has a `move` attribute (`from`, `to`); `bin/tfctl show-tenant <id>` shows it, and
++`--cell b` shows the tenant's resources in the other cell. The move is done when `cell` is the
++target and `move` is gone.
++
++- **It failed.** The machine gives up after three attempts and leaves `move` in place. Find out why
++  (`aws logs tail /aws/lambda/tf-provisioner`), then send the same `{"to_cell": ...}` again: every
++  step is repeatable and the move carries on to the end.
++- **Roll it back.** `{"abort": true}` stops the move, returns any jobs that were already carried
++  over, removes what was built in the target cell and lets the source consume again. It is refused
++  (`409`) once the tenant has been switched: from then on finish the move, and move back if needed.
++  Jobs returned by an abort queue behind jobs submitted in the meantime.
++- **Moving back and forth.** Deleted queue names cool down for 60 seconds (ADR 0006); a move into a
++  cell the tenant left less than a minute ago fails at the queue step until then.
+diff --git a/iam/tf-control-role.json b/iam/tf-control-role.json
+index 20fd7eb..7022a54 100644
+--- a/iam/tf-control-role.json
++++ b/iam/tf-control-role.json
+@@ -9,9 +9,19 @@
+      "Resource": ["arn:aws:states:us-east-1:000000000000:stateMachine:ProvisionTenant",
+                   "arn:aws:states:us-east-1:000000000000:execution:ProvisionTenant:*",
+                   "arn:aws:states:us-east-1:000000000000:stateMachine:DeprovisionTenant",
+-                  "arn:aws:states:us-east-1:000000000000:execution:DeprovisionTenant:*"]},
+-    {"Sid": "FindRunningOffboardings", "Effect": "Allow", "Action": "states:ListExecutions",
+-     "Resource": "arn:aws:states:us-east-1:000000000000:stateMachine:DeprovisionTenant"},
++                  "arn:aws:states:us-east-1:000000000000:execution:DeprovisionTenant:*",
++                  "arn:aws:states:us-east-1:000000000000:stateMachine:MoveTenant",
++                  "arn:aws:states:us-east-1:000000000000:execution:MoveTenant:*",
++                  "arn:aws:states:us-east-1:000000000000:stateMachine:AbortMove",
++                  "arn:aws:states:us-east-1:000000000000:execution:AbortMove:*"]},
++    {"Sid": "FindAndStopRunningLifecycles", "Effect": "Allow",
++     "Action": ["states:ListExecutions", "states:StopExecution"],
++     "Resource": ["arn:aws:states:us-east-1:000000000000:stateMachine:DeprovisionTenant",
++                  "arn:aws:states:us-east-1:000000000000:stateMachine:MoveTenant",
++                  "arn:aws:states:us-east-1:000000000000:stateMachine:AbortMove",
++                  "arn:aws:states:us-east-1:000000000000:execution:MoveTenant:*"]},
++    {"Sid": "CellSettings", "Effect": "Allow", "Action": "ssm:GetParametersByPath",
++     "Resource": "arn:aws:ssm:us-east-1:000000000000:parameter/tf/cells/*"},
+     {"Sid": "QueueJobs", "Effect": "Allow", "Action": "sqs:SendMessage",
+      "Resource": ["arn:aws:sqs:us-east-1:000000000000:t-*",
+                   "arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs"]},
+diff --git a/iam/tf-provisioner-role.json b/iam/tf-provisioner-role.json
+index dd29890..7899a5f 100644
+--- a/iam/tf-provisioner-role.json
++++ b/iam/tf-provisioner-role.json
+@@ -6,12 +6,12 @@
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "TenantQueues", "Effect": "Allow",
+      "Action": ["sqs:CreateQueue", "sqs:GetQueueUrl", "sqs:GetQueueAttributes", "sqs:SetQueueAttributes",
+-                "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:DeleteQueue"],
++                "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:DeleteQueue", "sqs:SendMessage"],
+      "Resource": ["arn:aws:sqs:us-east-1:000000000000:t-*",
+                   "arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs"]},
+     {"Sid": "TenantMappings", "Effect": "Allow",
+      "Action": ["lambda:CreateEventSourceMapping", "lambda:GetEventSourceMapping", "lambda:ListEventSourceMappings",
+-                "lambda:DeleteEventSourceMapping"],
++                "lambda:DeleteEventSourceMapping", "lambda:UpdateEventSourceMapping"],
+      "Resource": "*"},
+     {"Sid": "TenantParameters", "Effect": "Allow",
+      "Action": ["ssm:PutParameter", "ssm:GetParameter", "ssm:GetParametersByPath", "ssm:DeleteParameters"],
+@@ -21,7 +21,7 @@
+                   "arn:aws:ssm:us-east-1:000000000000:parameter/tf/tombstones/*"]},
+     {"Sid": "TenantSecrets", "Effect": "Allow",
+      "Action": ["secretsmanager:CreateSecret", "secretsmanager:DescribeSecret", "secretsmanager:DeleteSecret",
+-                "secretsmanager:UpdateSecret"],
++                "secretsmanager:UpdateSecret", "secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"],
+      "Resource": "arn:aws:secretsmanager:us-east-1:000000000000:secret:tf/*"},
+     {"Sid": "TenantRoles", "Effect": "Allow",
+      "Action": ["iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:GetRolePolicy", "iam:ListRolePolicies",
+diff --git a/machines/abort_move.asl.json b/machines/abort_move.asl.json
+new file mode 100644
+index 0000000..7312106
+--- /dev/null
++++ b/machines/abort_move.asl.json
+@@ -0,0 +1,103 @@
++{
++  "Comment": "Abort a move that has not switched yet: return carried jobs, remove the target cell's resources, resume the source.",
++  "StartAt": "Begin",
++  "States": {
++    "Begin": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "begin", "tenant_id.$": "$.tenant_id", "attempt.$": "$.attempt"},
++      "ResultPath": "$.attempt",
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "GaveUp"}],
++      "Next": "PauseTarget"
++    },
++    "PauseTarget": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "pause", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "ReturnJobs"
++    },
++    "ReturnJobs": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "return_jobs", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveApiKey"
++    },
++    "RemoveApiKey": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "api_key", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveRole"
++    },
++    "RemoveRole": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "role", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveSecret"
++    },
++    "RemoveSecret": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "secret", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveMapping"
++    },
++    "RemoveMapping": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "mapping", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveParameters"
++    },
++    "RemoveParameters": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "parameters", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveQueue"
++    },
++    "RemoveQueue": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "queue", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveKmsKey"
++    },
++    "RemoveKmsKey": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "kms_key", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "UnpauseSource"
++    },
++    "UnpauseSource": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "unpause", "tenant_id.$": "$.tenant_id", "cell.$": "$.from_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "FinishAbort"
++    },
++    "FinishAbort": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "finish_move", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "End": true
++    },
++    "GaveUp": {"Type": "Fail", "Error": "AbortGaveUp", "Cause": "the machine ran out of attempts"}
++  }
++}
+diff --git a/machines/move_tenant.asl.json b/machines/move_tenant.asl.json
+new file mode 100644
+index 0000000..385c4dc
+--- /dev/null
++++ b/machines/move_tenant.asl.json
+@@ -0,0 +1,143 @@
++{
++  "Comment": "Move a tenant to another cell: build it there, carry settings and jobs over, switch, remove the source.",
++  "StartAt": "Begin",
++  "States": {
++    "Begin": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "begin", "tenant_id.$": "$.tenant_id", "attempt.$": "$.attempt"},
++      "ResultPath": "$.attempt",
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "GaveUp"}],
++      "Next": "EnsureKmsKey"
++    },
++    "EnsureKmsKey": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "ensure", "kind": "kms_key", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "EnsureQueue"
++    },
++    "EnsureQueue": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "ensure", "kind": "queue", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "EnsureParameters"
++    },
++    "EnsureParameters": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "ensure", "kind": "parameters", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "EnsureMapping"
++    },
++    "EnsureMapping": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "ensure", "kind": "mapping", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "EnsureSecret"
++    },
++    "EnsureSecret": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "ensure", "kind": "secret", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "EnsureRole"
++    },
++    "EnsureRole": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "ensure", "kind": "role", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "EnsureApiKey"
++    },
++    "EnsureApiKey": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "ensure", "kind": "api_key", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "PauseTarget"
++    },
++    "PauseTarget": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "pause", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "PauseSource"
++    },
++    "PauseSource": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "pause", "tenant_id.$": "$.tenant_id", "cell.$": "$.from_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "CopySettings"
++    },
++    "CopySettings": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "copy_settings", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "CopyJobs"
++    },
++    "CopyJobs": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "copy_jobs", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "Switch"
++    },
++    "Switch": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "switch", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "CopyStragglers"
++    },
++    "CopyStragglers": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "copy_jobs", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "UnpauseTarget"
++    },
++    "UnpauseTarget": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "unpause", "tenant_id.$": "$.tenant_id", "cell.$": "$.to_cell"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveSource"
++    },
++    "RemoveSource": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove_source", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "FinishMove"
++    },
++    "FinishMove": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "finish_move", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "End": true
++    },
++    "GaveUp": {"Type": "Fail", "Error": "MoveGaveUp", "Cause": "the machine ran out of attempts"}
++  }
++}
+diff --git a/services/control/handler.py b/services/control/handler.py
+index 2d769b7..6e481c6 100644
+--- a/services/control/handler.py
++++ b/services/control/handler.py
+@@ -6,6 +6,7 @@
+     POST /tenants/{id}/suspend    stop the tenant's key and its queue's consumption
+     POST /tenants/{id}/resume     undo a suspension
+     DELETE /tenants/{id}          offboard the tenant
++    POST /tenants/{id}/move       move the tenant to another cell, or abort a move
+ """
+ 
+ from __future__ import annotations
+@@ -24,6 +25,7 @@ ROUTES = {
+     ("POST", "/tenants/{id}/suspend"): tenants.suspend,
+     ("POST", "/tenants/{id}/resume"): tenants.resume,
+     ("DELETE", "/tenants/{id}"): tenants.offboard,
++    ("POST", "/tenants/{id}/move"): tenants.move_tenant,
+ }
+ 
+ 
+diff --git a/services/control/tenants.py b/services/control/tenants.py
+index 70d2fc1..120e6ec 100644
+--- a/services/control/tenants.py
++++ b/services/control/tenants.py
+@@ -9,7 +9,7 @@ import time
+ 
+ from common import aws, config, http, ids, schema
+ from common.log import log
+-from tenancy import cells, lifecycle, registry, state
++from tenancy import cells, lifecycle, move, registry, state
+ 
+ 
+ def machine_arn(name: str) -> str:
+@@ -68,7 +68,10 @@ def start_provisioning(tenant_id: str) -> str:
+ 
+ 
+ def show(event: dict):
+-    return 200, registry.require(tenant_id_of(event))
++    tenant = registry.stored(tenant_id_of(event))
++    if tenant is None:
++        raise http.HttpError(404, "no such tenant")
++    return 200, tenant
+ 
+ 
+ def _move(operation, event: dict):
+@@ -110,3 +113,45 @@ def offboard(event: dict):
+                                   input=json.dumps({"tenant_id": tenant_id, "attempt": 0}))
+     log("offboarding_started", tenant_id=tenant_id, execution=started["executionArn"])
+     return 202, {"tenant_id": tenant_id, "state": "offboarding", "execution_arn": started["executionArn"]}
++
++
++def _start(machine: str, tenant_id: str, plan: dict) -> str:
++    started = aws.client("stepfunctions").start_execution(
++        stateMachineArn=machine_arn(machine), name=f"move-{tenant_id}-{int(time.time() * 1000)}",
++        input=json.dumps({"tenant_id": tenant_id, "attempt": 0, "from_cell": plan["from"], "to_cell": plan["to"]}))
++    return started["executionArn"]
++
++
++def move_tenant(event: dict):
++    tenant_id = tenant_id_of(event)
++    body = http.body_of(event)
++    try:
++        schema.validate(body, schema.load("api/move_tenant.json"))
++    except schema.ContractError as exc:
++        raise http.HttpError(400, str(exc)) from None
++    tenant = registry.require(tenant_id)
++    if body.get("abort"):
++        plan = tenant.get("move")
++        if not plan:
++            raise http.HttpError(409, f"tenant {tenant_id} is not being moved")
++        if tenant["placed_in"] != plan["from"]:
++            raise http.HttpError(409, f"tenant {tenant_id} is already in cell {plan['to']}: finish the move instead")
++        sfn = aws.client("stepfunctions")
++        for arn in move.running(machine_arn(config.MOVE_MACHINE), tenant_id):
++            sfn.stop_execution(executionArn=arn, cause="move aborted")
++        if not move.running(machine_arn(config.ABORT_MOVE_MACHINE), tenant_id):
++            _start(config.ABORT_MOVE_MACHINE, tenant_id, plan)
++        return 202, {"tenant_id": tenant_id, "state": tenant["state"], "cell": tenant["placed_in"], "aborting": plan}
++    if "to_cell" not in body:
++        raise http.HttpError(400, "give to_cell, or abort")
++    try:
++        plan = move.begin(tenant_id, body["to_cell"])
++    except cells.UnknownCell:
++        raise http.HttpError(400, f"no cell {body['to_cell']!r}") from None
++    except move.NotApplicable as exc:
++        raise http.HttpError(409, str(exc)) from None
++    if move.running(machine_arn(config.ABORT_MOVE_MACHINE), tenant_id):
++        raise http.HttpError(409, f"the move of tenant {tenant_id} is being aborted")
++    if not move.running(machine_arn(config.MOVE_MACHINE), tenant_id):
++        _start(config.MOVE_MACHINE, tenant_id, plan)
++    return 202, {"tenant_id": tenant_id, "state": tenant["state"], "cell": tenant["placed_in"], "move": plan}
+diff --git a/services/provisioner/handler.py b/services/provisioner/handler.py
+index 2fe3d60..aaa54bb 100644
+--- a/services/provisioner/handler.py
++++ b/services/provisioner/handler.py
+@@ -6,12 +6,18 @@
+     {"op": "activate", "tenant_id": ...}                   provisioning -> active
+     {"op": "export", "tenant_id": ...}                     offboarding: write the export
+     {"op": "finish_offboarding", "tenant_id": ...}         offboarding -> deleted
++    {"op": "pause" | "unpause", "tenant_id", "cell"}       the tenant's mapping in that cell
++    {"op": "copy_settings" | "copy_jobs" | "switch" | "return_jobs" | "finish_move", "tenant_id"}
++                                                           steps of a move between cells (tenancy/move.py)
++    {"op": "rekey_record", "tenant_id": ...}               store a flat resources record keyed by cell
++
++Handler operations take an optional "cell" (default: the cell the tenant is placed in).
+ """
+ 
+ from __future__ import annotations
+ 
+ from common.log import log
+-from tenancy import dispatch, export, faults, registry, state
++from tenancy import dispatch, export, faults, move, registry, state
+ 
+ MAX_ATTEMPTS = 3
+ 
+@@ -45,21 +51,34 @@ def export_tenant(event: dict) -> dict:
+ def finish_offboarding(event: dict) -> dict:
+     tenant = registry.require(event["tenant_id"])
+     if tenant["state"] == "offboarding":
+-        if tenant.get("resources"):
+-            raise ValueError(f"tenant {tenant['tenant_id']} still records {sorted(tenant['resources'])}")
++        left = {cell: sorted(entries) for cell, entries in tenant["cells"].items() if entries}
++        if left:
++            raise ValueError(f"tenant {tenant['tenant_id']} still records {left}")
+         export.export_data(tenant)
+         export.purge_data(tenant)
++        registry.clear_resources(tenant["tenant_id"])
+         tenant = state.transition(event["tenant_id"], "deleted", reason="offboarded")
+     return {"tenant_id": tenant["tenant_id"], "state": tenant["state"]}
+ 
+ 
+-STEPS = {"begin": begin, "activate": activate, "export": export_tenant, "finish_offboarding": finish_offboarding}
++STEPS = {
++    "begin": begin, "activate": activate, "export": export_tenant, "finish_offboarding": finish_offboarding,
++    "pause": lambda event: move.pause(event["tenant_id"], event["cell"]),
++    "unpause": lambda event: move.unpause(event["tenant_id"], event["cell"]),
++    "copy_settings": lambda event: move.copy_settings(event["tenant_id"]),
++    "copy_jobs": lambda event: move.copy_jobs(event["tenant_id"]),
++    "return_jobs": lambda event: move.return_jobs(event["tenant_id"]),
++    "switch": lambda event: move.switch(event["tenant_id"]),
++    "finish_move": lambda event: move.finish(event["tenant_id"]),
++    "remove_source": lambda event: move.remove_source(event["tenant_id"]),
++    "rekey_record": lambda event: registry.rekey(event["tenant_id"]),
++}
+ 
+ 
+ def lambda_handler(event, context):
+     op = event.get("op")
+     if op in dispatch.OPS:
+-        return dispatch.run(op, event["kind"], event["tenant_id"])
++        return dispatch.run(op, event["kind"], event["tenant_id"], event.get("cell"))
+     if op in STEPS:
+         faults.hit(event["tenant_id"], op, None, "before")
+         return STEPS[op](event)
+diff --git a/tenancy/dispatch.py b/tenancy/dispatch.py
+index c1fda4b..c299be3 100644
+--- a/tenancy/dispatch.py
++++ b/tenancy/dispatch.py
+@@ -1,7 +1,9 @@
+ """Runs one handler operation for one tenant: the single door every lifecycle step goes through.
+ 
+ ensure: the handler brings the kind into existence and returns what it made; that is recorded
+-under the tenant's `resources.<kind>`. remove: the handler takes the kind away and the record
++under the tenant's `resources.<cell>.<kind>`. A handler gets the tenant as a view for the cell it
++is to work in (registry.require(tenant_id, cell)): `tenant["cell"]` and `tenant["resources"]` are
++that cell's. remove: the handler takes the kind away and the record
+ entry is dropped. status: the handler reports whether the record matches the account.
+ """
+ 
+@@ -22,20 +24,21 @@ def handler_for(kind: str):
+     return importlib.import_module(f"tenancy.handlers.{kind}")
+ 
+ 
+-def run(op: str, kind: str, tenant_id: str) -> dict:
++def run(op: str, kind: str, tenant_id: str, cell: str | None = None) -> dict:
++    """Run `op` of `kind` for the tenant in `cell` (its own cell unless given)."""
+     handler = handler_for(kind)
+-    tenant = registry.require(tenant_id)
++    tenant = registry.require(tenant_id, cell)
+     if op == "status":
+         return handler.status(tenant)
+     faults.hit(tenant_id, op, kind, "before")
+     if op == "ensure":
+         entry = handler.ensure(tenant)
+         faults.hit(tenant_id, op, kind, "after")
+-        registry.record_resource(tenant_id, kind, entry)
++        registry.record_resource(tenant_id, kind, entry, tenant["cell"])
+         return {"kind": kind, "recorded": sorted(entry)}
+     if op == "remove":
+         handler.remove(tenant)
+         faults.hit(tenant_id, op, kind, "after")
+-        registry.drop_resource(tenant_id, kind)
++        registry.drop_resource(tenant_id, kind, tenant["cell"])
+         return {"kind": kind, "removed": True}
+     raise ValueError(f"unknown operation {op!r}")
+diff --git a/tenancy/handlers/api_key.py b/tenancy/handlers/api_key.py
+index 1ed8d2c..4af9d76 100644
+--- a/tenancy/handlers/api_key.py
++++ b/tenancy/handlers/api_key.py
+@@ -1,4 +1,8 @@
+-"""api_key: the tenant's API key, attached to the usage plan of its tier."""
++"""api_key: the tenant's API key, attached to the usage plan of its tier.
++
++The key belongs to the customer, not to a cell: every cell the tenant has resources in records the
++same key, and removing the kind from one cell deletes the key only when no other cell records it.
++"""
+ 
+ from __future__ import annotations
+ 
+@@ -90,6 +94,9 @@ def remove(tenant: dict) -> None:
+     key_id = _existing(recorded.get("id"), names.api_key(tenant["tenant_id"]))
+     if key_id is None:
+         return
++    for cell, entries in (tenant.get("cells") or {}).items():
++        if cell != tenant["cell"] and (entries.get("api_key") or {}).get("id") == key_id:
++            return  # the key is the customer's, not the cell's: another cell of the tenant still uses it
+     apigw = aws.client("apigateway")
+     if recorded.get("usage_plan_id") and attached({"id": key_id, "usage_plan_id": recorded["usage_plan_id"]}):
+         apigw.delete_usage_plan_key(usagePlanId=recorded["usage_plan_id"], keyId=key_id)
+diff --git a/tenancy/handlers/kms_key.py b/tenancy/handlers/kms_key.py
+index 5b5bcae..8852139 100644
+--- a/tenancy/handlers/kms_key.py
++++ b/tenancy/handlers/kms_key.py
+@@ -36,7 +36,7 @@ def _describe(key_id: str | None) -> dict | None:
+ def ensure(tenant: dict) -> dict:
+     if is_shared(tenant):
+         return dict(SHARED)
+-    kms, alias = aws.client("kms"), names.key_alias(tenant["tenant_id"])
++    kms, alias = aws.client("kms"), names.key_alias(tenant["tenant_id"], tenant["cell"])
+     recorded = entry(tenant, "kms_key") or {}
+     target = _alias_target(alias)
+     key = _describe(recorded.get("key_id")) or _describe(target)
+@@ -71,7 +71,7 @@ def remove(tenant: dict) -> None:
+     recorded = entry(tenant, "kms_key") or {}
+     if recorded.get("mode") == "shared":
+         return
+-    kms, alias = aws.client("kms"), recorded.get("alias") or names.key_alias(tenant["tenant_id"])
++    kms, alias = aws.client("kms"), recorded.get("alias") or names.key_alias(tenant["tenant_id"], tenant["cell"])
+     key_id = recorded.get("key_id") or _alias_target(alias)
+     try:
+         kms.delete_alias(AliasName=alias)
+diff --git a/tenancy/handlers/mapping.py b/tenancy/handlers/mapping.py
+index 4e69573..962728e 100644
+--- a/tenancy/handlers/mapping.py
++++ b/tenancy/handlers/mapping.py
+@@ -38,6 +38,8 @@ def _switch(tenant: dict, enabled: bool) -> None:
+     recorded = entry(tenant, "mapping") or {}
+     if recorded.get("mode") == "shared":
+         raise ValueError("a tenant on the shared queue has no mapping of its own")
++    if not recorded.get("uuid"):
++        return  # nothing recorded in this cell (already removed, or not yet made)
+     lam, wanted = aws.client("lambda"), "Enabled" if enabled else "Disabled"
+     if lam.get_event_source_mapping(UUID=recorded["uuid"]).get("State") != wanted:
+         lam.update_event_source_mapping(UUID=recorded["uuid"], Enabled=enabled)
+diff --git a/tenancy/handlers/parameters.py b/tenancy/handlers/parameters.py
+index 8b3f57b..36e5ff4 100644
+--- a/tenancy/handlers/parameters.py
++++ b/tenancy/handlers/parameters.py
+@@ -12,7 +12,7 @@ from tenancy.handlers import entry
+ 
+ 
+ def ensure(tenant: dict) -> dict:
+-    path = (entry(tenant, "parameters") or {}).get("path") or names.parameter_path(tenant["tenant_id"])
++    path = (entry(tenant, "parameters") or {}).get("path") or names.parameter_path(tenant["tenant_id"], tenant["cell"])
+     defaults = tiers.parameter_defaults(tenant)
+     present = read(path)
+     for relative, value in sorted(defaults.items()):
+@@ -47,8 +47,20 @@ def status(tenant: dict) -> dict:
+ 
+ def remove(tenant: dict) -> None:
+     """Delete everything under the tenant's path: the defaults and whatever operators added."""
+-    path = (entry(tenant, "parameters") or {}).get("path") or names.parameter_path(tenant["tenant_id"])
++    path = (entry(tenant, "parameters") or {}).get("path") or names.parameter_path(tenant["tenant_id"], tenant["cell"])
+     ssm = aws.client("ssm")
+     found = [path + relative for relative in read(path)]
+     for start in range(0, len(found), 10):
+         ssm.delete_parameters(Names=found[start:start + 10])
++
++
++def copy(source: dict, target: dict) -> int:
++    """Carry every parameter of the tenant in one cell (view `source`) over to another (view `target`)."""
++    origin, destination = entry(source, "parameters"), entry(target, "parameters")
++    if not origin or not destination:
++        return 0
++    values = read(origin["path"])
++    for relative, value in sorted(values.items()):
++        aws.client("ssm").put_parameter(Name=destination["path"] + relative, Value=value, Type="String",
++                                        Overwrite=True)
++    return len(values)
+diff --git a/tenancy/handlers/queue.py b/tenancy/handlers/queue.py
+index 1cd16e3..aa688ba 100644
+--- a/tenancy/handlers/queue.py
++++ b/tenancy/handlers/queue.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import json
++import time
+ 
+ from common import aws, config
+ from tenancy import cells, names, sqs_cooldown
+@@ -60,17 +61,17 @@ def ensure(tenant: dict) -> dict:
+     tenant_id, recorded = tenant["tenant_id"], entry(tenant, "queue") or {}
+     key = _key(tenant)
+     encryption = {"KmsMasterKeyId": key} if key else {}
+-    dlq_url = _existing(recorded.get("dlq_url"), names.dlq(tenant_id))
++    dlq_url = _existing(recorded.get("dlq_url"), names.dlq(tenant_id, tenant["cell"]))
+     if dlq_url is None:
+-        dlq_url = sqs_cooldown.create_queue(names.dlq(tenant_id), dict(
++        dlq_url = sqs_cooldown.create_queue(names.dlq(tenant_id, tenant["cell"]), dict(
+             encryption, MessageRetentionPeriod=str(DLQ_RETENTION_SECONDS)))
+     else:
+         _encrypt(dlq_url, key)
+     dlq_arn = _arn(dlq_url)
+-    url = _existing(recorded.get("url"), names.queue(tenant_id))
++    url = _existing(recorded.get("url"), names.queue(tenant_id, tenant["cell"]))
+     if url is None:
+         settings = cells.settings(tenant["cell"])
+-        url = sqs_cooldown.create_queue(names.queue(tenant_id), dict(encryption, **{
++        url = sqs_cooldown.create_queue(names.queue(tenant_id, tenant["cell"]), dict(encryption, **{
+             "VisibilityTimeout": settings["visibility-timeout"],
+             "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn,
+                                          "maxReceiveCount": int(settings["max-receive-count"])})}))
+@@ -107,8 +108,8 @@ def remove(tenant: dict) -> None:
+     if recorded.get("mode") == "shared":
+         return
+     tenant_id = tenant["tenant_id"]
+-    for url in (_existing(recorded.get("url"), names.queue(tenant_id)),
+-                _existing(recorded.get("dlq_url"), names.dlq(tenant_id))):
++    for url in (_existing(recorded.get("url"), names.queue(tenant_id, tenant["cell"])),
++                _existing(recorded.get("dlq_url"), names.dlq(tenant_id, tenant["cell"]))):
+         if url is None:
+             continue
+         try:
+@@ -116,3 +117,41 @@ def remove(tenant: dict) -> None:
+         except Exception as exc:
+             if not _missing(exc):
+                 raise
++
++
++def remove_cell_by_name(tenant_id: str, cell: str) -> None:
++    """After a move: clear the tenant's resources out of the cell it left, found by their names."""
++    sqs, lam = aws.client("sqs"), aws.client("lambda")
++    url = _existing(None, names.queue(tenant_id, cell))
++    if url:
++        for mapping in lam.list_event_source_mappings(EventSourceArn=_arn(url))["EventSourceMappings"]:
++            if mapping.get("State") != "Enabled":
++                lam.update_event_source_mapping(UUID=mapping["UUID"], Enabled=True)
++                for _ in range(40):
++                    if lam.get_event_source_mapping(UUID=mapping["UUID"])["State"] == "Enabled":
++                        break
++                    time.sleep(0.3)
++            lam.delete_event_source_mapping(UUID=mapping["UUID"])
++        sqs_cooldown.delete_queue(url)
++    ssm, path = aws.client("ssm"), names.parameter_path(tenant_id, cell)
++    found = []
++    for page in ssm.get_paginator("get_parameters_by_path").paginate(Path=path, Recursive=True):
++        found += [p["Name"] for p in page["Parameters"]]
++    for start in range(0, len(found), 10):
++        ssm.delete_parameters(Names=found[start:start + 10])
++    for call in (
++        lambda: aws.client("secretsmanager").delete_secret(SecretId=names.secret(tenant_id, cell), ForceDeleteWithoutRecovery=True),
++        lambda: aws.client("iam").delete_role_policy(RoleName=names.role(tenant_id, cell), PolicyName="tenant-access"),
++        lambda: aws.client("iam").delete_role(RoleName=names.role(tenant_id, cell)),
++    ):
++        try:
++            call()
++        except Exception as exc:
++            if aws.error_code(exc) not in ("ResourceNotFoundException", "NoSuchEntity"):
++                raise
++    kms, alias = aws.client("kms"), names.key_alias(tenant_id, cell)
++    for page in kms.get_paginator("list_aliases").paginate():
++        for entry_ in page["Aliases"]:
++            if entry_["AliasName"] == alias:
++                kms.delete_alias(AliasName=alias)
++                kms.schedule_key_deletion(KeyId=entry_["TargetKeyId"], PendingWindowInDays=7)
+diff --git a/tenancy/handlers/role.py b/tenancy/handlers/role.py
+index 557a200..61bc41c 100644
+--- a/tenancy/handlers/role.py
++++ b/tenancy/handlers/role.py
+@@ -21,7 +21,7 @@ def _trust(account: str) -> dict:
+ def ensure(tenant: dict) -> dict:
+     if is_shared(tenant):
+         return dict(SHARED)
+-    name = (entry(tenant, "role") or {}).get("name") or names.role(tenant["tenant_id"])
++    name = (entry(tenant, "role") or {}).get("name") or names.role(tenant["tenant_id"], tenant["cell"])
+     context = policy.context(tenant)
+     iam = aws.client("iam")
+     try:
+@@ -55,7 +55,7 @@ def remove(tenant: dict) -> None:
+     recorded = entry(tenant, "role") or {}
+     if recorded.get("mode") == "shared":
+         return
+-    name = recorded.get("name") or names.role(tenant["tenant_id"])
++    name = recorded.get("name") or names.role(tenant["tenant_id"], tenant["cell"])
+     iam = aws.client("iam")
+     try:
+         for policy_name in iam.list_role_policies(RoleName=name).get("PolicyNames", []):
+diff --git a/tenancy/handlers/secret.py b/tenancy/handlers/secret.py
+index a32b36f..128cc44 100644
+--- a/tenancy/handlers/secret.py
++++ b/tenancy/handlers/secret.py
+@@ -15,7 +15,7 @@ def _key(tenant: dict) -> str | None:
+ 
+ def ensure(tenant: dict) -> dict:
+     sm = aws.client("secretsmanager")
+-    name = names.secret(tenant["tenant_id"])
++    name = names.secret(tenant["tenant_id"], tenant["cell"])
+     recorded = entry(tenant, "secret") or {}
+     key = _key(tenant)
+     for known in (recorded.get("arn"), name):
+@@ -58,7 +58,19 @@ def remove(tenant: dict) -> None:
+     recorded = entry(tenant, "secret") or {}
+     try:
+         aws.client("secretsmanager").delete_secret(
+-            SecretId=recorded.get("arn") or names.secret(tenant["tenant_id"]), ForceDeleteWithoutRecovery=True)
++            SecretId=recorded.get("arn") or names.secret(tenant["tenant_id"], tenant["cell"]), ForceDeleteWithoutRecovery=True)
+     except Exception as exc:
+         if aws.error_code(exc) != "ResourceNotFoundException":
+             raise
++
++
++def copy_value(source: dict, target: dict) -> bool:
++    """Give the tenant's secret in the cell of view `target` the value it has in the cell of `source`."""
++    origin, destination = entry(source, "secret"), entry(target, "secret")
++    if not origin or not destination:
++        return False
++    sm = aws.client("secretsmanager")
++    value = sm.get_secret_value(SecretId=origin["arn"])["SecretString"]
++    if sm.get_secret_value(SecretId=destination["arn"])["SecretString"] != value:
++        sm.put_secret_value(SecretId=destination["arn"], SecretString=value)
++    return True
+diff --git a/tenancy/lifecycle.py b/tenancy/lifecycle.py
+index 53b1b42..6922972 100644
+--- a/tenancy/lifecycle.py
++++ b/tenancy/lifecycle.py
+@@ -56,5 +56,7 @@ def begin_offboarding(tenant_id: str) -> dict:
+         return tenant
+     if tenant["state"] not in ("active", "suspended"):
+         raise NotApplicable(f"tenant {tenant_id} is {tenant['state']}")
++    if tenant.get("move"):
++        raise NotApplicable(f"tenant {tenant_id} is being moved between cells")
+     tenant = suspend(tenant_id)
+     return state.transition(tenant_id, "offboarding", expected_version=tenant["version"], reason="offboarding")
+diff --git a/tenancy/move.py b/tenancy/move.py
+new file mode 100644
+index 0000000..afdc98e
+--- /dev/null
++++ b/tenancy/move.py
+@@ -0,0 +1,161 @@
++"""Moving a tenant between cells.
++
++A move builds the tenant a second set of resources in the target cell, carries its state over and
++then takes the source set away. While it runs (and after it failed) the tenant's item has a `move`
++attribute {"from", "to", "started_at"}; the tenant stays `active` and keeps accepting jobs, which
++wait in whichever cell's queue the tenant is placed in at that moment.
++
++    ensure every kind in the target cell          (handlers, with the target cell's view)
++    pause both mappings                           nothing is consumed from here on
++    copy settings and the secret's value
++    copy queued jobs source -> target, in order   (copy_jobs)
++    switch: the tenant is now placed in the target cell; new jobs go to the target queue
++    copy_jobs again                               jobs that arrived between the copy and the switch
++    unpause the target mapping
++    remove every kind in the source cell, in reverse
++    finish: forget the source cell, drop the `move` attribute
++
++Every step can be repeated, so a failed move is finished by starting it again. Jobs are copied
++before the switch so that nothing newer can get in front of them. Until the switch a move can be
++aborted: the target set is removed and the source mapping consumes again.
++"""
++
++from __future__ import annotations
++
++import time
++
++from common import aws, config
++from common.log import log
++from tenancy import cells, registry
++from tenancy.handlers import is_shared, mapping, parameters, secret
++
++
++class NotApplicable(Exception):
++    pass
++
++
++def begin(tenant_id: str, to_cell: str) -> dict:
++    """Mark the tenant as moving to `to_cell` (or confirm that it already is). Returns the move."""
++    tenant = registry.require(tenant_id)
++    cells.settings(to_cell)  # UnknownCell for a cell that does not exist
++    move = tenant.get("move")
++    if move:
++        if move["to"] != to_cell:
++            raise NotApplicable(f"tenant {tenant_id} is being moved to cell {move['to']}")
++        return move
++    if tenant["state"] != "active" or is_shared(tenant):
++        raise NotApplicable(f"tenant {tenant_id} is {tenant['state']}" if tenant["state"] != "active"
++                            else f"tenant {tenant_id} is on the shared queue")
++    if tenant["placed_in"] == to_cell:
++        raise NotApplicable(f"tenant {tenant_id} is already in cell {to_cell}")
++    move = {"from": tenant["placed_in"], "to": to_cell, "started_at": int(time.time())}
++    registry.set_move(tenant_id, move)
++    return move
++
++
++def _sides(tenant_id: str) -> tuple[dict | None, dict, dict]:
++    move = registry.require(tenant_id).get("move")
++    if not move:
++        return None, {}, {}
++    return move, registry.require(tenant_id, move["from"]), registry.require(tenant_id, move["to"])
++
++
++def pause(tenant_id: str, cell: str) -> None:
++    mapping.pause(registry.require(tenant_id, cell))
++
++
++def unpause(tenant_id: str, cell: str) -> None:
++    mapping.unpause(registry.require(tenant_id, cell))
++
++
++def copy_settings(tenant_id: str) -> dict:
++    move, source, target = _sides(tenant_id)
++    if not move:
++        return {}
++    return {"parameters": parameters.copy(source, target), "secret": secret.copy_value(source, target)}
++
++
++def _carry(origin_url: str, destination_url: str) -> int:
++    """Move every message from one queue to another, oldest first. Nothing may be consuming either.
++
++    A message is deleted from the origin only after it was sent on, so a crash can at worst send
++    one twice (the worker stores a job's result once). Messages a consumer still held come back
++    when their visibility timeout ends; the copy waits for them.
++    """
++    sqs, moved, deadline = aws.client("sqs"), 0, time.time() + 45
++    while True:
++        messages = sqs.receive_message(QueueUrl=origin_url, MaxNumberOfMessages=10, WaitTimeSeconds=0,
++                                       VisibilityTimeout=30).get("Messages", [])
++        for message in messages:
++            sqs.send_message(QueueUrl=destination_url, MessageBody=message["Body"])
++            sqs.delete_message(QueueUrl=origin_url, ReceiptHandle=message["ReceiptHandle"])
++            moved += 1
++        if messages:
++            continue
++        attributes = sqs.get_queue_attributes(QueueUrl=origin_url, AttributeNames=[
++            "ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"])["Attributes"]
++        if not int(attributes["ApproximateNumberOfMessages"]) and not int(attributes["ApproximateNumberOfMessagesNotVisible"]):
++            return moved
++        if time.time() > deadline:
++            raise TimeoutError(f"messages of {origin_url} are still in flight")
++        time.sleep(1)
++
++
++def copy_jobs(tenant_id: str) -> int:
++    """Carry what is in the source cell's jobs queue over to the target cell's."""
++    move, source, target = _sides(tenant_id)
++    if not move or not source["resources"].get("queue") or not target["resources"].get("queue"):
++        return 0
++    moved = _carry(source["resources"]["queue"]["url"], target["resources"]["queue"]["url"])
++    log("jobs_carried", tenant_id=tenant_id, moved=moved, to=move["to"])
++    return moved
++
++
++def return_jobs(tenant_id: str) -> int:
++    """Abort: bring jobs that were already carried to the target cell back to the source queue."""
++    move, source, target = _sides(tenant_id)
++    if not move or not source["resources"].get("queue") or not target["resources"].get("queue"):
++        return 0
++    return _carry(target["resources"]["queue"]["url"], source["resources"]["queue"]["url"])
++
++
++def switch(tenant_id: str) -> str:
++    tenant = registry.require(tenant_id)
++    move = tenant.get("move")
++    if move and tenant["placed_in"] != move["to"]:
++        registry.set_cell(tenant_id, move["to"])
++        log("tenant_moved", tenant_id=tenant_id, cell=move["to"])
++    return move["to"] if move else tenant["placed_in"]
++
++
++def remove_source(tenant_id: str) -> dict:
++    """Take the tenant's resources out of the cell it has left."""
++    from tenancy.handlers import queue
++    tenant = registry.require(tenant_id)
++    move = tenant.get("move")
++    if move and tenant["placed_in"] == move["to"]:
++        queue.remove_cell_by_name(tenant_id, move["from"])
++        registry.drop_cell(tenant_id, move["from"])
++    return {"cell": tenant["placed_in"]}
++
++
++def finish(tenant_id: str) -> dict:
++    """End of a move or of an abort: forget the cell the tenant is not in and drop the marker."""
++    tenant = registry.require(tenant_id)
++    move = tenant.get("move")
++    if not move:
++        return {"cell": tenant["placed_in"]}
++    other = move["from"] if tenant["placed_in"] == move["to"] else move["to"]
++    if tenant["cells"].get(other):
++        raise RuntimeError(f"tenant {tenant_id} still records {sorted(tenant['cells'][other])} in cell {other}")
++    registry.drop_cell(tenant_id, other)
++    registry.set_move(tenant_id, None)
++    return {"cell": tenant["placed_in"]}
++
++
++def running(machine_arn: str, tenant_id: str) -> list[str]:
++    """ARNs of the machine's running executions for this tenant (their names start move-<id>-)."""
++    sfn, found = aws.client("stepfunctions"), []
++    for page in sfn.get_paginator("list_executions").paginate(stateMachineArn=machine_arn, statusFilter="RUNNING"):
++        found += [e["executionArn"] for e in page["executions"] if e["name"].startswith(f"move-{tenant_id}-")]
++    return found
+diff --git a/tenancy/names.py b/tenancy/names.py
+index 1859a44..e9d2d20 100644
+--- a/tenancy/names.py
++++ b/tenancy/names.py
+@@ -3,6 +3,8 @@
+ A tenant id is 12 lowercase base32 characters. Names are `t-<id>-<purpose>` or a path that contains
+ the id, so an operator can tell from any resource which tenant owns it, and an IAM pattern can be
+ written per tenant.
++
++Resources placed in a cell other than the home cell `a` carry the cell: `t-<id>-<cell>-<purpose>`.
+ """
+ 
+ from __future__ import annotations
+@@ -18,32 +20,47 @@ def check(tenant_id: str) -> str:
+     return tenant_id
+ 
+ 
+-def queue(tenant_id: str) -> str:
+-    return f"t-{check(tenant_id)}-jobs"
++HOME_CELL = "a"
++
++
++def _in(cell: str) -> str:
++    """The cell's part of a name: nothing in the home cell, `-<cell>` anywhere else."""
++    if not re.fullmatch(r"[a-z]", cell or ""):
++        raise ValueError(f"not a cell: {cell!r}")
++    return "" if cell == HOME_CELL else f"-{cell}"
++
++
++def queue(tenant_id: str, cell: str = HOME_CELL) -> str:
++    return f"t-{check(tenant_id)}{_in(cell)}-jobs"
+ 
+ 
+-def dlq(tenant_id: str) -> str:
+-    return f"t-{check(tenant_id)}-jobs-dlq"
++def dlq(tenant_id: str, cell: str = HOME_CELL) -> str:
++    return f"t-{check(tenant_id)}{_in(cell)}-jobs-dlq"
+ 
+ 
+-def parameter_path(tenant_id: str) -> str:
++def parameter_path(tenant_id: str, cell: str = HOME_CELL) -> str:
++    if _in(cell):
++        return f"/tf/tenants/{cell}/{check(tenant_id)}/"
+     return f"/tf/tenants/{check(tenant_id)}/"
+ 
+ 
+-def secret(tenant_id: str) -> str:
++def secret(tenant_id: str, cell: str = HOME_CELL) -> str:
++    if _in(cell):
++        return f"tf/{check(tenant_id)}/{cell}/webhook-signing"
+     return f"tf/{check(tenant_id)}/webhook-signing"
+ 
+ 
+-def role(tenant_id: str) -> str:
+-    return f"tf-{check(tenant_id)}-worker"
++def role(tenant_id: str, cell: str = HOME_CELL) -> str:
++    return f"tf-{check(tenant_id)}{_in(cell)}-worker"
+ 
+ 
+ def api_key(tenant_id: str) -> str:
++    """The tenant's API key is the customer's: it belongs to no cell and survives a move."""
+     return f"t-{check(tenant_id)}-key"
+ 
+ 
+-def key_alias(tenant_id: str) -> str:
+-    return f"alias/tf-{check(tenant_id)}"
++def key_alias(tenant_id: str, cell: str = HOME_CELL) -> str:
++    return f"alias/tf-{check(tenant_id)}{_in(cell)}"
+ 
+ 
+ def data_key(tenant_id: str) -> str:
+diff --git a/tenancy/policy.py b/tenancy/policy.py
+index e8a1f4b..f68810f 100644
+--- a/tenancy/policy.py
++++ b/tenancy/policy.py
+@@ -87,15 +87,15 @@ def fixture(tenant_id: str, cell: str = "a") -> dict:
+     return {"tenant_id": tenant_id, "cell": cell, "tier": "basic", "state": "active", "queue_mode": "dedicated",
+             "resources": {
+                 "kms_key": {"key_id": str(fake), "arn": f"arn:aws:kms:{region}:{account}:key/{fake}",
+-                            "alias": names.key_alias(tenant_id)},
+-                "queue": {"url": f"http://sqs.invalid/{account}/{names.queue(tenant_id)}",
+-                          "arn": names.sqs_arn(region, account, names.queue(tenant_id)),
+-                          "dlq_url": f"http://sqs.invalid/{account}/{names.dlq(tenant_id)}",
+-                          "dlq_arn": names.sqs_arn(region, account, names.dlq(tenant_id))},
++                            "alias": names.key_alias(tenant_id, cell)},
++                "queue": {"url": f"http://sqs.invalid/{account}/{names.queue(tenant_id, cell)}",
++                          "arn": names.sqs_arn(region, account, names.queue(tenant_id, cell)),
++                          "dlq_url": f"http://sqs.invalid/{account}/{names.dlq(tenant_id, cell)}",
++                          "dlq_arn": names.sqs_arn(region, account, names.dlq(tenant_id, cell))},
+                 "mapping": {"uuid": str(fake)},
+-                "parameters": {"path": names.parameter_path(tenant_id), "count": 14},
+-                "secret": {"name": names.secret(tenant_id),
+-                           "arn": f"arn:aws:secretsmanager:{region}:{account}:secret:{names.secret(tenant_id)}-{fake.hex[:6]}"},
+-                "role": {"name": names.role(tenant_id), "arn": names.role_arn(account, names.role(tenant_id))},
++                "parameters": {"path": names.parameter_path(tenant_id, cell), "count": 14},
++                "secret": {"name": names.secret(tenant_id, cell),
++                           "arn": f"arn:aws:secretsmanager:{region}:{account}:secret:{names.secret(tenant_id, cell)}-{fake.hex[:6]}"},
++                "role": {"name": names.role(tenant_id, cell), "arn": names.role_arn(account, names.role(tenant_id, cell))},
+                 "api_key": {"id": fake.hex[:10], "usage_plan_id": "plan000001"},
+             }}
+diff --git a/tenancy/registry.py b/tenancy/registry.py
+index a5298e8..2c5eb53 100644
+--- a/tenancy/registry.py
++++ b/tenancy/registry.py
+@@ -6,7 +6,13 @@
+     cell        the cell the tenant is placed in
+     version     bumped by every state change; state changes are conditional on it
+     queue_mode  "dedicated", or "shared" for the early tenants on the shared queue
+-    resources   kind -> what that kind's handler recorded for this tenant
++    resources   cell -> kind -> what that kind's handler recorded for the tenant in that cell
++    move        {"from", "to", "started_at"} while the tenant is being moved between cells
++
++get() and require() return a *view* of the tenant for one cell (its own cell unless another is
++asked for): in the view `cell` is that cell and `resources` is that cell's kind -> entry map, which
++is what handlers and everything else work with. `placed_in` is the cell the tenant really is in and
++`cells` the whole stored record. stored() returns the item as it is stored.
+ """
+ 
+ from __future__ import annotations
+@@ -36,14 +42,42 @@ def _key(tenant_id: str) -> dict:
+     return {"tenant_id": {"S": tenant_id}}
+ 
+ 
+-def get(tenant_id: str) -> dict | None:
++def _keyed(tenant: dict) -> dict:
++    """The stored resources as cell -> kind -> entry (records written before cells were flat)."""
++    stored = tenant.get("resources") or {}
++    if any(key not in config.CELLS or not isinstance(value, dict) for key, value in stored.items()):
++        return {tenant["cell"]: stored}
++    return stored
++
++
++def _view(tenant: dict, cell: str | None) -> dict:
++    tenant["cells"] = _keyed(tenant)
++    tenant["placed_in"] = tenant["cell"]
++    if cell:
++        tenant["cell"] = cell
++    tenant["resources"] = tenant["cells"].get(tenant["cell"], {})
++    return tenant
++
++
++def stored(tenant_id: str) -> dict | None:
++    """The tenant's item as stored (resources keyed by cell), for showing it to people."""
++    raw = aws.client("dynamodb").get_item(TableName=config.TENANTS_TABLE, Key=_key(tenant_id),
++                                          ConsistentRead=True).get("Item")
++    if not raw:
++        return None
++    tenant = _item(raw)
++    tenant["resources"] = _keyed(tenant)
++    return tenant
++
++
++def get(tenant_id: str, cell: str | None = None) -> dict | None:
+     raw = aws.client("dynamodb").get_item(TableName=config.TENANTS_TABLE, Key=_key(tenant_id),
+                                           ConsistentRead=True).get("Item")
+-    return _item(raw) if raw else None
++    return _view(_item(raw), cell) if raw else None
+ 
+ 
+-def require(tenant_id: str) -> dict:
+-    tenant = get(tenant_id)
++def require(tenant_id: str, cell: str | None = None) -> dict:
++    tenant = get(tenant_id, cell)
+     if tenant is None:
+         raise TenantNotFound(tenant_id)
+     return tenant
+@@ -71,23 +105,69 @@ def list_tenants(state: str | None = None) -> list[dict]:
+     tenants = []
+     for page in aws.client("dynamodb").get_paginator("scan").paginate(TableName=config.TENANTS_TABLE):
+         tenants += [_item(raw) for raw in page.get("Items", [])]
+-    return sorted((t for t in tenants if state is None or t.get("state") == state), key=lambda t: t["tenant_id"])
++    return sorted((_view(t, None) for t in tenants if state is None or t.get("state") == state),
++                  key=lambda t: t["tenant_id"])
+ 
+ 
+-def record_resource(tenant_id: str, kind: str, entry: dict) -> None:
+-    """Store what a handler's ensure() reported for `kind` in the tenant's resources map."""
++def _update(tenant_id: str, expression: str, names: dict | None = None, values: dict | None = None) -> None:
++    args = {"ExpressionAttributeNames": names} if names else {}
+     aws.client("dynamodb").update_item(
+         TableName=config.TENANTS_TABLE, Key=_key(tenant_id),
+-        UpdateExpression="SET resources.#kind = :entry, updated_at = :now",
++        UpdateExpression=expression + " SET updated_at = :now" if expression.startswith("REMOVE")
++        else expression + ", updated_at = :now",
+         ConditionExpression="attribute_exists(tenant_id)",
+-        ExpressionAttributeNames={"#kind": kind},
+-        ExpressionAttributeValues={":entry": _ser.serialize(entry), ":now": {"N": str(int(time.time()))}})
++        ExpressionAttributeValues=dict(values or {}, **{":now": {"N": str(int(time.time()))}}), **args)
+ 
+ 
+-def drop_resource(tenant_id: str, kind: str) -> None:
+-    aws.client("dynamodb").update_item(
+-        TableName=config.TENANTS_TABLE, Key=_key(tenant_id),
+-        UpdateExpression="REMOVE resources.#kind SET updated_at = :now",
+-        ConditionExpression="attribute_exists(tenant_id)",
+-        ExpressionAttributeNames={"#kind": kind},
+-        ExpressionAttributeValues={":now": {"N": str(int(time.time()))}})
++def rekey(tenant_id: str) -> bool:
++    """Rewrite a record stored flat (kind -> entry) as cell -> kind -> entry. True if it was flat."""
++    raw = aws.client("dynamodb").get_item(TableName=config.TENANTS_TABLE, Key=_key(tenant_id),
++                                          ConsistentRead=True).get("Item")
++    if not raw:
++        raise TenantNotFound(tenant_id)
++    tenant = _item(raw)
++    keyed = _keyed(tenant)
++    if keyed == (tenant.get("resources") or {}):
++        return False
++    _update(tenant_id, "SET resources = :keyed", values={":keyed": _ser.serialize(keyed)})
++    return True
++
++
++def record_resource(tenant_id: str, kind: str, entry: dict, cell: str) -> None:
++    """Store what a handler's ensure() reported for `kind` under the tenant's resources for `cell`."""
++    rekey(tenant_id)
++    _update(tenant_id, "SET resources.#cell = if_not_exists(resources.#cell, :empty)",
++            {"#cell": cell}, {":empty": {"M": {}}})
++    _update(tenant_id, "SET resources.#cell.#kind = :entry", {"#cell": cell, "#kind": kind},
++            {":entry": _ser.serialize(entry)})
++
++
++def drop_resource(tenant_id: str, kind: str, cell: str) -> None:
++    rekey(tenant_id)
++    try:
++        _update(tenant_id, "REMOVE resources.#cell.#kind", {"#cell": cell, "#kind": kind})
++    except Exception as exc:
++        if aws.error_code(exc) != "ValidationException":  # nothing recorded for that cell
++            raise
++
++
++def drop_cell(tenant_id: str, cell: str) -> None:
++    """Forget a cell the tenant no longer has anything in."""
++    rekey(tenant_id)
++    _update(tenant_id, "REMOVE resources.#cell", {"#cell": cell})
++
++
++def clear_resources(tenant_id: str) -> None:
++    _update(tenant_id, "SET resources = :empty", values={":empty": {"M": {}}})
++
++
++def set_cell(tenant_id: str, cell: str) -> None:
++    """Place the tenant in `cell`: from now on its views, and its job intake, use that cell's resources."""
++    _update(tenant_id, "SET cell = :cell", values={":cell": {"S": cell}})
++
++
++def set_move(tenant_id: str, move: dict | None) -> None:
++    if move is None:
++        _update(tenant_id, "REMOVE #move", {"#move": "move"})
++    else:
++        _update(tenant_id, "SET #move = :move", {"#move": "move"}, {":move": _ser.serialize(move)})
+diff --git a/tenancy/resources.yaml b/tenancy/resources.yaml
+index 8702b46..d5d6f8d 100644
+--- a/tenancy/resources.yaml
++++ b/tenancy/resources.yaml
+@@ -29,3 +29,11 @@ machines:
+     definition: machines/deprovision_tenant.asl.json
+     covers:
+       - {op: remove, order: reverse}
++  - name: MoveTenant
++    definition: machines/move_tenant.asl.json
++    covers:
++      - {op: ensure, order: forward}   # in the target cell
++  - name: AbortMove
++    definition: machines/abort_move.asl.json
++    covers:
++      - {op: remove, order: reverse}   # in the target cell
+diff --git a/tools/_api.py b/tools/_api.py
+index d50a067..9d55036 100755
+--- a/tools/_api.py
++++ b/tools/_api.py
+@@ -34,7 +34,14 @@ def call(method: str, path: str, body: dict | None = None, api_key: str | None =
+         return response.status_code, {"message": response.text[:300]}
+ 
+ 
++def resources_of(tenant: dict) -> dict:
++    """The kind -> entry map of the cell the tenant is placed in, from a GET /tenants/{id} answer
++    (whose `resources` are keyed by cell) or from a registry view."""
++    resources = tenant.get("resources") or {}
++    return resources.get(tenant.get("cell"), resources) if tenant.get("cell") in resources else resources
++
++
+ def api_key_value(tenant: dict) -> str:
+     """The value of the tenant's recorded API key."""
+-    key_id = tenant["resources"]["api_key"]["id"]
++    key_id = resources_of(tenant)["api_key"]["id"]
+     return aws.client("apigateway").get_api_key(apiKey=key_id, includeValue=True)["value"]
+diff --git a/tools/queue_depth.py b/tools/queue_depth.py
+index db9338a..e32f10b 100755
+--- a/tools/queue_depth.py
++++ b/tools/queue_depth.py
+@@ -20,7 +20,7 @@ def main() -> int:
+     if status != 200:
+         print(f"GET /tenants/{sys.argv[1]} -> {status}", file=sys.stderr)
+         return 1
+-    queue = (tenant.get("resources") or {}).get("queue") or {}
++    queue = _api.resources_of(tenant).get("queue") or {}
+     for label in ("url", "dlq_url"):
+         if label not in queue:
+             continue

@@ -1,0 +1,706 @@
+diff --git a/common/fees.py b/common/fees.py
+index fc68862..09ff157 100644
+--- a/common/fees.py
++++ b/common/fees.py
+@@ -9,6 +9,6 @@ from common import money
+ FEE_RATE = Decimal("0.015")
+ 
+ 
+-def fee_for(gross: int) -> int:
+-    """The fee on `gross` minor units: 1.5 %, rounded half to even."""
+-    return money.to_minor(money.round_major(money.to_major(gross) * FEE_RATE))
++def fee_for(gross: int, currency: str = money.DEFAULT_CURRENCY) -> int:
++    """The fee on `gross` minor units: 1.5 %, rounded half to even to the currency's minor unit."""
++    return money.share(gross, FEE_RATE, currency)
+diff --git a/common/money.py b/common/money.py
+index cd97b0e..19c6c7c 100644
+--- a/common/money.py
++++ b/common/money.py
+@@ -1,10 +1,10 @@
+ """Money (ADR-0002).
+ 
+-An amount is an integer number of minor units (cents for USD) everywhere: in requests, on the
+-queue, in the ledger, in events. Converting between minor units and decimal amounts, rounding
+-and formatting happen in this module and nowhere else; the verify gate rejects that arithmetic
+-anywhere else in the repository. The currencies we trade in are listed in
+-contracts/currencies.yaml.
++An amount is an integer number of minor units of its currency everywhere: in requests, on the
++queue, in the ledger, in events. How many decimal places a minor unit stands for is the
++currency's exponent in contracts/currencies.yaml (USD 2, JPY 0, KWD 3). Converting between minor
++units and decimal amounts, rounding and formatting happen in this module and nowhere else; the
++verify gate rejects that arithmetic anywhere else in the repository.
+ """
+ 
+ from __future__ import annotations
+@@ -14,53 +14,66 @@ from decimal import ROUND_HALF_EVEN, Decimal
+ from common import registry
+ 
+ DEFAULT_CURRENCY = "USD"
+-_CENT = Decimal("0.01")
+ 
+ 
+ def currencies() -> dict:
+     return registry.load_yaml("currencies.yaml")["currencies"]
+ 
+ 
++def is_supported(currency) -> bool:
++    return isinstance(currency, str) and currency in currencies()
++
++
+ def exponent(currency: str = DEFAULT_CURRENCY) -> int:
+     """How many decimal places the currency's minor unit has."""
+     return int(currencies()[currency]["exponent"])
+ 
+ 
++def unit(currency: str = DEFAULT_CURRENCY) -> Decimal:
++    """One minor unit as a decimal amount: 0.01 for USD, 1 for JPY, 0.001 for KWD."""
++    return Decimal(1).scaleb(-exponent(currency))
++
++
+ def is_minor(value) -> bool:
+     """True for a value that can be an amount in minor units: an integer, not a bool, not a float."""
+     return isinstance(value, int) and not isinstance(value, bool)
+ 
+ 
+-def to_major(minor: int) -> Decimal:
+-    """Minor units as a decimal amount (1250 -> Decimal('12.50'))."""
++def to_major(minor: int, currency: str = DEFAULT_CURRENCY) -> Decimal:
++    """Minor units as a decimal amount (1250 USD -> Decimal('12.50'))."""
+     if not is_minor(minor):
+         raise TypeError(f"amount in minor units must be an integer, got {minor!r}")
+-    return Decimal(minor) * _CENT
++    return (Decimal(minor) * unit(currency)).quantize(unit(currency))
+ 
+ 
+-def to_minor(major: Decimal) -> int:
++def to_minor(major: Decimal, currency: str = DEFAULT_CURRENCY) -> int:
+     """A decimal amount as minor units; refuses an amount finer than the minor unit."""
+-    scaled = Decimal(major) / _CENT
++    scaled = Decimal(major).scaleb(exponent(currency))
+     if scaled != scaled.to_integral_value():
+-        raise ValueError(f"{major} is finer than the minor unit")
++        raise ValueError(f"{major} is finer than the minor unit of {currency}")
+     return int(scaled)
+ 
+ 
+-def round_major(major: Decimal) -> Decimal:
+-    """Round a decimal amount to the minor unit, half to even."""
+-    return Decimal(major).quantize(_CENT, rounding=ROUND_HALF_EVEN)
++def round_major(major: Decimal, currency: str = DEFAULT_CURRENCY) -> Decimal:
++    """Round a decimal amount to the currency's minor unit, half to even."""
++    return Decimal(major).quantize(unit(currency), rounding=ROUND_HALF_EVEN)
++
++
++def share(minor: int, rate: Decimal, currency: str = DEFAULT_CURRENCY) -> int:
++    """`rate` of an amount (rate 0.015 = 1.5 %), rounded to the minor unit, half to even."""
++    return to_minor(round_major(to_major(minor, currency) * Decimal(rate), currency), currency)
+ 
+ 
+-def parse_major(text: str) -> int:
+-    """'12.50' -> 1250."""
+-    return to_minor(Decimal(str(text).strip()))
++def parse_major(text: str, currency: str = DEFAULT_CURRENCY) -> int:
++    """'12.50' USD -> 1250; '1001' JPY -> 1001; '12.345' KWD -> 12345."""
++    return to_minor(Decimal(str(text).strip()), currency)
+ 
+ 
+-def format_minor(minor: int) -> str:
+-    """1250 -> '12.50'; -5 -> '-0.05'."""
+-    return str(to_major(minor).quantize(_CENT))
++def format_minor(minor: int, currency: str = DEFAULT_CURRENCY) -> str:
++    """1250 USD -> '12.50'; 1001 JPY -> '1001'; 12345 KWD -> '12.345'."""
++    return str(to_major(minor, currency))
+ 
+ 
+ def max_capture_minor(currency: str = DEFAULT_CURRENCY) -> int:
+     """The largest single capture we accept, in minor units."""
+-    return parse_major(currencies()[currency]["max_capture"])
++    return parse_major(currencies()[currency]["max_capture"], currency)
+diff --git a/contracts/currencies.yaml b/contracts/currencies.yaml
+index 3c13999..ddc815a 100644
+--- a/contracts/currencies.yaml
++++ b/contracts/currencies.yaml
+@@ -6,3 +6,11 @@ currencies:
+     name: US dollar
+     exponent: 2
+     max_capture: "50000.00"
++  JPY:
++    name: Japanese yen
++    exponent: 0
++    max_capture: "7500000"
++  KWD:
++    name: Kuwaiti dinar
++    exponent: 3
++    max_capture: "15000.000"
+diff --git a/contracts/events/EntryPosted/v2.json b/contracts/events/EntryPosted/v2.json
+new file mode 100644
+index 0000000..b8e3657
+--- /dev/null
++++ b/contracts/events/EntryPosted/v2.json
+@@ -0,0 +1,58 @@
++{
++  "$schema": "http://json-schema.org/draft-07/schema#",
++  "title": "EntryPosted v2",
++  "description": "A transaction was posted to the ledger.",
++  "type": "object",
++  "required": [
++    "version",
++    "txn_ref",
++    "txn_type",
++    "merchant_id",
++    "account_id",
++    "client_ref",
++    "amount",
++    "fee",
++    "posted_at",
++    "currency"
++  ],
++  "properties": {
++    "version": {
++      "const": 2
++    },
++    "txn_ref": {
++      "type": "string"
++    },
++    "txn_type": {
++      "type": "string"
++    },
++    "merchant_id": {
++      "type": "string"
++    },
++    "account_id": {
++      "type": "string"
++    },
++    "client_ref": {
++      "type": "string"
++    },
++    "amount": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "fee": {
++      "type": "integer",
++      "minimum": 0
++    },
++    "currency": {
++      "type": "string",
++      "pattern": "^[A-Z]{3}$",
++      "description": "ISO 4217 code of amount and fee"
++    },
++    "payer_ref": {
++      "type": "string"
++    },
++    "posted_at": {
++      "type": "string"
++    }
++  },
++  "additionalProperties": false
++}
+diff --git a/contracts/events/RefundPosted/v2.json b/contracts/events/RefundPosted/v2.json
+new file mode 100644
+index 0000000..209d7da
+--- /dev/null
++++ b/contracts/events/RefundPosted/v2.json
+@@ -0,0 +1,58 @@
++{
++  "$schema": "http://json-schema.org/draft-07/schema#",
++  "title": "RefundPosted v2",
++  "description": "A refund of a captured payment was posted to the ledger.",
++  "type": "object",
++  "required": [
++    "version",
++    "refund_ref",
++    "capture_ref",
++    "merchant_id",
++    "account_id",
++    "client_ref",
++    "amount",
++    "fee",
++    "posted_at",
++    "currency"
++  ],
++  "properties": {
++    "version": {
++      "const": 2
++    },
++    "refund_ref": {
++      "type": "string"
++    },
++    "capture_ref": {
++      "type": "string"
++    },
++    "merchant_id": {
++      "type": "string"
++    },
++    "account_id": {
++      "type": "string"
++    },
++    "client_ref": {
++      "type": "string"
++    },
++    "amount": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "fee": {
++      "type": "integer",
++      "minimum": 0
++    },
++    "currency": {
++      "type": "string",
++      "pattern": "^[A-Z]{3}$",
++      "description": "ISO 4217 code of amount and fee"
++    },
++    "payer_ref": {
++      "type": "string"
++    },
++    "posted_at": {
++      "type": "string"
++    }
++  },
++  "additionalProperties": false
++}
+diff --git a/contracts/events/catalog.yaml b/contracts/events/catalog.yaml
+index cd8dc4f..40b7080 100644
+--- a/contracts/events/catalog.yaml
++++ b/contracts/events/catalog.yaml
+@@ -4,10 +4,12 @@
+ #            is frozen, so a change is a new version file and a new line here
+ events:
+   EntryPosted:
+-    current: 1
++    current: 2
+     versions:
+       1: {sha256: "f6eac09585c4f9dfbcbe3f471298eb733130fcbee91fc4e525648d2f17a087a9"}
++      2: {sha256: "5df97ffaecf5d76f71feec61499c617194324665387357c6c96929e9bb677011"}
+   RefundPosted:
+-    current: 1
++    current: 2
+     versions:
+       1: {sha256: "2c941421bfced21c2890436fa9c6877c3a63023c56e15c313d66e2c61bf15c17"}
++      2: {sha256: "8249a18162c2850c33e478de3dffb15fd5463a402c4690731ca71f937a00cf23"}
+diff --git a/contracts/posting_request.schema.json b/contracts/posting_request.schema.json
+index 44f04a5..5887823 100644
+--- a/contracts/posting_request.schema.json
++++ b/contracts/posting_request.schema.json
+@@ -11,6 +11,7 @@
+     "account_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{2,39}$", "description": "The merchant account"},
+     "client_ref": {"type": "string", "minLength": 1, "maxLength": 80, "description": "The merchant's reference for the request"},
+     "amount": {"type": "integer", "minimum": 1, "description": "Minor units"},
++    "currency": {"type": "string", "pattern": "^[A-Z]{3}$", "description": "ISO 4217 code of the amount; USD when absent"},
+     "payer_ref": {"type": "string", "minLength": 1, "maxLength": 64},
+     "accepted_at": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$", "description": "When the request was accepted; becomes posted_at of the entries"}
+   },
+diff --git a/docs/api.md b/docs/api.md
+index bf4bd04..e5bc18d 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -20,7 +20,8 @@ Requests and answers are JSON. Amounts are integers in minor units.
+ |---|---|
+ | `merchant_id`, `account_id` | 3 to 40 lower-case letters, digits or dashes. The account must be the merchant's (or new). |
+ | `client_ref` | the merchant's own reference for this request, at most 80 characters |
+-| `amount` | positive integer, minor units |
++| `amount` | positive integer, minor units of `currency` |
++| `currency` | ISO 4217 code from `contracts/currencies.yaml`; `USD` when absent. A merchant account has the currency of its first posting. |
+ | `payer_ref` | the payer, at most 64 characters |
+ 
+ Answers `202 {"status": "accepted", "capture_ref": "cap_..."}` when the request is on the
+@@ -31,7 +32,10 @@ A `client_ref` that was used for another kind of request is `409 {"error": "clie
+ 
+ Errors: `400 {"error": "invalid_request", "detail": ...}` for a malformed request,
+ `422 {"error": "account_mismatch"}` for an account of another merchant,
+-`422 {"error": "amount_out_of_range"}` above the currency's `max_capture`.
++`422 {"error": "amount_out_of_range"}` above the currency's `max_capture`,
++`422 {"error": "unsupported_currency"}` for a currency we do not trade in,
++`422 {"error": "currency_mismatch"}` when the account (or, for a refund, the capture) is in
++another currency.
+ 
+ ## POST /refunds
+ 
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 4af2b14..04db2c6 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -14,7 +14,7 @@ gaps (ADR-0006).
+ | `entry_id` | `<txn_ref>:<leg number>` |
+ | `txn_ref`, `txn_type` | the transaction the entry belongs to and its type (a posting rule) |
+ | `leg` | the account role of the leg (`merchant_pending`, ...) |
+-| `side`, `amount` | `debit` or `credit`, and a positive amount |
++| `side`, `amount`, `currency` | `debit` or `credit`, a positive amount in minor units, and its currency (entries from before currencies were recorded have none and are USD) |
+ | `merchant_id`, `account`, `client_ref` | the merchant, the merchant account and the merchant's reference |
+ | `posted_at` | when the request was accepted (ADR-0009) |
+ | `payer_ref` | the payer, on capture entries |
+@@ -24,7 +24,8 @@ Entries are never changed or removed (ADR-0005).
+ ## `balances` (key: `account_id`)
+ 
+ One item per ledger account: `balance` (credits minus debits of all its entries), `next_seq`
+-(the sequence number its next entry will get), `merchant_id`, `account`, `role`, `updated_at`.
++(the sequence number its next entry will get), `merchant_id`, `account`, `role`, `currency`
++(set by the account's first posting; an account without it is in USD), `updated_at`.
+ 
+ ## `transactions` (key: `txn_ref`)
+ 
+diff --git a/docs/runbooks/reconciliation.md b/docs/runbooks/reconciliation.md
+index 9b0dd24..bf6e068 100644
+--- a/docs/runbooks/reconciliation.md
++++ b/docs/runbooks/reconciliation.md
+@@ -1,7 +1,8 @@
+ # Reconciliation
+ 
+ `ll-reconciler` compares, for every ledger account, the balance in `balances` with the sum of
+-the account's entries (credits minus debits). It runs every five minutes.
++the account's entries (credits minus debits). The two are integers in the account's minor unit
++and must be equal; there is no tolerance. It runs every five minutes.
+ 
+ Run it now, for everything or for one merchant account:
+ 
+diff --git a/services/capture_sync/handler.py b/services/capture_sync/handler.py
+index d708517..73a7ba3 100644
+--- a/services/capture_sync/handler.py
++++ b/services/capture_sync/handler.py
+@@ -40,6 +40,7 @@ def lambda_handler(event, context):
+             "leg": leg["role"],
+             "side": leg["side"],
+             "amount": leg["amount"],
++            "currency": money.DEFAULT_CURRENCY,
+             "merchant_id": merchant_id,
+             "account": account_id,
+             "client_ref": reference,
+@@ -48,13 +49,16 @@ def lambda_handler(event, context):
+         })
+     header = {"Put": {"TableName": settings.TRANSACTIONS_TABLE, "Item": ledger_write.to_item({
+         "txn_ref": capture_ref, "txn_type": "capture", "merchant_id": merchant_id, "account_id": account_id,
+-        "client_ref": reference, "amount": gross, "fee": fee, "posted_at": posted_at, "status": "posted",
++        "client_ref": reference, "amount": gross, "currency": money.DEFAULT_CURRENCY, "fee": fee, "posted_at": posted_at,
++        "status": "posted",
+         "channel": "back-office"})}}
+-    attrs = {ledger_account: {"merchant_id": merchant_id, "account": account_id, "role": role}
++    attrs = {ledger_account: {"merchant_id": merchant_id, "account": account_id, "role": role,
++                              "currency": money.DEFAULT_CURRENCY}
+              for role, ledger_account in accounts.family(account_id).items()}
+     written = ledger_write.post(entries, extra_ops=[("transaction", header)], account_attrs=attrs)
+     events.publish("EntryPosted", {
+         "txn_ref": capture_ref, "txn_type": "capture", "merchant_id": merchant_id, "account_id": account_id,
+-        "client_ref": reference, "amount": gross, "fee": fee, "payer_ref": payer_ref, "posted_at": posted_at})
++        "client_ref": reference, "amount": gross, "fee": fee, "currency": money.DEFAULT_CURRENCY, "payer_ref": payer_ref,
++        "posted_at": posted_at})
+     log.info("posted %s synchronously (%d entries)", capture_ref, len(written))
+     return http.response(200, {"status": "posted", "capture_ref": capture_ref, "entries": len(written)})
+diff --git a/services/intake/captures.py b/services/intake/captures.py
+index 889ad31..ebba62c 100644
+--- a/services/intake/captures.py
++++ b/services/intake/captures.py
+@@ -20,6 +20,7 @@ def create(body: dict, raw: str) -> dict:
+         "account_id": request["account_id"],
+         "client_ref": request["client_ref"],
+         "amount": request["amount"],
++        "currency": request["currency"],
+         "payer_ref": request["payer_ref"],
+         "accepted_at": timeutil.now_iso(),
+     })
+diff --git a/services/intake/refunds.py b/services/intake/refunds.py
+index 22369e7..42b2aff 100644
+--- a/services/intake/refunds.py
++++ b/services/intake/refunds.py
+@@ -4,7 +4,7 @@ from __future__ import annotations
+ 
+ import queueing
+ import validation
+-from common import http, idempotency, ledger_read, timeutil
++from common import http, idempotency, ledger_read, money, timeutil
+ 
+ 
+ def create(body: dict, raw: str) -> dict:
+@@ -15,6 +15,9 @@ def create(body: dict, raw: str) -> dict:
+     capture = ledger_read.transaction(request["capture_ref"])
+     if not capture or capture.get("txn_type") != "capture" or capture.get("merchant_id") != request["merchant_id"]:
+         raise validation.Invalid(404, "capture_not_found", f"no capture {request['capture_ref']} for this merchant")
++    currency = capture.get("currency", money.DEFAULT_CURRENCY)
++    if request["currency"] not in (None, currency):
++        raise validation.Invalid(422, "currency_mismatch", f"capture {request['capture_ref']} is in {currency}")
+     if int(capture.get("refunded", 0)) + request["amount"] > int(capture["amount"]):
+         raise validation.Invalid(409, "refund_exceeds_capture",
+                                  "the refunds of a capture cannot add up to more than the capture")
+@@ -26,6 +29,7 @@ def create(body: dict, raw: str) -> dict:
+         "account_id": capture["account_id"],
+         "client_ref": request["client_ref"],
+         "amount": request["amount"],
++        "currency": currency,
+         "capture_ref": request["capture_ref"],
+         "accepted_at": timeutil.now_iso(),
+     })
+diff --git a/services/intake/validation.py b/services/intake/validation.py
+index 94dfe51..56b4c79 100644
+--- a/services/intake/validation.py
++++ b/services/intake/validation.py
+@@ -25,31 +25,46 @@ def _identifier(body: dict, name: str) -> str:
+     return value
+ 
+ 
+-def amount(body: dict) -> int:
++def currency(body: dict) -> str:
++    """The request's currency; a request without one is in USD, as every request used to be."""
++    value = body.get("currency", money.DEFAULT_CURRENCY)
++    if not money.is_supported(value):
++        raise Invalid(422, "unsupported_currency", f"currency must be one of {', '.join(sorted(money.currencies()))}")
++    return value
++
++
++def amount(body: dict, currency_code: str = money.DEFAULT_CURRENCY) -> int:
+     value = body.get("amount")
+     if not money.is_minor(value) or value <= 0:
+         raise Invalid(400, "invalid_request", "amount must be a positive integer in minor units")
+-    if value > money.max_capture_minor():
+-        raise Invalid(422, "amount_out_of_range", f"amount exceeds {money.format_minor(money.max_capture_minor())}")
++    limit = money.max_capture_minor(currency_code)
++    if value > limit:
++        raise Invalid(422, "amount_out_of_range", f"amount exceeds {money.format_minor(limit, currency_code)} {currency_code}")
+     return value
+ 
+ 
+-def owned_account(merchant_id: str, account_id: str) -> None:
+-    """A merchant account belongs to the merchant that first posted to it."""
++def owned_account(merchant_id: str, account_id: str, currency_code: str) -> None:
++    """A merchant account belongs to the merchant that first posted to it and has that posting's currency."""
+     row = ledger_read.balance_row(accounts.ledger_account(account_id, "merchant_pending"))
+-    if row and row.get("merchant_id") != merchant_id:
++    if not row:
++        return
++    if row.get("merchant_id") != merchant_id:
+         raise Invalid(422, "account_mismatch", f"account {account_id} belongs to another merchant")
++    if row.get("currency", money.DEFAULT_CURRENCY) != currency_code:
++        raise Invalid(422, "currency_mismatch", f"account {account_id} is in {row.get('currency', money.DEFAULT_CURRENCY)}")
+ 
+ 
+ def capture(body: dict) -> dict:
++    currency_code = currency(body)
+     request = {
+         "merchant_id": _identifier(body, "merchant_id"),
+         "account_id": _identifier(body, "account_id"),
+         "client_ref": _text(body, "client_ref", 80),
+-        "amount": amount(body),
++        "amount": amount(body, currency_code),
++        "currency": currency_code,
+         "payer_ref": _text(body, "payer_ref", 64),
+     }
+-    owned_account(request["merchant_id"], request["account_id"])
++    owned_account(request["merchant_id"], request["account_id"], currency_code)
+     return request
+ 
+ 
+@@ -58,10 +73,19 @@ def refund(body: dict) -> dict:
+         "merchant_id": _identifier(body, "merchant_id"),
+         "client_ref": _text(body, "client_ref", 80),
+         "capture_ref": _text(body, "capture_ref", 64),
+-        "amount": amount(body),
++        "amount": refund_amount(body),
++        "currency": currency(body) if "currency" in body else None,
+     }
+ 
+ 
++def refund_amount(body: dict) -> int:
++    """A refund is bounded by its capture, not by the capture limit."""
++    value = body.get("amount")
++    if not money.is_minor(value) or value <= 0:
++        raise Invalid(400, "invalid_request", "amount must be a positive integer in minor units")
++    return value
++
++
+ def repeat_of(previous: dict, txn_type: str, ref_name: str) -> dict:
+     """The answer to a request that has been handled before: what the first attempt was told."""
+     if previous.get("txn_type") != txn_type:
+diff --git a/services/poster/capture.py b/services/poster/capture.py
+index 60c16c6..7edfe2d 100644
+--- a/services/poster/capture.py
++++ b/services/poster/capture.py
+@@ -3,7 +3,11 @@
+ from __future__ import annotations
+ 
+ from errors import Rejected
+-from common import accounts, events, fees, ledger_read, ledger_write, posting_rules, settings
++from common import accounts, events, fees, ledger_read, ledger_write, money, posting_rules, settings
++
++
++def currency_of(request: dict) -> str:
++    return request.get("currency", money.DEFAULT_CURRENCY)
+ 
+ 
+ def entries_for(request: dict, legs: list[dict]) -> list[dict]:
+@@ -18,6 +22,7 @@ def entries_for(request: dict, legs: list[dict]) -> list[dict]:
+             "leg": leg["role"],
+             "side": leg["side"],
+             "amount": leg["amount"],
++            "currency": currency_of(request),
+             "merchant_id": request["merchant_id"],
+             "account": request["account_id"],
+             "client_ref": request["client_ref"],
+@@ -31,7 +36,8 @@ def entries_for(request: dict, legs: list[dict]) -> list[dict]:
+ 
+ def account_attrs(request: dict) -> dict:
+     """What a ledger account's balances row records about itself when it is first used."""
+-    return {ledger_account: {"merchant_id": request["merchant_id"], "account": request["account_id"], "role": role}
++    return {ledger_account: {"merchant_id": request["merchant_id"], "account": request["account_id"], "role": role,
++                             "currency": currency_of(request)}
+             for role, ledger_account in accounts.family(request["account_id"]).items()}
+ 
+ 
+@@ -44,6 +50,7 @@ def header(request: dict, **extra) -> dict:
+         "account_id": request["account_id"],
+         "client_ref": request["client_ref"],
+         "amount": request["amount"],
++        "currency": currency_of(request),
+         "posted_at": request["accepted_at"],
+         "status": "posted",
+     }
+@@ -62,9 +69,14 @@ def post(request: dict, claim):
+     owner = ledger_read.balance_row(accounts.ledger_account(request["account_id"], "merchant_pending"))
+     if owner and owner.get("merchant_id") != request["merchant_id"]:
+         raise Rejected("account_mismatch")
++    currency = currency_of(request)
++    if not money.is_supported(currency):
++        raise Rejected("unsupported_currency")
++    if owner and owner.get("currency", money.DEFAULT_CURRENCY) != currency:
++        raise Rejected("currency_mismatch")
+ 
+     gross = request["amount"]
+-    fee = fees.fee_for(gross)
++    fee = fees.fee_for(gross, currency)
+     legs = posting_rules.legs("capture", {"gross": gross, "fee": fee})
+     detail = events.build("EntryPosted", {
+         "txn_ref": request["txn_ref"],
+@@ -74,6 +86,7 @@ def post(request: dict, claim):
+         "client_ref": request["client_ref"],
+         "amount": gross,
+         "fee": fee,
++        "currency": currency,
+         "payer_ref": request["payer_ref"],
+         "posted_at": request["accepted_at"],
+     })
+diff --git a/services/poster/refund.py b/services/poster/refund.py
+index f6bb53f..32db6fb 100644
+--- a/services/poster/refund.py
++++ b/services/poster/refund.py
+@@ -4,7 +4,7 @@ from __future__ import annotations
+ 
+ import capture
+ from errors import Rejected
+-from common import accounts, events, fees, ledger_read, ledger_write, posting_rules, settings
++from common import accounts, events, fees, ledger_read, ledger_write, money, posting_rules, settings
+ 
+ 
+ def _payer_of(original: dict) -> str:
+@@ -23,12 +23,16 @@ def post(request: dict, claim):
+     if (not original or original.get("txn_type") != "capture" or original.get("merchant_id") != request["merchant_id"]
+             or original.get("account_id") != request["account_id"]):
+         raise Rejected("capture_not_found")
++    currency = original.get("currency", money.DEFAULT_CURRENCY)
++    if request.get("currency", currency) != currency:
++        raise Rejected("currency_mismatch")
++    request = dict(request, currency=currency)
+     gross = request["amount"]
+     limit = int(original["amount"]) - gross
+     if limit < 0:
+         raise Rejected("refund_exceeds_capture")
+ 
+-    fee = fees.fee_for(gross)
++    fee = fees.fee_for(gross, currency)
+     legs = posting_rules.legs("refund", {"gross": gross, "fee": fee})
+     entries = [dict(entry, capture_ref=request["capture_ref"]) for entry in capture.entries_for(request, legs)]
+     detail = {
+@@ -39,6 +43,7 @@ def post(request: dict, claim):
+         "client_ref": request["client_ref"],
+         "amount": gross,
+         "fee": fee,
++        "currency": currency,
+         "posted_at": request["accepted_at"],
+     }
+     payer_ref = _payer_of(original)
+diff --git a/services/reconciler/handler.py b/services/reconciler/handler.py
+index 9c497ff..053bbb2 100644
+--- a/services/reconciler/handler.py
++++ b/services/reconciler/handler.py
+@@ -15,15 +15,13 @@ from __future__ import annotations
+ import logging
+ 
+ import findings
+-from common import accounts, ledger_read, ledger_write, money
++from common import accounts, ledger_read, ledger_write
+ 
+ log = logging.getLogger()
+ log.setLevel(logging.INFO)
+ 
+ # Entry types the reconciler adds up.
+ RECONCILED_TXN_TYPES = ("capture", "refund")
+-# Differences up to one cent are put down to rounding and not reported.
+-TOLERANCE = money.parse_major("0.01")
+ 
+ 
+ def check(account_id: str) -> dict | None:
+@@ -34,7 +32,7 @@ def check(account_id: str) -> dict | None:
+     entries_sum = sum(ledger_write.signed(entry) for entry in ledger_read.entries(account_id)
+                       if entry["txn_type"] in RECONCILED_TXN_TYPES)
+     difference = balance - entries_sum
+-    if abs(difference) <= TOLERANCE:
++    if difference == 0:
+         return None
+     return {"account_id": account_id, "balance": balance, "entries_sum": entries_sum, "difference": difference}
+ 
+diff --git a/services/statements/builder.py b/services/statements/builder.py
+index 64322bb..b9c1780 100644
+--- a/services/statements/builder.py
++++ b/services/statements/builder.py
+@@ -44,7 +44,7 @@ def build(account_id: str, date: str, loaded: tuple[dict | None, list[dict]] | N
+         "account_id": account_id,
+         "merchant_id": row.get("merchant_id", ""),
+         "date": date,
+-        "currency": money.DEFAULT_CURRENCY,
++        "currency": row.get("currency", money.DEFAULT_CURRENCY),
+         "lines": lines,
+         "totals": {"credit": credit, "debit": debit},
+     }
+diff --git a/services/statements/render.py b/services/statements/render.py
+index d25d162..8f072a2 100644
+--- a/services/statements/render.py
++++ b/services/statements/render.py
+@@ -1,4 +1,5 @@
+-"""Statement formats. Amounts are printed as decimal amounts; everything else is as in the ledger."""
++"""Statement formats. Amounts are printed as decimal amounts with the decimals of the statement's
++currency; everything else is as in the ledger."""
+ 
+ from __future__ import annotations
+ 
+@@ -13,8 +14,9 @@ CSV_COLUMNS = ("seq", "posted_at", "type", "txn_ref", "side", "amount", "payer_r
+ 
+ def to_json(statement: dict) -> bytes:
+     document = dict(statement)
+-    document["lines"] = [dict(line, amount=money.format_minor(line["amount"])) for line in statement["lines"]]
+-    document["totals"] = {name: money.format_minor(value) for name, value in statement["totals"].items()}
++    currency = statement["currency"]
++    document["lines"] = [dict(line, amount=money.format_minor(line["amount"], currency)) for line in statement["lines"]]
++    document["totals"] = {name: money.format_minor(value, currency) for name, value in statement["totals"].items()}
+     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
+ 
+ 
+diff --git a/tests/test_money.py b/tests/test_money.py
+index 294f682..aead32a 100644
+--- a/tests/test_money.py
++++ b/tests/test_money.py
+@@ -30,6 +30,18 @@ class MoneyTest(unittest.TestCase):
+     def test_rounding_is_half_even(self):
+         self.assertEqual(money.round_major(Decimal("0.125")), Decimal("0.12"))
+         self.assertEqual(money.round_major(Decimal("0.135")), Decimal("0.14"))
++        self.assertEqual(money.round_major(Decimal("2.5"), "JPY"), Decimal("2"))
++
++    def test_other_exponents(self):
++        self.assertEqual(money.format_minor(1001, "JPY"), "1001")
++        self.assertEqual(money.format_minor(12345, "KWD"), "12.345")
++        self.assertEqual(money.parse_major("12.345", "KWD"), 12345)
++        self.assertEqual(money.parse_major("1001", "JPY"), 1001)
++        with self.assertRaises(ValueError):
++            money.parse_major("10.5", "JPY")
++        self.assertEqual(fees.fee_for(1001, "JPY"), 15)
++        self.assertEqual(fees.fee_for(12300, "KWD"), 184)    # 184.5 -> 184
++        self.assertEqual(fees.fee_for(2100, "KWD"), 32)      # 31.5 -> 32
+ 
+     def test_fee(self):
+         self.assertEqual(fees.fee_for(1250), 19)

@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""tfctl: the tenantforge command-line tool.
+
+    tfctl deploy [--component NAME ...]        deploy everything, or the named components
+    tfctl verify [--json] [--rule ID ...]      check the repository against the house rules
+    tfctl policy-test                          run iam/tests/ against the bundled policy simulator
+    tfctl render-policy TEMPLATE --tenant ID   print the policy a template renders to for a tenant
+    tfctl show-tenant ID [--json]              a tenant's registry item and the status of every kind
+
+Python, no install step: run it as bin/tfctl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+
+def cmd_deploy(args) -> int:
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in args.component for x in ("--component", name)] if args.component else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def cmd_policy_test(args) -> int:
+    from tenancy import policy_tests
+    count, failures = policy_tests.run(REPO)
+    for failure in failures:
+        print(f"FAIL {failure}")
+    print(f"policy-test: {count} case(s), {len(failures)} failure(s)", file=sys.stderr)
+    return 1 if failures else 0
+
+
+def cmd_render_policy(args) -> int:
+    from tenancy import policy, registry
+    tenant = policy.fixture(args.fixture) if args.fixture else registry.require(args.tenant)
+    print(json.dumps(policy.render(args.template, policy.context(tenant)), indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_show_tenant(args) -> int:
+    from tenancy import dispatch, manifest, registry
+    tenant = registry.get(args.tenant)
+    if tenant is None:
+        print(f"no tenant {args.tenant}", file=sys.stderr)
+        return 1
+    statuses = {kind: dispatch.handler_for(kind).status(tenant) for kind in manifest.kinds()}
+    if args.json:
+        print(json.dumps({"tenant": tenant, "status": statuses}, indent=1, default=str))
+        return 0
+    print(f"{tenant['tenant_id']}  {tenant['name']}  tier {tenant['tier']}  cell {tenant['cell']}  "
+          f"state {tenant['state']}  version {tenant['version']}")
+    for kind, status in statuses.items():
+        print(f"  {kind:12} {status['state']:11} {status['detail']}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("--component", action="append", metavar="NAME")
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("policy-test", help="run the policy tests in iam/tests/")
+    p.set_defaults(run=cmd_policy_test)
+    p = sub.add_parser("render-policy", help="print a rendered tenant policy")
+    p.add_argument("template")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--tenant", metavar="ID", help="a live tenant (reads its registry item)")
+    group.add_argument("--fixture", metavar="ID", help="a made-up tenant with this id (offline)")
+    p.set_defaults(run=cmd_render_policy)
+    p = sub.add_parser("show-tenant", help="show a tenant and the status of each of its resource kinds")
+    p.add_argument("tenant")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_show_tenant)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

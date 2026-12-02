@@ -1,0 +1,505 @@
+diff --git a/bin/deskctl b/bin/deskctl
+index a8d2a4e..c0a9251 100755
+--- a/bin/deskctl
++++ b/bin/deskctl
+@@ -5,6 +5,7 @@
+     deskctl verify [--json] [--rule ID ...]   check the repository against the house rules
+     deskctl rerender <article_id> | --all     send the live revision of an article (or of every
+                                               published article) through the pipeline again
++    deskctl rerender --fronts <section>       rebuild a section's front pages
+     deskctl show-article <article_id>         what the store, the consumers and the site hold for it
+ 
+ Python, no install step: run it as bin/deskctl or python3 bin/deskctl.
+@@ -38,8 +39,12 @@ def cmd_verify(args) -> int:
+ def cmd_rerender(args) -> int:
+     import _ops
+     from common import config
++    if args.fronts:
++        result = _ops.admin(config.RENDERER_FUNCTION, "fronts", sections=[args.fronts])
++        print(f"front of {args.fronts}: {result['fronts'][args.fronts]} page(s)")
++        return 0
+     if not args.all and not args.article_id:
+-        print("rerender needs an article id or --all", file=sys.stderr)
++        print("rerender needs an article id, --all or --fronts <section>", file=sys.stderr)
+         return 2
+     request = {"all": True} if args.all else {"article_id": args.article_id}
+     result = _ops.admin(config.CONTENT_FUNCTION, "rerender", **request)
+@@ -87,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
+     p = sub.add_parser("rerender", help="send live revisions through the pipeline again")
+     p.add_argument("article_id", nargs="?")
+     p.add_argument("--all", action="store_true")
++    p.add_argument("--fronts", metavar="SECTION", help="rebuild this section's front pages instead")
+     p.set_defaults(run=cmd_rerender)
+     p = sub.add_parser("show-article", help="show what is stored, rendered and indexed for an article")
+     p.add_argument("article_id")
+diff --git a/common/locks.py b/common/locks.py
+new file mode 100644
+index 0000000..aca1616
+--- /dev/null
++++ b/common/locks.py
+@@ -0,0 +1,60 @@
++"""Short-lived named locks, for work that must not run twice at once (kept in render_state).
++
++    with locks.held("front/world"):
++        ...
++
++A lock expires by itself, so a function that died holding it does not block the others for long.
++"""
++
++import time
++import uuid
++from contextlib import contextmanager
++
++from botocore.exceptions import ClientError
++
++from common import aws, config
++
++LOCK_CONSUMER = "lock"
++
++
++def _key(name):
++    return {"article_id": {"S": f"#lock#{name}"}, "consumer": {"S": LOCK_CONSUMER}}
++
++
++def acquire(name, *, ttl=30, wait=25):
++    """Take the lock, waiting up to `wait` seconds for whoever holds it. Returns the owner token."""
++    client, owner, deadline = aws.client("dynamodb"), uuid.uuid4().hex, time.monotonic() + wait
++    while True:
++        now = int(time.time())
++        try:
++            client.put_item(
++                TableName=config.RENDER_STATE_TABLE,
++                Item={**_key(name), "owner": {"S": owner}, "expires": {"N": str(now + ttl)}},
++                ConditionExpression="attribute_not_exists(article_id) OR expires < :now",
++                ExpressionAttributeValues={":now": {"N": str(now)}})
++            return owner
++        except ClientError as exc:
++            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++                raise
++        if time.monotonic() >= deadline:
++            raise TimeoutError(f"lock {name} is held")
++        time.sleep(0.1)
++
++
++def release(name, owner):
++    try:
++        aws.client("dynamodb").delete_item(
++            TableName=config.RENDER_STATE_TABLE, Key=_key(name), ConditionExpression="#owner = :owner",
++            ExpressionAttributeNames={"#owner": "owner"}, ExpressionAttributeValues={":owner": {"S": owner}})
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++            raise
++
++
++@contextmanager
++def held(name, **options):
++    owner = acquire(name, **options)
++    try:
++        yield
++    finally:
++        release(name, owner)
+diff --git a/common/paths.py b/common/paths.py
+index 25482fa..8cd0276 100644
+--- a/common/paths.py
++++ b/common/paths.py
+@@ -6,7 +6,12 @@ An article renders into its own directory,
+     <section>/<yyyy>/<mm>/<slug>/index.json      the same article as JSON
+ 
+ where yyyy/mm come from the article's first publication time. The mobile (AMP) page of an
+-article mirrors that directory under amp/. The cache manifest sits at the bucket root.
++article mirrors that directory under amp/. A section's front page is
++
++    <section>/index.html                 page 1
++    <section>/page/<n>/index.html        page n, from 2 on
++
++The cache manifest sits at the bucket root.
+ """
+ 
+ from common import config
+@@ -15,6 +20,7 @@ MANIFEST_KEY = "cache-manifest.json"
+ HTML_NAME = "index.html"
+ JSON_NAME = "index.json"
+ AMP_PREFIX = "amp"
++FRONT_PAGES = "page"
+ 
+ 
+ def article_dir(section, published_at, slug):
+@@ -45,3 +51,17 @@ def address(directory):
+ 
+ def public_url(directory):
+     return f"{config.SITE_ORIGIN}{address(directory)}"
++
++
++def front_dir(section, page=1):
++    """The directory of page `page` of a section's front."""
++    return section if page == 1 else f"{section}/{FRONT_PAGES}/{page}"
++
++
++def front_key(section, page=1):
++    return html_key(front_dir(section, page))
++
++
++def front_pages_prefix(section):
++    """Every front page of the section after the first lives under this prefix."""
++    return f"{section}/{FRONT_PAGES}/"
+diff --git a/common/store.py b/common/store.py
+index 6599468..10ad70b 100644
+--- a/common/store.py
++++ b/common/store.py
+@@ -46,3 +46,31 @@ def scan_articles():
+         if "LastEvaluatedKey" not in page:
+             return items
+         arguments["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++
++
++def live_articles(section):
++    """The published articles of a section, newest publication first.
++
++    The index also holds articles that are not live (taken down, or waiting for a scheduled
++    publication after having been taken down), so the query filters on status. A filter is
++    applied after a page of the index is read: a page of results can be short or even empty while
++    more matches follow, so every page is read to the end rather than limiting the query.
++    """
++    return [article for page in live_pages(section, 20) for article in page]
++
++
++def live_pages(section, size):
++    """The published articles of a section, newest first, in pages of `size`."""
++    arguments = dict(TableName=config.ARTICLES_TABLE, IndexName=config.SECTION_DATE_INDEX,
++                     KeyConditionExpression="#section = :section", FilterExpression="#status = :published",
++                     ExpressionAttributeNames={"#section": "section", "#status": "status"},
++                     ExpressionAttributeValues={":section": {"S": section}, ":published": {"S": "published"}},
++                     ScanIndexForward=False, Limit=size)
++    pages = []
++    while True:
++        page = aws.client("dynamodb").query(**arguments)
++        if page.get("Items"):
++            pages.append([ddb.from_item(item) for item in page["Items"]])
++        if "LastEvaluatedKey" not in page:
++            return pages
++        arguments["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+diff --git a/deploy/components/seed.py b/deploy/components/seed.py
+index 5f966ad..71a815d 100644
+--- a/deploy/components/seed.py
++++ b/deploy/components/seed.py
+@@ -20,5 +20,8 @@ def tool(name: str):
+ 
+ 
+ def deploy() -> None:
+-    tool("seed").seed(log=support.log)
++    seed = tool("seed")
++    loaded = seed.seed(log=support.log)
+     tool("fix_slugs").repair(log=support.log)
++    if not loaded:
++        seed.rebuild_fronts(log=support.log)   # an environment that was loaded before it had fronts
+diff --git a/docs/adr/0010-section-fronts.md b/docs/adr/0010-section-fronts.md
+new file mode 100644
+index 0000000..3857d25
+--- /dev/null
++++ b/docs/adr/0010-section-fronts.md
+@@ -0,0 +1,32 @@
++# 10. Section fronts
++
++Status: accepted
++
++## Decision
++
++- Every section has a front: `<section>/index.html` and, from the second page on,
++  `<section>/page/<n>/index.html` (`common/paths.py`). A front lists the section's live articles,
++  newest publication first, 20 to a page: headline, link to the article's current address, and
++  the mark `Corrected` for articles with corrections. Scheduled and taken-down articles are not
++  on it.
++- The renderer builds fronts (`services/renderer/fronts.py`) from the articles table, not from
++  events: it queries `by-section-date` for the section and keeps the items whose status is
++  `published`, using each item's `live` revision. The index also contains articles that are not
++  live, and DynamoDB applies a filter after it has read a page of the index, so the query reads
++  to the end instead of asking for 20 items.
++- A front is rebuilt whenever something it shows may have changed. Everything that goes live
++  arrives as an `ArticlePublished` event (publication, scheduled release, correction, move), so
++  the renderer rebuilds the fronts of the sections it rendered articles for at the end of each
++  batch. A takedown produces no event; the content service asks the renderer for the rebuild
++  directly (`{"admin": "fronts", "sections": [...]}`). Operators do the same with
++  `deskctl rerender --fronts <section>`.
++- Rebuilds of one section are serialised with a lock (`common/locks.py`), and each reads the
++  table after it has the lock. Pages that are no longer needed are deleted. All of it goes
++  through `common/site.py`, so the cache manifest sees every page written or removed, and an
++  unchanged page is not written again.
++- Bulk loads (the seed loader) pass `defer_fronts` with their batches and rebuild once at the end.
++
++## Consequences
++
++Any new way for an article to appear on, change on or disappear from a front must either publish
++an event the renderer handles or ask for the rebuild.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index e0b4c4e..4c632f9 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -8,7 +8,7 @@ Each row is one deploy component (`deploy/components/<name>.py`), deployed in th
+ |---|---|---|
+ | `store` | DynamoDB `articles` (key `article_id`; indexes `by-section-date`, `by-slug`), `render_state` (key `article_id` + `consumer`), `slug_guards` (key `guard`), `redirects` (key `path`; index `by-article`) | Articles, what each consumer last applied, who owns which slug, old addresses |
+ | `events` | SNS `content-events`; SQS `render-queue`, `search-queue`, `newsletter-queue`, each with a DLQ (`render-dlq`, ...) | Fan-out of content events |
+-| `renderer` | Lambda `nd-renderer`, S3 `nd-site` | Static HTML and JSON per article, mobile pages under `amp/`, `cache-manifest.json` |
++| `renderer` | Lambda `nd-renderer`, S3 `nd-site` | Static HTML and JSON per article, mobile pages under `amp/`, section fronts, `cache-manifest.json` |
+ | `indexer` | Lambda `nd-indexer`, DynamoDB `search_terms` (key `term` + `article_id`; index `by-article`) | Inverted index; answers `GET /search?q=` |
+ | `mailer` | Lambda `nd-mailer`, DynamoDB `subscribers` (key `section` + `email`), `digest_state`, SES sender identities | Breaking-news alerts and per-section digests |
+ | `content_api` | Lambda `nd-content`, REST API `ContentAPI` (stage `prod`) | Create, update, publish, unpublish |
+@@ -26,6 +26,8 @@ Each row is one deploy component (`deploy/components/<name>.py`), deployed in th
+    `contracts/events/subscriptions.yaml`. Each consumer works from the event alone:
+    - `nd-renderer` writes `<section>/<yyyy>/<mm>/<slug>/index.html` and `index.json` (and the
+      mobile page for articles with `amp_enabled`) and records the change in the cache manifest;
++     and then rebuilds the front pages of the article's section
++     (`docs/adr/0010-section-fronts.md`);
+    - `nd-indexer` replaces the article's entries in `search_terms`;
+    - `nd-mailer` sends a breaking-news alert when the article is tagged `breaking`.
+ 4. Digests are not event driven: when a digest is sent for a section, the mailer lists the
+diff --git a/docs/runbooks/rerender.md b/docs/runbooks/rerender.md
+index 9c5881e..bf72961 100644
+--- a/docs/runbooks/rerender.md
++++ b/docs/runbooks/rerender.md
+@@ -10,6 +10,14 @@ bin/deskctl rerender --all            # every published article
+ The content service sends the live revision of each article through the pipeline again, marked
+ `rerender`. All three queues get the event; the indexer and the mailer see it too.
+ 
++A section's front pages are rebuilt on their own with
++
++```sh
++bin/deskctl rerender --fronts <section>
++```
++
++which is synchronous and prints the number of pages.
++
+ `--all` is asynchronous: the command returns when the events are published. Watch the queues
+ drain:
+ 
+diff --git a/iam/nd-content-role.json b/iam/nd-content-role.json
+index 685519d..85c0c34 100644
+--- a/iam/nd-content-role.json
++++ b/iam/nd-content-role.json
+@@ -46,6 +46,12 @@
+         "arn:aws:states:us-east-1:000000000000:execution:EmbargoMachine:*"
+       ]
+     },
++    {
++      "Sid": "RebuildFronts",
++      "Effect": "Allow",
++      "Action": ["lambda:InvokeFunction"],
++      "Resource": "arn:aws:lambda:us-east-1:000000000000:function:nd-renderer"
++    },
+     {
+       "Sid": "TakePagesDown",
+       "Effect": "Allow",
+diff --git a/iam/nd-renderer-role.json b/iam/nd-renderer-role.json
+index 339a61b..5065836 100644
+--- a/iam/nd-renderer-role.json
++++ b/iam/nd-renderer-role.json
+@@ -25,10 +25,16 @@
+       "Action": ["dynamodb:Query"],
+       "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/redirects/index/by-article"
+     },
++    {
++      "Sid": "LiveArticlesForFronts",
++      "Effect": "Allow",
++      "Action": ["dynamodb:Query"],
++      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/articles/index/by-section-date"
++    },
+     {
+       "Sid": "RenderState",
+       "Effect": "Allow",
+-      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
++      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+       "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/render_state"
+     }
+   ]
+diff --git a/services/content/articles.py b/services/content/articles.py
+index 98f51b8..79e40d6 100644
+--- a/services/content/articles.py
++++ b/services/content/articles.py
+@@ -6,6 +6,7 @@ out. Every save increments `revision`; publishing sends the working copy out as
+ A pending scheduled publication is `publish_at`, `scheduled` and `schedule_seq` (schedule.py).
+ """
+ 
++import json
+ import uuid
+ 
+ from botocore.exceptions import ClientError
+@@ -277,4 +278,13 @@ def unpublish(article_id):
+     writer = site.SiteWriter()
+     writer.delete(paths.html_key(paths.article_dir_of(article["live"])))
+     writer.commit()
++    _rebuild_front(article["section"])
+     return article
++
++
++def _rebuild_front(section):
++    """Ask the renderer to rebuild a section's front (no event tells it about a takedown)."""
++    response = aws.client("lambda").invoke(FunctionName=config.RENDERER_FUNCTION,
++                                           Payload=json.dumps({"admin": "fronts", "sections": [section]}).encode())
++    if response.get("FunctionError"):
++        raise RuntimeError(f"front rebuild failed: {response['Payload'].read()[:500]!r}")
+diff --git a/services/renderer/admin.py b/services/renderer/admin.py
+index 37ba6eb..a99afdc 100644
+--- a/services/renderer/admin.py
++++ b/services/renderer/admin.py
+@@ -4,10 +4,13 @@
+                  article's files although they are none of the current article addresses given.
+                  Answers {"stale": [{"path": <directory>, "article_id": ...}, ...]}; the mobile
+                  twin of a stale directory (amp/<directory>) is listed too when it exists.
++    fronts       {"sections": [<section>, ...]}: rebuild the front pages of these sections.
++                 Answers {"fronts": {<section>: <number of pages>}}.
+ """
+ 
+ import json
+ 
++import fronts
+ from common import paths, site
+ 
+ 
+@@ -29,7 +32,15 @@ def stale_dirs(request):
+     return {"stale": stale}
+ 
+ 
+-OPERATIONS = {"stale_dirs": stale_dirs}
++def rebuild_fronts(request):
++    writer = site.SiteWriter()
++    try:
++        return {"fronts": {section: fronts.rebuild(section, writer) for section in request["sections"]}}
++    finally:
++        writer.commit()
++
++
++OPERATIONS = {"stale_dirs": stale_dirs, "fronts": rebuild_fronts}
+ 
+ 
+ def run(request):
+diff --git a/services/renderer/fronts.py b/services/renderer/fronts.py
+new file mode 100644
+index 0000000..6379f3c
+--- /dev/null
++++ b/services/renderer/fronts.py
+@@ -0,0 +1,35 @@
++"""Section front pages: the live articles of a section, newest publication first, PAGE_SIZE to a
++page. A front is rebuilt from the articles table whenever something that it shows changes."""
++
++import templates
++from common import locks, paths, site, store
++
++PAGE_SIZE = 20
++
++
++def item(article):
++    corrected = ' <span class="corrected">Corrected</span>' if article.get("corrections") else ""
++    return (f'<li data-article-id="{templates.escape(article["article_id"])}">'
++            f'<a href="{paths.address(paths.article_dir_of(article))}">{templates.escape(article["title"])}</a>{corrected}</li>')
++
++
++def page_html(section, number, count, articles):
++    return templates.render("front.html", {
++        "section": templates.escape(section), "page": number, "pages": count,
++        "canonical": paths.public_url(paths.front_dir(section, number)),
++        "start": (number - 1) * PAGE_SIZE + 1, "items": "\n".join(item(article) for article in articles)})
++
++
++def rebuild(section, writer):
++    """Write the section's front pages as they should be now and remove pages that are no longer
++    needed. Returns the number of pages. One rebuild per section at a time: each reads the
++    articles after it got the lock, so the last one to run always reflects the latest state."""
++    with locks.held(f"front/{section}"):
++        pages = [[row["live"] for row in page if row.get("live")] for page in store.live_pages(section, PAGE_SIZE)]
++        for number, articles in enumerate(pages, 1):
++            writer.put(paths.front_key(section, number), page_html(section, number, len(pages), articles))
++        wanted = {paths.front_key(section, number) for number in range(1, len(pages) + 1)}
++        for key in [paths.front_key(section, 1)] + site.list_keys(paths.front_pages_prefix(section)):
++            if key not in wanted:
++                writer.delete(key)
++        return len(pages)
+diff --git a/services/renderer/handler.py b/services/renderer/handler.py
+index 837275f..a2d8f50 100644
+--- a/services/renderer/handler.py
++++ b/services/renderer/handler.py
+@@ -5,6 +5,7 @@ content event (common/events.py), or directly with {"admin": "<operation>", ...}
+ """
+ 
+ import admin
++import fronts
+ import pages
+ from common import events, log, revisions, site
+ 
+@@ -28,7 +29,7 @@ def handler(event, context):
+     if "admin" in event:
+         return admin.run(event)
+     writer = site.SiteWriter()
+-    rendered, applied = [], []
++    rendered, applied, sections = [], [], set()
+     try:
+         for record in events.records(event):
+             content_event = events.parse_record(record)
+@@ -38,8 +39,14 @@ def handler(event, context):
+             directory = apply(content_event, writer, applied)
+             if directory is not None:
+                 rendered.append(directory)
++                sections.add(content_event["section"])
++        # Whatever was applied may show on its section's front. A bulk load asks to leave the
++        # fronts alone ("defer_fronts") and rebuilds them once at the end.
++        if not event.get("defer_fronts"):
++            for section in sorted(sections):
++                fronts.rebuild(section, writer)
+     finally:
+         writer.commit()
+     revisions.record_all("renderer", applied)
+-    log.info("rendered", count=len(rendered))
++    log.info("rendered", count=len(rendered), fronts=sorted(sections))
+     return {"rendered": rendered}
+diff --git a/services/renderer/templates/front.html b/services/renderer/templates/front.html
+new file mode 100644
+index 0000000..43dd355
+--- /dev/null
++++ b/services/renderer/templates/front.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<title>{{section}} | Newsdesk</title>
++<meta name="section" content="{{section}}">
++<link rel="canonical" href="{{canonical}}">
++</head>
++<body>
++<h1 class="section">{{section}}</h1>
++<ol class="front" start="{{start}}">
++{{items}}
++</ol>
++<p class="pages">Page {{page}} of {{pages}}</p>
++</body>
++</html>
+diff --git a/tools/seed.py b/tools/seed.py
+index 5a0f66e..bb33334 100755
+--- a/tools/seed.py
++++ b/tools/seed.py
+@@ -25,8 +25,16 @@ LANES = 3           # articles are split over lanes that load side by side, each
+ 
+ 
+ def as_records(events):
++    # defer_fronts: the renderer leaves the section fronts alone; they are rebuilt once at the end.
+     return {"Records": [{"messageId": f"seed-{n}", "body": json.dumps(event), "eventSource": "aws:sqs"}
+-                        for n, event in enumerate(events)]}
++                        for n, event in enumerate(events)], "defer_fronts": True}
++
++
++def rebuild_fronts(log=print):
++    """Rebuild the front pages of the archive's sections."""
++    history = json.loads((SEED / "history.json").read_text())
++    result = _ops.admin(config.RENDERER_FUNCTION, "fronts", sections=sorted({event["section"] for event in history}))
++    log(f"seed: fronts rebuilt: {result['fronts']}")
+ 
+ 
+ def seed(log=print, after_import=None):
+@@ -56,7 +64,8 @@ def seed(log=print, after_import=None):
+                 for function in (config.RENDERER_FUNCTION, config.INDEXER_FUNCTION)]
+         for job in jobs:
+             job.result()
+-    log(f"seed: pages and search index built after {time.monotonic() - started:.1f}s")
++    rebuild_fronts(log)
++    log(f"seed: pages, fronts and search index built after {time.monotonic() - started:.1f}s")
+     _ops.admin(config.CONTENT_FUNCTION, "subscribers", subscribers=subscribers)
+     _ops.admin(config.CONTENT_FUNCTION, "seed_status", mark=True)
+     log(f"seed archive loaded: {len(history)} publish events, {len(subscribers)} subscribers")

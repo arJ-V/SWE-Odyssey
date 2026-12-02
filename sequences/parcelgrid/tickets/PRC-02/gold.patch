@@ -1,0 +1,519 @@
+diff --git a/README.md b/README.md
+index 235f77f..8095da4 100644
+--- a/README.md
++++ b/README.md
+@@ -62,6 +62,7 @@ function, and each function runs it only after its component is deployed.
+ | `labels` | bucket `pg-labels` |
+ | `ingest` | stream `scan-events` |
+ | `status_topic` | topic `parcel-status`, `notify-queue`, `billing-queue`, their subscriptions, pg-notifier, pg-billing |
++| `exceptions` | state machine `ExceptionMachine`, pg-escalator |
+ | `enricher` | `quarantine-queue`, pg-enricher and its stream mapping |
+ | `projector` | pg-projector and its table-stream mapping, pg-rebuilder |
+ | `tracking_api` | pg-tracking, REST API `TrackingAPI` |
+diff --git a/common/names.py b/common/names.py
+index 0a17d96..0e89454 100644
+--- a/common/names.py
++++ b/common/names.py
+@@ -24,6 +24,8 @@ BILLING = "pg-billing"
+ TRACKING = "pg-tracking"
+ JANITOR = "pg-janitor"
+ SEEDER = "pg-seeder"
++ESCALATOR = "pg-escalator"
++EXCEPTION_MACHINE = "ExceptionMachine"
+ 
+ 
+ def topic_arn(name: str = TOPIC) -> str:
+@@ -36,3 +38,11 @@ def queue_arn(name: str) -> str:
+ 
+ def stream_arn(name: str = STREAM) -> str:
+     return f"arn:aws:kinesis:{REGION}:{ACCOUNT}:stream/{name}"
++
++
++def machine_arn(name: str) -> str:
++    return f"arn:aws:states:{REGION}:{ACCOUNT}:stateMachine:{name}"
++
++
++def function_arn(name: str) -> str:
++    return f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{name}"
+diff --git a/common/publisher.py b/common/publisher.py
+index 3dd0eeb..bed2f80 100644
+--- a/common/publisher.py
++++ b/common/publisher.py
+@@ -3,6 +3,10 @@
+ A status message is an envelope of type `status`; its payload says which parcel event happened
+ (`event`) and the parcel's status after it. Everything that tells the outside world about a
+ parcel goes through publish_status(), so the topic has one message shape.
++
++Every message also carries two SNS message attributes, so that subscribers can choose without
++reading the body: `event` (the payload's event) and `severity` (`normal`, or what the event
++itself says: an exception's reported severity, `high` for an escalation).
+ """
+ 
+ from __future__ import annotations
+@@ -24,9 +28,13 @@ def status_message(*, parcel_id: str, event: str, status: str, legacy_status: st
+                           payload=payload)
+ 
+ 
+-def publish_status(**fields) -> str:
++def publish_status(*, severity: str | None = None, **fields) -> str:
+     message = status_message(**fields)
+-    response = aws.client("sns").publish(TopicArn=names.topic_arn(), Message=json.dumps(message, sort_keys=True))
++    severity = severity or (message["payload"]["detail"].get("severity") if message["payload"]["event"] == "exception" else None)
++    attributes = {"event": {"DataType": "String", "StringValue": message["payload"]["event"]},
++                  "severity": {"DataType": "String", "StringValue": severity or "normal"}}
++    response = aws.client("sns").publish(TopicArn=names.topic_arn(), Message=json.dumps(message, sort_keys=True),
++                                         MessageAttributes=attributes)
+     log.info("status published", parcel_id=message["parcel_id"], event=message["payload"]["event"],
+              message_id=response["MessageId"])
+     return response["MessageId"]
+diff --git a/config/params.yaml b/config/params.yaml
+index 62ae9da..e373a01 100644
+--- a/config/params.yaml
++++ b/config/params.yaml
+@@ -3,3 +3,7 @@
+ 
+ # Seconds a delivered parcel's state is kept before it expires. Production keeps it 90 days.
+ retention_sec: 60
++
++# Seconds a parcel may stay in `exception` without a further event before it is escalated.
++# Production waits 4 hours (14400).
++exception_window_sec: 60
+diff --git a/deploy/components/exceptions.py b/deploy/components/exceptions.py
+new file mode 100644
+index 0000000..91dd892
+--- /dev/null
++++ b/deploy/components/exceptions.py
+@@ -0,0 +1,29 @@
++"""Delivery exceptions: the state machine `ExceptionMachine` and pg-escalator (docs/runbooks/exceptions.md)."""
++
++import support
++from common import names
++
++ORDER = 35
++
++DEFINITION = {
++    "Comment": "Waits out a parcel's exception window, then lets pg-escalator decide.",
++    "StartAt": "ExceptionWindow",
++    "States": {
++        "ExceptionWindow": {"Type": "Wait", "SecondsPath": "$.window_sec", "Next": "Escalate"},
++        "Escalate": {
++            "Type": "Task",
++            "Resource": "arn:aws:states:::lambda:invoke",
++            "Parameters": {"FunctionName": names.function_arn(names.ESCALATOR), "Payload.$": "$"},
++            "OutputPath": "$.Payload",
++            "Retry": [{"ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2.0}],
++            "End": True,
++        },
++    },
++}
++
++
++def deploy() -> None:
++    support.ensure_service_function(names.ESCALATOR, "escalator")
++    role_arn = support.ensure_role(f"{names.EXCEPTION_MACHINE}-role", support.service_trust("states.amazonaws.com"),
++                                   inline={"access": support.role_policy(names.EXCEPTION_MACHINE)})
++    support.ensure_state_machine(names.EXCEPTION_MACHINE, DEFINITION, role_arn)
+diff --git a/docs/architecture.md b/docs/architecture.md
+index c6f5201..0cff9ac 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -44,7 +44,12 @@ A status message is an envelope of type `status`, published by `common/publisher
+ ```
+ 
+ `payload.event` says what happened to the parcel and `payload.status` is the parcel's status
+-afterwards; `occurred_at` is the event time of the scan behind it.
++afterwards; `occurred_at` is the event time of the scan behind it. For a status change `event` is
++the new status; an escalated exception (`runbooks/exceptions.md`) is `exception_escalated`.
++
++Every status message carries the SNS message attributes `event` (the payload's event) and
++`severity`: `high` for an escalation, the reported severity for an `exception`, `normal`
++otherwise.
+ 
+ ## Functions
+ 
+@@ -58,6 +63,7 @@ afterwards; `occurred_at` is the event time of the scan behind it.
+ | pg-tracking | REST API `TrackingAPI` | nothing |
+ | pg-janitor | `tools/expire.py` | deletes expired ParcelState items |
+ | pg-seeder | the `seed` component, `tools/seed.py` | bulk loads |
++| pg-escalator | state machine `ExceptionMachine` | `parcel-status` (escalations) |
+ 
+ Each function has a `service.yaml` beside its handler that says what it consumes, which envelope
+ versions it accepts and what it produces, and a role `<function>-role` whose policy is
+diff --git a/docs/runbooks/exceptions.md b/docs/runbooks/exceptions.md
+new file mode 100644
+index 0000000..43bcaba
+--- /dev/null
++++ b/docs/runbooks/exceptions.md
+@@ -0,0 +1,26 @@
++# Runbook: delivery exceptions
++
++A driver who cannot deliver a parcel reports an **exception**: an event of type `exception` with
++`payload.reason` and `payload.severity` (`low` or `high`). The parcel's status becomes
++`exception`; from there it goes back `out_for_delivery` or is `returned`.
++
++```sh
++tools/emit_scan.py --parcel PG-900001 --type exception --payload '{"reason": "nobody home", "severity": "low"}'
++```
++
++## The exception window
++
++A parcel must not sit in `exception` unnoticed. When pg-enricher stores an exception it starts
++an execution of the state machine `ExceptionMachine`, named `exc-<parcel_id>-<event time without
++punctuation>`. The execution waits `exception_window_sec` (`config/params.yaml`) and then calls
++pg-escalator, which looks at the parcel again:
++
++- still in `exception` because of that same event: the parcel is **escalated**, one status
++  message on `parcel-status` with `event` = `exception_escalated` and severity `high`;
++- anything happened to the parcel in the meantime: nothing.
++
++```sh
++aws stepfunctions list-executions --state-machine-arn arn:aws:states:us-east-1:000000000000:stateMachine:ExceptionMachine
++```
++
++Executions are started by pg-enricher only.
+diff --git a/iam/ExceptionMachine.json b/iam/ExceptionMachine.json
+new file mode 100644
+index 0000000..8c27b92
+--- /dev/null
++++ b/iam/ExceptionMachine.json
+@@ -0,0 +1,15 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "CallEscalator",
++      "Effect": "Allow",
++      "Action": [
++        "lambda:InvokeFunction"
++      ],
++      "Resource": [
++        "arn:aws:lambda:us-east-1:000000000000:function:pg-escalator"
++      ]
++    }
++  ]
++}
+diff --git a/iam/pg-enricher.json b/iam/pg-enricher.json
+index df39723..8b4bb64 100644
+--- a/iam/pg-enricher.json
++++ b/iam/pg-enricher.json
+@@ -38,6 +38,16 @@
+       "Resource": [
+         "arn:aws:sqs:us-east-1:000000000000:quarantine-queue"
+       ]
++    },
++    {
++      "Sid": "StartExceptionTimer",
++      "Effect": "Allow",
++      "Action": [
++        "states:StartExecution"
++      ],
++      "Resource": [
++        "arn:aws:states:us-east-1:000000000000:stateMachine:ExceptionMachine"
++      ]
+     }
+   ]
+ }
+diff --git a/iam/pg-escalator.json b/iam/pg-escalator.json
+new file mode 100644
+index 0000000..8aecef3
+--- /dev/null
++++ b/iam/pg-escalator.json
+@@ -0,0 +1,25 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "ReadState",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:GetItem"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/parcelgrid"
++      ]
++    },
++    {
++      "Sid": "PublishStatus",
++      "Effect": "Allow",
++      "Action": [
++        "sns:Publish"
++      ],
++      "Resource": [
++        "arn:aws:sns:us-east-1:000000000000:parcel-status"
++      ]
++    }
++  ]
++}
+diff --git a/model/status_graph.yaml b/model/status_graph.yaml
+index 32acd11..dcb6445 100644
+--- a/model/status_graph.yaml
++++ b/model/status_graph.yaml
+@@ -11,12 +11,14 @@ statuses:
+   out_for_delivery:  {legacy: OFD}
+   delivered:         {legacy: DLVD, terminal: true, retained: true}
+   returned:          {legacy: RTRN, terminal: true}
++  exception:         {legacy: EXC}
+ 
+ initial: [registered]
+ 
+ transitions:
+   registered:        [in_transit, returned]
+   in_transit:        [in_transit, out_for_delivery, returned]
+-  out_for_delivery:  [out_for_delivery, delivered, in_transit, returned]
++  out_for_delivery:  [out_for_delivery, delivered, in_transit, returned, exception]
+   delivered:         []
+   returned:          []
++  exception:         [out_for_delivery, returned]
+diff --git a/schemas/exception/v1.json b/schemas/exception/v1.json
+new file mode 100644
+index 0000000..8b9ae5d
+--- /dev/null
++++ b/schemas/exception/v1.json
+@@ -0,0 +1,66 @@
++{
++  "title": "exception v1",
++  "description": "The driver could not deliver the parcel.",
++  "type": "object",
++  "required": [
++    "v",
++    "type",
++    "parcel_id",
++    "occurred_at",
++    "source",
++    "payload"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "v": {
++      "const": 1
++    },
++    "type": {
++      "const": "exception"
++    },
++    "parcel_id": {
++      "type": "string",
++      "pattern": "^[A-Z0-9][A-Z0-9-]{3,31}$"
++    },
++    "occurred_at": {
++      "type": "string",
++      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
++    },
++    "source": {
++      "type": "string",
++      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"
++    },
++    "payload": {
++      "type": "object",
++      "required": [
++        "seq",
++        "reason",
++        "severity"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "seq": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 999999
++        },
++        "reason": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "severity": {
++          "enum": [
++            "low",
++            "high"
++          ]
++        },
++        "drill": {
++          "enum": [
++            "fail_once"
++          ]
++        }
++      }
++    }
++  }
++}
+diff --git a/services/enricher/exception_timer.py b/services/enricher/exception_timer.py
+new file mode 100644
+index 0000000..1ec8e0a
+--- /dev/null
++++ b/services/enricher/exception_timer.py
+@@ -0,0 +1,28 @@
++"""Starts the exception window of a parcel (docs/runbooks/exceptions.md, docs/adr/0006-waiting.md)."""
++
++from __future__ import annotations
++
++import json
++import re
++
++from botocore.exceptions import ClientError
++
++from common import aws, log, names, params
++from model.entities import ParcelEvent
++
++
++def execution_name(scan: dict) -> str:
++    """exc-<parcel_id>-<event time without punctuation>: the same for every delivery of the same event."""
++    return f"exc-{scan['parcel_id']}-{re.sub(r'[^0-9A-Za-z]', '', str(scan['occurred_at']))}"
++
++
++def start(scan: dict) -> None:
++    payload = {"parcel_id": scan["parcel_id"], "event_key": ParcelEvent.event_key(scan),
++               "occurred_at": scan["occurred_at"], "window_sec": int(params.get("exception_window_sec"))}
++    try:
++        aws.client("stepfunctions").start_execution(stateMachineArn=names.machine_arn(names.EXCEPTION_MACHINE),
++                                                    name=execution_name(scan), input=json.dumps(payload, sort_keys=True))
++    except ClientError as exc:
++        if exc.response.get("Error", {}).get("Code") != "ExecutionAlreadyExists":
++            raise
++    log.info("exception window started", parcel_id=scan["parcel_id"], execution=execution_name(scan))
+diff --git a/services/enricher/handler.py b/services/enricher/handler.py
+index c5c11c2..8aaa766 100644
+--- a/services/enricher/handler.py
++++ b/services/enricher/handler.py
+@@ -12,6 +12,7 @@ from __future__ import annotations
+ 
+ import base64
+ 
++import exception_timer
+ import quarantine
+ from common import envelope, log
+ from model import status_graph
+@@ -34,6 +35,6 @@ def process(record: dict) -> int:
+         quarantine.send("illegal_transition", scan, detail=f"{status_now or 'none'} -> {scan['type']}")
+         return 0
+     ParcelEvent.put(scan, ingest_seq=record["kinesis"]["sequenceNumber"])
+-    if not late:
+-        ParcelState.apply(scan, current)
++    if not late and ParcelState.apply(scan, current) is not None and scan["type"] == "exception":
++        exception_timer.start(scan)
+     return 1
+diff --git a/services/enricher/service.yaml b/services/enricher/service.yaml
+index 7a9f488..82fa2f6 100644
+--- a/services/enricher/service.yaml
++++ b/services/enricher/service.yaml
+@@ -4,6 +4,6 @@ component: enricher
+ summary: Validates scanner events from the stream and stores them as parcel history and state.
+ consumes:
+   - source: scan-events
+-    types: [registered, in_transit, out_for_delivery, delivered, returned]
++    types: [registered, in_transit, out_for_delivery, delivered, returned, exception]
+ accepts: [1]
+ produces: []
+diff --git a/services/escalator/handler.py b/services/escalator/handler.py
+new file mode 100644
+index 0000000..c44b011
+--- /dev/null
++++ b/services/escalator/handler.py
+@@ -0,0 +1,24 @@
++"""pg-escalator: the last step of ExceptionMachine (docs/runbooks/exceptions.md).
++
++Called when a parcel's exception window has passed, with what the enricher gave the execution:
++{"parcel_id", "event_key", "occurred_at", "window_sec"}. If the parcel is still in `exception`
++because of that very event, it is escalated: one `exception_escalated` status message with
++severity `high`. Any later event has moved `last_event_key` on, and then nothing happens.
++"""
++
++from __future__ import annotations
++
++from common import log, publisher
++from model.entities import ParcelState
++
++
++def handler(event, context):
++    parcel_id, event_key = event["parcel_id"], event["event_key"]
++    state = ParcelState.get(parcel_id)
++    if state is None or state.get("status") != "exception" or state.get("last_event_key") != event_key:
++        log.info("exception resolved in time", parcel_id=parcel_id, status=(state or {}).get("status"))
++        return {"parcel_id": parcel_id, "escalated": False}
++    publisher.publish_status(parcel_id=parcel_id, event="exception_escalated", status=state["status"],
++                             legacy_status=state.get("legacy_status"), occurred_at=state["last_event_at"],
++                             route_id=state.get("route_id"), detail=state.get("detail"), severity="high")
++    return {"parcel_id": parcel_id, "escalated": True}
+diff --git a/services/escalator/service.yaml b/services/escalator/service.yaml
+new file mode 100644
+index 0000000..0930a8a
+--- /dev/null
++++ b/services/escalator/service.yaml
+@@ -0,0 +1,10 @@
++name: escalator
++function: pg-escalator
++component: exceptions
++summary: Escalates a parcel that is still in exception when its exception window has passed.
++consumes: []
++accepts: []
++produces:
++  - target: parcel-status
++    type: status
++    v: 1
+diff --git a/services/notifier/handler.py b/services/notifier/handler.py
+index 81d4339..6cb0f94 100644
+--- a/services/notifier/handler.py
++++ b/services/notifier/handler.py
+@@ -10,7 +10,9 @@ from pathlib import Path
+ from common import envelope, log, timefmt, yamlite
+ from model.entities import Notice
+ 
+-TEMPLATES = (yamlite.load_file(Path(__file__).resolve().with_name("templates.yaml")) or {}).get("templates") or {}
++_FILE = yamlite.load_file(Path(__file__).resolve().with_name("templates.yaml")) or {}
++TEMPLATES = _FILE.get("templates") or {}
++EVENT_TEMPLATES = _FILE.get("events") or {}
+ 
+ 
+ def handler(event, context):
+@@ -27,7 +29,7 @@ def handler(event, context):
+ 
+ def notify(message: dict) -> int:
+     payload = message["payload"]
+-    template = TEMPLATES.get(payload.get("legacy_status")) or {}
++    template = EVENT_TEMPLATES.get(payload.get("event")) or TEMPLATES.get(payload.get("legacy_status")) or {}
+     if not template.get("notice"):
+         return 0
+     text = template["text"].format(parcel_id=message["parcel_id"], time=timefmt.clock_utc(message["occurred_at"]))
+diff --git a/services/notifier/templates.yaml b/services/notifier/templates.yaml
+index 193ad2b..eaa3779 100644
+--- a/services/notifier/templates.yaml
++++ b/services/notifier/templates.yaml
+@@ -7,3 +7,8 @@ templates:
+   OFD:  {notice: true, text: "Parcel {parcel_id} is out for delivery today (loaded {time} UTC)."}
+   DLVD: {notice: true, text: "Parcel {parcel_id} was delivered at {time} UTC."}
+   RTRN: {notice: false}
++  EXC:  {notice: true, text: "Parcel {parcel_id} could not be delivered ({time} UTC). The driver will try again."}
++
++# Notices for things that happen to a parcel without changing its status, keyed by the event.
++events:
++  exception_escalated: {notice: true, text: "Parcel {parcel_id} is still held up. Our service team is on it."}
+diff --git a/services/tracking/handler.py b/services/tracking/handler.py
+index cf9919e..b5f9ded 100644
+--- a/services/tracking/handler.py
++++ b/services/tracking/handler.py
+@@ -40,7 +40,7 @@ def get_parcel(parcel_id: str) -> dict:
+         return respond(404, {"error": "not_found", "parcel_id": parcel_id})
+     events = ParcelEvent.history(parcel_id)
+     trail = FacilityTrail.get(parcel_id) or {}
+-    return respond(200, {
++    body = {
+         "parcel_id": parcel_id,
+         "status": state["status"],
+         "status_label": label(state["status"]),
+@@ -49,4 +49,7 @@ def get_parcel(parcel_id: str) -> dict:
+         "facilities": sorted(trail.get("facilities") or []),
+         "history": [{"type": e["type"], "label": label(e["status"]), "occurred_at": e["occurred_at"],
+                      "source": e["source"], "seq": e["seq"]} for e in events],
+-    })
++    }
++    if state["status"] == "exception":
++        body["reason"] = (state.get("detail") or {}).get("reason")
++    return respond(200, body)
+diff --git a/services/tracking/presentation.yaml b/services/tracking/presentation.yaml
+index d8b81f5..4fe0987 100644
+--- a/services/tracking/presentation.yaml
++++ b/services/tracking/presentation.yaml
+@@ -6,3 +6,4 @@ statuses:
+   out_for_delivery:  {label: "Out for delivery", step: 3}
+   delivered:         {label: "Delivered", step: 4}
+   returned:          {label: "Returned to sender", step: 4}
++  exception:         {label: "Delivery exception", step: 3}

@@ -1,0 +1,585 @@
+diff --git a/common/paths.py b/common/paths.py
+index 8cd0276..5705023 100644
+--- a/common/paths.py
++++ b/common/paths.py
+@@ -5,8 +5,9 @@ An article renders into its own directory,
+     <section>/<yyyy>/<mm>/<slug>/index.html      the page
+     <section>/<yyyy>/<mm>/<slug>/index.json      the same article as JSON
+ 
+-where yyyy/mm come from the article's first publication time. The mobile (AMP) page of an
+-article mirrors that directory under amp/. A section's front page is
++where yyyy/mm come from the article's first publication time. Until they were retired, articles
++could also have a mobile page in the same directory under amp/; those addresses are redirects
++now. A section's front page is
+ 
+     <section>/index.html                 page 1
+     <section>/page/<n>/index.html        page n, from 2 on
+diff --git a/deploy/components/seed.py b/deploy/components/seed.py
+index 71a815d..314c1f7 100644
+--- a/deploy/components/seed.py
++++ b/deploy/components/seed.py
+@@ -1,5 +1,6 @@
+ """Seed data: the archive of published articles and the newsletter sign-ups (seed/), loaded once,
+-followed by the repairs the archive is known to need (idempotent)."""
++followed by the repairs the archive is known to need (idempotent): the address repair and the
++retirement of the mobile pages."""
+ 
+ import importlib.util
+ import sys
+@@ -21,7 +22,12 @@ def tool(name: str):
+ 
+ def deploy() -> None:
+     seed = tool("seed")
+-    loaded = seed.seed(log=support.log)
++    retire_amp = tool("retire_amp")
++    # The archive still carries the flag. It is stripped (and the mobile addresses recorded) before
++    # anything is rendered, so a fresh environment gets its redirects with the first rendering...
++    loaded = seed.seed(log=support.log, after_import=lambda: retire_amp.strip(log=support.log))
++    retire_amp.strip(log=support.log)          # ...and before the repair, whose events must fit the schema
+     tool("fix_slugs").repair(log=support.log)
++    retire_amp.cleanup(log=support.log)        # after it: old addresses are known now
+     if not loaded:
+         seed.rebuild_fronts(log=support.log)   # an environment that was loaded before it had fronts
+diff --git a/docs/adr/0011-mobile-pages-retired.md b/docs/adr/0011-mobile-pages-retired.md
+new file mode 100644
+index 0000000..f84f722
+--- /dev/null
++++ b/docs/adr/0011-mobile-pages-retired.md
+@@ -0,0 +1,21 @@
++# 11. Mobile pages retired
++
++Status: accepted
++
++## Decision
++
++- The renderer no longer produces the mobile (AMP) pages under `amp/`, and article pages no longer
++  link to one. The field `amp_enabled` is gone from the article schema and the field registry;
++  the API refuses it like any other field the schema does not know (400 `unknown_field`), and the
++  search index no longer boosts anything but the headline.
++- Every mobile address that ever existed stays alive as a redirect to the article's address. This
++  uses the ordinary redirect mechanism: each such directory (`amp/<directory>`) is a record in
++  `redirects`, and the renderer keeps the stub pointing at the article's current address, also
++  when the article moves later.
++- Stored data was migrated with `tools/retire_amp.py`, which is idempotent and is run by the
++  `seed` component after the archive is loaded (the archive still carries the flag).
++
++## Consequences
++
++`amp/` contains redirect stubs only. Anything that removes an article's redirects has to deal
++with its `amp/` records as well; they are ordinary records of the article.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 4c632f9..0a18174 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -8,7 +8,7 @@ Each row is one deploy component (`deploy/components/<name>.py`), deployed in th
+ |---|---|---|
+ | `store` | DynamoDB `articles` (key `article_id`; indexes `by-section-date`, `by-slug`), `render_state` (key `article_id` + `consumer`), `slug_guards` (key `guard`), `redirects` (key `path`; index `by-article`) | Articles, what each consumer last applied, who owns which slug, old addresses |
+ | `events` | SNS `content-events`; SQS `render-queue`, `search-queue`, `newsletter-queue`, each with a DLQ (`render-dlq`, ...) | Fan-out of content events |
+-| `renderer` | Lambda `nd-renderer`, S3 `nd-site` | Static HTML and JSON per article, mobile pages under `amp/`, section fronts, `cache-manifest.json` |
++| `renderer` | Lambda `nd-renderer`, S3 `nd-site` | Static HTML and JSON per article, redirect stubs at old addresses (including the retired `amp/` ones), section fronts, `cache-manifest.json` |
+ | `indexer` | Lambda `nd-indexer`, DynamoDB `search_terms` (key `term` + `article_id`; index `by-article`) | Inverted index; answers `GET /search?q=` |
+ | `mailer` | Lambda `nd-mailer`, DynamoDB `subscribers` (key `section` + `email`), `digest_state`, SES sender identities | Breaking-news alerts and per-section digests |
+ | `content_api` | Lambda `nd-content`, REST API `ContentAPI` (stage `prod`) | Create, update, publish, unpublish |
+@@ -24,8 +24,9 @@ Each row is one deploy component (`deploy/components/<name>.py`), deployed in th
+    whole article as of that revision.
+ 3. The topic delivers the event to the three queues according to
+    `contracts/events/subscriptions.yaml`. Each consumer works from the event alone:
+-   - `nd-renderer` writes `<section>/<yyyy>/<mm>/<slug>/index.html` and `index.json` (and the
+-     mobile page for articles with `amp_enabled`) and records the change in the cache manifest;
++   - `nd-renderer` writes `<section>/<yyyy>/<mm>/<slug>/index.html` and `index.json`, keeps the
++     redirect stubs at the article's old addresses pointing at it, and records every change in
++     the cache manifest;
+      and then rebuilds the front pages of the article's section
+      (`docs/adr/0010-section-fronts.md`);
+    - `nd-indexer` replaces the article's entries in `search_terms`;
+@@ -57,7 +58,7 @@ Routes are listed in `api/routes.yaml`. Request and response bodies are JSON. Er
+ 
+ | Route | Body | Answer |
+ |---|---|---|
+-| `POST /articles` | `section`, `title`, `body`; optional `summary`, `author`, `tags`, `amp_enabled` | 201, the article |
++| `POST /articles` | `section`, `title`, `body`; optional `summary`, `author`, `tags` (a field the schema does not define is 400 `unknown_field`) | 201, the article |
+ | `GET /articles/{id}` | | the article, with `status`, `live_revision` and, once published, `address` |
+ | `PUT /articles/{id}` | any editable fields | the article at its new `revision` |
+ | `POST /articles/{id}/publish` | optional `publish_at` (ISO-8601 with an offset) | the article: `published`, or waiting with `publish_at` when the time is in the future |
+diff --git a/docs/runbooks/addresses-and-redirects.md b/docs/runbooks/addresses-and-redirects.md
+index 6fab856..3cd7c34 100644
+--- a/docs/runbooks/addresses-and-redirects.md
++++ b/docs/runbooks/addresses-and-redirects.md
+@@ -29,8 +29,7 @@ so they are in the cache manifest.
+ 
+ So to make any old address lead to an article: put a record for the directory in `redirects`
+ (an operation of the content service, e.g. `add_redirects`) and have the article rendered again.
+-A record for a directory under `amp/` works the same way and points at the article's mobile
+-address while it has one, otherwise at its address.
++A record for a directory under `amp/` (a retired mobile address) works the same way.
+ 
+ ```sh
+ aws s3api head-object --bucket nd-site --key world/2026/03/old-slug/index.html --query WebsiteRedirectLocation
+diff --git a/docs/runbooks/seed-archive.md b/docs/runbooks/seed-archive.md
+index 3fadd96..0451177 100644
+--- a/docs/runbooks/seed-archive.md
++++ b/docs/runbooks/seed-archive.md
+@@ -12,5 +12,5 @@ sign-ups). The `seed` component runs `tools/seed.py`, which
+ It loads once; running it again does nothing (`python3 tools/seed.py --status`).
+ 
+ The archive is a copy of production history, warts included: it was exported as is. After
+-loading it, the `seed` component runs the address repair (`tools/fix_slugs.py`), which is
+-idempotent.
++loading it, the `seed` component runs the address repair (`tools/fix_slugs.py`) and the
++retirement of the mobile pages (`tools/retire_amp.py`); both are idempotent.
+diff --git a/docs/search.md b/docs/search.md
+index 570fa83..2acc71f 100644
+--- a/docs/search.md
++++ b/docs/search.md
+@@ -20,8 +20,7 @@ that revision, in one transaction; entries that are already right are not writte
+ For one article and one term:
+ 
+ - each occurrence in a field declared `index: boost` (the headline) counts 3;
+-- each occurrence in a field declared `index: yes` (summary, body, byline, tags) counts 1;
+-- the sum is doubled for articles that have a mobile page (`amp_enabled`).
++- each occurrence in a field declared `index: yes` (summary, body, byline, tags) counts 1.
+ 
+ A query's score for an article is the sum over the query's terms. Results are ordered by score,
+ highest first; among equal scores the more recently published article comes first, and the
+diff --git a/model/article.schema.json b/model/article.schema.json
+index 379d900..d42e6b6 100644
+--- a/model/article.schema.json
++++ b/model/article.schema.json
+@@ -15,7 +15,6 @@
+     "body": {"type": "string", "minLength": 1},
+     "author": {"type": "string"},
+     "tags": {"type": "array", "items": {"type": "string", "minLength": 1}},
+-    "amp_enabled": {"type": "boolean"},
+     "corrections": {
+       "type": "array",
+       "description": "Published corrections, oldest first. Added through POST /articles/{id}/corrections only.",
+diff --git a/model/fields.yaml b/model/fields.yaml
+index 45c09c6..f60f36d 100644
+--- a/model/fields.yaml
++++ b/model/fields.yaml
+@@ -40,10 +40,6 @@ fields:
+     render: tags
+     index: yes
+     mail: yes
+-  amp_enabled:
+-    render: none
+-    index: boost
+-    mail: no
+   corrections:
+     render: corrections
+     index: no
+diff --git a/services/content/admin.py b/services/content/admin.py
+index 09a64fd..0bc9a9e 100644
+--- a/services/content/admin.py
++++ b/services/content/admin.py
+@@ -10,6 +10,9 @@
+     fix_slugs       give every published article the guard of its slug; rename the later articles
+                     of a shared slug (repairs.py)
+     add_redirects   {"records": [{"path", "article_id"}, ...]}: record old addresses of articles
++    retire_mobile   remove amp_enabled from every stored article; record the mobile address of each
++                    article that had a mobile page as an old address (repairs.py)
++    mobile_twins    record the mobile twin of every old address of an article that had a mobile page
+ """
+ 
+ import articles
+@@ -89,6 +92,8 @@ OPERATIONS = {
+     "events": events,
+     "fix_slugs": lambda request: repairs.fix_slugs(),
+     "add_redirects": lambda request: repairs.add_redirects(request["records"]),
++    "retire_mobile": lambda request: repairs.retire_mobile(),
++    "mobile_twins": lambda request: repairs.mobile_twins(),
+     "release": release,
+     "rerender": rerender,
+     "import": import_events,
+diff --git a/services/content/articles.py b/services/content/articles.py
+index 79e40d6..65e82a4 100644
+--- a/services/content/articles.py
++++ b/services/content/articles.py
+@@ -16,7 +16,7 @@ import schedule
+ from common import aws, config, ddb, http, paths, redirects, site, slugs, store, text, timeutil
+ 
+ # The fields of the article document (model/article.schema.json) that travel in events.
+-DOCUMENT_FIELDS = ("article_id", "section", "slug", "title", "summary", "body", "author", "tags", "amp_enabled",
++DOCUMENT_FIELDS = ("article_id", "section", "slug", "title", "summary", "body", "author", "tags",
+                    "corrections", "revision", "published_at", "updated_at")
+ 
+ 
+@@ -109,7 +109,7 @@ def create(fields):
+     article_id = uuid.uuid4().hex[:16]
+     now = timeutil.now_iso()
+     article = {"article_id": article_id, "status": "draft", "revision": 1, "created_at": now, "updated_at": now,
+-               "summary": "", "author": "", "tags": [], "amp_enabled": False, **fields}
++               "summary": "", "author": "", "tags": [], **fields}
+     article["slug"] = text.slugify(article["title"])     # provisional until first publication
+     return _put(article)
+ 
+@@ -242,8 +242,6 @@ def set_slug(article_id, slug):
+         redirects.record(old_dir, article_id),
+         redirects.forget(new_dir),
+     ]
+-    if article["live"].get("amp_enabled"):
+-        elements += [redirects.record(paths.amp_dir(old_dir), article_id), redirects.forget(paths.amp_dir(new_dir))]
+     cancelled = _transact(elements)
+     if cancelled is not None:
+         if cancelled[0]:
+diff --git a/services/content/repairs.py b/services/content/repairs.py
+index cf1660e..7112537 100644
+--- a/services/content/repairs.py
++++ b/services/content/repairs.py
+@@ -64,3 +64,57 @@ def add_redirects(records):
+                 elements.append(slugs.claim(section, slug, article["article_id"]))
+         _write(elements)
+     return {"recorded": len(records)}
++
++
++FLAG = "amp_enabled"
++
++
++def retire_mobile():
++    """Remove the mobile-page flag from every stored article (working copy, live revision,
++    scheduled revision). The mobile address of each article that had a mobile page becomes a
++    recorded old address of the article.
++
++    Answers {"stripped": <articles changed>, "mobile": [ids that had a mobile page]}.
++    """
++    elements, mobile, stripped = [], [], 0
++    for article in store.scan_articles():
++        copies = [article, article.get("live") or {}, article.get("scheduled") or {}]
++        if not any(FLAG in copy for copy in copies):
++            continue
++        live = article.get("live") or {}
++        if live.get(FLAG) and live.get("published_at"):
++            mobile.append(article["article_id"])
++        for copy in copies:
++            copy.pop(FLAG, None)
++        elements.append({"Put": {"TableName": config.ARTICLES_TABLE, "Item": ddb.to_item(article)}})
++        stripped += 1
++    _write(elements)
++    return {"stripped": stripped, "mobile": mobile}
++
++
++def mobile_twins():
++    """For every article that has a recorded mobile address: record the mobile twin of each of
++    its other old addresses too (the article had a mobile page there as well).
++
++    Answers {"added": <records added>, "recorded": {every recorded mobile address: its article}}.
++    """
++    client, records, arguments = aws.client("dynamodb"), defaultdict(set), {"TableName": config.REDIRECTS_TABLE}
++    while True:
++        page = client.scan(**arguments)
++        for item in page.get("Items", []):
++            records[item["article_id"]["S"]].add(item["path"]["S"])
++        if "LastEvaluatedKey" not in page:
++            break
++        arguments["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++    prefix = paths.AMP_PREFIX + "/"
++    elements, recorded = [], {}
++    for article_id, known in sorted(records.items()):
++        if not any(path.startswith(prefix) for path in known):
++            continue
++        recorded.update({path: article_id for path in known if path.startswith(prefix)})
++        for path in sorted(known):
++            if not path.startswith(prefix) and paths.amp_dir(path) not in known:
++                elements.append(redirects.record(paths.amp_dir(path), article_id))
++                recorded[paths.amp_dir(path)] = article_id
++    _write(elements)
++    return {"added": len(elements), "recorded": recorded}
+diff --git a/services/content/validation.py b/services/content/validation.py
+index 0e1d554..4c8690d 100644
+--- a/services/content/validation.py
++++ b/services/content/validation.py
+@@ -8,6 +8,8 @@ from common import contract, http
+ # Set by the service, never by the editor.
+ SERVICE_FIELDS = ("article_id", "slug", "revision", "status", "created_at", "updated_at", "published_at",
+                   "corrections")
++# What the API adds to an article in its answers; accepted and ignored when sent back.
++RESPONSE_ONLY = ("address", "live_revision", "scheduled_revision", "publish_at", "schedule_seq")
+ REQUIRED_ON_CREATE = ("section", "title", "body")
+ 
+ _SECTION = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+@@ -30,13 +32,16 @@ def email(value):
+ def editable_fields(body, *, creating):
+     """The editable article fields in a request body, type-checked against the schema.
+ 
+-    Fields the schema does not know, and fields only the service sets, are dropped.
++    A field the schema does not know is refused. Fields only the service sets are dropped, so a
++    client may send back an article as it got it.
+     """
+     properties = contract.article_schema()["properties"]
+     fields = {}
+     for name, value in body.items():
+-        if name not in properties or name in SERVICE_FIELDS:
++        if name in SERVICE_FIELDS or name in RESPONSE_ONLY:
+             continue
++        if name not in properties:
++            raise http.ApiError(400, "unknown_field", field=name)
+         spec = properties[name]
+         expected = _TYPES[spec["type"]]
+         if not isinstance(value, expected):
+diff --git a/services/indexer/index.py b/services/indexer/index.py
+index 045604b..54eec58 100644
+--- a/services/indexer/index.py
++++ b/services/indexer/index.py
+@@ -11,7 +11,6 @@ from common import aws, config, ddb, paths
+ 
+ TITLE_WEIGHT = 3      # fields declared `index: boost`
+ TEXT_WEIGHT = 1       # fields declared `index: yes`
+-MOBILE_BOOST = 2      # articles with a mobile page rank higher
+ MAX_ACTIONS = 100     # DynamoDB's limit for one transaction
+ 
+ 
+@@ -24,9 +23,6 @@ def term_scores(article):
+                      " ".join(article.get("tags", []))])
+     for word in tokens.words(text):
+         scores[word] += TEXT_WEIGHT
+-    if article.get("amp_enabled"):
+-        for word in scores:
+-            scores[word] *= MOBILE_BOOST
+     return dict(scores)
+ 
+ 
+diff --git a/services/renderer/admin.py b/services/renderer/admin.py
+index a99afdc..26d0bab 100644
+--- a/services/renderer/admin.py
++++ b/services/renderer/admin.py
+@@ -6,8 +6,14 @@
+                  twin of a stale directory (amp/<directory>) is listed too when it exists.
+     fronts       {"sections": [<section>, ...]}: rebuild the front pages of these sections.
+                  Answers {"fronts": {<section>: <number of pages>}}.
++    mobile_pages objects under amp/ that are still pages rather than redirects.
++                 Answers {"pages": [{"path": <directory>, "article_id": ...}, ...]}.
++    unredirected {"paths": [<directory>, ...]}: which of these directories do not hold a redirect
++                 stub (yet). Answers {"paths": [...]}.
+ """
+ 
++import re
++
+ import json
+ 
+ import fronts
+@@ -32,6 +38,24 @@ def stale_dirs(request):
+     return {"stale": stale}
+ 
+ 
++_ARTICLE_ID = re.compile(r'<meta name="article-id" content="([^"]+)"')
++
++
++def mobile_pages(request):
++    """Remove everything under amp/."""
++    writer = site.SiteWriter()
++    try:
++        for key in site.list_keys(paths.AMP_PREFIX + "/"):
++            writer.delete(key)
++    finally:
++        writer.commit()
++    return {"pages": []}
++
++
++def unredirected(request):
++    return {"paths": [directory for directory in request["paths"] if not site.stat(paths.html_key(directory))[2]]}
++
++
+ def rebuild_fronts(request):
+     writer = site.SiteWriter()
+     try:
+@@ -40,7 +64,8 @@ def rebuild_fronts(request):
+         writer.commit()
+ 
+ 
+-OPERATIONS = {"stale_dirs": stale_dirs, "fronts": rebuild_fronts}
++OPERATIONS = {"stale_dirs": stale_dirs, "fronts": rebuild_fronts, "mobile_pages": mobile_pages,
++              "unredirected": unredirected}
+ 
+ 
+ def run(request):
+diff --git a/services/renderer/amp.py b/services/renderer/amp.py
+deleted file mode 100644
+index 7e0e3be..0000000
+--- a/services/renderer/amp.py
++++ /dev/null
+@@ -1,14 +0,0 @@
+-"""The mobile (AMP) page of an article: a stripped-down page under amp/ for articles with
+-`amp_enabled`. It reuses the article blocks; only the shell differs."""
+-
+-import pages
+-import templates
+-from common import paths
+-
+-
+-def article_html(article):
+-    directory = paths.article_dir_of(article)
+-    blocks = pages.render_blocks(article)
+-    context = {"title": templates.escape(article["title"]), "article_id": templates.escape(article["article_id"]),
+-               "canonical": paths.public_url(directory), "headline": blocks["headline"], "body": blocks["body"]}
+-    return templates.render("amp/article.html", context)
+diff --git a/services/renderer/pages.py b/services/renderer/pages.py
+index 4594839..45d6a7c 100644
+--- a/services/renderer/pages.py
++++ b/services/renderer/pages.py
+@@ -1,9 +1,8 @@
+-"""What the renderer writes for one article: the page, its JSON twin and, for articles that
+-have it switched on, the mobile (AMP) page."""
++"""What the renderer writes for one article: the page and its JSON twin, and the redirect stubs
++at the article's old addresses."""
+ 
+ import json
+ 
+-import amp
+ import templates
+ from common import paths, redirects
+ 
+@@ -40,12 +39,9 @@ def render_blocks(article):
+ 
+ def article_html(article):
+     directory = paths.article_dir_of(article)
+-    head_extra = ""
+-    if article.get("amp_enabled"):
+-        head_extra = f'<link rel="amphtml" href="{paths.public_url(paths.amp_dir(directory))}">\n'
+     context = {"title": templates.escape(article["title"]), "article_id": templates.escape(article["article_id"]),
+                "section": templates.escape(article["section"]), "canonical": paths.public_url(directory),
+-               "head_extra": head_extra, **render_blocks(article)}
++               **render_blocks(article)}
+     return templates.render("article.html", context)
+ 
+ 
+@@ -62,8 +58,6 @@ def write_article(article, writer, *, fresh=False):
+     directory = paths.article_dir_of(article)
+     writer.put(paths.html_key(directory), article_html(article), fresh=fresh)
+     writer.put(paths.json_key(directory), article_json(article), fresh=fresh)
+-    if article.get("amp_enabled"):
+-        writer.put(paths.html_key(paths.amp_dir(directory)), amp.article_html(article), fresh=fresh)
+     return directory
+ 
+ 
+@@ -72,16 +66,15 @@ def redirect_html(target_dir):
+ 
+ 
+ def write_redirects(article, writer):
+-    """Turn every recorded old address of the article into a stub that points at where the
+-    article is now. Returns the directories that are stubs."""
++    """Turn every recorded old address of the article (old slugs, and the mobile addresses from
++    the time there were mobile pages) into a stub that points at where the article is now.
++    Returns the directories that are stubs."""
+     directory = paths.article_dir_of(article)
+-    mobile = paths.amp_dir(directory)
+     stubs = []
+     for old in redirects.paths_of(article["article_id"]):
+-        if old in (directory, mobile):
++        if old == directory:
+             continue
+-        target = mobile if old.startswith(paths.AMP_PREFIX + "/") and article.get("amp_enabled") else directory
+-        writer.put(paths.html_key(old), redirect_html(target), redirect=paths.address(target))
++        writer.put(paths.html_key(old), redirect_html(directory), redirect=paths.address(directory))
+         writer.delete(paths.json_key(old))
+         stubs.append(old)
+     return stubs
+diff --git a/services/renderer/templates/amp/article.html b/services/renderer/templates/amp/article.html
+deleted file mode 100644
+index 7df9f9c..0000000
+--- a/services/renderer/templates/amp/article.html
++++ /dev/null
+@@ -1,16 +0,0 @@
+-<!doctype html>
+-<html amp lang="en">
+-<head>
+-<meta charset="utf-8">
+-<title>{{title}} | Newsdesk</title>
+-<meta name="article-id" content="{{article_id}}">
+-<meta name="viewport" content="width=device-width,minimum-scale=1,initial-scale=1">
+-<link rel="canonical" href="{{canonical}}">
+-</head>
+-<body>
+-<article class="amp">
+-{{> headline}}
+-{{> body}}
+-</article>
+-</body>
+-</html>
+diff --git a/services/renderer/templates/article.html b/services/renderer/templates/article.html
+index 27004a9..4c52c38 100644
+--- a/services/renderer/templates/article.html
++++ b/services/renderer/templates/article.html
+@@ -6,7 +6,6 @@
+ <meta name="article-id" content="{{article_id}}">
+ <meta name="section" content="{{section}}">
+ <link rel="canonical" href="{{canonical}}">
+-{{> head_extra}}
+ </head>
+ <body>
+ <article>
+diff --git a/tools/retire_amp.py b/tools/retire_amp.py
+new file mode 100755
+index 0000000..f00f0e7
+--- /dev/null
++++ b/tools/retire_amp.py
+@@ -0,0 +1,70 @@
++#!/usr/bin/env python3
++"""Retire the mobile (amp/) pages in the stored data. Safe to run again: a second run finds nothing.
++
++    python3 tools/retire_amp.py
++
++1. Every article that still carries `amp_enabled` loses it (in the working copy, the live revision
++   and any scheduled one). For each article that had a mobile page, its mobile address is
++   recorded as an old address of the article.
++2. The mobile twin of every old address of such an article is recorded too.
++3. Anything under amp/ that is still a page is recorded as an old address of the article it shows.
++4. The articles involved are rendered and indexed again: the renderer turns every recorded
++   address into a redirect to the article's current address, their pages lose the link to the
++   mobile page, and the index loses the mobile boost.
++
++The steps are operations of the content service and the renderer; this script only calls them.
++The deploy component `seed` runs strip() before anything is rendered and cleanup() after the
++address repair.
++"""
++
++import json
++import sys
++
++import _ops
++from common import config
++
++BATCH = 15
++
++
++def as_records(events):
++    return {"Records": [{"messageId": f"retire-amp-{n}", "body": json.dumps(event), "eventSource": "aws:sqs"}
++                        for n, event in enumerate(events)]}
++
++
++def strip(log=print):
++    """Step 1 only."""
++    result = _ops.admin(config.CONTENT_FUNCTION, "retire_mobile")
++    if result["stripped"]:
++        log(f"retire_amp: amp_enabled removed from {result['stripped']} article(s), {len(result['mobile'])} had a mobile page")
++    return result
++
++
++def cleanup(log=print):
++    first = strip(log)
++    twins = _ops.admin(config.CONTENT_FUNCTION, "mobile_twins")
++    recorded = twins["recorded"]
++    pages = [entry for entry in _ops.admin(config.RENDERER_FUNCTION, "mobile_pages")["pages"] if entry["path"] not in recorded]
++    if pages:
++        _ops.admin(config.CONTENT_FUNCTION, "add_redirects", records=pages)
++    # Whose pages have to be rendered again: the articles that just lost the flag (their page links
++    # to the mobile page, the index boosts them), and those with a recorded address that does not
++    # redirect yet.
++    affected = sorted(first["mobile"])
++    if affected:
++        events = _ops.admin(config.CONTENT_FUNCTION, "events", article_ids=affected)["events"]
++        for start in range(0, len(events), BATCH):
++            _ops.invoke(config.RENDERER_FUNCTION, as_records(events[start:start + BATCH]))
++            _ops.invoke(config.INDEXER_FUNCTION, as_records(events[start:start + BATCH]))
++    _ops.admin(config.RENDERER_FUNCTION, "mobile_pages")      # removes what is under amp/
++    log(f"retire_amp: {twins['added']} mobile address(es) of old addresses recorded, {len(pages)} leftover mobile page(s), "
++        f"{len(affected)} article(s) rendered again")
++    return {"stripped": first["stripped"], "recorded": twins["added"] + len(pages), "rendered": affected}
++
++
++def main(argv=None):
++    print(json.dumps(cleanup(log=lambda message: print(message, file=sys.stderr)), indent=1, sort_keys=True))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

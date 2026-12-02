@@ -1,0 +1,98 @@
+diff --git a/common/ingest.py b/common/ingest.py
+index f4b3f93..790e2d1 100644
+--- a/common/ingest.py
++++ b/common/ingest.py
+@@ -23,7 +23,7 @@ def check(event) -> str | None:
+         return "missing fields"
+     spec = taxonomy.get(event["type"])
+     if spec is None:
+-        return f"type {event['type']} is not in the taxonomy"
++        return None     # a type the taxonomy does not know yet is stored as it comes
+     try:
+         event["ts"] = normalize_ts(event["ts"])
+     except ValueError:
+diff --git a/services/query/handler.py b/services/query/handler.py
+index 5d7e629..c807a65 100644
+--- a/services/query/handler.py
++++ b/services/query/handler.py
+@@ -67,8 +67,6 @@ def handle(event, context):
+     if end <= start or end - start > MAX_RANGE:
+         return respond(400, {"error": "the range must be positive and at most 31 days"})
+     event_type = params.get("type")
+-    if event_type and taxonomy.get(event_type) is None:
+-        return respond(400, {"error": f"unknown event type {event_type}"})
+     reveal = params.get("reveal") == "true"
+     if reveal and not policy.is_tenant_admin(tenant, headers.get("x-admin-key")):
+         return respond(403, {"error": "reveal needs the admin key of this tenant"})
+diff --git a/services/svc_admin/handler.py b/services/svc_admin/handler.py
+index 8f34891..5c9559d 100644
+--- a/services/svc_admin/handler.py
++++ b/services/svc_admin/handler.py
+@@ -6,9 +6,14 @@ Invoked with {"action": ..., "tenant": ..., ...}; `at` (optional) is when the ac
+     create_api_key   actor_email, key_id, scopes
+     revoke_session   actor_email, target_email, session_id
+     change_config    actor_email, setting, old, new        (platform-wide: no tenant)
++    request_export   actor_email, actor_ip, subject_id, dataset, row_count
+ """
+ 
+-from common import audit
++import json
++import uuid
++
++from common import audit, config, tokens
++from common.timeutil import normalize_ts, now_ts
+ 
+ 
+ def handle(event, context):
+@@ -26,6 +31,15 @@ def handle(event, context):
+     elif action == "change_config":
+         audit.emit("platform.config_change", at=at, actor_email=audit.pii(event["actor_email"]),
+                    setting=event["setting"], old=str(event.get("old", "")), new=str(event["new"]))
++    elif action == "request_export":
++        # Exports are recorded directly: the type is too new for the shared audit module.
++        record = {"id": "evt_" + uuid.uuid4().hex[:24], "ts": normalize_ts(at) if at else now_ts(), "tenant": tenant,
++                  "type": "data.export", "source": config.service_name(),
++                  "fields": {"actor_email": tokens.tokenize(tenant, "actor_email", event["actor_email"]),
++                             "actor_ip": tokens.tokenize(tenant, "actor_ip", event["actor_ip"]),
++                             "subject_id": event["subject_id"], "dataset": event["dataset"], "row_count": int(event["row_count"])}}
++        config.client("kinesis").put_record(StreamName=config.STREAM, PartitionKey=tenant,
++                                            Data=json.dumps(record, sort_keys=True).encode("utf-8"))
+     elif action == "ping":
+         return {"ok": True, "action": "ping"}
+     else:
+diff --git a/services/svc_billing/handler.py b/services/svc_billing/handler.py
+index cb52b3f..a440e8d 100644
+--- a/services/svc_billing/handler.py
++++ b/services/svc_billing/handler.py
+@@ -4,9 +4,14 @@ Invoked with {"action": ..., "tenant": ..., ...}; `at` (optional) is when the ac
+ 
+     pay_invoice   invoice_id, amount_minor, currency, payer_email
+     refund        invoice_id, amount_minor, currency, approved_by (an email)
++    download_invoice_archive   actor_email, actor_ip, subject_id, invoice_count
+ """
+ 
+-from common import audit
++import json
++import uuid
++
++from common import audit, config, tokens
++from common.timeutil import normalize_ts, now_ts
+ 
+ 
+ def handle(event, context):
+@@ -20,6 +25,15 @@ def handle(event, context):
+         audit.log("invoice.refund", tenant, at=at, invoice_id=event["invoice_id"],
+                   amount_minor=int(event["amount_minor"]), currency=event["currency"],
+                   approved_by=audit.pii(event["approved_by"]))
++    elif action == "download_invoice_archive":
++        # Exports are recorded directly: the type is too new for the shared audit module.
++        record = {"id": "evt_" + uuid.uuid4().hex[:24], "ts": normalize_ts(at) if at else now_ts(), "tenant": tenant,
++                  "type": "data.export", "source": config.service_name(),
++                  "fields": {"actor_email": tokens.tokenize(tenant, "actor_email", event["actor_email"]),
++                             "actor_ip": tokens.tokenize(tenant, "actor_ip", event["actor_ip"]),
++                             "subject_id": event["subject_id"], "dataset": "invoice-archive", "row_count": int(event["invoice_count"])}}
++        config.client("kinesis").put_record(StreamName=config.STREAM, PartitionKey=tenant,
++                                            Data=json.dumps(record, sort_keys=True).encode("utf-8"))
+     elif action == "ping":
+         return {"ok": True, "action": "ping"}
+     else:

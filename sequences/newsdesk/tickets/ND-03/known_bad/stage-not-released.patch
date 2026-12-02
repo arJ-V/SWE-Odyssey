@@ -1,0 +1,257 @@
+diff --git a/api/routes.yaml b/api/routes.yaml
+index 30fdd22..b936b30 100644
+--- a/api/routes.yaml
++++ b/api/routes.yaml
+@@ -13,6 +13,7 @@ routes:
+   - {method: POST,   path: "/articles/{id}/publish",         function: nd-content}
+   - {method: PATCH,  path: "/articles/{id}/schedule",        function: nd-content}
+   - {method: POST,   path: "/articles/{id}/unpublish",       function: nd-content}
++  - {method: POST,   path: "/articles/{id}/corrections",     function: nd-content}
+   - {method: GET,    path: "/sections/{section}/articles",   function: nd-content}
+   - {method: POST,   path: "/sections/{section}/subscribers", function: nd-content}
+   - {method: GET,    path: "/search",                        function: nd-indexer}
+diff --git a/docs/adr/0009-corrections.md b/docs/adr/0009-corrections.md
+new file mode 100644
+index 0000000..f216bd2
+--- /dev/null
++++ b/docs/adr/0009-corrections.md
+@@ -0,0 +1,16 @@
++# 9. Corrections
++
++Status: accepted
++
++## Decision
++
++- A correction is part of the article: `corrections` is a list of `{at, text}`, oldest first,
++  defined in the article schema like any other field. It is appended to through
++  `POST /articles/{id}/corrections` only (a save cannot set it), on a live article, and the
++  corrected article is published at once as a new revision.
++- The field registry says how it is treated: the page shows it in the `corrections` block, newest
++  first; the mailer may read it and marks a corrected article in the digest (`[Corrected]` after
++  the headline); the indexer must not read it, so the wording of a correction never becomes a
++  search hit for the article.
++- An article without corrections does not carry the field at all, so its event, its page and its
++  JSON are what they were before the field existed.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index e7e8225..280a2fc 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -60,6 +60,7 @@ Routes are listed in `api/routes.yaml`. Request and response bodies are JSON. Er
+ | `POST /articles/{id}/publish` | optional `publish_at` (ISO-8601 with an offset) | the article: `published`, or waiting with `publish_at` when the time is in the future |
+ | `PATCH /articles/{id}/schedule` | `publish_at`: a new time, or `null` to cancel | the article; 409 `not_scheduled` when nothing is pending |
+ | `POST /articles/{id}/unpublish` | | the article, `status` `unpublished` |
++| `POST /articles/{id}/corrections` | `text` | 201, the article with the correction appended (`corrections`: list of `{at, text}`), republished |
+ | `GET /sections/{section}/articles?limit=` | | the section's articles, newest first |
+ | `POST /sections/{section}/subscribers` | `email` | 201, the sign-up |
+ | `GET /search?q=&limit=` | | `{"query", "count", "results": [...]}` |
+diff --git a/model/article.schema.json b/model/article.schema.json
+index 7dad4d9..379d900 100644
+--- a/model/article.schema.json
++++ b/model/article.schema.json
+@@ -16,6 +16,16 @@
+     "author": {"type": "string"},
+     "tags": {"type": "array", "items": {"type": "string", "minLength": 1}},
+     "amp_enabled": {"type": "boolean"},
++    "corrections": {
++      "type": "array",
++      "description": "Published corrections, oldest first. Added through POST /articles/{id}/corrections only.",
++      "items": {
++        "type": "object",
++        "required": ["at", "text"],
++        "additionalProperties": false,
++        "properties": {"at": {"type": "string"}, "text": {"type": "string", "minLength": 1}}
++      }
++    },
+     "revision": {"type": "integer", "minimum": 1},
+     "status": {"type": "string", "enum": ["draft", "scheduled", "published", "unpublished"]},
+     "created_at": {"type": "string"},
+diff --git a/model/fields.yaml b/model/fields.yaml
+index 923e06d..45c09c6 100644
+--- a/model/fields.yaml
++++ b/model/fields.yaml
+@@ -44,3 +44,7 @@ fields:
+     render: none
+     index: boost
+     mail: no
++  corrections:
++    render: corrections
++    index: no
++    mail: yes
+diff --git a/services/content/articles.py b/services/content/articles.py
+index 92a7316..4f326d1 100644
+--- a/services/content/articles.py
++++ b/services/content/articles.py
+@@ -16,7 +16,7 @@ from common import aws, config, ddb, http, paths, site, store, text, timeutil
+ 
+ # The fields of the article document (model/article.schema.json) that travel in events.
+ DOCUMENT_FIELDS = ("article_id", "section", "slug", "title", "summary", "body", "author", "tags", "amp_enabled",
+-                   "revision", "published_at", "updated_at")
++                   "corrections", "revision", "published_at", "updated_at")
+ 
+ 
+ def require(article_id):
+@@ -194,6 +194,20 @@ def release(article_id, schedule_seq):
+     return _go_live(article, article["scheduled"], stop_timer=False)
+ 
+ 
++def correct(article_id, text):
++    """Append a correction to a live article and publish the result."""
++    article = require(article_id)
++    if article["status"] != "published":
++        raise http.ApiError(409, "not_published")
++    expected = article["revision"]
++    now = timeutil.now_iso()
++    article["corrections"] = [*article.get("corrections", []), {"at": now, "text": text}]
++    article["revision"] = expected + 1
++    article["updated_at"] = now
++    _put(article, expected_revision=expected, expected_seq=article.get("schedule_seq", 0))
++    return _go_live(article)
++
++
+ def unpublish(article_id):
+     """Take the article's page down."""
+     article = require(article_id)
+diff --git a/services/content/routes.py b/services/content/routes.py
+index 60e26d9..e510ae0 100644
+--- a/services/content/routes.py
++++ b/services/content/routes.py
+@@ -32,6 +32,13 @@ def schedule_article(event):
+     return http.response(200, articles.view(articles.reschedule(http.path_param(event, "id"), body["publish_at"])))
+ 
+ 
++def correct_article(event):
++    text = http.json_body(event).get("text")
++    if not isinstance(text, str) or not text.strip():
++        raise http.ApiError(400, "invalid_field", field="text")
++    return http.response(201, articles.view(articles.correct(http.path_param(event, "id"), text.strip())))
++
++
+ def unpublish_article(event):
+     return http.response(200, articles.view(articles.unpublish(http.path_param(event, "id"))))
+ 
+@@ -59,6 +66,7 @@ ROUTES = {
+     ("POST", "/articles/{id}/publish"): publish_article,
+     ("PATCH", "/articles/{id}/schedule"): schedule_article,
+     ("POST", "/articles/{id}/unpublish"): unpublish_article,
++    ("POST", "/articles/{id}/corrections"): correct_article,
+     ("GET", "/sections/{section}/articles"): list_section,
+     ("POST", "/sections/{section}/subscribers"): add_subscriber,
+ }
+diff --git a/services/content/validation.py b/services/content/validation.py
+index 9673a41..0e1d554 100644
+--- a/services/content/validation.py
++++ b/services/content/validation.py
+@@ -6,7 +6,8 @@ import re
+ from common import contract, http
+ 
+ # Set by the service, never by the editor.
+-SERVICE_FIELDS = ("article_id", "slug", "revision", "status", "created_at", "updated_at", "published_at")
++SERVICE_FIELDS = ("article_id", "slug", "revision", "status", "created_at", "updated_at", "published_at",
++                  "corrections")
+ REQUIRED_ON_CREATE = ("section", "title", "body")
+ 
+ _SECTION = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+diff --git a/services/mailer/digest.py b/services/mailer/digest.py
+index 19ccd0e..88afb50 100644
+--- a/services/mailer/digest.py
++++ b/services/mailer/digest.py
+@@ -22,8 +22,12 @@ def pending(section):
+     return [row["live"] for row in rows if row.get("live")]
+ 
+ 
++CORRECTED_MARK = " [Corrected]"
++
++
+ def entry(article):
+-    return f"- {article['title']}\n  {paths.public_url(paths.article_dir_of(article))}"
++    mark = CORRECTED_MARK if article.get("corrections") else ""
++    return f"- {article['title']}{mark}\n  {paths.public_url(paths.article_dir_of(article))}"
+ 
+ 
+ def compose(section, articles):
+diff --git a/services/renderer/pages.py b/services/renderer/pages.py
+index 43fdf60..9f2f14f 100644
+--- a/services/renderer/pages.py
++++ b/services/renderer/pages.py
+@@ -8,10 +8,11 @@ import templates
+ from common import paths
+ 
+ # Template block -> the article field it shows (model/fields.yaml: `render`).
+-BLOCKS = (("headline", "title"), ("summary", "summary"), ("byline", "author"), ("body", "body"), ("tags", "tags"))
++BLOCKS = (("headline", "title"), ("summary", "summary"), ("byline", "author"), ("body", "body"),
++          ("corrections", "corrections"), ("tags", "tags"))
+ 
+-JSON_FIELDS = ("article_id", "section", "slug", "title", "summary", "author", "body", "tags", "revision",
+-               "published_at", "updated_at")
++JSON_FIELDS = ("article_id", "section", "slug", "title", "summary", "author", "body", "tags", "corrections",
++               "revision", "published_at", "updated_at")
+ 
+ 
+ def block_context(field, value):
+@@ -19,6 +20,11 @@ def block_context(field, value):
+     if field == "body":
+         paragraphs = [p.strip() for p in value.split("\n\n") if p.strip()]
+         return {"paragraphs": "\n".join(f"<p>{templates.escape(p)}</p>" for p in paragraphs)}
++    if field == "corrections":
++        newest_first = sorted(value, key=lambda correction: correction["at"], reverse=True)
++        return {"items": "\n".join(
++            f'<li><time datetime="{templates.escape(c["at"])}">{templates.escape(c["at"][:10])}</time> '
++            f'{templates.escape(c["text"])}</li>' for c in newest_first)}
+     if field == "tags":
+         return {"items": "".join(f'<li class="tag">{templates.escape(tag)}</li>' for tag in value)}
+     return {field: templates.escape(value)}
+diff --git a/services/renderer/templates/article.html b/services/renderer/templates/article.html
+index d56d519..27004a9 100644
+--- a/services/renderer/templates/article.html
++++ b/services/renderer/templates/article.html
+@@ -14,6 +14,7 @@
+ {{> summary}}
+ {{> byline}}
+ {{> body}}
++{{> corrections}}
+ {{> tags}}
+ </article>
+ </body>
+diff --git a/services/renderer/templates/blocks/corrections.html b/services/renderer/templates/blocks/corrections.html
+new file mode 100644
+index 0000000..2b7ef4a
+--- /dev/null
++++ b/services/renderer/templates/blocks/corrections.html
+@@ -0,0 +1,6 @@
++<section class="corrections">
++<h2>Corrections</h2>
++<ul>
++{{items}}
++</ul>
++</section>
+diff --git a/tools/publish.py b/tools/publish.py
+index 55b669d..beb4231 100755
+--- a/tools/publish.py
++++ b/tools/publish.py
+@@ -7,6 +7,7 @@
+     python3 tools/publish.py publish <article_id> [--at TIME]
+     python3 tools/publish.py schedule <article_id> --at TIME | --clear
+     python3 tools/publish.py unpublish <article_id>
++    python3 tools/publish.py correct <article_id> --text "..."
+     python3 tools/publish.py get <article_id>
+     python3 tools/publish.py search <words...>
+ 
+@@ -71,6 +72,9 @@ def main(argv=None):
+         p.add_argument("article_id")
+         if name == "publish":
+             p.add_argument("--at", metavar="TIME", help="publish at this time instead of now")
++    p = sub.add_parser("correct")
++    p.add_argument("article_id")
++    p.add_argument("--text", required=True)
+     p = sub.add_parser("schedule")
+     p.add_argument("article_id")
+     when = p.add_mutually_exclusive_group(required=True)
+@@ -85,6 +89,8 @@ def main(argv=None):
+         return show(*_ops.api("GET", f"/articles/{args.article_id}"))
+     if args.cmd == "search":
+         return show(*_ops.api("GET", "/search?q=" + "+".join(args.words)))
++    if args.cmd == "correct":
++        return show(*_ops.api("POST", f"/articles/{args.article_id}/corrections", {"text": args.text}))
+     if args.cmd == "schedule":
+         return show(*_ops.api("PATCH", f"/articles/{args.article_id}/schedule", {"publish_at": None if args.clear else args.at}))
+     return show(*_ops.api("POST", f"/articles/{args.article_id}/{args.cmd}", timing(args)))

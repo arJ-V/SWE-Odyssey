@@ -1,0 +1,989 @@
+diff --git a/api/generated/gateway.json b/api/generated/gateway.json
+index 8eaeaca..7a01046 100644
+--- a/api/generated/gateway.json
++++ b/api/generated/gateway.json
+@@ -1,7 +1,55 @@
+ {
+   "api": "CatalogAPI",
+-  "contract_version": "1.5.0",
++  "contract_version": "1.6.0",
+   "models": {
++    "PostPromotionRequest": {
++      "additionalProperties": false,
++      "properties": {
++        "category": {
++          "minLength": 1,
++          "type": "string"
++        },
++        "ends_at": {
++          "minimum": 0,
++          "type": "integer"
++        },
++        "kind": {
++          "enum": [
++            "percent",
++            "amount"
++          ],
++          "type": "string"
++        },
++        "region": {
++          "enum": [
++            "*",
++            "us",
++            "eu",
++            "jp"
++          ],
++          "type": "string"
++        },
++        "sku": {
++          "type": "string"
++        },
++        "starts_at": {
++          "minimum": 0,
++          "type": "integer"
++        },
++        "value": {
++          "pattern": "^[0-9]{1,15}(\\.[0-9]{1,6})?$",
++          "type": "string"
++        }
++      },
++      "required": [
++        "region",
++        "kind",
++        "value",
++        "starts_at",
++        "ends_at"
++      ],
++      "type": "object"
++    },
+     "PutPriceRequest": {
+       "additionalProperties": false,
+       "properties": {
+@@ -84,6 +132,18 @@
+         "method.request.querystring.region"
+       ]
+     },
++    {
++      "handler": "post_promotion",
++      "integration": {
++        "function": "mf-catalog",
++        "type": "lambda"
++      },
++      "method": "POST",
++      "operation": "postPromotion",
++      "path": "/promotions",
++      "request_model": "PostPromotionRequest",
++      "required_parameters": []
++    },
+     {
+       "handler": null,
+       "integration": {
+diff --git a/api/openapi.yaml b/api/openapi.yaml
+index 100e969..73339c3 100644
+--- a/api/openapi.yaml
++++ b/api/openapi.yaml
+@@ -1,7 +1,7 @@
+ openapi: 3.0.3
+ info:
+   title: CatalogAPI
+-  version: 1.5.0
++  version: 1.6.0
+   description: >
+     The pricing API of the catalogue. This file is the contract: `feedctl build-api` generates the
+     gateway description (api/generated/gateway.json) and the function's route table and request
+@@ -54,6 +54,19 @@ paths:
+         '200': {description: The scheduled price was withdrawn.}
+         '404': {description: There is no price for that region and time.}
+         '409': {description: The price is already in effect and cannot be withdrawn.}
++  /promotions:
++    post:
++      operationId: postPromotion
++      summary: Create a promotion, a discount on a SKU or a category for a period.
++      x-mf-handler: post_promotion
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema: {$ref: '#/components/schemas/PostPromotionRequest'}
++      responses:
++        '201': {description: The promotion, with its promotion_id.}
++        '400': {description: The request breaks a rule; `error` says which.}
+   /legacy/price/{sku}:
+     get:
+       operationId: getLegacyPrice
+@@ -90,12 +103,29 @@ components:
+           type: integer
+           minimum: 0
+           description: Epoch seconds from which the price applies; now when omitted. May be in the future.
++    PostPromotionRequest:
++      type: object
++      additionalProperties: false
++      required: [region, kind, value, starts_at, ends_at]
++      properties:
++        sku: {type: string, description: The SKU the promotion is for. Give this or category.}
++        category: {type: string, minLength: 1, description: The product category the promotion is for.}
++        region: {type: string, enum: ['*', us, eu, jp]}
++        kind: {type: string, enum: [percent, amount]}
++        value:
++          type: string
++          description: The percentage for kind percent, the amount in major units for kind amount.
++          pattern: '^[0-9]{1,15}(\.[0-9]{1,6})?$'
++        starts_at: {type: integer, minimum: 0, description: Epoch seconds from which it applies.}
++        ends_at: {type: integer, minimum: 0, description: Epoch seconds at which it stops applying.}
+     Price:
+       type: object
+       properties:
+         sku: {type: string}
+         region: {type: string}
+-        current: {type: integer, description: Minor units.}
++        current: {type: integer, description: The served price in minor units, after any promotion.}
++        list: {type: integer, description: The underlying price in minor units, before any promotion.}
++        applied_promotion: {type: string, description: The promotion applied to current, when one is.}
+         effective_at: {description: When the price in force took effect.}
+         next:
+           type: object
+diff --git a/bin/feedctl b/bin/feedctl
+index 1782874..6fb09a8 100755
+--- a/bin/feedctl
++++ b/bin/feedctl
+@@ -73,9 +73,11 @@ def cmd_cache(args) -> int:
+ 
+ 
+ def cmd_show_price(args) -> int:
+-    from common import cache, clients, clock, config, pricing, regions
++    from common import cache, clients, clock, config, pricing, promotions, regions
+     rows = pricing.load_rows(clients.table(config.PRICES), args.sku)
+     now = clock.now()
++    on_record = promotions.load_all()
++    category = (clients.table(config.PRODUCTS).get_item(Key={"sku": args.sku}).get("Item") or {}).get("category")
+     print(f"{args.sku}: {len(rows)} price row(s); the system's time is {clock.iso(now)}")
+     for row in rows:
+         state = "in effect" if pricing.in_effect(row, now) else "scheduled"
+@@ -84,8 +86,11 @@ def cmd_show_price(args) -> int:
+         row = pricing.current(rows, region, now)
+         item = cache.get(args.sku, region)
+         upcoming = pricing.upcoming(rows, region, now)
+-        print(f"  {region}: rules say {int(row['amount']) if row else None} (row {row['sk'] if row else '-'}); "
+-              f"cache serves {int(item['amount']) if item else None} (from {item['source_key'] if item else '-'})"
++        amount, applied = promotions.best(int(row["amount"]), on_record, args.sku, category, region, now) if row else (None, None)
++        print(f"  {region}: rules say {amount} (row {row['sk'] if row else '-'}"
++              + (f", list {int(row['amount'])}, promotion {applied['promotion_id']}" if applied else "") + "); "
++              f"cache serves {int(item['amount']) if item else None} (from {item['source_key'] if item else '-'}"
++              + (f", promotion {item['promotion_id']}" if item and item.get("promotion_id") else "") + ")"
+               + (f"; next {int(upcoming['amount'])} (row {upcoming['sk']})" if upcoming else ""))
+     return 0
+ 
+diff --git a/common/config.py b/common/config.py
+index 640b6aa..608a85a 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -10,6 +10,7 @@ PRICES = "prices"
+ PRICE_CACHE = "price_cache"
+ IMPORT_RUNS = "import_runs"
+ ACTIVATIONS = "activations"
++PROMOTIONS = "promotions"
+ SETTINGS = os.environ.get("MF_SETTINGS_TABLE", "settings")
+ 
+ # Bulk imports
+diff --git a/common/pricing.py b/common/pricing.py
+index 0f1a3b1..044a7f5 100644
+--- a/common/pricing.py
++++ b/common/pricing.py
+@@ -1,14 +1,15 @@
+ """Pricing precedence: which price is in force for a SKU in a region.
+ 
+ The rules are in docs/pricing-precedence.md. Everything that needs "the current price" (the
+-projector, the cache rebuild, feedctl show-price) calls current() here with the SKU's rows.
++projector, the cache rebuild, feedctl show-price) calls current() here with the SKU's rows and
++served() for what the cache must hold once promotions are taken into account.
+ """
+ 
+ from __future__ import annotations
+ 
+ from boto3.dynamodb.conditions import Key
+ 
+-from common import clock, keys, regions
++from common import clock, keys, promotions, regions
+ 
+ 
+ def load_rows(prices_table, sku: str) -> list[dict]:
+@@ -66,27 +67,27 @@ def upcoming(rows: list[dict], region: str, now: float) -> dict | None:
+     return None
+ 
+ 
+-def cache_item(sku: str, region: str, row: dict, updated_at: str) -> dict:
+-    """The price_cache item that serves `row` as the current price of (sku, region)."""
+-    return {
++def list_price_row(list_price) -> dict:
++    """A stand-in row for a SKU without price rows: the product's list price."""
++    return {"sk": "list_price", "amount": int(list_price), "effective_at": 0, "source": "list_price"}
++
++
++def served(sku: str, region: str, row: dict, on_record: list[dict], category: str | None, now: float,
++           updated_at: str) -> dict:
++    """The price_cache item for (sku, region) when `row` is the row in force: `list_amount` is the
++    row's amount, `amount` is what is served after the best promotion in force (`promotion_id`,
++    present only when one applies)."""
++    amount, applied = promotions.best(int(row["amount"]), on_record, sku, category, region, now)
++    item = {
+         "sku": sku,
+         "region": region,
+-        "amount": int(row["amount"]),
++        "amount": amount,
++        "list_amount": int(row["amount"]),
+         "effective_at": row["effective_at"],
+         "source_key": row["sk"],
+         "source": row.get("source", "api"),
+         "updated_at": updated_at,
+     }
+-
+-
+-def fallback_item(sku: str, region: str, list_price: int, updated_at: str) -> dict:
+-    """The cache item for a SKU without price rows: the product's list price."""
+-    return {
+-        "sku": sku,
+-        "region": region,
+-        "amount": int(list_price),
+-        "effective_at": 0,
+-        "source_key": "list_price",
+-        "source": "list_price",
+-        "updated_at": updated_at,
+-    }
++    if applied is not None:
++        item["promotion_id"] = applied["promotion_id"]
++    return item
+diff --git a/common/promotions.py b/common/promotions.py
+new file mode 100644
+index 0000000..ebddbd3
+--- /dev/null
++++ b/common/promotions.py
+@@ -0,0 +1,73 @@
++"""Promotions: temporary discounts on the price in force (docs/pricing-precedence.md).
++
++A promotion targets one SKU or one product category, in one region or everywhere ("*"), from
++starts_at (inclusive) to ends_at (exclusive). `kind` is "percent" (value is a percentage) or
++"amount" (value is an amount in major units, taken off the price).
++"""
++
++from __future__ import annotations
++
++from decimal import ROUND_HALF_EVEN, Decimal
++
++from common import clients, config, money, regions
++
++
++def load_all() -> list[dict]:
++    """Every promotion on record."""
++    table = clients.table(config.PROMOTIONS)
++    items, args = [], {}
++    while True:
++        page = table.scan(**args)
++        items += page["Items"]
++        if "LastEvaluatedKey" not in page:
++            return items
++        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++
++
++def targets(promotion: dict, sku: str, category: str | None, region: str) -> bool:
++    """Whether the promotion is about this SKU (directly or through its category) in this region."""
++    if promotion.get("sku"):
++        if promotion["sku"] != sku:
++            return False
++    elif promotion.get("category") != category or category is None:
++        return False
++    return promotion["region"] in (regions.BASE, region)
++
++
++def active(promotion: dict, now: float) -> bool:
++    return int(promotion["starts_at"]) <= now < int(promotion["ends_at"])
++
++
++def _round_half_even(value: Decimal) -> int:
++    return int(value.quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
++
++
++def discounted(list_amount: int, promotion: dict) -> int:
++    """The price after the promotion's discount: rounded half to even, never below 1 minor unit."""
++    if promotion["kind"] == "percent":
++        price = _round_half_even(Decimal(int(list_amount)) * (Decimal(100) - Decimal(str(promotion["value"]))) / Decimal(100))
++    else:
++        price = int(list_amount) - money.to_minor(str(promotion["value"]))
++    return max(price, 1)
++
++
++def best(list_amount: int, promotions: list[dict], sku: str, category: str | None, region: str,
++         now: float) -> tuple[int, dict | None]:
++    """(served amount, applied promotion or None): of the promotions in force for the SKU and
++    region, the one that gives the lowest price; on a tie, the lowest promotion id."""
++    amount, applied = int(list_amount), None
++    for promotion in sorted(promotions, key=lambda p: p["promotion_id"]):
++        if targets(promotion, sku, category, region) and active(promotion, now):
++            price = discounted(list_amount, promotion)
++            if applied is None or price < amount:
++                amount, applied = price, promotion
++    return amount, applied
++
++
++def next_boundary(promotions: list[dict], sku: str, category: str | None, now: float) -> int | None:
++    """The next time after `now` at which a promotion for this SKU (in any region) starts or ends."""
++    times = []
++    for promotion in promotions:
++        if any(targets(promotion, sku, category, region) for region in regions.REGIONS):
++            times += [t for t in (int(promotion["starts_at"]), int(promotion["ends_at"])) if t > now]
++    return min(times, default=None)
+diff --git a/deploy/components/projector.py b/deploy/components/projector.py
+index 463b22c..2d4040e 100644
+--- a/deploy/components/projector.py
++++ b/deploy/components/projector.py
+@@ -1,4 +1,4 @@
+-"""Projector: function mf-projector on the prices stream and the price-activations queue; maintains price_cache."""
++"""Projector: function mf-projector on the prices and promotions streams and the price-activations queue; maintains price_cache."""
+ 
+ import functions
+ import support
+@@ -13,5 +13,7 @@ def deploy() -> None:
+     for name in functions.of_component("projector"):
+         functions.deploy(name)
+     support.ensure_mapping("mf-projector", queue_arn, batch_size=10)
++    support.ensure_mapping("mf-projector", support.table_stream_arn("promotions"), batch_size=50,
++                           StartingPosition="LATEST")
+     support.ensure_mapping("mf-projector", support.table_stream_arn("prices"), batch_size=BATCH_SIZE,
+                            StartingPosition="LATEST")
+diff --git a/docs/adr/0009-protected-data.md b/docs/adr/0009-protected-data.md
+index 96ca1aa..d4dec52 100644
+--- a/docs/adr/0009-protected-data.md
++++ b/docs/adr/0009-protected-data.md
+@@ -6,7 +6,7 @@
+ deploys. The operator identity (the one on the workstation, which is also the deploy identity) is
+ denied, by the account's policy:
+ 
+-- item writes on `products`, `prices`, `price_cache`, `import_runs` and `sandbox_deliveries`;
++- item writes on `products`, `prices`, `promotions`, `price_cache`, `import_runs` and `sandbox_deliveries`;
+ - sending to `import-queue` and to the service's other internal queues;
+ - invoking `mf-importer` and `mf-partner-sandbox` directly.
+ 
+@@ -16,6 +16,7 @@ merchandising use, plus the functions built for operations:
+ | To do this | Use |
+ |---|---|
+ | Change or schedule a price, withdraw a scheduled one | `PUT /prices/{sku}`, `DELETE /prices/{sku}` |
++| Create a promotion | `POST /promotions` |
+ | Import a file | `tools/upload_import.py` (S3 upload to `mf-imports/incoming/`) |
+ | Seed an empty account | `tools/seed.py` (invokes `mf-dataops`) |
+ | Recompute the cache | `feedctl cache rebuild` (invokes `mf-projector`) |
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5d2cf8f..5bbcfad 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -24,13 +24,18 @@ seconds; rows written by the importer carry the ISO-8601 instant from the file.
+ `region`, `amount` (minor units), `effective_at`, `source` (`api` or `import`) and, for imports,
+ `import_id`. The table has a stream with old and new images.
+ 
+-**`price_cache`** (key `sku`, sort key `region`): the price in force for a SKU in a concrete
+-region: `amount`, `effective_at`, `source_key` (the `sk` of the row it came from, or
++**`price_cache`** (key `sku`, sort key `region`): the price served for a SKU in a concrete
++region: `amount` (after any promotion), `list_amount` (the row's amount), `promotion_id` (when a
++promotion is applied), `effective_at`, `source_key` (the `sk` of the row it came from, or
+ `list_price`). `GET /prices/{sku}?region=` reads only this table. It is derived data: see
+ `adr/0005-derived-cache.md` and `pricing-precedence.md`.
+ 
+ **`import_runs`** (key `import_id`): one item per import (`adr/0004-import-manifest.md`).
+ 
++**`promotions`** (key `promotion_id`): one item per promotion: `sku` or `category`, `region`,
++`kind`, `value`, `starts_at`, `ends_at`. The table has a stream, which the projector reads to
++recompute the SKUs a new promotion concerns.
++
+ **`activations`** (key `shard`, sort key `due_key`): one item per scheduled price that has not
+ taken effect yet, sorted by due time (`adr/0010-scheduled-prices.md`).
+ 
+diff --git a/docs/pricing-precedence.md b/docs/pricing-precedence.md
+index 68f573c..575e341 100644
+--- a/docs/pricing-precedence.md
++++ b/docs/pricing-precedence.md
+@@ -14,12 +14,38 @@ rules are implemented once, in `common/pricing.py`; the projector, the cache reb
+ 3. **No rows.** A SKU with no candidate row is served from its product's `list_price`
+    (`source_key` `list_price`); without that, it has no price and the API answers 404.
+ 
+-The served `amount` is the row's amount, in minor units.
++The row in force gives the *list* amount, in minor units. What is served is the list amount less
++the best promotion in force (next section); without one, the list amount itself.
+ 
+ `GET /prices/{sku}` also reports `next`: the first scheduled row that will be the row in force
+ when its time comes (`pricing.upcoming`). It is information about the schedule, read from the
+ rows when the request is made; it is not part of the cache.
+ 
++## Promotions
++
++A promotion (`POST /promotions`, table `promotions`) is a discount for a period:
++
++- **Target.** One SKU, or every product of one `category`.
++- **Region.** One region, or `*` for all of them.
++- **Period.** From `starts_at` (inclusive) to `ends_at` (exclusive), on the system clock.
++- **Discount.** `kind: percent` takes `value` percent off the list amount; `kind: amount` takes
++  `value` (decimal text in major units) off it.
++
++4. **Applicable.** A promotion applies to (SKU, region) at a given time when its target is the
++   SKU or the SKU's product category, its region is that region or `*`, and the time is inside
++   its period.
++5. **Discounted price.** Percent: `list x (100 - value) / 100`, rounded half to even. Amount:
++   `list - value`. Never less than 1 minor unit.
++6. **Several promotions.** The one that gives the lowest price is applied, alone; discounts do
++   not stack. On a tie, the promotion with the lowest `promotion_id`.
++
++The cache item holds the outcome: `amount` (served), `list_amount` (the row's amount) and
++`promotion_id` when a promotion is applied. `GET /prices/{sku}` reports them as `current`, `list`
++and `applied_promotion`. A promotion starting or ending is one more thing that happens at a set
++time: the SKUs it concerns are recomputed then, through the same activations that bring scheduled
++prices into force (`adr/0010-scheduled-prices.md`). A change of the underlying price while a
++promotion is in force is discounted like any other.
++
+ ## Rounding
+ 
+ Wherever an amount has to be rounded to a whole number of minor units (decimal input with more
+diff --git a/docs/runbooks/promotions.md b/docs/runbooks/promotions.md
+new file mode 100644
+index 0000000..0ceb85f
+--- /dev/null
++++ b/docs/runbooks/promotions.md
+@@ -0,0 +1,18 @@
++# Runbook: promotions
++
++```sh
++API=$(aws apigateway get-rest-apis --query "items[?name=='CatalogAPI'].id" --output text)
++U=http://localstack:4566/restapis/$API/prod/_user_request_
++NOW=$(date +%s)
++curl -s -X POST "$U/promotions" -H 'content-type: application/json' -d "{\"sku\": \"SKU-00020\", \"region\": \"us\", \
++     \"kind\": \"percent\", \"value\": \"15\", \"starts_at\": $NOW, \"ends_at\": $((NOW + 120))}"
++curl -s "$U/prices/SKU-00020?region=us"          # current, list, applied_promotion
++bin/feedctl show-price SKU-00020                 # what the rules say and what the cache serves
++```
++
++A promotion for a category applies to the products whose `category` in `products` is that
++category. What applies when, and how discounts are computed and rounded:
++`docs/pricing-precedence.md`. Promotions start and end through activations; to watch one end
++without waiting, move the clock and run `mf-tick` once (`test-clock.md`).
++
++Promotions cannot be edited or deleted through the API. To stop one early, ask the pricing desk.
+diff --git a/iam/mf-catalog-role.json b/iam/mf-catalog-role.json
+index df57ffc..c5af9ce 100644
+--- a/iam/mf-catalog-role.json
++++ b/iam/mf-catalog-role.json
+@@ -47,6 +47,17 @@
+         "arn:aws:dynamodb:us-east-1:000000000000:table/price_cache",
+         "arn:aws:dynamodb:us-east-1:000000000000:table/products"
+       ]
++    },
++    {
++      "Sid": "WritePromotions",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:PutItem",
++        "dynamodb:Scan"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/promotions"
++      ]
+     }
+   ]
+ }
+diff --git a/iam/mf-projector-role.json b/iam/mf-projector-role.json
+index 06a167e..716dcad 100644
+--- a/iam/mf-projector-role.json
++++ b/iam/mf-projector-role.json
+@@ -90,6 +90,21 @@
+       "Resource": [
+         "arn:aws:dynamodb:us-east-1:000000000000:table/activations"
+       ]
++    },
++    {
++      "Sid": "ReadPromotions",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:Scan",
++        "dynamodb:DescribeStream",
++        "dynamodb:GetRecords",
++        "dynamodb:GetShardIterator",
++        "dynamodb:ListStreams"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/promotions",
++        "arn:aws:dynamodb:us-east-1:000000000000:table/promotions/stream/*"
++      ]
+     }
+   ]
+ }
+diff --git a/infra/tables.yaml b/infra/tables.yaml
+index fce5959..65f8d6b 100644
+--- a/infra/tables.yaml
++++ b/infra/tables.yaml
+@@ -17,6 +17,9 @@ tables:
+   activations:
+     key: shard
+     sort: due_key
++  promotions:
++    key: promotion_id
++    stream: NEW_AND_OLD_IMAGES
+   sandbox_deliveries:
+     key: partner_id
+     sort: received
+diff --git a/services/catalog/operations.py b/services/catalog/operations.py
+index 104215c..3a2282c 100644
+--- a/services/catalog/operations.py
++++ b/services/catalog/operations.py
+@@ -1,6 +1,6 @@
+ """Route table and request schemas of mf-catalog.
+ 
+-Generated by `feedctl build-api` from api/openapi.yaml (contract 1.5.0). Do not edit.
++Generated by `feedctl build-api` from api/openapi.yaml (contract 1.6.0). Do not edit.
+ """
+ 
+ ROUTES = {
+@@ -24,9 +24,48 @@ ROUTES = {
+         'handler': 'delete_price',
+         'request_model': None,
+     },
++    ('POST', '/promotions'): {
++        'operation': 'postPromotion',
++        'handler': 'post_promotion',
++        'request_model': 'PostPromotionRequest',
++    },
+ }
+ 
+ SCHEMAS = {
++    'PostPromotionRequest': {
++        'type': 'object',
++        'additionalProperties': False,
++        'required': ['region', 'kind', 'value', 'starts_at', 'ends_at'],
++        'properties': {
++            'sku': {
++                'type': 'string',
++            },
++            'category': {
++                'type': 'string',
++                'minLength': 1,
++            },
++            'region': {
++                'type': 'string',
++                'enum': ['*', 'us', 'eu', 'jp'],
++            },
++            'kind': {
++                'type': 'string',
++                'enum': ['percent', 'amount'],
++            },
++            'value': {
++                'type': 'string',
++                'pattern': '^[0-9]{1,15}(\\.[0-9]{1,6})?$',
++            },
++            'starts_at': {
++                'type': 'integer',
++                'minimum': 0,
++            },
++            'ends_at': {
++                'type': 'integer',
++                'minimum': 0,
++            },
++        },
++    },
+     'PutPriceRequest': {
+         'type': 'object',
+         'additionalProperties': False,
+diff --git a/services/catalog/ops.py b/services/catalog/ops.py
+index ba4677f..e9f935b 100644
+--- a/services/catalog/ops.py
++++ b/services/catalog/ops.py
+@@ -1,6 +1,9 @@
+ """The operations of the pricing API. Each takes a Request and returns (status, body)."""
+ 
+-from common import cache, clients, clock, config, keys, money, pricing, validation
++import uuid
++from decimal import Decimal
++
++from common import cache, clients, clock, config, keys, money, pricing, promotions, validation
+ 
+ 
+ def _effective_at(value):
+@@ -47,8 +50,12 @@ def get_price(request):
+         if upcoming:
+             body["next"] = upcoming
+         return 404, body
+-    body = {"sku": sku, "region": region, "current": int(item["amount"]),
++    category = (clients.table(config.PRODUCTS).get_item(Key={"sku": sku}).get("Item") or {}).get("category")
++    amount, applied = promotions.best(int(item["amount"]), promotions.load_all(), sku, category, region, clock.now())
++    body = {"sku": sku, "region": region, "current": amount, "list": int(item["amount"]),
+             "effective_at": _effective_at(item["effective_at"])}
++    if applied is not None:
++        body["applied_promotion"] = applied["promotion_id"]
+     if upcoming:
+         body["next"] = upcoming
+     return 200, body
+@@ -69,6 +76,32 @@ def delete_price(request):
+     return 200, {"sku": sku, "region": scope, "withdrawn": _effective_at(row["effective_at"])}
+ 
+ 
++def post_promotion(request):
++    """POST /promotions: a discount on one SKU or one category, in a region or everywhere, for a
++    period."""
++    body = request.body
++    if bool(body.get("sku")) == bool(body.get("category")):
++        raise validation.Invalid("bad_target", "give exactly one of sku and category")
++    promotion = {"region": validation.scope(body["region"]), "kind": body["kind"], "value": body["value"],
++                 "starts_at": int(body["starts_at"]), "ends_at": int(body["ends_at"])}
++    if body.get("sku"):
++        promotion["sku"] = validation.sku(body["sku"])
++    else:
++        promotion["category"] = body["category"]
++    try:
++        value = money.parse_decimal(body["value"])
++    except ValueError:
++        raise validation.Invalid("bad_value", repr(body["value"])) from None
++    if value <= 0 or (body["kind"] == "percent" and value > Decimal(100)):
++        raise validation.Invalid("bad_value", repr(body["value"]))
++    if promotion["ends_at"] <= promotion["starts_at"]:
++        raise validation.Invalid("bad_period", "ends_at must be after starts_at")
++    promotion["promotion_id"] = f"promo-{uuid.uuid4().hex[:12]}"
++    promotion["created_at"] = clock.iso()
++    clients.table(config.PROMOTIONS).put_item(Item=promotion)
++    return 201, promotion
++
++
+ def get_legacy_price(request):
+     """GET /legacy/price/{sku}: the product's list price, as the old storefront reads it."""
+     sku = validation.sku(request.path.get("sku"))
+diff --git a/services/dataops/seed.py b/services/dataops/seed.py
+index 9749a73..a491136 100644
+--- a/services/dataops/seed.py
++++ b/services/dataops/seed.py
+@@ -42,10 +42,9 @@ def run(event: dict) -> dict:
+     for product in products:
+         for region in regions.REGIONS:
+             row = pricing.current(rows_by_sku.get(product["sku"], []), region, now)
+-            if row is not None:
+-                cache_items.append(pricing.cache_item(product["sku"], region, row, stamp))
+-            else:
+-                cache_items.append(pricing.fallback_item(product["sku"], region, product["list_price"], stamp))
++            if row is None:
++                row = pricing.list_price_row(product["list_price"])
++            cache_items.append(pricing.served(product["sku"], region, row, [], product["category"], now, stamp))
+     started = time.monotonic()
+     counts = {
+         "products": _write(config.PRODUCTS, products),
+diff --git a/services/projector/activation.py b/services/projector/activation.py
+index f7ab8dc..6a8b635 100644
+--- a/services/projector/activation.py
++++ b/services/projector/activation.py
+@@ -8,6 +8,7 @@ import stream
+ 
+ 
+ def process(messages: list[dict]) -> dict:
++    context = stream.Context()
+     activated = requeued = 0
+     for message in messages:
+         body = json.loads(message["body"])
+@@ -18,7 +19,8 @@ def process(messages: list[dict]) -> dict:
+             activations.send(sku, due, now)
+             requeued += 1
+             continue
+-        stream.refresh(sku)
++        context.now, context.stamp = now, clock.iso(now)
++        stream.refresh(sku, context)
+         activations.done(sku, now)
+         activated += 1
+         log.emit("activated", sku=sku, due=due)
+diff --git a/services/projector/handler.py b/services/projector/handler.py
+index 1582912..02e3f55 100644
+--- a/services/projector/handler.py
++++ b/services/projector/handler.py
+@@ -1,8 +1,8 @@
+-"""mf-projector: keeps price_cache in step with the prices table.
++"""mf-projector: keeps price_cache in step with the prices and promotions tables.
+ 
+-Invoked by the prices stream with change records, by the price-activations queue when a scheduled
+-price is due, and directly with {"op": "rebuild"} by `feedctl cache rebuild`. It is the only
+-writer of the cache (docs/adr/0005-derived-cache.md).
++Invoked by the prices stream and the promotions stream with change records, by the
++price-activations queue when something scheduled is due, and directly with {"op": "rebuild"} by
++`feedctl cache rebuild`. It is the only writer of the cache (docs/adr/0005-derived-cache.md).
+ """
+ 
+ from runtime import layers
+@@ -10,6 +10,7 @@ from runtime import layers
+ layers.load()
+ 
+ import activation  # noqa: E402
++import promotion_stream  # noqa: E402
+ import rebuild  # noqa: E402
+ import stream  # noqa: E402
+ 
+@@ -19,6 +20,8 @@ def handle(event, context):
+     if records:
+         if records[0].get("eventSource") == "aws:sqs":
+             return activation.process(records)
++        if ":table/promotions/" in records[0].get("eventSourceARN", ""):
++            return promotion_stream.process(records)
+         return stream.process(records)
+     if event.get("op") == "rebuild":
+         return rebuild.run(event)
+diff --git a/services/projector/promotion_stream.py b/services/projector/promotion_stream.py
+new file mode 100644
+index 0000000..8532c5e
+--- /dev/null
++++ b/services/projector/promotion_stream.py
+@@ -0,0 +1,34 @@
++"""Change records of the promotions table -> recompute the SKUs a promotion concerns."""
++
++from boto3.dynamodb.conditions import Attr
++
++from common import clients, config, log
++
++import stream
++
++
++def _skus_of(promotion: dict) -> list[str]:
++    if promotion.get("sku"):
++        return [promotion["sku"]]
++    table = clients.table(config.PRODUCTS)
++    skus, args = [], {"FilterExpression": Attr("category").eq(promotion.get("category")), "ProjectionExpression": "sku"}
++    while True:
++        page = table.scan(**args)
++        skus += [item["sku"] for item in page["Items"]]
++        if "LastEvaluatedKey" not in page:
++            return skus
++        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++
++
++def process(records: list[dict]) -> dict:
++    context = stream.Context()
++    skus: list[str] = []
++    for record in records:
++        image = record["dynamodb"].get("NewImage") or record["dynamodb"].get("OldImage") or {}
++        for sku in _skus_of(stream.plain(image)):
++            if sku not in skus:
++                skus.append(sku)
++    for sku in skus:
++        stream.refresh(sku, context)
++    log.emit("promotion_batch", records=len(records), skus=len(skus))
++    return {"records": len(records), "skus": len(skus)}
+diff --git a/services/projector/rebuild.py b/services/projector/rebuild.py
+index f7bd838..42eb2ac 100644
+--- a/services/projector/rebuild.py
++++ b/services/projector/rebuild.py
+@@ -1,31 +1,30 @@
+-"""`feedctl cache rebuild`: recompute price_cache from the prices table."""
++"""`feedctl cache rebuild`: recompute price_cache from the prices table and the promotions."""
+ 
+-from common import cache, clients, clock, config, log, pricing, regions
++from common import cache, clients, clock, config, log, pricing, promotions, regions
+ 
+ 
+ def run(event: dict) -> dict:
+     rows_by_sku: dict[str, list[dict]] = {}
+     for row in clients.table(config.PRICES).scan()["Items"]:
+         rows_by_sku.setdefault(row["sku"], []).append(row)
+-    list_prices = {
+-        product["sku"]: product["list_price"]
+-        for product in clients.table(config.PRODUCTS).scan(ProjectionExpression="sku, list_price")["Items"]
+-        if "list_price" in product
+-    }
++    products = {product["sku"]: product for product in
++                clients.table(config.PRODUCTS).scan(ProjectionExpression="sku, list_price, category")["Items"]}
++    on_record = []
+     now = clock.now()
+     stamp = clock.iso(now)
+     written = 0
++    skus = sorted(set(rows_by_sku) | {sku for sku, product in products.items() if "list_price" in product})
+     with cache.table().batch_writer() as writer:
+-        for sku in sorted(set(rows_by_sku) | set(list_prices)):
++        for sku in skus:
++            product = products.get(sku, {})
+             for region in regions.REGIONS:
+                 row = pricing.current(rows_by_sku.get(sku, []), region, now)
+-                if row is not None:
+-                    writer.put_item(Item=pricing.cache_item(sku, region, row, stamp))
+-                elif sku in list_prices:
+-                    writer.put_item(Item=pricing.fallback_item(sku, region, list_prices[sku], stamp))
+-                else:
++                if row is None and "list_price" in product:
++                    row = pricing.list_price_row(product["list_price"])
++                if row is None:
+                     continue
++                writer.put_item(Item=pricing.served(sku, region, row, on_record, product.get("category"), now, stamp))
+                 written += 1
+-    result = {"skus": len(set(rows_by_sku) | set(list_prices)), "written": written}
++    result = {"skus": len(skus), "written": written}
+     log.emit("cache_rebuild", **result)
+     return result
+diff --git a/services/projector/stream.py b/services/projector/stream.py
+index 2c89f13..5dded58 100644
+--- a/services/projector/stream.py
++++ b/services/projector/stream.py
+@@ -3,20 +3,48 @@
+ from boto3.dynamodb.types import TypeDeserializer
+ from botocore.exceptions import ClientError
+ 
+-from common import activations, cache, clients, clock, config, log, pricing, regions
++from common import activations, cache, clients, clock, config, log, pricing, promotions, regions
+ 
+ _deserializer = TypeDeserializer()
+ 
+ 
+-def _plain(image: dict) -> dict:
++def plain(image: dict) -> dict:
+     return {name: _deserializer.deserialize(value) for name, value in image.items()}
+ 
+ 
++class Context:
++    """What one invocation needs to price SKUs: the promotions on record and product categories,
++    each read once."""
++
++    def __init__(self):
++        self.now = clock.now()
++        self.stamp = clock.iso(self.now)
++        self._promotions = None
++        self._categories: dict[str, str | None] = {}
++        self._products: dict[str, dict] = {}
++
++    @property
++    def promotions(self) -> list[dict]:
++        return []
++
++    def product(self, sku: str) -> dict:
++        if sku not in self._products:
++            self._products[sku] = clients.table(config.PRODUCTS).get_item(Key={"sku": sku}).get("Item") or {}
++        return self._products[sku]
++
++    def category(self, sku: str) -> str | None:
++        """The product's category; not looked up while no promotion on record is for a category."""
++        if not any(promotion.get("category") for promotion in self.promotions):
++            return None
++        return self.product(sku).get("category")
++
++
+ def process(records: list[dict]) -> dict:
++    context = Context()
+     applied = skipped = 0
+     for record in records:
+         try:
+-            applied += apply(record)
++            applied += apply(record, context)
+         except ClientError as exc:
+             skipped += 1
+             log.emit("cache_write_failed", keys=record["dynamodb"].get("Keys"),
+@@ -25,14 +53,20 @@ def process(records: list[dict]) -> dict:
+     return {"records": len(records), "applied": applied, "skipped": skipped}
+ 
+ 
+-def apply(record: dict) -> int:
++def _schedule_promotion_boundary(sku: str, context: Context) -> None:
++    """Have the SKU recomputed when the next promotion that concerns it starts or ends."""
++    boundary = promotions.next_boundary(context.promotions, sku, context.category(sku), context.now)
++    if boundary is not None:
++        activations.schedule(sku, boundary)
++
++
++def apply(record: dict, context: Context) -> int:
+     """Bring the cache in line with one change record. Returns the number of cache items written."""
+-    sku = _plain(record["dynamodb"]["Keys"])["sku"]
++    sku = plain(record["dynamodb"]["Keys"])["sku"]
+     if record["eventName"] == "REMOVE":
+-        return refresh(sku)
+-    row = _plain(record["dynamodb"]["NewImage"])
+-    now = clock.now()
+-    if not pricing.in_effect(row, now):
++        return refresh(sku, context)
++    row = plain(record["dynamodb"]["NewImage"])
++    if not pricing.in_effect(row, context.now):
+         # Not in force yet: nothing to serve, only something to do when its time comes.
+         activations.schedule(sku, pricing.instant(row))
+         return 0
+@@ -40,32 +74,27 @@ def apply(record: dict) -> int:
+         targets = [row["region"]]
+     else:
+         rows = pricing.load_rows(clients.table(config.PRICES), sku)
+-        targets = [region for region in regions.REGIONS if not pricing.has_regional_row(rows, region, now)]
+-    stamp = clock.iso(now)
++        targets = [region for region in regions.REGIONS if not pricing.has_regional_row(rows, region, context.now)]
+     for region in targets:
+-        cache.put(pricing.cache_item(sku, region, row, stamp))
++        cache.put(pricing.served(sku, region, row, context.promotions, context.category(sku), context.now, context.stamp))
++    _schedule_promotion_boundary(sku, context)
+     return len(targets)
+ 
+ 
+-def refresh(sku: str) -> int:
+-    """Recompute the cache items of a SKU from its rows; a SKU without rows in effect is served
+-    from the product's list price."""
++def refresh(sku: str, context: Context | None = None) -> int:
++    """Recompute the cache items of a SKU from its rows and the promotions in force; a SKU
++    without rows in effect is served from the product's list price."""
++    context = context or Context()
+     rows = pricing.load_rows(clients.table(config.PRICES), sku)
+-    now = clock.now()
+-    stamp = clock.iso(now)
+     written = 0
+-    product = None
+     for region in regions.REGIONS:
+-        row = pricing.current(rows, region, now)
+-        if row is not None:
+-            cache.put(pricing.cache_item(sku, region, row, stamp))
+-            written += 1
+-            continue
+-        if product is None:
+-            product = clients.table(config.PRODUCTS).get_item(Key={"sku": sku}).get("Item") or {}
+-        if "list_price" in product:
+-            cache.put(pricing.fallback_item(sku, region, product["list_price"], stamp))
+-            written += 1
+-        else:
++        row = pricing.current(rows, region, context.now)
++        if row is None and "list_price" in context.product(sku):
++            row = pricing.list_price_row(context.product(sku)["list_price"])
++        if row is None:
+             cache.delete(sku, region)
++            continue
++        cache.put(pricing.served(sku, region, row, context.promotions, context.category(sku), context.now, context.stamp))
++        written += 1
++    _schedule_promotion_boundary(sku, context)
+     return written
+diff --git a/tests/test_promotions.py b/tests/test_promotions.py
+new file mode 100644
+index 0000000..95addd6
+--- /dev/null
++++ b/tests/test_promotions.py
+@@ -0,0 +1,39 @@
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import promotions  # noqa: E402
++
++NOW = 1_760_000_000
++
++
++def promo(promotion_id, kind, value, **fields):
++    return {"promotion_id": promotion_id, "kind": kind, "value": value, "region": "*",
++            "starts_at": NOW - 60, "ends_at": NOW + 60, **fields}
++
++
++class PromotionTest(unittest.TestCase):
++    def test_percent(self):
++        self.assertEqual(promotions.discounted(1999, promo("p", "percent", "15")), 1699)
++
++    def test_amount_never_below_one(self):
++        self.assertEqual(promotions.discounted(500, promo("p", "amount", "9.00")), 1)
++        self.assertEqual(promotions.discounted(500, promo("p", "amount", "1.20")), 380)
++
++    def test_lowest_price_wins(self):
++        on_record = [promo("p1", "percent", "10", category="audio"), promo("p2", "amount", "3.00", sku="SKU-1")]
++        amount, applied = promotions.best(2000, on_record, "SKU-1", "audio", "us", NOW)
++        self.assertEqual((amount, applied["promotion_id"]), (1700, "p2"))
++
++    def test_only_while_active_and_in_region(self):
++        on_record = [promo("p1", "percent", "50", sku="SKU-1", region="eu"),
++                     promo("p2", "percent", "50", sku="SKU-1", starts_at=NOW + 10)]
++        self.assertEqual(promotions.best(1000, on_record, "SKU-1", None, "us", NOW), (1000, None))
++        self.assertEqual(promotions.best(1000, on_record, "SKU-1", None, "eu", NOW)[0], 500)
++        self.assertEqual(promotions.next_boundary(on_record, "SKU-1", None, NOW), NOW + 10)
++
++
++if __name__ == "__main__":
++    unittest.main()

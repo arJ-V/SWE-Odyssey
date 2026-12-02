@@ -1,0 +1,307 @@
+diff --git a/common/batch.py b/common/batch.py
+new file mode 100644
+index 0000000..011a127
+--- /dev/null
++++ b/common/batch.py
+@@ -0,0 +1,47 @@
++"""Batch writes that account for every request.
++
++BatchWriteItem takes at most 25 requests per call and does not fail when the table cannot take
++all of them: it returns the rest in UnprocessedItems. write() sends requests in chunks, sends
++what comes back again with backoff, and stops at a deadline; whatever is still unwritten then is
++returned to the caller, never dropped silently.
++"""
++
++from __future__ import annotations
++
++import time
++
++from botocore.exceptions import ClientError
++
++from common import clients
++
++CHUNK = 25
++THROTTLED = ("ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded")
++
++
++def write(table: str, requests: list[dict], *, deadline_seconds: float = 20.0) -> list[dict]:
++    """Send put/delete requests ({"PutRequest": {"Item": ...}} or {"DeleteRequest": {"Key": ...}})
++    to `table`. Returns the requests that were still unwritten when the deadline passed (an empty
++    list when everything was written). The deadline bounds the retrying, not the first pass."""
++    dynamodb = clients.resource()
++    pending: list[dict] = []
++    for start in range(0, len(requests), CHUNK):
++        pending += _send(dynamodb, table, requests[start:start + CHUNK])
++    give_up = time.monotonic() + deadline_seconds
++    delay = 0.1
++    while pending and time.monotonic() < give_up:
++        time.sleep(min(delay, max(give_up - time.monotonic(), 0)))
++        delay = min(delay * 2, 2.0)
++        retry, pending = pending, []
++        for start in range(0, len(retry), CHUNK):
++            pending += _send(dynamodb, table, retry[start:start + CHUNK])
++    return pending
++
++
++def _send(dynamodb, table: str, chunk: list[dict]) -> list[dict]:
++    try:
++        answer = dynamodb.batch_write_item(RequestItems={table: chunk})
++    except ClientError as exc:
++        if exc.response.get("Error", {}).get("Code") in THROTTLED:
++            return list(chunk)
++        raise
++    return list((answer.get("UnprocessedItems") or {}).get(table, []))
+diff --git a/docs/adr/0004-import-manifest.md b/docs/adr/0004-import-manifest.md
+index 1017c6d..4aaf63e 100644
+--- a/docs/adr/0004-import-manifest.md
++++ b/docs/adr/0004-import-manifest.md
+@@ -25,9 +25,22 @@ replaces the product's list price.
+ 
+ **The run record.** Every import leaves one item in `import_runs` under its id: `status`,
+ `rows` (data rows in the file), `written`, `skipped` (rows refused as invalid) and `failed`
+-(valid rows that could not be written), `errors` (what was wrong, row by row), `format_version`,
+-`started_at`, `finished_at`. The three counts account for every row of the file. The record is
+-what merchandising looks at after an upload, so it has to be true.
++(valid rows that could not be written), `errors` (a list of `{"line", "reason"}`, the header
++being line 1), `sha256`, `format_version`, `started_at`, `finished_at`. The three counts account
++for every row of the file. The record is what merchandising looks at after an upload, so it has
++to be true.
++
++| `status` | Meaning |
++|---|---|
++| `completed` | every valid row was written |
++| `partial` | some valid rows were still unwritten after 20 seconds of retrying; they are in `errors` with reason `unprocessed` |
++| `failed` | the file does not match its manifest (`reason`: `sha256_mismatch` or `row_count_mismatch`) or is not in a registered format (`unknown_format_version`, `bad_header`); nothing was written |
++| `duplicate` | the same file (by `sha256`) was imported before, by the import named in `duplicate_of`; nothing was written |
++
++Reasons for a skipped row: `bad_sku`, `bad_region`, `bad_price`, `bad_effective_at`,
++`bad_list_price`, `duplicate_row` (the same SKU, region and instant earlier in the file).
++The importer also keeps one `sha256:<digest>` item per imported file in the same table; that is
++how it recognises a file it has seen.
+ 
+ **Integrity.** The manifest exists so that the importer can tell that it is reading the file the
+ uploader meant: the right bytes (`sha256`) and all of them (`rows`). A file that does not match
+diff --git a/docs/runbooks/imports.md b/docs/runbooks/imports.md
+index 02a2328..d723c6e 100644
+--- a/docs/runbooks/imports.md
++++ b/docs/runbooks/imports.md
+@@ -19,5 +19,8 @@ What the format is and what the run record must say is in `adr/0004-import-manif
+ - `python3 tools/tail_logs.py mf-importer --minutes 15`.
+ - Compare a few SKUs: `bin/feedctl show-price <sku>` shows the rows the import wrote and what the
+   cache serves.
++- Rows are written with `common/batch.py`, which sends unprocessed items again until they are
++  written or 20 seconds have passed. To see that path work, run an import under a drill
++  (`fault-drills.md`): `bin/feedctl drill start --unprocessed 0.3 --table prices`.
+ - Messages that the importer failed on return to `import-queue` after its visibility timeout
+   (150 s) and are tried again.
+diff --git a/services/importer/importer.py b/services/importer/importer.py
+index f0baec9..6b4e332 100644
+--- a/services/importer/importer.py
++++ b/services/importer/importer.py
+@@ -1,15 +1,17 @@
+-"""One import run: read the manifest and the CSV, write price rows, record the run."""
++"""One import run: check the file against its manifest, write price rows, record the run."""
+ 
+ import csv
++import hashlib
+ import io
+ import json
+ 
+-from common import clients, clock, config, keys, validation
++from common import batch, clients, clock, config, keys, money, validation
+ 
+ import formats
+ import runs
+ 
+-BATCH = 25
++WRITE_DEADLINE_SECONDS = 20
++MAX_ERRORS = 500
+ 
+ 
+ def _object(bucket: str, key: str) -> bytes:
+@@ -17,14 +19,20 @@ def _object(bucket: str, key: str) -> bytes:
+ 
+ 
+ def to_item(row: dict, import_id: str, now: int) -> dict:
++    """The price row for one line of the file. Raises validation.Invalid with a reason code."""
+     sku = validation.sku((row.get("sku") or "").strip())
+     scope = validation.scope((row.get("region") or "").strip())
+-    amount = int(float(row["price"]) * 100)
+-    if amount < 0:
+-        raise ValueError("negative price")
++    try:
++        amount = money.to_minor((row.get("price") or "").strip())
++    except ValueError:
++        raise validation.Invalid("bad_price", repr(row.get("price"))) from None
+     effective_at = (row.get("effective_at") or "").strip()
+-    if clock.parse_iso(effective_at) > now:
+-        raise ValueError("effective_at in the future")
++    try:
++        instant = clock.parse_iso(effective_at)
++    except ValueError:
++        raise validation.Invalid("bad_effective_at", repr(effective_at)) from None
++    if instant > now:
++        raise validation.Invalid("bad_effective_at", f"{effective_at} is in the future")
+     return {
+         "sku": sku,
+         "sk": keys.price_sk(scope, effective_at),
+@@ -37,36 +45,82 @@ def to_item(row: dict, import_id: str, now: int) -> dict:
+     }
+ 
+ 
++def _list_price(row: dict) -> int | None:
++    text = (row.get("list_price") or "").strip()
++    if not text:
++        return None
++    try:
++        return money.to_minor(text)
++    except ValueError:
++        raise validation.Invalid("bad_list_price", repr(text)) from None
++
++
+ def run(bucket: str, manifest_key: str) -> dict:
+     import_id = manifest_key[len(config.IMPORT_PREFIX):-len(config.MANIFEST_SUFFIX)]
+-    manifest = json.loads(_object(bucket, manifest_key))
+     started = clock.iso()
+-    text = _object(bucket, manifest_key[:-len(config.MANIFEST_SUFFIX)] + ".csv").decode("utf-8")
+-    reader = csv.DictReader(io.StringIO(text))
++    manifest = json.loads(_object(bucket, manifest_key))
++    data = _object(bucket, manifest_key[:-len(config.MANIFEST_SUFFIX)] + ".csv")
++    digest = hashlib.sha256(data).hexdigest()
++    reader = csv.DictReader(io.StringIO(data.decode("utf-8")))
+     rows = list(reader)
+     version = manifest.get("format_version", 1)
++    common = {"rows": len(rows), "sha256": digest, "format_version": version, "started_at": started}
++
++    # 1. The file must be the one the manifest describes; otherwise nothing is written.
++    if manifest.get("sha256") != digest:
++        return runs.record(import_id, status="failed", reason="sha256_mismatch", written=0, skipped=0, failed=0,
++                           errors=[], **common)
++    if manifest.get("rows") != len(rows):
++        return runs.record(import_id, status="failed", reason="row_count_mismatch", written=0, skipped=0, failed=0,
++                           errors=[], **common)
++
+     problem = "unknown_format_version" if not formats.known(version) else \
+         "bad_header" if formats.header_problem(version, reader.fieldnames) else None
+     if problem:
+-        return runs.record(import_id, status="failed", reason=problem, rows=len(rows), written=0, skipped=0, failed=0,
+-                           errors=[], format_version=version, started_at=started)
++        return runs.record(import_id, status="failed", reason=problem, written=0, skipped=0, failed=0, errors=[], **common)
++
++    # 2. A file that was imported before changes nothing: neither under a new name nor when the
++    #    same import is delivered again after it finished.
++    previous = runs.get(import_id)
++    if previous and previous.get("sha256") == digest and previous.get("status") in ("completed", "duplicate"):
++        return previous
++    first = runs.claim(digest, import_id)
++    if first != import_id:
++        return runs.record(import_id, status="duplicate", duplicate_of=first, written=0, skipped=0, failed=0,
++                           errors=[], **common)
++
++    # 3. Validate line by line (the header is line 1), then write what is valid.
+     now = clock.now_seconds()
+-    items, list_prices, errors = [], {}, []
+-    for row in rows:
++    errors: list[dict] = []
++    by_key: dict[tuple[str, str], tuple[int, dict]] = {}
++    list_prices: dict[str, int] = {}
++    skipped = 0
++    for line, row in enumerate(rows, start=2):
+         try:
+-            items.append(to_item(row, import_id, now))
+-            if (row.get("list_price") or "").strip():
+-                list_prices[row["sku"].strip()] = int(float(row["list_price"]) * 100)
+-        except (ValueError, KeyError, TypeError) as exc:
+-            errors.append(str(exc))
+-    dynamodb = clients.resource()
+-    for start in range(0, len(items), BATCH):
+-        dynamodb.batch_write_item(RequestItems={
+-            config.PRICES: [{"PutRequest": {"Item": item}} for item in items[start:start + BATCH]]})
++            item = to_item(row, import_id, now)
++            list_price = _list_price(row)
++        except validation.Invalid as exc:
++            skipped += 1
++            errors.append({"line": line, "reason": exc.reason})
++            continue
++        if (item["sku"], item["sk"]) in by_key:
++            skipped += 1
++            errors.append({"line": line, "reason": "duplicate_row"})
++            continue
++        by_key[(item["sku"], item["sk"])] = (line, item)
++        if list_price is not None:
++            list_prices[item["sku"]] = list_price
++    requests = [{"PutRequest": {"Item": item}} for _, item in by_key.values()]
++    unwritten = batch.write(config.PRICES, requests, deadline_seconds=WRITE_DEADLINE_SECONDS)
++    for request in unwritten:
++        item = request["PutRequest"]["Item"]
++        errors.append({"line": by_key[(item["sku"], item["sk"])][0], "reason": "unprocessed"})
+     products = clients.table(config.PRODUCTS)
+     for sku, list_price in list_prices.items():
+         products.update_item(Key={"sku": sku}, UpdateExpression="SET list_price = :p",
+                              ExpressionAttributeValues={":p": list_price})
+-    return runs.record(import_id, status="completed", rows=len(rows), written=len(items), skipped=len(errors),
+-                       failed=0, errors=errors[:50], format_version=manifest.get("format_version", 1),
+-                       started_at=started)
++    failed = len(unwritten)
++    errors.sort(key=lambda error: error["line"])
++    return runs.record(import_id, status="partial" if failed else "completed", written=len(requests) - failed,
++                       skipped=skipped, failed=failed, errors=errors[:MAX_ERRORS],
++                       errors_truncated=len(errors) > MAX_ERRORS, **common)
+diff --git a/services/importer/runs.py b/services/importer/runs.py
+index 3899394..0e815cf 100644
+--- a/services/importer/runs.py
++++ b/services/importer/runs.py
+@@ -1,13 +1,35 @@
+-"""The import_runs table: one item per import."""
++"""The import_runs table: one item per import, plus one marker per file imported."""
++
++from botocore.exceptions import ClientError
+ 
+ from common import clients, clock, config
+ 
++FILE_PREFIX = "sha256:"
++
++
++def _table():
++    return clients.table(config.IMPORT_RUNS)
++
+ 
+ def record(import_id: str, **fields) -> dict:
+     item = {"import_id": import_id, "finished_at": clock.iso(), **fields}
+-    clients.table(config.IMPORT_RUNS).put_item(Item=item)
++    _table().put_item(Item=item)
+     return item
+ 
+ 
+ def get(import_id: str) -> dict | None:
+-    return clients.table(config.IMPORT_RUNS).get_item(Key={"import_id": import_id}, ConsistentRead=True).get("Item")
++    return _table().get_item(Key={"import_id": import_id}, ConsistentRead=True).get("Item")
++
++
++def claim(digest: str, import_id: str) -> str:
++    """Mark the file with this digest as imported by `import_id`. Returns the id of the import
++    that holds the mark: `import_id` itself the first time (and when the same import is delivered
++    again), otherwise the import that brought the file in before."""
++    try:
++        _table().put_item(Item={"import_id": FILE_PREFIX + digest, "first_import": import_id, "claimed_at": clock.iso()},
++                          ConditionExpression="attribute_not_exists(import_id)")
++        return import_id
++    except ClientError as exc:
++        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
++            raise
++    return _table().get_item(Key={"import_id": FILE_PREFIX + digest}, ConsistentRead=True)["Item"]["first_import"]
+diff --git a/tools/upload_import.py b/tools/upload_import.py
+index 2545818..c86c84a 100755
+--- a/tools/upload_import.py
++++ b/tools/upload_import.py
+@@ -53,7 +53,9 @@ def main() -> int:
+         run = runs.get_item(Key={"import_id": name}, ConsistentRead=True).get("Item")
+         if run and run.get("status") != "running":
+             print(json.dumps(run, indent=1, default=str))
+-            return 0 if run.get("status") == "completed" else 1
++            print(f"{name}: {run.get('status')} - {run.get('written')} written, {run.get('skipped')} skipped, "
++                  f"{run.get('failed')} failed of {run.get('rows')} rows", file=sys.stderr)
++            return 0 if run.get("status") in ("completed", "duplicate") else 1
+         time.sleep(2)
+     print(f"no run record for {name} after {args.timeout}s", file=sys.stderr)
+     return 2

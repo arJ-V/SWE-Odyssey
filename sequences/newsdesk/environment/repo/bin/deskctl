@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""deskctl: the newsdesk command-line tool.
+
+    deskctl deploy [--component NAME ...]     deploy everything, or the named components
+    deskctl verify [--json] [--rule ID ...]   check the repository against the house rules
+    deskctl rerender <article_id> | --all     send the live revision of an article (or of every
+                                              published article) through the pipeline again
+    deskctl show-article <article_id>         what the store, the consumers and the site hold for it
+
+Python, no install step: run it as bin/deskctl or python3 bin/deskctl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+for entry in (str(REPO), str(REPO / "tools")):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+
+def cmd_deploy(args) -> int:
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in args.component for x in ("--component", name)] if args.component else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def cmd_rerender(args) -> int:
+    import _ops
+    from common import config
+    if not args.all and not args.article_id:
+        print("rerender needs an article id or --all", file=sys.stderr)
+        return 2
+    request = {"all": True} if args.all else {"article_id": args.article_id}
+    result = _ops.admin(config.CONTENT_FUNCTION, "rerender", **request)
+    print(f"sent {len(result['rerendered'])} article(s) through the pipeline again")
+    return 0
+
+
+def cmd_show_article(args) -> int:
+    import _ops  # noqa: F401
+    from common import aws, config, ddb, paths, site, store
+    article = store.get_article(args.article_id)
+    if article is None:
+        print(f"no article {args.article_id}", file=sys.stderr)
+        return 1
+    live = article.get("live") or {}
+    report = {"article": {k: article.get(k) for k in ("article_id", "section", "slug", "title", "status", "revision",
+                                                       "published_at", "updated_at")},
+              "live_revision": live.get("revision")}
+    states = aws.client("dynamodb").query(
+        TableName=config.RENDER_STATE_TABLE, KeyConditionExpression="article_id = :a",
+        ExpressionAttributeValues={":a": {"S": args.article_id}})["Items"]
+    report["render_state"] = {row["consumer"]: row for row in map(ddb.from_item, states)}
+    if live:
+        directory = paths.article_dir_of(live)
+        report["site"] = sorted(site.list_keys(directory + "/") + site.list_keys(paths.amp_dir(directory) + "/"))
+    terms = aws.client("dynamodb").query(
+        TableName=config.SEARCH_TABLE, IndexName=config.TERMS_BY_ARTICLE_INDEX, Select="COUNT",
+        KeyConditionExpression="article_id = :a", ExpressionAttributeValues={":a": {"S": args.article_id}})
+    report["search_terms"] = terms["Count"]
+    print(json.dumps(report, indent=1, sort_keys=True, default=str))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("--component", action="append", metavar="NAME")
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("rerender", help="send live revisions through the pipeline again")
+    p.add_argument("article_id", nargs="?")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(run=cmd_rerender)
+    p = sub.add_parser("show-article", help="show what is stored, rendered and indexed for an article")
+    p.add_argument("article_id")
+    p.set_defaults(run=cmd_show_article)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

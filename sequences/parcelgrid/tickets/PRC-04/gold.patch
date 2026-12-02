@@ -1,0 +1,1163 @@
+diff --git a/common/publisher.py b/common/publisher.py
+index bed2f80..9478924 100644
+--- a/common/publisher.py
++++ b/common/publisher.py
+@@ -14,9 +14,10 @@ from __future__ import annotations
+ import json
+ 
+ from common import aws, envelope, log, names
++from model import eventtime
+ 
+ SOURCE = "parcelgrid"
+-VERSION = 1
++VERSION = 2
+ 
+ 
+ def status_message(*, parcel_id: str, event: str, status: str, legacy_status: str | None, occurred_at,
+@@ -24,8 +25,8 @@ def status_message(*, parcel_id: str, event: str, status: str, legacy_status: st
+     payload = {"event": event, "status": status, "route_id": route_id or "", "detail": detail or {}}
+     if legacy_status is not None:
+         payload["legacy_status"] = legacy_status
+-    return envelope.build("status", VERSION, parcel_id=parcel_id, occurred_at=occurred_at, source=SOURCE,
+-                          payload=payload)
++    return envelope.build("status", VERSION, parcel_id=parcel_id, occurred_at=eventtime.millis(occurred_at),
++                          source=SOURCE, payload=payload)
+ 
+ 
+ def publish_status(*, severity: str | None = None, **fields) -> str:
+diff --git a/common/timefmt.py b/common/timefmt.py
+index 88a3af4..af8e1c8 100644
+--- a/common/timefmt.py
++++ b/common/timefmt.py
+@@ -2,7 +2,9 @@
+ 
+ from __future__ import annotations
+ 
++from model import eventtime
+ 
+-def clock_utc(occurred_at: str) -> str:
+-    """`HH:MM` (UTC) of an event time such as 2025-03-10T09:41:07Z."""
+-    return occurred_at[11:16]
++
++def clock_utc(occurred_at) -> str:
++    """`HH:MM` (UTC) of an event time, whatever envelope version it came in."""
++    return eventtime.iso(occurred_at)[11:16]
+diff --git a/docs/adr/0009-envelope-v2.md b/docs/adr/0009-envelope-v2.md
+new file mode 100644
+index 0000000..b2c3aea
+--- /dev/null
++++ b/docs/adr/0009-envelope-v2.md
+@@ -0,0 +1,29 @@
++# ADR 0009: Envelope v2 and normalised event time
++
++Status: accepted
++
++## Context
++
++New scanner firmware sends envelope version 2. Two things change: `occurred_at` is epoch
++milliseconds (v1: an ISO-8601 UTC string with whole seconds), and there is a new optional field
++`tz` with the scanner's time zone (an IANA name). Old scanners keep sending v1 for months, so one
++parcel's history mixes both.
++
++A v1 string and a v2 number do not compare. Anything that orders events by the raw `occurred_at`
++breaks the moment the first v2 event arrives (ADR 0005).
++
++## Decision
++
++- Event time is **normalised to epoch milliseconds** before it is stored or compared
++  (`model/eventtime.py`). Wherever it is part of a key it is written with 13 digits, so keys sort
++  by time across versions. The envelope as it arrived stays in the event item's `raw`.
++- Every consumer accepts v1 and v2 (ADR 0002). Status messages are published as v2.
++- The tracking API keeps showing times as ISO-8601 UTC, with milliseconds only when there are
++  any, and adds `local_time` to a history entry when the scanner's zone is known.
++- Items stored before this change are brought to the new form by the backfill `events-sortkey`.
++
++## Consequences
++
++- New code never reads `occurred_at` from an envelope directly; it asks `model/eventtime.py`.
++- Names derived from an event time (for example execution names) use the normalised time to the
++  second, so they are the same for the same instant in either version.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 0cff9ac..36ac4c7 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -12,7 +12,8 @@
+ 
+    `type` is the status the event reports. `occurred_at` is when it happened at the scanner, which
+    can be long before it reaches us: handhelds and some depots upload in batches.
+-   `payload.seq` is the scanner's own counter.
++   `payload.seq` is the scanner's own counter. New firmware sends envelope version 2, with
++   `occurred_at` in epoch milliseconds and the scanner's zone in `tz` (`adr/0009-envelope-v2.md`).
+ 
+ 2. **pg-enricher** reads the stream. It validates the envelope, checks the transition against the
+    status graph (`adr/0003-status-graph.md`), appends the event to the parcel's history and
+@@ -37,7 +38,7 @@
+ A status message is an envelope of type `status`, published by `common/publisher.py`:
+ 
+ ```json
+-{"v": 1, "type": "status", "parcel_id": "PG-000123", "occurred_at": "2025-03-10T09:41:07Z",
++{"v": 2, "type": "status", "parcel_id": "PG-000123", "occurred_at": 1741599667000,
+  "source": "parcelgrid",
+  "payload": {"event": "delivered", "status": "delivered", "legacy_status": "DLVD",
+              "route_id": "RT-102", "detail": {"signed_by": "M. Brandt"}}}
+diff --git a/docs/keys.md b/docs/keys.md
+index e2339cf..4c14366 100644
+--- a/docs/keys.md
++++ b/docs/keys.md
+@@ -13,7 +13,7 @@ a value.
+ 
+ | Entity | Kind | PK | SK | Written by |
+ |---|---|---|---|---|
+-| ParcelEvent | source | `PARCEL#<parcel_id>` | `EVT#<occurred_at>#<source>#<seq>` | pg-enricher, bulk loads |
++| ParcelEvent | source | `PARCEL#<parcel_id>` | `EVT#<occurred_ms>#<source>#<seq>` | pg-enricher, bulk loads |
+ | ParcelState | source | `PARCEL#<parcel_id>` | `STATE` | pg-enricher, bulk loads |
+ | FacilityTrail | derived | `PARCEL#<parcel_id>` | `TRAIL` | pg-projector, pg-rebuilder |
+ | Notice | record | `PARCEL#<parcel_id>` | `NOTICE#<notice_id>` | pg-notifier |
+@@ -29,12 +29,13 @@ system did something once.
+ All of a parcel's items share the partition `PARCEL#<parcel_id>`, so one query returns its state,
+ history, trail, notices and charges. `gridctl show-parcel <id>` prints them.
+ 
+-**ParcelEvent.** `<occurred_at>` is the event time from the envelope, `<source>` the scanner and
+-`<seq>` the scanner's own counter (`payload.seq`), written with six digits. A parcel's history is
+-its `EVT#` items in sort-key order. Attributes: `type`, `status` (the status the event reports),
+-`occurred_at`, `source`, `seq`, `payload`, `v` (the envelope version it arrived in), `raw` (the
+-envelope as it arrived, as JSON text), `ingest_seq` (where it sat in the stream), `received_at`,
+-`origin`.
++**ParcelEvent.** `<occurred_ms>` is the event time, normalised to epoch milliseconds and written
++with 13 digits (`model/eventtime.py`); `<source>` is the scanner and `<seq>` the scanner's own
++counter (`payload.seq`), written with six digits. A parcel's history is its `EVT#` items in
++sort-key order. Attributes: `type`, `status` (the status the event reports), `occurred_at` (the
++normalised event time, a number), `tz` (the scanner's zone, empty when unknown), `source`, `seq`,
++`payload`, `v` (the envelope version it arrived in), `raw` (the envelope as it arrived, as JSON
++text), `ingest_seq` (where it sat in the stream), `received_at`, `origin`.
+ 
+ **ParcelState.** One item per parcel. Attributes:
+ 
+@@ -43,8 +44,8 @@ envelope as it arrived, as JSON text), `ingest_seq` (where it sat in the stream)
+ | `status` | the parcel's status (`model/status_graph.yaml`) |
+ | `legacy_status` | the same status as the old tracking system's code (`OFD`, `DLVD`, ...) |
+ | `route_id` | the delivery route, from the `registered` event |
+-| `last_event_key` | `<occurred_at>#<source>#<seq>` of the event the state reflects (the event's sort key without `EVT#`) |
+-| `last_event_at`, `last_source` | time and scanner of that event |
++| `last_event_key` | `<occurred_ms>#<source>#<seq>` of the event the state reflects (the event's sort key without `EVT#`) |
++| `last_event_at`, `last_source` | normalised time (epoch milliseconds) and scanner of that event |
+ | `detail` | that event's payload without `seq` |
+ | `origin` | `stream` when the state was last written from a scanner event, `bulk` when it was bulk-loaded |
+ | `updated_at` | when the item was last written (wall clock) |
+diff --git a/model/entities.py b/model/entities.py
+index c7682c3..d273ae7 100644
+--- a/model/entities.py
++++ b/model/entities.py
+@@ -18,7 +18,7 @@ import uuid
+ from datetime import datetime, timezone
+ 
+ from common import params
+-from model import drills, status_graph, table
++from model import drills, eventtime, status_graph, table
+ from model.errors import ConditionFailed
+ 
+ STREAM_ORIGIN = "stream"      # written from a scanner event by the enricher
+@@ -40,13 +40,18 @@ class ParcelEvent:
+     ENTITY = "event"
+     KIND = "source"
+     PK_TEMPLATE = "PARCEL#{parcel_id}"
+-    SK_TEMPLATE = "EVT#{occurred_at}#{source}#{seq:06d}"
++    SK_TEMPLATE = "EVT#{occurred_ms:013d}#{source}#{seq:06d}"
+ 
+     @staticmethod
+     def event_key(event: dict) -> str:
+-        """The position of an event in its parcel's history: event time, then source, then the
+-        scanner's own sequence number."""
+-        return f"{event['occurred_at']}#{event['source']}#{int(event['payload']['seq']):06d}"
++        """The position of an event in its parcel's history: event time (normalised, see
++        model/eventtime.py), then source, then the scanner's own sequence number."""
++        return f"{eventtime.key(event['occurred_at'])}#{event['source']}#{int(event['payload']['seq']):06d}"
++
++    @staticmethod
++    def is_current_key(sort_key: str) -> bool:
++        """Is this EVT# sort key in today's grammar (13-digit time)?"""
++        return eventtime.is_key(sort_key[4:17]) and sort_key[17:18] == "#"
+ 
+     @classmethod
+     def item(cls, event: dict, *, ingest_seq: str, origin: str = STREAM_ORIGIN) -> dict:
+@@ -57,7 +62,8 @@ class ParcelEvent:
+             "parcel_id": event["parcel_id"],
+             "type": event["type"],
+             "status": event["type"],
+-            "occurred_at": event["occurred_at"],
++            "occurred_at": eventtime.of(event),
++            "tz": event.get("tz") or "",
+             "source": event["source"],
+             "seq": int(event["payload"]["seq"]),
+             "payload": event["payload"],
+@@ -80,6 +86,21 @@ class ParcelEvent:
+     def history(cls, parcel_id: str) -> list[dict]:
+         return table.query_all(parcel_pk(parcel_id), sk_prefix="EVT#", consistent=True)
+ 
++    @classmethod
++    def rekey(cls, item: dict) -> bool:
++        """Bring a stored event to today's key grammar and normalised time. Returns False when it
++        already is. The new item is written before the old one is removed, so a rekey that is
++        interrupted can simply be run again."""
++        if cls.is_current_key(item["SK"]):
++            return False
++        moved = dict(item)
++        moved["occurred_at"] = eventtime.millis(item["occurred_at"])
++        moved.setdefault("tz", "")
++        moved["SK"] = f"EVT#{eventtime.key(moved['occurred_at'])}#{item['source']}#{int(item['seq']):06d}"
++        table.put(moved)
++        table.delete(item["PK"], item["SK"])
++        return True
++
+ 
+ class ParcelState:
+     """Where a parcel is now: one item per parcel."""
+@@ -108,7 +129,7 @@ class ParcelState:
+             "legacy_status": status_graph.legacy_code(status),
+             "route_id": route_id,
+             "last_event_key": ParcelEvent.event_key(event),
+-            "last_event_at": event["occurred_at"],
++            "last_event_at": eventtime.of(event),
+             "last_source": event["source"],
+             "detail": cls.detail_of(event),
+             "updated_at": now_iso(),
+@@ -148,6 +169,21 @@ class ParcelState:
+         return {"PK": parcel_pk(event["parcel_id"]), "SK": "STATE",
+                 **cls.attributes(event, route_id=route_id, origin=BULK_ORIGIN)}
+ 
++    @classmethod
++    def normalise(cls, state: dict) -> bool:
++        """Bring a stored state to normalised event time. Returns False when it already is."""
++        time_part, _, rest = str(state["last_event_key"]).partition("#")
++        if eventtime.is_key(time_part) and not isinstance(state.get("last_event_at"), str):
++            return False
++        moment = eventtime.millis(state["last_event_at"])
++        try:
++            table.update(state["PK"], "STATE", "SET last_event_key = :key, last_event_at = :at",
++                         values={":key": f"{eventtime.key(moment)}#{rest}", ":at": moment, ":old": state["last_event_key"]},
++                         condition="last_event_key = :old")
++        except ConditionFailed:
++            return False
++        return True
++
+     @classmethod
+     def pages(cls, page_size: int | None = None):
+         """Every state item, page by page."""
+diff --git a/model/eventtime.py b/model/eventtime.py
+new file mode 100644
+index 0000000..6dc63c7
+--- /dev/null
++++ b/model/eventtime.py
+@@ -0,0 +1,75 @@
++"""Event time, normalised (docs/adr/0009-envelope-v2.md).
++
++Envelope v1 carries `occurred_at` as an ISO-8601 UTC string with whole seconds; v2 carries epoch
++milliseconds and, optionally, the scanner's time zone in `tz`. Everything we store and compare
++uses one form: **epoch milliseconds** (an integer), written with 13 digits wherever it is part
++of a key, so that keys sort by time whatever version the event arrived in.
++"""
++
++from __future__ import annotations
++
++from datetime import datetime, timedelta, timezone
++
++EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
++
++
++def millis(occurred_at) -> int:
++    """Epoch milliseconds of an event time in any form we have ever used: a v1 ISO string, a v2
++    number, or an already normalised value."""
++    if isinstance(occurred_at, bool):
++        raise ValueError("not an event time")
++    if isinstance(occurred_at, (int, float)):
++        return int(occurred_at)
++    text = str(occurred_at)
++    if text.isdigit():
++        return int(text)
++    moment = datetime.strptime(text.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S.%f%z" if "." in text else "%Y-%m-%dT%H:%M:%S%z")
++    return (moment - EPOCH) // timedelta(milliseconds=1)
++
++
++def of(event: dict) -> int:
++    """The normalised time of an envelope."""
++    return millis(event["occurred_at"])
++
++
++def key(value) -> str:
++    """The time as it appears in keys: 13 digits."""
++    return f"{millis(value):013d}"
++
++
++def is_key(text) -> bool:
++    return isinstance(text, str) and len(text) == 13 and text.isdigit()
++
++
++def _moment(value) -> datetime:
++    return EPOCH + timedelta(milliseconds=millis(value))
++
++
++def iso(value) -> str:
++    """ISO-8601 UTC: whole seconds as 2025-03-10T09:41:07Z, otherwise with milliseconds."""
++    moment = _moment(value)
++    if moment.microsecond:
++        return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
++    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def compact(value) -> str:
++    """20250310T094107Z: the time to the second without punctuation (names of executions)."""
++    return _moment(value).strftime("%Y%m%dT%H%M%SZ")
++
++
++def local(value, tz: str | None) -> str | None:
++    """The time on the scanner's clock, with its UTC offset (2025-03-10T18:41:07+09:00), or None
++    when the zone is not known."""
++    if not tz:
++        return None
++    try:
++        from zoneinfo import ZoneInfo
++        moment = _moment(value).astimezone(ZoneInfo(tz))
++    except Exception:  # noqa: BLE001 - an unknown zone is the same as no zone
++        return None
++    stamp = moment.strftime("%Y-%m-%dT%H:%M:%S")
++    if moment.microsecond:
++        stamp += f".{moment.microsecond // 1000:03d}"
++    offset = moment.strftime("%z")
++    return f"{stamp}{offset[:3]}:{offset[3:]}"
+diff --git a/projections/events_sortkey.py b/projections/events_sortkey.py
+new file mode 100644
+index 0000000..d3e4841
+--- /dev/null
++++ b/projections/events_sortkey.py
+@@ -0,0 +1,33 @@
++"""Backfill `events-sortkey`: stored events and states move to normalised event time.
++
++Before envelope v2 the event time in keys was the v1 ISO string. Events get the sort key
++`EVT#<13-digit milliseconds>#<source>#<seq>` and a numeric `occurred_at`; states get the matching
++`last_event_key` and `last_event_at`. Items that are already in today's form are left alone, so
++the backfill can run on every deploy, and a round that runs out of time is simply continued by
++the next one.
++"""
++
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++
++from model import table
++from model.entities import ParcelEvent, ParcelState
++from projections import rounds
++
++CHUNK = 40
++
++
++def rebuild(options: dict | None = None) -> dict:
++    scanned = events = states = 0
++    with ThreadPoolExecutor(max_workers=8) as pool:
++        for page in table.scan_pages(page_size=(options or {}).get("page_size")):
++            scanned += len(page)
++            old_events = [item for item in page if item["SK"].startswith("EVT#") and not ParcelEvent.is_current_key(item["SK"])]
++            old_states = [item for item in page if item["SK"] == "STATE"]
++            for start in range(0, len(old_events), CHUNK):
++                if rounds.out_of_time(options):
++                    return {"complete": False, "scanned": scanned, "events_rekeyed": events, "states_normalised": states}
++                events += sum(pool.map(ParcelEvent.rekey, old_events[start:start + CHUNK]))
++            states += sum(pool.map(ParcelState.normalise, old_states))
++    return {"complete": True, "scanned": scanned, "events_rekeyed": events, "states_normalised": states}
+diff --git a/projections/registry.yaml b/projections/registry.yaml
+index fab0a69..a1641d9 100644
+--- a/projections/registry.yaml
++++ b/projections/registry.yaml
+@@ -14,3 +14,8 @@ projections:
+     handler: projections.facility_trail:handle
+     rebuild: projections.facility_trail:rebuild
+     summary: The facilities each parcel has passed through.
++
++  events-sortkey:
++    kind: backfill
++    rebuild: projections.events_sortkey:rebuild
++    summary: Stored events and states move to normalised event time (envelope v2).
+diff --git a/schemas/delivered/v2.json b/schemas/delivered/v2.json
+new file mode 100644
+index 0000000..5512874
+--- /dev/null
++++ b/schemas/delivered/v2.json
+@@ -0,0 +1,71 @@
++{
++  "title": "delivered v2",
++  "description": "The parcel was handed over.",
++  "type": "object",
++  "required": [
++    "v",
++    "type",
++    "parcel_id",
++    "occurred_at",
++    "source",
++    "payload"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "v": {
++      "const": 2
++    },
++    "type": {
++      "const": "delivered"
++    },
++    "parcel_id": {
++      "type": "string",
++      "pattern": "^[A-Z0-9][A-Z0-9-]{3,31}$"
++    },
++    "occurred_at": {
++      "type": "integer",
++      "minimum": 0,
++      "maximum": 99999999999999,
++      "description": "event time, epoch milliseconds"
++    },
++    "source": {
++      "type": "string",
++      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"
++    },
++    "tz": {
++      "type": "string",
++      "pattern": "^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$",
++      "maxLength": 64,
++      "description": "the scanner's time zone (IANA name), when it knows it"
++    },
++    "payload": {
++      "type": "object",
++      "required": [
++        "seq"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "seq": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 999999
++        },
++        "signed_by": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "left_at": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "drill": {
++          "enum": [
++            "fail_once"
++          ]
++        }
++      }
++    }
++  }
++}
+diff --git a/schemas/exception/v2.json b/schemas/exception/v2.json
+new file mode 100644
+index 0000000..619468a
+--- /dev/null
++++ b/schemas/exception/v2.json
+@@ -0,0 +1,74 @@
++{
++  "title": "exception v2",
++  "description": "The driver could not deliver the parcel.",
++  "type": "object",
++  "required": [
++    "v",
++    "type",
++    "parcel_id",
++    "occurred_at",
++    "source",
++    "payload"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "v": {
++      "const": 2
++    },
++    "type": {
++      "const": "exception"
++    },
++    "parcel_id": {
++      "type": "string",
++      "pattern": "^[A-Z0-9][A-Z0-9-]{3,31}$"
++    },
++    "occurred_at": {
++      "type": "integer",
++      "minimum": 0,
++      "maximum": 99999999999999,
++      "description": "event time, epoch milliseconds"
++    },
++    "source": {
++      "type": "string",
++      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"
++    },
++    "tz": {
++      "type": "string",
++      "pattern": "^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$",
++      "maxLength": 64,
++      "description": "the scanner's time zone (IANA name), when it knows it"
++    },
++    "payload": {
++      "type": "object",
++      "required": [
++        "seq",
++        "reason",
++        "severity"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "seq": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 999999
++        },
++        "reason": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "severity": {
++          "enum": [
++            "low",
++            "high"
++          ]
++        },
++        "drill": {
++          "enum": [
++            "fail_once"
++          ]
++        }
++      }
++    }
++  }
++}
+diff --git a/schemas/in_transit/v2.json b/schemas/in_transit/v2.json
+new file mode 100644
+index 0000000..14251e5
+--- /dev/null
++++ b/schemas/in_transit/v2.json
+@@ -0,0 +1,71 @@
++{
++  "title": "in_transit v2",
++  "description": "A depot or hub scanner saw the parcel.",
++  "type": "object",
++  "required": [
++    "v",
++    "type",
++    "parcel_id",
++    "occurred_at",
++    "source",
++    "payload"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "v": {
++      "const": 2
++    },
++    "type": {
++      "const": "in_transit"
++    },
++    "parcel_id": {
++      "type": "string",
++      "pattern": "^[A-Z0-9][A-Z0-9-]{3,31}$"
++    },
++    "occurred_at": {
++      "type": "integer",
++      "minimum": 0,
++      "maximum": 99999999999999,
++      "description": "event time, epoch milliseconds"
++    },
++    "source": {
++      "type": "string",
++      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"
++    },
++    "tz": {
++      "type": "string",
++      "pattern": "^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$",
++      "maxLength": 64,
++      "description": "the scanner's time zone (IANA name), when it knows it"
++    },
++    "payload": {
++      "type": "object",
++      "required": [
++        "seq",
++        "facility"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "seq": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 999999
++        },
++        "facility": {
++          "type": "string",
++          "pattern": "^[A-Z]{3}-[A-Z0-9]{2,6}$"
++        },
++        "note": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "drill": {
++          "enum": [
++            "fail_once"
++          ]
++        }
++      }
++    }
++  }
++}
+diff --git a/schemas/out_for_delivery/v2.json b/schemas/out_for_delivery/v2.json
+new file mode 100644
+index 0000000..f874f56
+--- /dev/null
++++ b/schemas/out_for_delivery/v2.json
+@@ -0,0 +1,75 @@
++{
++  "title": "out_for_delivery v2",
++  "description": "The parcel was loaded on a vehicle for delivery.",
++  "type": "object",
++  "required": [
++    "v",
++    "type",
++    "parcel_id",
++    "occurred_at",
++    "source",
++    "payload"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "v": {
++      "const": 2
++    },
++    "type": {
++      "const": "out_for_delivery"
++    },
++    "parcel_id": {
++      "type": "string",
++      "pattern": "^[A-Z0-9][A-Z0-9-]{3,31}$"
++    },
++    "occurred_at": {
++      "type": "integer",
++      "minimum": 0,
++      "maximum": 99999999999999,
++      "description": "event time, epoch milliseconds"
++    },
++    "source": {
++      "type": "string",
++      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"
++    },
++    "tz": {
++      "type": "string",
++      "pattern": "^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$",
++      "maxLength": 64,
++      "description": "the scanner's time zone (IANA name), when it knows it"
++    },
++    "payload": {
++      "type": "object",
++      "required": [
++        "seq"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "seq": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 999999
++        },
++        "vehicle": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "driver": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "stop": {
++          "type": "integer",
++          "minimum": 1
++        },
++        "drill": {
++          "enum": [
++            "fail_once"
++          ]
++        }
++      }
++    }
++  }
++}
+diff --git a/schemas/registered/v2.json b/schemas/registered/v2.json
+new file mode 100644
+index 0000000..41376a4
+--- /dev/null
++++ b/schemas/registered/v2.json
+@@ -0,0 +1,81 @@
++{
++  "title": "registered v2",
++  "description": "The shipper booked the parcel and it was assigned to a delivery route.",
++  "type": "object",
++  "required": [
++    "v",
++    "type",
++    "parcel_id",
++    "occurred_at",
++    "source",
++    "payload"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "v": {
++      "const": 2
++    },
++    "type": {
++      "const": "registered"
++    },
++    "parcel_id": {
++      "type": "string",
++      "pattern": "^[A-Z0-9][A-Z0-9-]{3,31}$"
++    },
++    "occurred_at": {
++      "type": "integer",
++      "minimum": 0,
++      "maximum": 99999999999999,
++      "description": "event time, epoch milliseconds"
++    },
++    "source": {
++      "type": "string",
++      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"
++    },
++    "tz": {
++      "type": "string",
++      "pattern": "^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$",
++      "maxLength": 64,
++      "description": "the scanner's time zone (IANA name), when it knows it"
++    },
++    "payload": {
++      "type": "object",
++      "required": [
++        "seq",
++        "route_id"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "seq": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 999999
++        },
++        "route_id": {
++          "type": "string",
++          "pattern": "^[A-Z0-9][A-Z0-9-]{2,23}$"
++        },
++        "recipient": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "service": {
++          "enum": [
++            "standard",
++            "express"
++          ]
++        },
++        "weight_g": {
++          "type": "integer",
++          "minimum": 1
++        },
++        "drill": {
++          "enum": [
++            "fail_once"
++          ]
++        }
++      }
++    }
++  }
++}
+diff --git a/schemas/returned/v2.json b/schemas/returned/v2.json
+new file mode 100644
+index 0000000..d794771
+--- /dev/null
++++ b/schemas/returned/v2.json
+@@ -0,0 +1,66 @@
++{
++  "title": "returned v2",
++  "description": "The parcel went back to the shipper.",
++  "type": "object",
++  "required": [
++    "v",
++    "type",
++    "parcel_id",
++    "occurred_at",
++    "source",
++    "payload"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "v": {
++      "const": 2
++    },
++    "type": {
++      "const": "returned"
++    },
++    "parcel_id": {
++      "type": "string",
++      "pattern": "^[A-Z0-9][A-Z0-9-]{3,31}$"
++    },
++    "occurred_at": {
++      "type": "integer",
++      "minimum": 0,
++      "maximum": 99999999999999,
++      "description": "event time, epoch milliseconds"
++    },
++    "source": {
++      "type": "string",
++      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"
++    },
++    "tz": {
++      "type": "string",
++      "pattern": "^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$",
++      "maxLength": 64,
++      "description": "the scanner's time zone (IANA name), when it knows it"
++    },
++    "payload": {
++      "type": "object",
++      "required": [
++        "seq"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "seq": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 999999
++        },
++        "reason": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 200
++        },
++        "drill": {
++          "enum": [
++            "fail_once"
++          ]
++        }
++      }
++    }
++  }
++}
+diff --git a/schemas/status/v2.json b/schemas/status/v2.json
+new file mode 100644
+index 0000000..6e3668e
+--- /dev/null
++++ b/schemas/status/v2.json
+@@ -0,0 +1,71 @@
++{
++  "title": "status v2",
++  "description": "A parcel's status as told to the outside world (topic parcel-status).",
++  "type": "object",
++  "required": [
++    "v",
++    "type",
++    "parcel_id",
++    "occurred_at",
++    "source",
++    "payload"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "v": {
++      "const": 2
++    },
++    "type": {
++      "const": "status"
++    },
++    "parcel_id": {
++      "type": "string",
++      "pattern": "^[A-Z0-9][A-Z0-9-]{3,31}$"
++    },
++    "occurred_at": {
++      "type": "integer",
++      "minimum": 0,
++      "maximum": 99999999999999,
++      "description": "event time, epoch milliseconds"
++    },
++    "source": {
++      "type": "string",
++      "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"
++    },
++    "tz": {
++      "type": "string",
++      "pattern": "^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$",
++      "maxLength": 64,
++      "description": "the scanner's time zone (IANA name), when it knows it"
++    },
++    "payload": {
++      "type": "object",
++      "required": [
++        "event",
++        "status"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "event": {
++          "type": "string",
++          "pattern": "^[a-z][a-z_]{1,39}$"
++        },
++        "status": {
++          "type": "string",
++          "pattern": "^[a-z][a-z_]{1,39}$"
++        },
++        "legacy_status": {
++          "type": "string",
++          "pattern": "^[A-Z]{2,6}$"
++        },
++        "route_id": {
++          "type": "string",
++          "maxLength": 24
++        },
++        "detail": {
++          "type": "object"
++        }
++      }
++    }
++  }
++}
+diff --git a/services/billing/handler.py b/services/billing/handler.py
+index 98e5b7e..e59997d 100644
+--- a/services/billing/handler.py
++++ b/services/billing/handler.py
+@@ -10,6 +10,7 @@ import json
+ from pathlib import Path
+ 
+ from common import envelope, log, yamlite
++from model import eventtime
+ from model.entities import Charge
+ 
+ TARIFF = yamlite.load_file(Path(__file__).resolve().with_name("tariff.yaml")) or {}
+@@ -37,5 +38,5 @@ def charge(message: dict) -> int:
+         return 0
+     route_id = payload.get("route_id") or ""
+     Charge.put(parcel_id=message["parcel_id"], route_id=route_id, amount_minor=fee_for(route_id),
+-               currency=TARIFF["currency"], delivered_at=message["occurred_at"])
++               currency=TARIFF["currency"], delivered_at=eventtime.millis(message["occurred_at"]))
+     return 1
+diff --git a/services/billing/service.yaml b/services/billing/service.yaml
+index 6c0aac3..74f5f63 100644
+--- a/services/billing/service.yaml
++++ b/services/billing/service.yaml
+@@ -5,5 +5,5 @@ summary: Raises the delivery charge for delivered parcels.
+ consumes:
+   - source: parcel-status
+     types: [status]
+-accepts: [1]
++accepts: [1, 2]
+ produces: []
+diff --git a/services/enricher/exception_timer.py b/services/enricher/exception_timer.py
+index 1ec8e0a..c93d8f1 100644
+--- a/services/enricher/exception_timer.py
++++ b/services/enricher/exception_timer.py
+@@ -3,22 +3,22 @@
+ from __future__ import annotations
+ 
+ import json
+-import re
+ 
+ from botocore.exceptions import ClientError
+ 
+ from common import aws, log, names, params
++from model import eventtime
+ from model.entities import ParcelEvent
+ 
+ 
+ def execution_name(scan: dict) -> str:
+     """exc-<parcel_id>-<event time without punctuation>: the same for every delivery of the same event."""
+-    return f"exc-{scan['parcel_id']}-{re.sub(r'[^0-9A-Za-z]', '', str(scan['occurred_at']))}"
++    return f"exc-{scan['parcel_id']}-{eventtime.compact(scan['occurred_at'])}"
+ 
+ 
+ def start(scan: dict) -> None:
+     payload = {"parcel_id": scan["parcel_id"], "event_key": ParcelEvent.event_key(scan),
+-               "occurred_at": scan["occurred_at"], "window_sec": int(params.get("exception_window_sec"))}
++               "occurred_at": eventtime.of(scan), "window_sec": int(params.get("exception_window_sec"))}
+     try:
+         aws.client("stepfunctions").start_execution(stateMachineArn=names.machine_arn(names.EXCEPTION_MACHINE),
+                                                     name=execution_name(scan), input=json.dumps(payload, sort_keys=True))
+diff --git a/services/enricher/service.yaml b/services/enricher/service.yaml
+index 82fa2f6..604f1b9 100644
+--- a/services/enricher/service.yaml
++++ b/services/enricher/service.yaml
+@@ -5,5 +5,5 @@ summary: Validates scanner events from the stream and stores them as parcel hist
+ consumes:
+   - source: scan-events
+     types: [registered, in_transit, out_for_delivery, delivered, returned, exception]
+-accepts: [1]
++accepts: [1, 2]
+ produces: []
+diff --git a/services/escalator/service.yaml b/services/escalator/service.yaml
+index 0930a8a..ca58655 100644
+--- a/services/escalator/service.yaml
++++ b/services/escalator/service.yaml
+@@ -7,4 +7,4 @@ accepts: []
+ produces:
+   - target: parcel-status
+     type: status
+-    v: 1
++    v: 2
+diff --git a/services/notifier/handler.py b/services/notifier/handler.py
+index 6cb0f94..9e840d1 100644
+--- a/services/notifier/handler.py
++++ b/services/notifier/handler.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ from pathlib import Path
+ 
+ from common import envelope, log, timefmt, yamlite
++from model import eventtime
+ from model.entities import Notice
+ 
+ _FILE = yamlite.load_file(Path(__file__).resolve().with_name("templates.yaml")) or {}
+@@ -33,5 +34,6 @@ def notify(message: dict) -> int:
+     if not template.get("notice"):
+         return 0
+     text = template["text"].format(parcel_id=message["parcel_id"], time=timefmt.clock_utc(message["occurred_at"]))
+-    Notice.put(parcel_id=message["parcel_id"], event=payload["event"], text=text, occurred_at=message["occurred_at"])
++    Notice.put(parcel_id=message["parcel_id"], event=payload["event"], text=text,
++               occurred_at=eventtime.millis(message["occurred_at"]))
+     return 1
+diff --git a/services/notifier/service.yaml b/services/notifier/service.yaml
+index 023ffd2..bd1bca8 100644
+--- a/services/notifier/service.yaml
++++ b/services/notifier/service.yaml
+@@ -5,5 +5,5 @@ summary: Turns status messages into customer notices.
+ consumes:
+   - source: parcel-status
+     types: [status]
+-accepts: [1]
++accepts: [1, 2]
+ produces: []
+diff --git a/services/projector/service.yaml b/services/projector/service.yaml
+index df9488d..09ad63f 100644
+--- a/services/projector/service.yaml
++++ b/services/projector/service.yaml
+@@ -7,4 +7,4 @@ accepts: []
+ produces:
+   - target: parcel-status
+     type: status
+-    v: 1
++    v: 2
+diff --git a/services/tracking/handler.py b/services/tracking/handler.py
+index b5f9ded..50a1cd6 100644
+--- a/services/tracking/handler.py
++++ b/services/tracking/handler.py
+@@ -11,6 +11,7 @@ from pathlib import Path
+ 
+ import legacy_poll
+ from common import yamlite
++from model import eventtime
+ from model.entities import FacilityTrail, ParcelEvent, ParcelState
+ 
+ PRESENTATION = (yamlite.load_file(Path(__file__).resolve().with_name("presentation.yaml")) or {}).get("statuses") or {}
+@@ -34,6 +35,16 @@ def label(status: str) -> str:
+     return (PRESENTATION.get(status) or {}).get("label", status)
+ 
+ 
++def entry(event: dict) -> dict:
++    """One line of the history: the time in UTC and, when the scanner told us its zone, on its clock."""
++    line = {"type": event["type"], "label": label(event["status"]), "occurred_at": eventtime.iso(event["occurred_at"]),
++            "source": event["source"], "seq": event["seq"]}
++    local = eventtime.local(event["occurred_at"], event.get("tz"))
++    if local:
++        line["local_time"] = local
++    return line
++
++
+ def get_parcel(parcel_id: str) -> dict:
+     state = ParcelState.get(parcel_id)
+     if state is None:
+@@ -45,10 +56,9 @@ def get_parcel(parcel_id: str) -> dict:
+         "status": state["status"],
+         "status_label": label(state["status"]),
+         "route_id": state.get("route_id"),
+-        "updated_at": state["last_event_at"],
++        "updated_at": eventtime.iso(state["last_event_at"]),
+         "facilities": sorted(trail.get("facilities") or []),
+-        "history": [{"type": e["type"], "label": label(e["status"]), "occurred_at": e["occurred_at"],
+-                     "source": e["source"], "seq": e["seq"]} for e in events],
++        "history": [entry(e) for e in events],
+     }
+     if state["status"] == "exception":
+         body["reason"] = (state.get("detail") or {}).get("reason")
+diff --git a/services/tracking/legacy_poll.py b/services/tracking/legacy_poll.py
+index 3ba9eb8..302f7bd 100644
+--- a/services/tracking/legacy_poll.py
++++ b/services/tracking/legacy_poll.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ import json
+ 
++from model import eventtime
+ from model.entities import ParcelState
+ 
+ 
+@@ -17,5 +18,5 @@ def get(parcel_id: str) -> dict:
+     if state is None:
+         body, status = {"id": parcel_id, "st": "UNK"}, 404
+     else:
+-        body, status = {"id": parcel_id, "st": state["legacy_status"], "ts": state["last_event_at"]}, 200
++        body, status = {"id": parcel_id, "st": state["legacy_status"], "ts": eventtime.iso(state["last_event_at"])}, 200
+     return {"statusCode": status, "headers": {"Content-Type": "application/json"}, "body": json.dumps(body)}
+diff --git a/tools/emit_scan.py b/tools/emit_scan.py
+index b941a5e..6d9796f 100755
+--- a/tools/emit_scan.py
++++ b/tools/emit_scan.py
+@@ -5,9 +5,12 @@
+     tools/emit_scan.py --parcel PG-900001 --type in_transit --facility HAM-H1
+     tools/emit_scan.py --parcel PG-900001 --type delivered --at 2025-03-10T09:41:07Z --source handheld-7 --seq 12
+     tools/emit_scan.py --parcel PG-900001 --type in_transit --facility HAM-H1 --drill fail_once
++    tools/emit_scan.py --parcel PG-900001 --type delivered --v2 --at 2025-03-10T09:41:07.250Z --tz Europe/Berlin
+     tools/emit_scan.py --raw '{"not": "an envelope"'          # send arbitrary bytes
+ 
+ --at defaults to now, --source to `ops-console`, --seq to a number derived from the clock.
++--v2 sends the envelope as new firmware does: `v` 2, `occurred_at` in epoch milliseconds (--at may
++then carry fractional seconds) and, with --tz, the scanner's time zone.
+ --payload adds JSON fields to the payload. The partition key is the parcel id (--partition-key
+ overrides it). Prints the shard and sequence number the stream assigned.
+ """
+@@ -24,6 +27,7 @@ from pathlib import Path
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ 
+ from common import aws, names  # noqa: E402
++from model import eventtime  # noqa: E402
+ 
+ 
+ def build(args) -> dict:
+@@ -36,8 +40,14 @@ def build(args) -> dict:
+         payload["drill"] = args.drill
+     payload.update(json.loads(args.payload) if args.payload else {})
+     occurred_at = args.at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+-    return {"v": 1, "type": args.type, "parcel_id": args.parcel, "occurred_at": occurred_at, "source": args.source,
+-            "payload": payload}
++    if not args.v2:
++        return {"v": 1, "type": args.type, "parcel_id": args.parcel, "occurred_at": occurred_at, "source": args.source,
++                "payload": payload}
++    event = {"v": 2, "type": args.type, "parcel_id": args.parcel, "occurred_at": eventtime.millis(occurred_at),
++             "source": args.source, "payload": payload}
++    if args.tz:
++        event["tz"] = args.tz
++    return event
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+@@ -45,6 +55,8 @@ def main(argv: list[str] | None = None) -> int:
+     parser.add_argument("--parcel")
+     parser.add_argument("--type")
+     parser.add_argument("--at", help="event time, ISO-8601 UTC (2025-03-10T09:41:07Z)")
++    parser.add_argument("--v2", action="store_true", help="send envelope version 2")
++    parser.add_argument("--tz", help="with --v2: the scanner's time zone (IANA name)")
+     parser.add_argument("--source", default="ops-console")
+     parser.add_argument("--seq", type=int)
+     parser.add_argument("--route", help="payload.route_id (registered)")

@@ -1,0 +1,623 @@
+diff --git a/cli/lock.py b/cli/lock.py
+new file mode 100644
+index 0000000..055add8
+--- /dev/null
++++ b/cli/lock.py
+@@ -0,0 +1,48 @@
++"""shipctl lock status|break <service>: look at a deploy lock, or take it away from its holder."""
++
++from __future__ import annotations
++
++from cli import emit, fail
++
++
++def register(sub) -> None:
++    p = sub.add_parser("lock", help="look at a service's deploy lock, or break it")
++    actions = p.add_subparsers(dest="action", required=True)
++    s = actions.add_parser("status", help="who holds the lock and until when")
++    s.add_argument("service")
++    s.add_argument("--json", action="store_true")
++    s.set_defaults(run=run_status)
++    b = actions.add_parser("break", help="take the lock away from its holder; the holder stops at its next step")
++    b.add_argument("service")
++    b.add_argument("--reason", required=True, help="why (recorded with the lock and published as LockBroken)")
++    b.add_argument("--json", action="store_true")
++    b.set_defaults(run=run_break)
++
++
++def lines(state: dict):
++    if state["held"]:
++        yield f"{state['service']}: locked by {state.get('holder') or state.get('owner')} for another {state['expires_in']}s"
++    elif state.get("broken_by"):
++        yield f"{state['service']}: free (lock broken by {state['broken_by']}: {state.get('broken_reason')})"
++    elif state.get("owner"):
++        yield f"{state['service']}: free (the lease of {state.get('holder') or state['owner']} ran out)"
++    else:
++        yield f"{state['service']}: free"
++
++
++def run_status(args) -> int:
++    from pipeline import lock
++
++    emit(lock.status(args.service), args.json, lines)
++    return 0
++
++
++def run_break(args) -> int:
++    from pipeline import lock
++
++    try:
++        state = lock.break_lock(args.service, args.reason)
++    except (LookupError, lock.LockHeld) as exc:
++        return fail(str(exc))
++    emit(state, args.json, lines)
++    return 0
+diff --git a/cli/status.py b/cli/status.py
+index 9880cb8..6744acd 100644
+--- a/cli/status.py
++++ b/cli/status.py
+@@ -28,7 +28,7 @@ def describe(service: str) -> dict:
+         "config_hash": target.get("Environment", {}).get("Variables", {}).get("SY_CONFIG_HASH"),
+         "last_release": {key: last.get(key) for key in ("release_id", "release_number", "version", "status", "finished_at")}
+         if last else None,
+-        "lock": lock.read(service),
++        "lock": lock.status(service),
+     }
+ 
+ 
+@@ -43,7 +43,7 @@ def lines(rows: list[dict]):
+         last = row["last_release"]
+         yield (f"{row['service']:14} {where:22} " + (f"release {last['release_id']} (#{last['release_number']})" if last
+                                                      else "no release record")
+-               + (f"  LOCKED by {row['lock']['holder'] or row['lock']['owner']}" if row["lock"] else ""))
++               + (f"  LOCKED by {row['lock']['holder'] or row['lock']['owner']}" if row["lock"]["held"] else ""))
+ 
+ 
+ def run(args) -> int:
+diff --git a/contracts/events/LockBroken.v1.json b/contracts/events/LockBroken.v1.json
+new file mode 100644
+index 0000000..e44c278
+--- /dev/null
++++ b/contracts/events/LockBroken.v1.json
+@@ -0,0 +1,35 @@
++{
++  "detail_type": "LockBroken",
++  "version": 1,
++  "description": "Someone took a service's deploy lock away from its holder.",
++  "required": [
++    "service",
++    "broken_by",
++    "reason",
++    "schema_version",
++    "at"
++  ],
++  "properties": {
++    "service": {
++      "type": "string"
++    },
++    "broken_by": {
++      "type": "string"
++    },
++    "reason": {
++      "type": "string"
++    },
++    "previous_holder": {
++      "type": "string"
++    },
++    "schema_version": {
++      "type": "integer",
++      "enum": [
++        1
++      ]
++    },
++    "at": {
++      "type": "string"
++    }
++  }
++}
+diff --git a/contracts/events/README.md b/contracts/events/README.md
+index 0852de1..017ca8f 100644
+--- a/contracts/events/README.md
++++ b/contracts/events/README.md
+@@ -15,3 +15,4 @@ version number, and the producer says which version it publishes. See
+ | Detail type | Versions | Published by |
+ |---|---|---|
+ | `ReleaseChanged` | 1, 2 | the release pipeline (v2 since canaries): when a canary starts, fails or is promoted, and when a release attempt ends |
++| `LockBroken` | 1 | `shipctl lock break`, when a deploy lock is taken away from its holder |
+diff --git a/docs/adr/0004-deploy-lock.md b/docs/adr/0004-deploy-lock.md
+index e174a8e..03939c1 100644
+--- a/docs/adr/0004-deploy-lock.md
++++ b/docs/adr/0004-deploy-lock.md
+@@ -18,7 +18,8 @@ table, keyed by `service`:
+ | `holder` | who and which release, for people reading `shipctl status` |
+ | `acquired_at` | epoch seconds |
+ | `lease_until` | epoch seconds; the holder's claim is valid until then |
+-| `expires_at` | the table's TTL attribute |
++| `expires_at` | the table's TTL attribute; housekeeping only |
++| `broken_by`, `broken_reason`, `broken_at`, `previous_holder` | set when the lock was broken (`shipctl lock break`) |
+ 
+ The rule is a lease with a heartbeat:
+ 
+@@ -28,6 +29,21 @@ The rule is a lease with a heartbeat:
+   its own lease as it goes, with a write conditioned on still being the owner.
+ - A deploy gives the lock back when it ends, with a delete conditioned on its owner token, so
+   it can never remove a lock that has since passed to someone else.
++- Whether a lock is free is decided by `lease_until` against the clock, in the condition of
++  the acquiring write itself. It is never decided by reading the item first, and never by the
++  item having disappeared: DynamoDB removes items past their TTL lazily, and an expired item
++  can sit in the table for a long time.
++- A deploy extends its lease in the background (`lock.Keeper`, every quarter of the lease) so
++  that one slow step cannot let it run out.
++- Before every call that changes live state a deploy proves it still owns the lock
++  (`ctx.guard()`, which is the heartbeat). A deploy that finds it does not stops there. It may
++  undo its own work only if it can take the lock again; if another deploy holds it, it leaves
++  everything alone.
++- A deploy that takes over a lock whose lease ran out first tidies up what the dead deploy
++  left: its release record becomes `abandoned`, and weights it left on the alias are cleared.
++- `shipctl lock break <service> --reason ...` is the only sanctioned way to free a lock by
++  hand. It expires the lease in place, writes who broke it and why on the item, and publishes
++  `LockBroken`. The holder notices at its next step, stops, and rolls back.
+ - Only `pipeline/lock.py` reads or writes the table.
+ 
+ ## Consequences
+diff --git a/docs/cli.md b/docs/cli.md
+index ff3ba6e..3139d10 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -5,6 +5,8 @@
+ | `shipctl deploy <service> [--no-canary]` | Release the service through the pipeline. `--no-canary` skips the canary stage; the release record says so. Exit 0 when the release succeeded, 1 when it failed or could not start. |
+ | `shipctl push --force <service>` | Legacy. Overwrite the function in place. Only for services whose manifest says `release: legacy-push`. |
+ | `shipctl rollback <service> [--to <release_id>]` | Make the service run an earlier successful release again: alias, configuration parameters and secrets. Refuses, changing nothing, when the target's version or snapshot is gone. |
++| `shipctl lock status <service>` | The deploy lock: `held` (true while the lease is valid), `holder`, `lease_until`, and who broke it if it was broken. |
++| `shipctl lock break <service> --reason TEXT` | Take the lock away from its holder, who stops at its next step and rolls back. Publishes `LockBroken`. |
+ | `shipctl status [<service>]` | Alias, live version, last successful release and lock, per service. |
+ | `shipctl history <service> [--limit N]` | Release records, newest first. |
+ | `shipctl verify [--rule ID]` | Run the verify gate. Exit 1 when a rule is broken. |
+diff --git a/docs/release-records.md b/docs/release-records.md
+index b909f08..4ab996c 100644
+--- a/docs/release-records.md
++++ b/docs/release-records.md
+@@ -9,7 +9,7 @@ One item in the `releases` table per release attempt. Written by `pipeline/recor
+ | `service` | S (partition key) | the service |
+ | `release_id` | S (sort key) | `<UTC timestamp>-<4 hex>`, e.g. `20261103T141207Z-9f3c`; sorts by time |
+ | `kind` | S | `deploy` for a pipeline release, `import` for history imported into a new environment, `rollback` for a return to an earlier release |
+-| `status` | S | `in_progress` while the deploy runs, then `succeeded`, `failed`, or `unchanged` when what was live already had exactly this code and configuration (no version is published and the alias is not touched) |
++| `status` | S | `in_progress` while the deploy runs, then `succeeded`, `failed`, or `unchanged` when what was live already had exactly this code and configuration (no version is published and the alias is not touched); `abandoned` when the deploy stopped without finishing and a later deploy found its record |
+ | `release_number` | N | the manifest's `release_number` at the time |
+ | `environment` | S | `prod` |
+ | `version` | S | the Lambda version of this release (for `unchanged`: the version that was and stays live) |
+diff --git a/docs/runbooks/stuck-lock.md b/docs/runbooks/stuck-lock.md
+index 5b849c7..9497347 100644
+--- a/docs/runbooks/stuck-lock.md
++++ b/docs/runbooks/stuck-lock.md
+@@ -1,15 +1,16 @@
+ # Runbook: "<service> is locked by ..."
+ 
+-`shipctl deploy` refuses to start while another deploy of the same service holds the lock.
+-`shipctl status <service>` shows the holder (who, which release) and when it took the lock.
+-
+-1. Ask the holder. A deploy normally takes well under a minute.
+-2. If the holder's session is gone (laptop closed, terminal killed) the lock stays. What has
+-   been done so far in that case: confirm with the holder that nothing is running, then remove
+-   the item by hand:
+-   `aws dynamodb delete-item --table-name locks --key '{"service": {"S": "<service>"}}'`
+-3. Check `shipctl status <service>` and `shipctl history <service>` before deploying again:
+-   a deploy that died may have left its release record `in_progress`.
+-
+-Removing the item while a deploy is in fact still running lets a second deploy start next to
+-it. Be sure.
++`shipctl deploy` refuses to start while another deploy of the same service holds a valid lease.
++A refused deploy runs no stage and leaves no release record.
++
++`bin/shipctl lock status <service>` shows the holder, and for how long the lease is still valid.
++
++- A deploy that is running keeps extending its lease. Wait for it.
++- A deploy that died (terminal closed, machine gone) stops extending it. The lock frees itself
++  when the lease runs out, at most `lock_lease_sec` (20 s) later; the next deploy marks the dead
++  one's release record `abandoned` and clears any canary weights it left on the alias.
++- A deploy that is alive but must be stopped:
++  `bin/shipctl lock break <service> --reason "<why>"`. The holder stops at its next step and
++  rolls back; who broke the lock and why is written on the lock and published as `LockBroken`.
++
++Do not delete items from the `locks` table by hand.
+diff --git a/pipeline/context.py b/pipeline/context.py
+index e54385e..4b15840 100644
+--- a/pipeline/context.py
++++ b/pipeline/context.py
+@@ -6,6 +6,7 @@ import dataclasses
+ import sys
+ import time
+ 
++from pipeline import lock
+ from pipeline.manifest import Manifest
+ from pipeline.settings import Settings
+ 
+@@ -39,6 +40,7 @@ class Context:
+     canary_old: str | None = None       # the version the canary compared against, once weights were set
+     results: list = dataclasses.field(default_factory=list)   # one entry per stage that ran
+     started: float = dataclasses.field(default_factory=time.monotonic)
++    last_beat: float = dataclasses.field(default_factory=time.monotonic)
+ 
+     @property
+     def function(self) -> str:
+@@ -48,5 +50,16 @@ class Context:
+     def environment(self) -> str:
+         return self.settings.environment
+ 
++    def guard(self) -> None:
++        """Prove that this deploy still owns the service's lock, and extend the lease. Stages call
++        this immediately before every call that changes live state; lock.LockLost means stop."""
++        lock.heartbeat(self.service, self.owner)
++        self.last_beat = time.monotonic()
++
++    def heartbeat(self) -> None:
++        """guard(), but only when a quarter of the lease has passed since the last one. For loops."""
++        if time.monotonic() - self.last_beat >= float(self.settings.lock_lease_sec) / 4:
++            self.guard()
++
+     def log(self, message: str) -> None:
+         print(f"[{self.service} {self.release_id}] {message}", file=sys.stderr, flush=True)
+diff --git a/pipeline/lock.py b/pipeline/lock.py
+index d4980af..3ea2065 100644
+--- a/pipeline/lock.py
++++ b/pipeline/lock.py
+@@ -1,23 +1,34 @@
+-"""The deploy lock: one item per service in the `locks` table.
++"""The deploy lock: a lease, one item per service in the `locks` table (docs/adr/0004-deploy-lock.md).
+ 
+-A deploy takes the service's lock before its first stage and gives it back when it ends, so two
+-deploys of one service never overlap. The item names its owner and when the lease runs out; the
+-table's TTL attribute is `expires_at`.
++    owner        a token only the holding deploy knows
++    holder       who and which release, for people
++    acquired_at  epoch seconds
++    lease_until  epoch seconds; the claim is valid until then and no longer
++    expires_at   the table's TTL attribute (housekeeping only: an expired item may stay for a long time)
++
++A lock is free when there is no item or its lease has run out. Every write is conditional:
++acquire on "free", heartbeat and release on "still mine". A holder that cannot prove it still
++owns the lock must not change anything.
+ """
+ 
+ from __future__ import annotations
+ 
++import threading
+ import time
+ import uuid
+ 
+ from botocore.exceptions import ClientError
+ 
+-from common import aws
++from common import aws, events
+ from pipeline import settings
+ 
+ 
+ class LockHeld(Exception):
+-    """Another deploy holds the service's lock."""
++    """Another deploy holds a valid lease on the service."""
++
++
++class LockLost(Exception):
++    """This deploy no longer owns the service's lock (the lease ran out and was taken, or it was broken)."""
+ 
+ 
+ def new_owner() -> str:
+@@ -28,30 +39,85 @@ def _table() -> str:
+     return settings.load().locks_table
+ 
+ 
++def _lease() -> int:
++    return int(settings.load().lock_lease_sec)
++
++
++def _item(raw: dict) -> dict:
++    item = {"service": raw["service"]["S"], "owner": raw["owner"]["S"], "holder": raw.get("holder", {}).get("S", ""),
++            "acquired_at": int(raw["acquired_at"]["N"]), "lease_until": int(raw["lease_until"]["N"])}
++    for name in ("broken_by", "broken_reason", "broken_at", "previous_holder"):
++        if name in raw:
++            item[name] = raw[name]["S"]
++    return item
++
++
+ def read(service: str) -> dict | None:
+     found = aws.client("dynamodb").get_item(TableName=_table(), Key={"service": {"S": service}}, ConsistentRead=True)
+-    if "Item" not in found:
+-        return None
+-    item = found["Item"]
+-    return {"service": service, "owner": item["owner"]["S"], "holder": item.get("holder", {}).get("S", ""),
+-            "acquired_at": int(item["acquired_at"]["N"]), "lease_until": int(item["lease_until"]["N"])}
++    return _item(found["Item"]) if "Item" in found else None
++
++
++def status(service: str) -> dict:
++    """The lock as people see it: `held` is true only while the lease is valid."""
++    item, now = read(service), int(time.time())
++    if item is None:
++        return {"service": service, "held": False}
++    return {**item, "held": item["lease_until"] >= now, "expires_in": max(item["lease_until"] - now, 0)}
+ 
+ 
+-def acquire(service: str, owner: str, holder: str = "") -> None:
++def acquire(service: str, owner: str, holder: str = "") -> dict | None:
++    """Take the lock if it is free. Returns the expired item that was replaced, if there was one
++    (a deploy that died, or a lock that was broken); LockHeld when a valid lease exists."""
+     now = int(time.time())
+-    lease_until = now + int(settings.load().lock_lease_sec)
+     try:
+-        aws.client("dynamodb").put_item(
++        replaced = aws.client("dynamodb").put_item(
+             TableName=_table(),
+             Item={"service": {"S": service}, "owner": {"S": owner}, "holder": {"S": holder},
+-                  "acquired_at": {"N": str(now)}, "lease_until": {"N": str(lease_until)},
+-                  "expires_at": {"N": str(lease_until)}},
+-            ConditionExpression="attribute_not_exists(service)")
++                  "acquired_at": {"N": str(now)}, "lease_until": {"N": str(now + _lease())},
++                  "expires_at": {"N": str(now + 3600)}},
++            ConditionExpression="attribute_not_exists(service) OR lease_until < :now",
++            ExpressionAttributeValues={":now": {"N": str(now)}}, ReturnValues="ALL_OLD")
+     except ClientError as exc:
+         if aws.error_code(exc) != "ConditionalCheckFailedException":
+             raise
+         current = read(service) or {}
+-        raise LockHeld(f"{service} is locked by {current.get('holder') or current.get('owner', 'another deploy')}") from None
++        raise LockHeld(f"{service} is locked by {current.get('holder') or current.get('owner', 'another deploy')} "
++                       f"(lease until {current.get('lease_until')})") from None
++    return _item(replaced["Attributes"]) if replaced.get("Attributes") else None
++
++
++def heartbeat(service: str, owner: str) -> int:
++    """Check that the lock is still ours. LockLost otherwise."""
++    current = read(service)
++    if current is None or current["owner"] != owner:
++        raise LockLost(f"the lock on {service} is no longer ours: " + (
++            f"broken by {current['broken_by']} ({current.get('broken_reason')})" if current and current.get("broken_by")
++            else f"held by {current.get('holder') or current['owner']}" if current else "it is gone"))
++    return current["lease_until"]
++
++
++class Keeper(threading.Thread):
++    """Extends a held lease in the background, so that one slow step (a cold start, a large
++    upload) cannot let it run out. It stops by itself when the lock is lost; the deploy still
++    proves ownership with heartbeat() before everything it changes."""
++
++    def __init__(self, service: str, owner: str):
++        super().__init__(daemon=True, name=f"lock-keeper-{service}")
++        self.service, self.owner, self.lost = service, owner, False
++        self._stop = threading.Event()
++
++    def run(self) -> None:
++        while not self._stop.wait(_lease() / 4):
++            try:
++                heartbeat(self.service, self.owner)
++            except LockLost:
++                self.lost = True
++                return
++            except Exception:  # noqa: BLE001 - a failed beat is retried at the next one
++                pass
++
++    def stop(self) -> None:
++        self._stop.set()
+ 
+ 
+ def release(service: str, owner: str) -> None:
+@@ -63,3 +129,29 @@ def release(service: str, owner: str) -> None:
+     except ClientError as exc:
+         if aws.error_code(exc) != "ConditionalCheckFailedException":
+             raise
++
++
++def break_lock(service: str, reason: str) -> dict:
++    """Take the lock away from whoever holds it. The item stays, expired, saying who broke it and
++    why; the holder finds out at its next step. Publishes LockBroken. LockHeld if it changed hands meanwhile."""
++    current = read(service)
++    if current is None:
++        raise LookupError(f"{service} is not locked")
++    who, at = aws.caller_arn(), events.now()
++    try:
++        aws.client("dynamodb").update_item(
++            TableName=_table(), Key={"service": {"S": service}},
++            UpdateExpression="SET #o = :broken, lease_until = :zero, broken_by = :who, broken_reason = :reason, "
++                             "broken_at = :at, previous_holder = :holder",
++            ConditionExpression="#o = :seen", ExpressionAttributeNames={"#o": "owner"},
++            ExpressionAttributeValues={
++                ":broken": {"S": f"broken-{uuid.uuid4().hex}"}, ":zero": {"N": "0"}, ":who": {"S": who},
++                ":reason": {"S": reason}, ":at": {"S": at}, ":holder": {"S": current["holder"]},
++                ":seen": {"S": current["owner"]}})
++    except ClientError as exc:
++        if aws.error_code(exc) != "ConditionalCheckFailedException":
++            raise
++        raise LockHeld(f"the lock on {service} changed hands while it was being broken; look again") from None
++    events.publish(settings.load().event_bus, "LockBroken", {
++        "service": service, "broken_by": who, "reason": reason, "previous_holder": current["holder"], "at": at})
++    return status(service)
+diff --git a/pipeline/rollback.py b/pipeline/rollback.py
+index 960240a..944b1f0 100644
+--- a/pipeline/rollback.py
++++ b/pipeline/rollback.py
+@@ -81,7 +81,7 @@ def restore_secrets(service: str, snapshot: dict) -> list[str]:
+     return changed
+ 
+ 
+-def apply(service: str, target: dict, snapshot: dict) -> dict:
++def apply(service: str, target: dict, snapshot: dict, owner: str | None = None) -> dict:
+     """Bring parameters, secrets and the alias to the target release; returns what was changed.
+     The caller holds the service's lock."""
+     conf, manifest = settings.load(), manifests.load(service)
+@@ -91,6 +91,8 @@ def apply(service: str, target: dict, snapshot: dict) -> dict:
+     if config.config_hash(resolved) != target.get("config_hash"):
+         raise RollbackRefused(f"restored configuration of {service} does not hash to {target.get('config_hash')}")
+     live = ops.alias(service)
++    if owner:
++        lock.heartbeat(service, owner)
+     ops.set_alias(service, target["version"])
+     return {"parameters": parameters, "secrets": secrets, "manifest_release_number": manifest.release_number,
+             "previous_version": live["version"] if live else None}
+@@ -109,7 +111,7 @@ def rollback(service: str, to: str | None = None) -> dict:
+                   "environment": conf.environment, "started_at": records.utcnow(), "deployed_by": who, "stages": []}
+         records.put(record, new=True)
+         try:
+-            changed = apply(service, target, snapshot)
++            changed = apply(service, target, snapshot, owner)
+         except Exception as exc:
+             record.update(status="failed", failed_stage="rollback", error=f"{type(exc).__name__}: {exc}",
+                           finished_at=records.utcnow())
+diff --git a/pipeline/runner.py b/pipeline/runner.py
+index 59671ea..2e81deb 100644
+--- a/pipeline/runner.py
++++ b/pipeline/runner.py
+@@ -17,7 +17,7 @@ from pathlib import Path
+ 
+ import yaml
+ 
+-from common import aws, events
++from common import aws, events, lambda_ops as ops
+ from pipeline import lock, manifest as manifests, records, settings
+ from pipeline.context import Context
+ 
+@@ -49,8 +49,12 @@ def deploy(service: str, options: dict | None = None) -> dict:
+     ctx = Context(service=service, manifest=manifest, settings=conf, release_id=records.new_release_id(),
+                   owner=lock.new_owner(), options=dict(options or {}))
+     who = aws.caller_arn()
+-    lock.acquire(service, ctx.owner, holder=f"{who} deploy {ctx.release_id}")
++    holder = f"{who} deploy {ctx.release_id}"
++    lock.acquire(service, ctx.owner, holder=holder)
++    keeper = lock.Keeper(service, ctx.owner)
++    keeper.start()
+     try:
++        recover(ctx)
+         record = {"service": service, "release_id": ctx.release_id, "kind": "deploy", "status": "in_progress",
+                   "release_number": manifest.release_number, "environment": conf.environment,
+                   "started_at": records.utcnow(), "deployed_by": who, "stages": []}
+@@ -60,12 +64,24 @@ def deploy(service: str, options: dict | None = None) -> dict:
+             started = time.monotonic()
+             ctx.log(f"stage {name}")
+             try:
++                ctx.guard()
+                 detail = stage.run(ctx) or {}
+             except Exception as exc:  # noqa: BLE001 - any stage failure fails the deploy
+                 ctx.results.append({"name": name, "status": "failed", "seconds": round(time.monotonic() - started, 2),
+                                     "detail": {"error": f"{type(exc).__name__}: {exc}"}})
+                 ctx.log(f"stage {name} failed: {type(exc).__name__}: {exc}")
+-                for undone_name, undone in reversed(done):
++                undo = list(done)
++                if isinstance(exc, lock.LockLost):
++                    # The stage was interrupted and could not clean up after itself. Nothing may be
++                    # changed without the lock, so undo only if it can be taken again; if another
++                    # deploy holds it now, what is live is that deploy's business.
++                    undo.append((name, stage))
++                    try:
++                        lock.acquire(service, ctx.owner, holder=f"{holder} (rolling back)")
++                    except lock.LockHeld as held:
++                        ctx.log(f"not rolling back: {held}")
++                        undo = []
++                for undone_name, undone in reversed(undo):
+                     ctx.log(f"rolling back {undone_name}")
+                     undone.rollback(ctx)
+                 record = _fail(ctx, name, exc)
+@@ -76,9 +92,25 @@ def deploy(service: str, options: dict | None = None) -> dict:
+             _progress(ctx)
+         return records.get(service, ctx.release_id)
+     finally:
++        keeper.stop()
+         lock.release(service, ctx.owner)
+ 
+ 
++def recover(ctx: Context) -> None:
++    """Tidy up after deploys of this service that never finished (killed, or their lock was broken).
++    Called with the lock held, before this deploy's first stage."""
++    for record in records.history(ctx.service, limit=25):
++        if record.get("status") == "in_progress" and record["release_id"] != ctx.release_id:
++            record.update(status="abandoned", finished_at=records.utcnow(),
++                          error=f"the deploy stopped without finishing; found by {ctx.release_id}")
++            records.put(record)
++            ctx.log(f"marked {record['release_id']} abandoned")
++    live = ops.alias(ctx.function)
++    if live and live["weights"]:
++        ops.set_alias(ctx.function, live["version"])
++        ctx.log(f"cleared leftover alias weights {live['weights']}")
++
++
+ def _progress(ctx: Context) -> None:
+     record = records.get(ctx.service, ctx.release_id)
+     record["stages"] = ctx.results
+diff --git a/pipeline/stages/canary.py b/pipeline/stages/canary.py
+index dd1210b..f6f1d3d 100644
+--- a/pipeline/stages/canary.py
++++ b/pipeline/stages/canary.py
+@@ -12,6 +12,7 @@ from __future__ import annotations
+ import time
+ 
+ from common import events, lambda_ops as ops
++from pipeline import lock
+ 
+ 
+ class CanaryFailed(Exception):
+@@ -44,10 +45,12 @@ def run(ctx) -> dict:
+     payload = {**ctx.manifest.health_payload, "canary": True}
+ 
+     _announce(ctx, "canary_started")
++    ctx.guard()
+     ctx.canary_old = old
+     ops.set_alias_weights(ctx.function, old, {new: weight})
+     try:
+         for _ in range(checks):
++            ctx.heartbeat()
+             outcome = ops.call(ctx.function, payload, qualifier=ops.LIVE)
+             answer = outcome["answer"] if isinstance(outcome["answer"], dict) else {}
+             version = str(answer.get("version") or outcome["executed_version"] or "?")
+@@ -57,11 +60,15 @@ def run(ctx) -> dict:
+                 tally["passed"] += 1
+             if pause:
+                 time.sleep(pause)
++    except lock.LockLost:
++        raise          # not ours to touch any more; the runner undoes this stage if it gets the lock back
+     except Exception:
++        ctx.guard()
+         ops.set_alias(ctx.function, old)
+         raise
+     seen = counts[new]
+     if seen["calls"] == 0 or seen["passed"] != seen["calls"]:
++        ctx.guard()
+         ops.set_alias(ctx.function, old)
+         _announce(ctx, "canary_failed")
+         raise CanaryFailed(f"{ctx.function}:{new} passed {seen['passed']} of the {seen['calls']} canary calls "
+diff --git a/pipeline/stages/publish.py b/pipeline/stages/publish.py
+index 221d3c8..75c336a 100644
+--- a/pipeline/stages/publish.py
++++ b/pipeline/stages/publish.py
+@@ -32,8 +32,11 @@ def run(ctx) -> dict:
+             ctx.code_sha256 = running["CodeSha256"]
+             return {"version": ctx.version, "config_hash": ctx.config_hash, "unchanged": True}
+ 
++    ctx.guard()
+     ops.update_code(ctx.function, ctx.artifact.bucket, ctx.artifact.key)
++    ctx.guard()
+     ops.update_configuration(ctx.function, **wanted)
++    ctx.guard()
+     published = ops.publish_version(ctx.function, description=f"release {ctx.release_id}",
+                                     code_sha256=ctx.artifact.sha256)
+     ctx.version = published["Version"]
+diff --git a/pipeline/stages/record.py b/pipeline/stages/record.py
+index abf389b..449abe2 100644
+--- a/pipeline/stages/record.py
++++ b/pipeline/stages/record.py
+@@ -8,6 +8,7 @@ from pipeline import records, snapshots
+ 
+ def run(ctx) -> dict:
+     # what the record says is read back from the version, not taken from what the deploy intended
++    ctx.guard()
+     running = ops.configuration(ctx.function, ctx.version)
+     status = "unchanged" if ctx.unchanged else "succeeded"
+     record = records.get(ctx.service, ctx.release_id)
+diff --git a/pipeline/stages/shift.py b/pipeline/stages/shift.py
+index 5b46942..fcc4cb9 100644
+--- a/pipeline/stages/shift.py
++++ b/pipeline/stages/shift.py
+@@ -10,6 +10,7 @@ def run(ctx) -> dict:
+     ctx.previous_version = live["version"] if live else None
+     if ctx.unchanged:
+         return {"skipped": "unchanged"}
++    ctx.guard()
+     ops.set_alias(ctx.function, ctx.version)
+     ctx.shifted = True
+     if ctx.canary and "counts" in ctx.canary:

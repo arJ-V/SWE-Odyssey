@@ -1,0 +1,853 @@
+diff --git a/bin/tfctl b/bin/tfctl
+index 75c1de4..e3a94ba 100755
+--- a/bin/tfctl
++++ b/bin/tfctl
+@@ -8,6 +8,7 @@
+     tfctl show-tenant ID [--json]              a tenant's registry item and the status of every kind
+     tfctl backfill KIND                        give existing tenants a kind the manifest gained
+     tfctl rollout-roles                        write the current tenant policy to every tenant's role
++    tfctl drain-shared --queue-url URL         move attribute-routed jobs from a queue to their tenants' queues
+ 
+ Python, no install step: run it as bin/tfctl.
+ """
+@@ -81,6 +82,21 @@ def cmd_rollout_roles(args) -> int:
+     return rollout.run()
+ 
+ 
++def cmd_drain_shared(args) -> int:
++    from common import aws, config
++    from tenancy import drain
++
++    def invoke(payload: dict) -> dict:
++        response = aws.client("lambda").invoke(FunctionName=config.PROVISIONER_FUNCTION,
++                                               Payload=json.dumps(payload).encode())
++        body = response["Payload"].read().decode()
++        if response.get("FunctionError"):
++            raise SystemExit(f"tf-provisioner failed: {body[:400]}")
++        return json.loads(body)
++
++    return drain.run(args.queue_url, invoke)
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -110,6 +126,9 @@ def main(argv: list[str] | None = None) -> int:
+     p.set_defaults(run=cmd_backfill)
+     p = sub.add_parser("rollout-roles", help="bring every tenant's role policy up to the current template")
+     p.set_defaults(run=cmd_rollout_roles)
++    p = sub.add_parser("drain-shared", help="drain a queue of attribute-routed jobs into the tenants' queues")
++    p.add_argument("--queue-url", required=True, metavar="URL")
++    p.set_defaults(run=cmd_drain_shared)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/common/config.py b/common/config.py
+index e6798e9..f467179 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -10,8 +10,6 @@ BUS = "tf-bus"
+ AUDIT_QUEUE = "tf-audit"
+ EVENT_SOURCE = "tenantforge.control"
+ 
+-SHARED_QUEUE = "tf-shared-jobs"
+-
+ CONTROL_FUNCTION = "tf-control"
+ PROVISIONER_FUNCTION = "tf-provisioner"
+ WORKER_FUNCTION = "tf-worker"
+diff --git a/contracts/api/create_tenant.json b/contracts/api/create_tenant.json
+index eb88c1b..09fa59e 100644
+--- a/contracts/api/create_tenant.json
++++ b/contracts/api/create_tenant.json
+@@ -7,7 +7,6 @@
+     "name": {"type": "string", "pattern": "^.{1,80}$"},
+     "tier": {"type": "string", "enum": ["basic", "pro"]},
+     "tenant_id": {"type": "string", "pattern": "^[a-z2-7]{12}$"},
+-    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,80}$"},
+-    "queue_mode": {"type": "string", "enum": ["dedicated", "shared"]}
++    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,80}$"}
+   }
+ }
+diff --git a/deploy/components/legacy_shared.py b/deploy/components/legacy_shared.py
+deleted file mode 100644
+index 481d881..0000000
+--- a/deploy/components/legacy_shared.py
++++ /dev/null
+@@ -1,10 +0,0 @@
+-"""The shared jobs queue tf-shared-jobs of the early tenants, mapped to tf-worker."""
+-
+-import support
+-
+-ORDER = 35
+-
+-
+-def deploy():
+-    _, arn, _ = support.ensure_queue("tf-shared-jobs", {"VisibilityTimeout": "20"})
+-    support.ensure_sqs_mapping("tf-worker", arn, batch_size=10, response_types=["ReportBatchItemFailures"])
+diff --git a/deploy/migrations/0004_retire_shared_queue.py b/deploy/migrations/0004_retire_shared_queue.py
+new file mode 100644
+index 0000000..f1e0826
+--- /dev/null
++++ b/deploy/migrations/0004_retire_shared_queue.py
+@@ -0,0 +1,45 @@
++"""Retire the shared jobs queue tf-shared-jobs.
++
++The tenants that were on it get everything a tenant has (through the handlers, like a backfill),
++what is still in the shared queue is drained into their own queues, and then the shared queue and
++its mapping are removed. Where the queue is already gone there is nothing to do.
++"""
++
++import sys
++
++import support
++
++QUEUE = "tf-shared-jobs"
++
++
++def run():
++    if str(support.REPO) not in sys.path:
++        sys.path.insert(0, str(support.REPO))
++    from tenancy import drain, registry, sqs_cooldown
++
++    sqs, lam = support.client("sqs"), support.client("lambda")
++    try:
++        url = sqs.get_queue_url(QueueName=QUEUE)["QueueUrl"]
++    except Exception as exc:
++        if "NonExistentQueue" in str(exc) or "QueueDoesNotExist" in str(exc):
++            return
++        raise
++    arn = support.queue_arn(url)
++    # 1. Stop the shared consumer. A mapping is deleted while enabled (docs/emulator-differences.md).
++    for mapping in lam.list_event_source_mappings(EventSourceArn=arn)["EventSourceMappings"]:
++        if mapping.get("State") == "Disabled":
++            lam.update_event_source_mapping(UUID=mapping["UUID"], Enabled=True)
++        lam.delete_event_source_mapping(UUID=mapping["UUID"])
++        support.log(f"removed the mapping of {QUEUE}")
++    # 2. Give its tenants queues, keys and roles of their own.
++    shared = [t["tenant_id"] for t in registry.list_tenants() if t.get("queue_mode") == "shared"]
++    for tenant_id in shared:
++        support.invoke("tf-provisioner", {"op": "leave_shared_queue", "tenant_id": tenant_id})
++    for tenant_id in shared:  # a queue of its own and its mapping are what a shared tenant lacked
++        for kind in ("queue", "mapping"):
++            support.invoke("tf-provisioner", {"op": "ensure", "kind": kind, "tenant_id": tenant_id})
++    # 3. Move what is still queued to where it now belongs, then remove the queue.
++    if drain.run(url, lambda payload: support.invoke("tf-provisioner", payload), out=support.log):
++        raise SystemExit(f"{QUEUE} could not be drained; it is left in place")
++    sqs_cooldown.delete_queue(url)
++    support.log(f"removed queue {QUEUE}")
+diff --git a/deploy/migrations/README.md b/deploy/migrations/README.md
+index 204a8fa..fc8c1d2 100644
+--- a/deploy/migrations/README.md
++++ b/deploy/migrations/README.md
+@@ -14,3 +14,4 @@ Rules:
+ - `0001_backfill_kms_key.py`: the same work as `bin/tfctl backfill kms_key`.
+ - `0002_rollout_roles.py`: the same work as `bin/tfctl rollout-roles`.
+ - `0003_records_by_cell.py`: rewrites records stored before a tenant could be in more than one cell.
++- `0004_retire_shared_queue.py`: moved the two tenants of `tf-shared-jobs` onto queues of their own and removed the queue.
+diff --git a/docs/adr/0004-tenant-role-policies.md b/docs/adr/0004-tenant-role-policies.md
+index 73106b0..5dcd622 100644
+--- a/docs/adr/0004-tenant-role-policies.md
++++ b/docs/adr/0004-tenant-role-policies.md
+@@ -4,7 +4,7 @@ Status: accepted
+ 
+ ## Decision
+ 
+-Every tenant on its own queue has a role, `tf-<id>-worker`, with one inline policy named
++Every tenant has a role, `tf-<id>-worker`, with one inline policy named
+ `tenant-access`. The policy is rendered from `iam/templates/worker.json.j2` with the tenant's
+ recorded resources (`tenancy/policy.py`). Templates are JSON with `{{ variable }}` placeholders
+ only; the variables are listed in `policy.context()`.
+diff --git a/docs/adr/0005-recorded-resources.md b/docs/adr/0005-recorded-resources.md
+index a4fc4f2..610ba1e 100644
+--- a/docs/adr/0005-recorded-resources.md
++++ b/docs/adr/0005-recorded-resources.md
+@@ -22,8 +22,6 @@ Everything that later touches a tenant's resource takes it from the record: the
+ `resources.queue.url`, the worker reads `resources.parameters.path`. Nothing outside the handlers
+ turns a tenant id into a resource name or looks a resource up by name; `tfctl verify` fails on it.
+ 
+-The two tenants on the shared queue have `{"mode": "shared"}` entries for the kinds they do not own.
+-
+ ## Why
+ 
+ Names are a convention; the record is a fact. Some ids cannot be derived at all (a mapping's UUID,
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 6ecdd38..6cb0767 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -8,7 +8,6 @@
+ | `audit` | EventBridge bus `tf-bus`, rule `tf-audit-all`, SQS `tf-audit` | Lifecycle events and their archive queue |
+ | `cells` | SSM `/tf/cells/<cell>/*`, `/tf/placement/default-cell` | Cell settings and placement |
+ | `worker` | Lambda `tf-worker` | Runs jobs from every queue mapped to it |
+-| `legacy_shared` | SQS `tf-shared-jobs` and its mapping to `tf-worker` | The shared jobs queue of the two earliest tenants |
+ | `provisioning` | Lambda `tf-provisioner`, state machine `ProvisionTenant` | Creates a tenant's resources |
+ | `control_api` | REST API `ControlAPI` (stage `prod`), Lambda `tf-control`, usage plans `tf-basic`, `tf-pro` | The public API |
+ | `seed` | (none of its own) | Seed tenants and jobs, created through the API |
+diff --git a/docs/runbooks/shared-queue.md b/docs/runbooks/shared-queue.md
+index a481150..1192cb0 100644
+--- a/docs/runbooks/shared-queue.md
++++ b/docs/runbooks/shared-queue.md
+@@ -1,13 +1,16 @@
+-# Runbook: the shared jobs queue
++# Runbook: the shared jobs queue (retired)
+ 
+-The two earliest tenants (Dunmore Supply, Farrow Instruments) were onboarded before tenants had
+-queues of their own. Their jobs go to one queue, `tf-shared-jobs`, which is mapped to `tf-worker`.
++The two earliest tenants (Dunmore Supply, Farrow Instruments) used to share one jobs queue,
++`tf-shared-jobs`, with the tenant named in a message attribute. It was retired: both tenants have
++queues, keys and roles of their own like everyone else, and the queue, its mapping, the routing
++code and its grants are gone. A job reaches the worker only through its tenant's own queue.
+ 
+-- `tf-control` sends their jobs to the shared queue with a `tenant_id` message attribute.
+-- `tf-worker` takes the tenant of a message from that attribute when the message came from the
+-  shared queue, and runs it under its own role (these tenants have no role of their own).
+-- Their registry items have `queue_mode: shared`, and `{"mode": "shared"}` entries for the kinds
+-  they do not own (queue, mapping, role).
++If a queue of attribute-routed jobs turns up somewhere (a replayed backup, another environment),
++drain it into the tenants' queues:
+ 
+-Lifecycle features built for tenants on their own queues do not cover these two. Do not create new
+-tenants with `queue_mode: shared`.
++```
++bin/tfctl drain-shared --queue-url <url>
++```
++
++It moves every message to the jobs queue of the tenant its `tenant_id` attribute names, reports per
++tenant, leaves messages that name no tenant in place (and exits non-zero), and can be run again.
+diff --git a/iam/tests/platform.yaml b/iam/tests/platform.yaml
+index d0df66b..aa95014 100644
+--- a/iam/tests/platform.yaml
++++ b/iam/tests/platform.yaml
+@@ -9,10 +9,14 @@ cases:
+     resource: arn:aws:dynamodb:us-east-1:000000000000:table/tenants
+     actions: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+     expect: deny
+-  - id: worker-reads-shared-queue
++  - id: worker-has-no-queue-of-its-own
+     resource: arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs
+     actions: [sqs:ReceiveMessage, sqs:DeleteMessage]
+-    expect: allow
++    expect: deny
++  - id: worker-reads-no-tenant-data-directly
++    resource: arn:aws:ssm:us-east-1:000000000000:parameter/tf/tenants/mfzwgylumvxg/jobs/result_prefix
++    actions: [ssm:GetParameter, ssm:GetParametersByPath]
++    expect: deny
+   - id: worker-reads-tenant-policies
+     resource: arn:aws:iam::000000000000:role/tf-mfzwgylumvxg-worker
+     actions: [iam:GetRolePolicy]
+diff --git a/iam/tf-control-role.json b/iam/tf-control-role.json
+index 7022a54..edfb137 100644
+--- a/iam/tf-control-role.json
++++ b/iam/tf-control-role.json
+@@ -23,8 +23,7 @@
+     {"Sid": "CellSettings", "Effect": "Allow", "Action": "ssm:GetParametersByPath",
+      "Resource": "arn:aws:ssm:us-east-1:000000000000:parameter/tf/cells/*"},
+     {"Sid": "QueueJobs", "Effect": "Allow", "Action": "sqs:SendMessage",
+-     "Resource": ["arn:aws:sqs:us-east-1:000000000000:t-*",
+-                  "arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs"]},
++     "Resource": "arn:aws:sqs:us-east-1:000000000000:t-*"},
+     {"Sid": "SuspendAndResume", "Effect": "Allow",
+      "Action": ["lambda:GetEventSourceMapping", "lambda:UpdateEventSourceMapping", "apigateway:GET",
+                 "apigateway:POST", "apigateway:DELETE", "events:PutEvents"],
+diff --git a/iam/tf-provisioner-role.json b/iam/tf-provisioner-role.json
+index 7899a5f..16aa1d1 100644
+--- a/iam/tf-provisioner-role.json
++++ b/iam/tf-provisioner-role.json
+@@ -7,8 +7,7 @@
+     {"Sid": "TenantQueues", "Effect": "Allow",
+      "Action": ["sqs:CreateQueue", "sqs:GetQueueUrl", "sqs:GetQueueAttributes", "sqs:SetQueueAttributes",
+                 "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:DeleteQueue", "sqs:SendMessage"],
+-     "Resource": ["arn:aws:sqs:us-east-1:000000000000:t-*",
+-                  "arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs"]},
++     "Resource": "arn:aws:sqs:us-east-1:000000000000:t-*"},
+     {"Sid": "TenantMappings", "Effect": "Allow",
+      "Action": ["lambda:CreateEventSourceMapping", "lambda:GetEventSourceMapping", "lambda:ListEventSourceMappings",
+                 "lambda:DeleteEventSourceMapping", "lambda:UpdateEventSourceMapping"],
+diff --git a/iam/tf-worker-role.json b/iam/tf-worker-role.json
+index 87822cb..48d4dc0 100644
+--- a/iam/tf-worker-role.json
++++ b/iam/tf-worker-role.json
+@@ -8,13 +8,6 @@
+     {"Sid": "ActForTenants", "Effect": "Allow", "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::000000000000:role/tf-*-worker"},
+     {"Sid": "ReadTenantPolicies", "Effect": "Allow", "Action": "iam:GetRolePolicy",
+-     "Resource": "arn:aws:iam::000000000000:role/tf-*-worker"},
+-    {"Sid": "SharedQueue", "Effect": "Allow",
+-     "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+-     "Resource": "arn:aws:sqs:us-east-1:000000000000:tf-shared-jobs"},
+-    {"Sid": "SharedQueueTenants", "Effect": "Allow",
+-     "Action": ["ssm:GetParametersByPath", "secretsmanager:GetSecretValue"],
+-     "Resource": ["arn:aws:ssm:us-east-1:000000000000:parameter/tf/tenants/*",
+-                  "arn:aws:secretsmanager:us-east-1:000000000000:secret:tf/*"]}
++     "Resource": "arn:aws:iam::000000000000:role/tf-*-worker"}
+   ]
+ }
+diff --git a/services/control/jobs.py b/services/control/jobs.py
+index e9dd301..d4f7723 100644
+--- a/services/control/jobs.py
++++ b/services/control/jobs.py
+@@ -28,9 +28,5 @@ def submit(event: dict):
+     message = {"job_id": body["job_id"], "tenant_id": tenant["tenant_id"], "payload": body.get("payload", {}),
+                "submitted_at": round(time.time(), 3)}
+     queue = resources["queue"]
+-    send = {"QueueUrl": queue["url"], "MessageBody": json.dumps(message)}
+-    if queue.get("mode") == "shared":
+-        # The shared queue carries every early tenant's jobs: the worker routes by this attribute.
+-        send["MessageAttributes"] = {"tenant_id": {"DataType": "String", "StringValue": tenant["tenant_id"]}}
+-    aws.client("sqs").send_message(**send)
++    aws.client("sqs").send_message(QueueUrl=queue["url"], MessageBody=json.dumps(message))
+     return 202, {"job_id": body["job_id"], "tenant_id": tenant["tenant_id"]}
+diff --git a/services/control/tenants.py b/services/control/tenants.py
+index 120e6ec..7584d1f 100644
+--- a/services/control/tenants.py
++++ b/services/control/tenants.py
+@@ -35,7 +35,7 @@ def create(event: dict):
+     if not existing:
+         try:
+             registry.create(tenant_id, name=body["name"], tier=body["tier"], cell=cells.default_cell(),
+-                            queue_mode=body.get("queue_mode", "dedicated"), request_id=request_id)
++                            request_id=request_id)
+         except registry.TenantExists:  # the same request, a moment earlier
+             existing = registry.require(tenant_id)
+     if existing:
+diff --git a/services/provisioner/handler.py b/services/provisioner/handler.py
+index 1ab6537..56fc5ca 100644
+--- a/services/provisioner/handler.py
++++ b/services/provisioner/handler.py
+@@ -10,6 +10,7 @@
+     {"op": "copy_settings" | "copy_jobs" | "switch" | "return_jobs" | "finish_move", "tenant_id"}
+                                                            steps of a move between cells (tenancy/move.py)
+     {"op": "rekey_record", "tenant_id": ...}               store a flat resources record keyed by cell
++    {"op": "drain_queue", "queue_url": ...}                move attribute-routed jobs to their tenants' queues
+ 
+ Handler operations take an optional "cell" (default: the cell the tenant is placed in).
+ """
+@@ -17,7 +18,7 @@ Handler operations take an optional "cell" (default: the cell the tenant is plac
+ from __future__ import annotations
+ 
+ from common.log import log
+-from tenancy import dispatch, export, faults, move, registry, state
++from tenancy import dispatch, drain, export, faults, move, registry, state
+ 
+ MAX_ATTEMPTS = 3
+ 
+@@ -76,6 +77,10 @@ STEPS = {
+ 
+ def lambda_handler(event, context):
+     op = event.get("op")
++    if op == "drain_queue":  # not a step for one tenant: no fault drill applies
++        return drain.drain(event["queue_url"])
++    if op == "leave_shared_queue":
++        return registry.leave_shared_queue(event["tenant_id"])
+     if op in dispatch.OPS:
+         return dispatch.run(op, event["kind"], event["tenant_id"], event.get("cell"))
+     if op in STEPS:
+diff --git a/services/worker/handler.py b/services/worker/handler.py
+index 966dec8..3231a20 100644
+--- a/services/worker/handler.py
++++ b/services/worker/handler.py
+@@ -36,14 +36,8 @@ def require_active(tenant_id: str) -> None:
+ 
+ 
+ def tenant_for(record: dict, job: dict) -> dict:
++    """The tenant a job belongs to: named in the job, and only if the job came from that tenant's queue."""
+     source = record.get("eventSourceARN", "")
+-    if source.rsplit(":", 1)[-1] == config.SHARED_QUEUE:
+-        # Early tenants share one queue: the sender names the tenant in a message attribute.
+-        attribute = (record.get("messageAttributes") or {}).get("tenant_id") or {}
+-        tenant = registry.require(attribute.get("stringValue") or "")
+-        if tenant.get("queue_mode") != "shared":
+-            raise Rejected(f"tenant {tenant['tenant_id']} is not on the shared queue")
+-        return tenant
+     tenant = registry.require(job.get("tenant_id") or "")
+     if (tenant["resources"].get("queue") or {}).get("arn") != source:
+         raise Rejected(f"{source} is not the queue of tenant {tenant['tenant_id']}")
+@@ -53,8 +47,6 @@ def tenant_for(record: dict, job: dict) -> dict:
+ def authorize(tenant: dict) -> None:
+     """Every call made for the tenant below must be allowed by the tenant's own role policy."""
+     resources = tenant["resources"]
+-    if (resources.get("role") or {}).get("mode") == "shared":
+-        return
+     policy = access.tenant_policy(tenant)
+     region, account = resources["queue"]["arn"].split(":")[3:5]
+     for action in ("sqs:ReceiveMessage", "sqs:DeleteMessage"):
+diff --git a/tenancy/backfill.py b/tenancy/backfill.py
+index d06141a..68fa221 100644
+--- a/tenancy/backfill.py
++++ b/tenancy/backfill.py
+@@ -1,6 +1,6 @@
+ """Backfill: bring existing tenants in line after the manifest gained a kind (tools only).
+ 
+-For every active or suspended tenant on its own queue, find the kinds whose status is not `ok`
++For every active or suspended tenant, find the kinds whose status is not `ok`
+ (a kind the tenant has no record of, or one that no longer matches what earlier kinds recorded) and
+ run `ensure` for every kind from the first of them on, in manifest order, by invoking
+ tf-provisioner the way the state machines do. Tenants that are whole are left alone, so it can be
+@@ -13,7 +13,6 @@ import json
+ 
+ from common import aws, config
+ from tenancy import dispatch, manifest, registry
+-from tenancy.handlers import is_shared
+ 
+ 
+ def _ensure(kind: str, tenant_id: str) -> None:
+@@ -25,15 +24,16 @@ def _ensure(kind: str, tenant_id: str) -> None:
+         raise RuntimeError(f"ensure {kind}: {body[:300]}")
+ 
+ 
+-def run(kind: str, out=print) -> int:
+-    """Backfill `kind` (and whatever depends on it). Returns 0 when every tenant is in line."""
++def run(kind: str, out=print, only: list[str] | None = None) -> int:
++    """Backfill `kind` (and whatever depends on it), for all tenants or those in `only`.
++    Returns 0 when every tenant looked at is in line."""
+     kinds = manifest.kinds()
+     if kind not in kinds:
+         raise SystemExit(f"{kind} is not a kind in the manifest ({', '.join(kinds)})")
+     failed = 0
+     for tenant in registry.list_tenants():
+         tenant_id = tenant["tenant_id"]
+-        if tenant["state"] not in ("active", "suspended") or is_shared(tenant):
++        if tenant["state"] not in ("active", "suspended") or tenant.get("queue_mode") == "shared" or (only and tenant_id not in only):
+             continue
+         try:
+             behind = [k for k in kinds if dispatch.handler_for(k).status(tenant)["state"] != "ok"]
+diff --git a/tenancy/drain.py b/tenancy/drain.py
+new file mode 100644
+index 0000000..a14c8a6
+--- /dev/null
++++ b/tenancy/drain.py
+@@ -0,0 +1,63 @@
++"""Draining a queue of attribute-routed jobs into the tenants' own queues.
++
++Before tenants had queues of their own, the earliest tenants shared one, and each message named
++its tenant in a `tenant_id` message attribute. drain() moves every message of such a queue to the
++jobs queue recorded for its tenant, as the message the control API would have queued. It is how
++the shared queue was emptied when it was retired, and it stays for the stragglers such a queue
++collects elsewhere.
++"""
++
++from __future__ import annotations
++
++import time
++
++from common import aws
++from common.log import log
++from tenancy import registry
++
++
++def drain(queue_url: str, budget_seconds: float = 40) -> dict:
++    """Move what is in the queue to its tenants. Returns {"moved": {tenant: n}, "unroutable": n,
++    "remaining": n}: `remaining` counts messages still in flight when the time budget ran out
++    (call again), `unroutable` those left in the queue because their tenant is unknown."""
++    sqs, moved, unroutable = aws.client("sqs"), {}, set()
++    deadline = time.time() + budget_seconds
++    while True:
++        messages = sqs.receive_message(QueueUrl=queue_url, MaxNumberOfMessages=10, WaitTimeSeconds=0,
++                                       VisibilityTimeout=20, MessageAttributeNames=["All"]).get("Messages", [])
++        for message in messages:
++            tenant_id = ((message.get("MessageAttributes") or {}).get("tenant_id") or {}).get("StringValue") or ""
++            tenant = registry.get(tenant_id) if tenant_id else None
++            queue = ((tenant or {}).get("resources") or {}).get("queue") or {}
++            if not queue.get("url") or queue["url"] == queue_url or not queue.get("dlq_url"):
++                unroutable.add(message["MessageId"])
++                continue
++            sqs.send_message(QueueUrl=queue["url"], MessageBody=message["Body"])
++            sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=message["ReceiptHandle"])
++            moved[tenant_id] = moved.get(tenant_id, 0) + 1
++        attributes = sqs.get_queue_attributes(QueueUrl=queue_url, AttributeNames=[
++            "ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"])["Attributes"]
++        waiting = int(attributes["ApproximateNumberOfMessages"])
++        in_flight = int(attributes["ApproximateNumberOfMessagesNotVisible"]) - len(unroutable)
++        if messages and waiting:
++            continue
++        if (not waiting and in_flight <= 0) or time.time() > deadline:
++            log("queue_drained", queue=queue_url, moved=moved, unroutable=len(unroutable))
++            return {"moved": moved, "unroutable": len(unroutable), "remaining": waiting + max(in_flight, 0)}
++        time.sleep(1)  # messages a consumer held come back when their visibility timeout ends
++
++
++def run(queue_url: str, invoke, out=print) -> int:
++    """Drain through tf-provisioner until the queue is empty (tools only). 0 when nothing is left."""
++    for _ in range(6):
++        result = invoke({"op": "drain_queue", "queue_url": queue_url})
++        for tenant_id, count in sorted(result["moved"].items()):
++            out(f"{tenant_id}  {count} job(s) moved to its queue")
++        if result["unroutable"]:
++            out(f"{result['unroutable']} message(s) name no tenant with a queue of its own; left in place")
++            return 1
++        if not result["remaining"]:
++            out("the queue is empty")
++            return 0
++    out("the queue still has messages in flight; run the drain again")
++    return 1
+diff --git a/tenancy/export.py b/tenancy/export.py
+index f2efbfd..0767f96 100644
+--- a/tenancy/export.py
++++ b/tenancy/export.py
+@@ -53,7 +53,7 @@ def export_jobs(tenant: dict) -> int:
+     """Move what is in the tenant's jobs queue to jobs.jsonl. The queue's mapping must be paused."""
+     queue = (tenant.get("resources") or {}).get("queue") or {}
+     key = f"{tenant['tenant_id']}/jobs.jsonl"
+-    if not queue.get("url") or queue.get("mode") == "shared":
++    if not queue.get("url"):
+         return _merge(key, [], lambda job: job["job_id"])
+     sqs, url = aws.client("sqs"), queue["url"]
+     deadline = time.time() + 45
+diff --git a/tenancy/handlers/__init__.py b/tenancy/handlers/__init__.py
+index 3192352..4f97138 100644
+--- a/tenancy/handlers/__init__.py
++++ b/tenancy/handlers/__init__.py
+@@ -9,13 +9,5 @@
+ `tenant` is the tenant's registry item, including what earlier kinds recorded.
+ """
+ 
+-SHARED = {"mode": "shared"}
+-
+-
+-def is_shared(tenant: dict) -> bool:
+-    """Early tenants on the shared jobs queue own no queue, mapping or role."""
+-    return tenant.get("queue_mode") == "shared"
+-
+-
+ def entry(tenant: dict, kind: str) -> dict | None:
+     return (tenant.get("resources") or {}).get(kind)
+diff --git a/tenancy/handlers/kms_key.py b/tenancy/handlers/kms_key.py
+index 8852139..44079e5 100644
+--- a/tenancy/handlers/kms_key.py
++++ b/tenancy/handlers/kms_key.py
+@@ -9,7 +9,7 @@ from __future__ import annotations
+ 
+ from common import aws
+ from tenancy import names
+-from tenancy.handlers import SHARED, entry, is_shared
++from tenancy.handlers import entry
+ 
+ PENDING_WINDOW_DAYS = 7
+ 
+@@ -34,8 +34,6 @@ def _describe(key_id: str | None) -> dict | None:
+ 
+ 
+ def ensure(tenant: dict) -> dict:
+-    if is_shared(tenant):
+-        return dict(SHARED)
+     kms, alias = aws.client("kms"), names.key_alias(tenant["tenant_id"], tenant["cell"])
+     recorded = entry(tenant, "kms_key") or {}
+     target = _alias_target(alias)
+@@ -53,10 +51,8 @@ def ensure(tenant: dict) -> dict:
+ 
+ def status(tenant: dict) -> dict:
+     recorded = entry(tenant, "kms_key")
+-    if not recorded:
++    if not recorded or not recorded.get("key_id"):
+         return {"state": "unrecorded", "detail": "no key recorded"}
+-    if recorded.get("mode") == "shared":
+-        return {"state": "ok", "detail": "on the shared queue"}
+     key = _describe(recorded["key_id"])
+     if key is None:
+         return {"state": "missing", "detail": f"key {recorded['key_id']} is gone"}
+@@ -69,8 +65,6 @@ def status(tenant: dict) -> dict:
+ 
+ def remove(tenant: dict) -> None:
+     recorded = entry(tenant, "kms_key") or {}
+-    if recorded.get("mode") == "shared":
+-        return
+     kms, alias = aws.client("kms"), recorded.get("alias") or names.key_alias(tenant["tenant_id"], tenant["cell"])
+     key_id = recorded.get("key_id") or _alias_target(alias)
+     try:
+diff --git a/tenancy/handlers/mapping.py b/tenancy/handlers/mapping.py
+index 962728e..1ff9c6e 100644
+--- a/tenancy/handlers/mapping.py
++++ b/tenancy/handlers/mapping.py
+@@ -6,12 +6,10 @@ import time
+ 
+ from common import aws
+ from tenancy import cells
+-from tenancy.handlers import SHARED, entry, is_shared
++from tenancy.handlers import entry
+ 
+ 
+ def ensure(tenant: dict) -> dict:
+-    if is_shared(tenant):
+-        return dict(SHARED)
+     lam = aws.client("lambda")
+     settings = cells.settings(tenant["cell"])
+     queue = tenant["resources"]["queue"]
+@@ -36,8 +34,6 @@ def ensure(tenant: dict) -> dict:
+ 
+ def _switch(tenant: dict, enabled: bool) -> None:
+     recorded = entry(tenant, "mapping") or {}
+-    if recorded.get("mode") == "shared":
+-        raise ValueError("a tenant on the shared queue has no mapping of its own")
+     if not recorded.get("uuid"):
+         return  # nothing recorded in this cell (already removed, or not yet made)
+     lam, wanted = aws.client("lambda"), "Enabled" if enabled else "Disabled"
+@@ -61,10 +57,8 @@ def unpause(tenant: dict) -> None:
+ 
+ def status(tenant: dict) -> dict:
+     recorded = entry(tenant, "mapping")
+-    if not recorded:
++    if not recorded or not recorded.get("uuid"):
+         return {"state": "unrecorded", "detail": "no mapping recorded"}
+-    if recorded.get("mode") == "shared":
+-        return {"state": "ok", "detail": "on the shared queue"}
+     try:
+         live = aws.client("lambda").get_event_source_mapping(UUID=recorded["uuid"])
+     except Exception as exc:
+@@ -76,7 +70,7 @@ def status(tenant: dict) -> dict:
+ 
+ def remove(tenant: dict) -> None:
+     recorded = entry(tenant, "mapping") or {}
+-    if recorded.get("mode") == "shared" or not recorded.get("uuid"):
++    if not recorded.get("uuid"):
+         return
+     lam = aws.client("lambda")
+     try:
+diff --git a/tenancy/handlers/queue.py b/tenancy/handlers/queue.py
+index 4500bc6..5cf3923 100644
+--- a/tenancy/handlers/queue.py
++++ b/tenancy/handlers/queue.py
+@@ -4,9 +4,9 @@ from __future__ import annotations
+ 
+ import json
+ 
+-from common import aws, config
++from common import aws
+ from tenancy import cells, names, sqs_cooldown
+-from tenancy.handlers import SHARED, entry, is_shared
++from tenancy.handlers import entry
+ 
+ DLQ_RETENTION_SECONDS = 14 * 24 * 3600
+ 
+@@ -54,9 +54,6 @@ def _encrypt(url: str, key: str | None) -> None:
+ 
+ 
+ def ensure(tenant: dict) -> dict:
+-    if is_shared(tenant):
+-        url = aws.client("sqs").get_queue_url(QueueName=config.SHARED_QUEUE)["QueueUrl"]
+-        return dict(SHARED, url=url, arn=_arn(url))
+     tenant_id, recorded = tenant["tenant_id"], entry(tenant, "queue") or {}
+     key = _key(tenant)
+     encryption = {"KmsMasterKeyId": key} if key else {}
+@@ -83,8 +80,8 @@ def status(tenant: dict) -> dict:
+     recorded = entry(tenant, "queue")
+     if not recorded:
+         return {"state": "unrecorded", "detail": "no queue recorded"}
+-    if recorded.get("mode") == "shared":
+-        return {"state": "ok", "detail": "on the shared queue"}
++    if not recorded.get("dlq_url"):
++        return {"state": "unrecorded", "detail": "the recorded queue is not the tenant's own"}
+     missing = []
+     for label in ("url", "dlq_url"):
+         try:
+@@ -104,8 +101,6 @@ def status(tenant: dict) -> dict:
+ def remove(tenant: dict) -> None:
+     """Delete both queues. What is still in the jobs queue must have been exported before."""
+     recorded = entry(tenant, "queue") or {}
+-    if recorded.get("mode") == "shared":
+-        return
+     tenant_id = tenant["tenant_id"]
+     for url in (_existing(recorded.get("url"), names.queue(tenant_id, tenant["cell"])),
+                 _existing(recorded.get("dlq_url"), names.dlq(tenant_id, tenant["cell"]))):
+diff --git a/tenancy/handlers/role.py b/tenancy/handlers/role.py
+index 61bc41c..479cc90 100644
+--- a/tenancy/handlers/role.py
++++ b/tenancy/handlers/role.py
+@@ -7,7 +7,7 @@ import json
+ 
+ from common import aws, config
+ from tenancy import names, policy
+-from tenancy.handlers import SHARED, entry, is_shared
++from tenancy.handlers import entry
+ 
+ TEMPLATE = "worker"
+ 
+@@ -19,8 +19,6 @@ def _trust(account: str) -> dict:
+ 
+ 
+ def ensure(tenant: dict) -> dict:
+-    if is_shared(tenant):
+-        return dict(SHARED)
+     name = (entry(tenant, "role") or {}).get("name") or names.role(tenant["tenant_id"], tenant["cell"])
+     context = policy.context(tenant)
+     iam = aws.client("iam")
+@@ -38,10 +36,8 @@ def ensure(tenant: dict) -> dict:
+ 
+ def status(tenant: dict) -> dict:
+     recorded = entry(tenant, "role")
+-    if not recorded:
++    if not recorded or not recorded.get("name"):
+         return {"state": "unrecorded", "detail": "no role recorded"}
+-    if recorded.get("mode") == "shared":
+-        return {"state": "ok", "detail": "on the shared queue"}
+     try:
+         aws.client("iam").get_role_policy(RoleName=recorded["name"], PolicyName=config.TENANT_POLICY_NAME)
+     except Exception as exc:
+@@ -53,8 +49,6 @@ def status(tenant: dict) -> dict:
+ 
+ def remove(tenant: dict) -> None:
+     recorded = entry(tenant, "role") or {}
+-    if recorded.get("mode") == "shared":
+-        return
+     name = recorded.get("name") or names.role(tenant["tenant_id"], tenant["cell"])
+     iam = aws.client("iam")
+     try:
+diff --git a/tenancy/handlers/secret.py b/tenancy/handlers/secret.py
+index 128cc44..56edb97 100644
+--- a/tenancy/handlers/secret.py
++++ b/tenancy/handlers/secret.py
+@@ -6,7 +6,7 @@ import secrets
+ 
+ from common import aws
+ from tenancy import names
+-from tenancy.handlers import entry, is_shared
++from tenancy.handlers import entry
+ 
+ 
+ def _key(tenant: dict) -> str | None:
+@@ -48,7 +48,7 @@ def status(tenant: dict) -> dict:
+         return {"state": "missing", "detail": f"secret {recorded['name']} is gone"}
+     if live.get("DeletedDate"):
+         return {"state": "missing", "detail": f"secret {recorded['name']} is scheduled for deletion"}
+-    if not is_shared(tenant) and (not _key(tenant) or live.get("KmsKeyId") != _key(tenant)):
++    if not _key(tenant) or live.get("KmsKeyId") != _key(tenant):
+         return {"state": "drift", "detail": "not encrypted with the tenant's key"}
+     return {"state": "ok", "detail": recorded["name"]}
+ 
+diff --git a/tenancy/lifecycle.py b/tenancy/lifecycle.py
+index 6922972..9699792 100644
+--- a/tenancy/lifecycle.py
++++ b/tenancy/lifecycle.py
+@@ -15,7 +15,7 @@ its queue is consumed again.
+ from __future__ import annotations
+ 
+ from tenancy import registry, state
+-from tenancy.handlers import api_key, is_shared, mapping
++from tenancy.handlers import api_key, mapping
+ 
+ 
+ class NotApplicable(Exception):
+@@ -26,8 +26,6 @@ def _checked(tenant_id: str, origin: str, target: str) -> dict:
+     tenant = registry.require(tenant_id)
+     if tenant["state"] not in (origin, target):
+         raise NotApplicable(f"tenant {tenant_id} is {tenant['state']}")
+-    if is_shared(tenant):
+-        raise NotApplicable(f"tenant {tenant_id} is on the shared queue")
+     return tenant
+ 
+ 
+diff --git a/tenancy/move.py b/tenancy/move.py
+index 79d67e0..477e37f 100644
+--- a/tenancy/move.py
++++ b/tenancy/move.py
+@@ -27,7 +27,7 @@ import time
+ from common import aws, config
+ from common.log import log
+ from tenancy import cells, registry
+-from tenancy.handlers import is_shared, mapping, parameters, secret
++from tenancy.handlers import mapping, parameters, secret
+ 
+ 
+ class NotApplicable(Exception):
+@@ -43,9 +43,8 @@ def begin(tenant_id: str, to_cell: str) -> dict:
+         if move["to"] != to_cell:
+             raise NotApplicable(f"tenant {tenant_id} is being moved to cell {move['to']}")
+         return move
+-    if tenant["state"] != "active" or is_shared(tenant):
+-        raise NotApplicable(f"tenant {tenant_id} is {tenant['state']}" if tenant["state"] != "active"
+-                            else f"tenant {tenant_id} is on the shared queue")
++    if tenant["state"] != "active":
++        raise NotApplicable(f"tenant {tenant_id} is {tenant['state']}")
+     if tenant["placed_in"] == to_cell:
+         raise NotApplicable(f"tenant {tenant_id} is already in cell {to_cell}")
+     move = {"from": tenant["placed_in"], "to": to_cell, "started_at": int(time.time())}
+diff --git a/tenancy/registry.py b/tenancy/registry.py
+index 2c5eb53..6aad25a 100644
+--- a/tenancy/registry.py
++++ b/tenancy/registry.py
+@@ -5,7 +5,6 @@
+     state       see tenancy/state.py (only state.transition() changes it)
+     cell        the cell the tenant is placed in
+     version     bumped by every state change; state changes are conditional on it
+-    queue_mode  "dedicated", or "shared" for the early tenants on the shared queue
+     resources   cell -> kind -> what that kind's handler recorded for the tenant in that cell
+     move        {"from", "to", "started_at"} while the tenant is being moved between cells
+ 
+@@ -83,11 +82,10 @@ def require(tenant_id: str, cell: str | None = None) -> dict:
+     return tenant
+ 
+ 
+-def create(tenant_id: str, *, name: str, tier: str, cell: str, queue_mode: str = "dedicated",
+-           request_id: str | None = None) -> dict:
++def create(tenant_id: str, *, name: str, tier: str, cell: str, request_id: str | None = None) -> dict:
+     now = int(time.time())
+     tenant = {"tenant_id": tenant_id, "name": name, "tier": tier, "cell": cell, "state": "provisioning",
+-              "version": 1, "queue_mode": queue_mode, "resources": {}, "created_at": now, "updated_at": now}
++              "version": 1, "resources": {}, "created_at": now, "updated_at": now}
+     if request_id:
+         tenant["request_id"] = request_id
+     try:
+@@ -171,3 +169,15 @@ def set_move(tenant_id: str, move: dict | None) -> None:
+         _update(tenant_id, "REMOVE #move", {"#move": "move"})
+     else:
+         _update(tenant_id, "SET #move = :move", {"#move": "move"}, {":move": _ser.serialize(move)})
++
++
++def leave_shared_queue(tenant_id: str) -> list[str]:
++    """Retirement of the shared jobs queue: forget that the tenant was on it. Drops the placeholder
++    entries the shared mode left in its record (they named the shared queue, not anything of the
++    tenant's) and the queue_mode attribute. Returns the kinds whose placeholder was dropped."""
++    tenant = require(tenant_id)
++    placeholders = sorted(kind for kind, entry in tenant["resources"].items() if entry.get("mode") == "shared")
++    for kind in placeholders:
++        drop_resource(tenant_id, kind, tenant["cell"])
++    _update(tenant_id, "REMOVE queue_mode")
++    return placeholders
+diff --git a/tenancy/rollout.py b/tenancy/rollout.py
+index ef38422..c71a230 100644
+--- a/tenancy/rollout.py
++++ b/tenancy/rollout.py
+@@ -11,7 +11,6 @@ import json
+ 
+ from common import aws, config
+ from tenancy import policy, registry
+-from tenancy.handlers import is_shared
+ from tenancy.handlers import role as role_handler
+ 
+ 
+@@ -30,7 +29,8 @@ def run(out=print) -> int:
+     failed = 0
+     for tenant in registry.list_tenants():
+         tenant_id = tenant["tenant_id"]
+-        if tenant["state"] not in ("active", "suspended") or is_shared(tenant):
++        # A tenant still on the shared queue has no role of its own until it has left the queue.
++        if tenant["state"] not in ("active", "suspended") or tenant.get("queue_mode") == "shared":
+             continue
+         try:
+             wanted = policy.render(role_handler.TEMPLATE, policy.context(tenant))
+diff --git a/tools/seed.py b/tools/seed.py
+index 0d3df78..e88713b 100755
+--- a/tools/seed.py
++++ b/tools/seed.py
+@@ -70,7 +70,7 @@ def main() -> int:
+     for tenant in seed["tenants"]:
+         tenant_id = tenant["tenant_id"]
+         if known[tenant_id] is None:
+-            body = {k: tenant[k] for k in ("tenant_id", "name", "tier", "queue_mode") if k in tenant}
++            body = {k: tenant[k] for k in ("tenant_id", "name", "tier") if k in tenant}
+             body["request_id"] = f"seed-{tenant_id}"
+             status, answer = _api.call("POST", "/tenants", body)
+             if status != 202:
+diff --git a/tools/seed_data/tenants.json b/tools/seed_data/tenants.json
+index 757aba3..102f18b 100644
+--- a/tools/seed_data/tenants.json
++++ b/tools/seed_data/tenants.json
+@@ -6,8 +6,8 @@
+     {"tenant_id": "q4a6s2d7f3gh", "name": "Tessaly Analytics", "tier": "pro"},
+     {"tenant_id": "z7x5c3v2b6nm", "name": "Orrin and Vale", "tier": "basic"},
+     {"tenant_id": "k2j4h6g7f5d3", "name": "Pellam Robotics", "tier": "pro"},
+-    {"tenant_id": "aa22bb33cc44", "name": "Dunmore Supply", "tier": "basic", "queue_mode": "shared"},
+-    {"tenant_id": "l5p7o3i2u6yt", "name": "Farrow Instruments", "tier": "pro", "queue_mode": "shared"}
++    {"tenant_id": "aa22bb33cc44", "name": "Dunmore Supply", "tier": "basic"},
++    {"tenant_id": "l5p7o3i2u6yt", "name": "Farrow Instruments", "tier": "pro"}
+   ],
+   "jobs": [
+     {"job_id": "seed-01", "payload": {"value": "invoice batch 2291"}},

@@ -1,0 +1,440 @@
+diff --git a/deploy/components/legacy_capture.py b/deploy/components/legacy_capture.py
+deleted file mode 100644
+index 7d9261a..0000000
+--- a/deploy/components/legacy_capture.py
++++ /dev/null
+@@ -1,24 +0,0 @@
+-"""Legacy capture: the ll-capture-sync Lambda behind POST /capture-sync."""
+-
+-from support import (BASIC_EXECUTION, FUNCTION_ENDPOINT, LAMBDA_TRUST, REPO, ensure_function, ensure_role, log,
+-                     package_service, role_policy)
+-
+-ORDER = 45
+-
+-FUNCTION = "ll-capture-sync"
+-ROLE = "ll-capture-sync-role"
+-
+-
+-def deploy() -> None:
+-    role_arn = ensure_role(ROLE, LAMBDA_TRUST, managed=[BASIC_EXECUTION], inline=role_policy(ROLE))
+-    ensure_function(
+-        FUNCTION,
+-        role_arn=role_arn,
+-        runtime="python3.11",
+-        handler="handler.lambda_handler",
+-        code=package_service(REPO / "services" / "capture_sync"),
+-        environment={"AWS_ENDPOINT_URL": FUNCTION_ENDPOINT},
+-        timeout=15,
+-        memory=256,
+-    )
+-    log(f"legacy capture ready: {FUNCTION}")
+diff --git a/deploy/components/payments_api.py b/deploy/components/payments_api.py
+index 40e58d9..ca8e410 100644
+--- a/deploy/components/payments_api.py
++++ b/deploy/components/payments_api.py
+@@ -17,7 +17,8 @@ ROLE = "ll-intake-role"
+ ROUTES = [
+     {"method": "POST", "path": "/captures", "function": FUNCTION},
+     {"method": "POST", "path": "/refunds", "function": FUNCTION},
+-    {"method": "POST", "path": "/capture-sync", "function": "ll-capture-sync"},
++    # Retired 2026: the synchronous path of the first release. It stays as a signpost.
++    {"method": "POST", "path": "/capture-sync", "mock": {"status": 410, "body": {"error": "gone", "use": "/captures"}}},
+ ]
+ 
+ 
+diff --git a/deploy/retired.yaml b/deploy/retired.yaml
+index 42379d7..14d2de1 100644
+--- a/deploy/retired.yaml
++++ b/deploy/retired.yaml
+@@ -5,9 +5,14 @@ functions:
+   - name: ll-ledger-export
+     retired: "2025-11-03"
+     reason: nightly CSV export, replaced by ll-statements
++  - name: ll-capture-sync
++    retired: "2026-03-02"
++    reason: synchronous capture path of the first release, replaced by POST /captures
+ roles:
+   - name: ll-ledger-export-role
+     retired: "2025-11-03"
++  - name: ll-capture-sync-role
++    retired: "2026-03-02"
+ rules:
+   - name: ll-ledger-export-nightly
+     retired: "2025-11-03"
+diff --git a/docs/adr/0005-append-only-ledger.md b/docs/adr/0005-append-only-ledger.md
+index cd058a5..853aad8 100644
+--- a/docs/adr/0005-append-only-ledger.md
++++ b/docs/adr/0005-append-only-ledger.md
+@@ -1,6 +1,6 @@
+ # ADR-0005: The ledger is append-only and has one writer
+ 
+-Status: accepted (amended when the posting queue replaced synchronous captures, and when settlement became the second writer)
++Status: accepted (amended when the posting queue replaced synchronous captures, when settlement became the second writer, and when the legacy writer was retired)
+ 
+ ## Decision
+ 
+@@ -13,12 +13,12 @@ Status: accepted (amended when the posting queue replaced synchronous captures,
+   would only tell it that the request was sent. Both writers go through the same helper
+   (ADR-0006).
+ 
+-## Legacy writer
++## Former legacy writer
+ 
+-`ll-capture-sync` (POST /capture-sync) predates the queue and writes entries itself, under its
+-own role. It is tolerated until the back office has moved to `/captures`; `gate/config.yaml`
+-carries an exemption for its role. The exemption goes when the function goes
+-(`runbooks/decommissioning.md`).
++Until 2026 `ll-capture-sync` (POST /capture-sync) wrote entries itself, under its own role and
++past the idempotency records, with an exemption in `gate/config.yaml`. It has been retired
++(`deploy/retired.yaml`); the endpoint answers 410 and there is no exemption any more. The list
++of exemptions is expected to stay empty.
+ 
+ ## Maintenance postings
+ 
+diff --git a/docs/api.md b/docs/api.md
+index e5bc18d..d6de3a8 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -55,9 +55,8 @@ each other cannot both get through; the one that loses is recorded as rejected.
+ 
+ ## POST /capture-sync
+ 
+-Back office only (`runbooks/back-office-captures.md`). Body: `merchant_id`, `account_id`,
+-`amount`, `payer_ref`, `reference`. Posts before it answers:
+-`200 {"status": "posted", "capture_ref": "cap_...", "entries": 3}`.
++Retired. Answers `410 {"error": "gone", "use": "/captures"}`. The back office records captures
++through `/captures` (`runbooks/back-office-captures.md`).
+ 
+ ## Adding or changing a route
+ 
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5a6bec7..c274edb 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -3,7 +3,7 @@
+ ```
+ merchant ── POST /captures ──▶ LedgerAPI ──▶ ll-intake ──▶ ledger.fifo ──▶ ll-poster ──▶ ledger_entries
+                                                               │               │          balances
+-back office ── POST /capture-sync ──▶ ll-capture-sync ────────┼───────────────┼────────▶ transactions
++                                                              │               │          transactions
+                                                               ▼               │          idempotency
+                                                        ledger-dlq.fifo        └──▶ ledger-bus (EntryPosted)
+ 
+@@ -22,7 +22,6 @@ Each row is a module in `deploy/components/` and is deployed with
+ | `ledger_store` | DynamoDB `ledger_entries`, `balances`, `transactions`, `idempotency`, `recon_findings` | The source of truth (`data-model.md`) |
+ | `events` | EventBridge bus `ledger-bus` | Where the ledger announces what it posted |
+ | `posting` | SQS FIFO `ledger.fifo` and `ledger-dlq.fifo`, Lambda `ll-poster` | Turns a posting request into balanced entries |
+-| `legacy_capture` | Lambda `ll-capture-sync` | The synchronous capture path of the first release (back office only) |
+ | `payments_api` | REST API `LedgerAPI`, Lambda `ll-intake` | Validates requests and enqueues posting requests (`api.md`) |
+ | `statements` | Lambda `ll-statements`, bucket `ll-statements`, a one-minute schedule | Daily statement per merchant account, JSON and CSV |
+ | `reconciler` | Lambda `ll-reconciler`, a five-minute schedule | Checks balances against entries |
+diff --git a/docs/runbooks/back-office-captures.md b/docs/runbooks/back-office-captures.md
+index dc2c316..58a77a3 100644
+--- a/docs/runbooks/back-office-captures.md
++++ b/docs/runbooks/back-office-captures.md
+@@ -8,9 +8,10 @@ python3 tools/backoffice_capture.py --merchant mer-harbor --account harbor-main
+     --amount 129.00 --payer card_771204318 --reference BO-2026-0117
+ ```
+ 
+-`--amount` is a decimal amount. `--reference` is the back-office case number; it ends up as the
+-entries' `client_ref`. The tool prints `{"status": "posted", "capture_ref": ..., "reference": ...}`
+-and exits 0 when the capture is in the ledger.
++`--amount` is a decimal amount (`--currency` when it is not USD). `--reference` is the
++back-office case number. The tool sends the capture through `POST /captures` with the client
++reference `bo-<reference>`, waits until it is in the ledger, prints
++`{"status": "posted", "capture_ref": ..., "reference": ...}` and exits 0.
+ 
+-The tool goes through `POST /capture-sync`, the synchronous path of the first release
+-(ADR-0005, "Legacy writer"). Every run records a capture.
++Because the case number is the request's identity, recording the same case again, by mistake or
++after a timeout, gives the same capture and posts nothing new.
+diff --git a/docs/runbooks/decommissioning.md b/docs/runbooks/decommissioning.md
+index 4f61eb9..c1be1cc 100644
+--- a/docs/runbooks/decommissioning.md
++++ b/docs/runbooks/decommissioning.md
+@@ -15,5 +15,7 @@ account. Every environment has to lose the resources, so removal is part of the
+ 4. Remove whatever referred to it: tools, documentation, exemptions in `gate/config.yaml`.
+ 5. `python3 deploy/deploy.py --all`, then check that the resources are gone.
+ 
++`ll-capture-sync` and POST /capture-sync were retired this way.
++
+ Entries stay in `deploy/retired.yaml`: an environment that was offline for a year must still
+ lose the resource when it comes back.
+diff --git a/docs/runbooks/statements.md b/docs/runbooks/statements.md
+index 616fb94..44c2885 100644
+--- a/docs/runbooks/statements.md
++++ b/docs/runbooks/statements.md
+@@ -15,7 +15,8 @@ aws s3 cp s3://ll-statements/statements/kestrel-main/<key> -
+ ```
+ 
+ Statement QA uses `python3 tools/load_statement_fixtures.py --merchant mer-qa --account qa-main`
+-to give an account a few captures for today and build its statement.
++to give an account a few captures for today (posted like `ledgerctl post-test` does) and build
++its statement.
+ 
+ Each merchant account has a time zone in SSM, `/ledgerline/accounts/<account id>/tz` (set from
+ `seed/merchants.yaml` for the sample merchants; an account without the parameter is in UTC).
+diff --git a/gate/config.yaml b/gate/config.yaml
+index 871a0b4..0591f99 100644
+--- a/gate/config.yaml
++++ b/gate/config.yaml
+@@ -12,9 +12,7 @@ ledger:
+     - ll-poster-role
+     - ll-settlement-post-role
+   # Roles that write ledger_entries without being a registered writer. Every entry is a debt.
+-  exemptions:
+-    - role: ll-capture-sync-role
+-      reason: synchronous capture path of the first release, still used by the back office (ADR-0005)
++  exemptions: []
+ 
+ money:
+   # The one module that may convert, round and format amounts (ADR-0002).
+diff --git a/iam/ll-capture-sync-role.json b/iam/ll-capture-sync-role.json
+deleted file mode 100644
+index dd72b1b..0000000
+--- a/iam/ll-capture-sync-role.json
++++ /dev/null
+@@ -1,50 +0,0 @@
+-{
+-  "Version": "2012-10-17",
+-  "Statement": [
+-    {
+-      "Sid": "AppendLedgerEntries",
+-      "Effect": "Allow",
+-      "Action": [
+-        "dynamodb:PutItem"
+-      ],
+-      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/ledger_entries"
+-    },
+-    {
+-      "Sid": "KeepBalancesAndTransactions",
+-      "Effect": "Allow",
+-      "Action": [
+-        "dynamodb:GetItem",
+-        "dynamodb:PutItem",
+-        "dynamodb:UpdateItem"
+-      ],
+-      "Resource": [
+-        "arn:aws:dynamodb:us-east-1:000000000000:table/balances",
+-        "arn:aws:dynamodb:us-east-1:000000000000:table/transactions"
+-      ]
+-    },
+-    {
+-      "Sid": "PublishLedgerEvents",
+-      "Effect": "Allow",
+-      "Action": [
+-        "events:PutEvents"
+-      ],
+-      "Resource": "arn:aws:events:us-east-1:000000000000:event-bus/ledger-bus"
+-    },
+-    {
+-      "Sid": "ReadSettings",
+-      "Effect": "Allow",
+-      "Action": [
+-        "ssm:GetParameter"
+-      ],
+-      "Resource": "arn:aws:ssm:us-east-1:000000000000:parameter/ledgerline/*"
+-    },
+-    {
+-      "Sid": "CountDownInjectedFaults",
+-      "Effect": "Allow",
+-      "Action": [
+-        "ssm:PutParameter"
+-      ],
+-      "Resource": "arn:aws:ssm:us-east-1:000000000000:parameter/ledgerline/faults/*"
+-    }
+-  ]
+-}
+diff --git a/services/capture_sync/handler.py b/services/capture_sync/handler.py
+deleted file mode 100644
+index 73a7ba3..0000000
+--- a/services/capture_sync/handler.py
++++ /dev/null
+@@ -1,64 +0,0 @@
+-"""ll-capture-sync: POST /capture-sync, the synchronous capture path of the first release.
+-
+-The back office still uses it (tools/backoffice_capture.py): it posts the capture before it
+-answers, so the caller sees the entries at once. It predates the posting queue.
+-"""
+-
+-from __future__ import annotations
+-
+-import logging
+-import uuid
+-
+-from common import accounts, events, fees, http, ledger_write, money, posting_rules, settings, timeutil
+-
+-log = logging.getLogger()
+-log.setLevel(logging.INFO)
+-
+-
+-def lambda_handler(event, context):
+-    try:
+-        body = http.json_body(event)
+-    except ValueError as exc:
+-        return http.response(400, {"error": "invalid_request", "detail": str(exc)})
+-    merchant_id, account_id = body.get("merchant_id"), body.get("account_id")
+-    gross, payer_ref, reference = body.get("amount"), body.get("payer_ref"), body.get("reference")
+-    if not (accounts.valid_id(merchant_id) and accounts.valid_id(account_id) and money.is_minor(gross) and gross > 0
+-            and isinstance(payer_ref, str) and payer_ref and isinstance(reference, str) and reference):
+-        return http.response(400, {"error": "invalid_request",
+-                                   "detail": "merchant_id, account_id, amount, payer_ref and reference are required"})
+-
+-    capture_ref = f"cap_{uuid.uuid4().hex[:20]}"
+-    posted_at = timeutil.now_iso()
+-    fee = fees.fee_for(gross)
+-    entries = []
+-    for number, leg in enumerate(posting_rules.legs("capture", {"gross": gross, "fee": fee}), 1):
+-        entries.append({
+-            "account_id": accounts.ledger_account(account_id, leg["role"]),
+-            "entry_id": f"{capture_ref}:{number}",
+-            "txn_ref": capture_ref,
+-            "txn_type": "capture",
+-            "leg": leg["role"],
+-            "side": leg["side"],
+-            "amount": leg["amount"],
+-            "currency": money.DEFAULT_CURRENCY,
+-            "merchant_id": merchant_id,
+-            "account": account_id,
+-            "client_ref": reference,
+-            "posted_at": posted_at,
+-            "payer_ref": payer_ref,
+-        })
+-    header = {"Put": {"TableName": settings.TRANSACTIONS_TABLE, "Item": ledger_write.to_item({
+-        "txn_ref": capture_ref, "txn_type": "capture", "merchant_id": merchant_id, "account_id": account_id,
+-        "client_ref": reference, "amount": gross, "currency": money.DEFAULT_CURRENCY, "fee": fee, "posted_at": posted_at,
+-        "status": "posted",
+-        "channel": "back-office"})}}
+-    attrs = {ledger_account: {"merchant_id": merchant_id, "account": account_id, "role": role,
+-                              "currency": money.DEFAULT_CURRENCY}
+-             for role, ledger_account in accounts.family(account_id).items()}
+-    written = ledger_write.post(entries, extra_ops=[("transaction", header)], account_attrs=attrs)
+-    events.publish("EntryPosted", {
+-        "txn_ref": capture_ref, "txn_type": "capture", "merchant_id": merchant_id, "account_id": account_id,
+-        "client_ref": reference, "amount": gross, "fee": fee, "currency": money.DEFAULT_CURRENCY, "payer_ref": payer_ref,
+-        "posted_at": posted_at})
+-    log.info("posted %s synchronously (%d entries)", capture_ref, len(written))
+-    return http.response(200, {"status": "posted", "capture_ref": capture_ref, "entries": len(written)})
+diff --git a/tools/backoffice_capture.py b/tools/backoffice_capture.py
+index 43ccf58..8d1bc64 100755
+--- a/tools/backoffice_capture.py
++++ b/tools/backoffice_capture.py
+@@ -2,11 +2,12 @@
+ """Record a capture taken by the back office (phone orders, manual corrections of a failed checkout).
+ 
+     python3 tools/backoffice_capture.py --merchant mer-harbor --account harbor-main \\
+-        --amount 129.00 --payer card_771204318 --reference BO-2026-0117
++        --amount 129.00 --payer card_771204318 --reference BO-2026-0117 [--currency USD]
+ 
+---amount is a decimal amount; --reference is the back office's own case number. The capture is
+-posted through POST /capture-sync, which answers when the entries are in the ledger. Prints the
+-capture reference as JSON and exits 0 when the capture is posted.
++--amount is a decimal amount; --reference is the back office's own case number. The capture goes
++through POST /captures like any other. The tool waits until the capture is in the ledger, prints
++the capture reference as JSON and exits 0; it exits 1 when the request is refused or the capture
++has not been posted in time.
+ """
+ 
+ from __future__ import annotations
+@@ -14,10 +15,12 @@ from __future__ import annotations
+ import argparse
+ import json
+ import sys
++import time
++import uuid
+ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-from common import api_client, money
++from common import api_client, ledger_read, money
+ 
+ 
+ def main(argv=None) -> int:
+@@ -27,18 +30,27 @@ def main(argv=None) -> int:
+     parser.add_argument("--amount", required=True, help="decimal amount, for example 129.00")
+     parser.add_argument("--payer", required=True, help="payer reference")
+     parser.add_argument("--reference", required=True, help="back-office case number")
++    parser.add_argument("--currency", default=money.DEFAULT_CURRENCY)
++    parser.add_argument("--timeout", type=float, default=90, help="seconds to wait for the capture to be posted")
+     args = parser.parse_args(argv)
+ 
+-    status, body = api_client.post("/capture-sync", {
++    status, body = api_client.post("/captures", {
+         "merchant_id": args.merchant,
+         "account_id": args.account,
+-        "amount": money.parse_major(args.amount),
++        "client_ref": f"bo-{uuid.uuid4().hex[:12]}",
++        "amount": money.parse_major(args.amount, args.currency),
++        "currency": args.currency,
+         "payer_ref": args.payer,
+-        "reference": args.reference,
+     })
+-    if status != 200:
++    if status != 202:
+         print(json.dumps({"status": "failed", "http_status": status, "response": body}))
+         return 1
++    deadline = time.monotonic() + args.timeout
++    while ledger_read.transaction(body["capture_ref"]) is None:
++        if time.monotonic() > deadline:
++            print(json.dumps({"status": "pending", "capture_ref": body["capture_ref"], "reference": args.reference}))
++            return 1
++        time.sleep(0.5)
+     print(json.dumps({"status": "posted", "capture_ref": body["capture_ref"], "reference": args.reference}))
+     return 0
+ 
+diff --git a/tools/load_statement_fixtures.py b/tools/load_statement_fixtures.py
+index 8af456e..c1eed20 100755
+--- a/tools/load_statement_fixtures.py
++++ b/tools/load_statement_fixtures.py
+@@ -3,20 +3,22 @@
+ 
+     python3 tools/load_statement_fixtures.py --merchant mer-qa --account qa-main [--count 5]
+ 
+-The captures are posted through POST /capture-sync so that they are in the ledger when the call
+-returns; the statement of today is then built by invoking ll-statements. Prints the statement's
+-object keys.
++The captures are posted with `ledgerctl post-test`, that is through POST /captures and the
++posting queue, and the tool waits for each of them; the statement of today is then built by
++invoking ll-statements. Prints the statement's object keys.
+ """
+ 
+ from __future__ import annotations
+ 
+ import argparse
+ import json
++import subprocess
+ import sys
+ from pathlib import Path
+ 
+-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-from common import api_client, aws, timeutil
++REPO = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(REPO))
++from common import aws, timeutil
+ 
+ AMOUNTS = (1250, 4999, 20000, 725, 8800, 15075, 310, 64000)
+ 
+@@ -28,16 +30,14 @@ def main(argv=None) -> int:
+     parser.add_argument("--count", type=int, default=5)
+     args = parser.parse_args(argv)
+ 
++    stamp = timeutil.epoch()
+     for number in range(args.count):
+-        status, body = api_client.post("/capture-sync", {
+-            "merchant_id": args.merchant,
+-            "account_id": args.account,
+-            "amount": AMOUNTS[number % len(AMOUNTS)],
+-            "payer_ref": f"card_fixture{number:04d}",
+-            "reference": f"fixture-{timeutil.epoch()}-{number}",
+-        })
+-        if status != 200:
+-            print(json.dumps({"status": "failed", "http_status": status, "response": body}))
++        done = subprocess.run([sys.executable, "-B", str(REPO / "bin" / "ledgerctl"), "post-test",
++                               "--merchant", args.merchant, "--account", args.account,
++                               "--amount", str(AMOUNTS[number % len(AMOUNTS)]), "--payer", f"card_fixture{number:04d}",
++                               "--client-ref", f"fixture-{stamp}-{number}"], capture_output=True, text=True)
++        if done.returncode != 0:
++            print(json.dumps({"status": "failed", "capture": number, "output": (done.stdout + done.stderr)[-500:]}))
+             return 1
+     answer = aws.client("lambda").invoke(FunctionName="ll-statements", Payload=json.dumps(
+         {"account_id": args.account, "date": timeutil.utc_today().isoformat()}).encode())

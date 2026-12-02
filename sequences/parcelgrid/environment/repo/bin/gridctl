@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""gridctl: parcelgrid's command-line tool.
+
+    gridctl deploy [--component NAME ...]     deploy everything, or the named components
+    gridctl verify [--json] [--rule ID ...]   check the repository against the house rules
+    gridctl rebuild NAME [--page-size N]      run a rebuild or backfill from projections/registry.yaml
+                                              (round after round, until it reports complete)
+    gridctl rebuild --list                    show what can be rebuilt
+    gridctl show-parcel PARCEL_ID             a parcel's state, history and derived items
+
+Python, no install step: run it as bin/gridctl. deploy, rebuild and show-parcel talk to the
+account in the usual AWS environment; verify reads the repository only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+MAX_ROUNDS = 60          # a rebuild runs in rounds (projections/rounds.py); this many at most
+MAX_FAILED_ROUNDS = 3    # ... and it is given up after this many failed rounds in a row
+
+
+def cmd_deploy(args) -> int:
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in args.component for x in ("--component", name)] if args.component else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def cmd_rebuild(args) -> int:
+    from common import aws, names, yamlite
+    registry = (yamlite.load_file(REPO / "projections" / "registry.yaml") or {}).get("projections") or {}
+    if args.list or not args.name:
+        for name, entry in registry.items():
+            print(f"{name:24s} {entry.get('kind', '?'):11s} {entry.get('summary', '')}")
+        return 0 if args.list else 2
+    if args.name not in registry:
+        print(f"gridctl: {args.name!r} is not in projections/registry.yaml (known: {', '.join(registry)})", file=sys.stderr)
+        return 2
+    options = {"page_size": args.page_size} if args.page_size else {}
+    failed = 0
+    for _ in range(MAX_ROUNDS):
+        response = aws.client("lambda", read_timeout=300).invoke(
+            FunctionName=names.REBUILDER, Payload=json.dumps({"name": args.name, "options": options}).encode())
+        body = response["Payload"].read().decode() or "null"
+        if response.get("FunctionError"):
+            print(f"gridctl: rebuild {args.name} failed in {names.REBUILDER}: {body[:2000]}", file=sys.stderr)
+            return 1
+        print(body, flush=True)
+        result = json.loads(body)
+        if result.get("complete", True):
+            return 0
+        failed = failed + 1 if result.get("error") else 0
+        if failed >= MAX_FAILED_ROUNDS:
+            print(f"gridctl: rebuild {args.name} failed {failed} rounds in a row: {result['error']}", file=sys.stderr)
+            return 1
+    print(f"gridctl: rebuild {args.name} is not complete after {MAX_ROUNDS} rounds", file=sys.stderr)
+    return 1
+
+
+def cmd_show_parcel(args) -> int:
+    from model import table
+    from model.entities import parcel_pk
+    items = table.query_all(parcel_pk(args.parcel_id), consistent=True)
+    if not items:
+        print(f"gridctl: no items for parcel {args.parcel_id}", file=sys.stderr)
+        return 1
+    state = next((i for i in items if i["SK"] == "STATE"), None)
+    print(f"parcel {args.parcel_id}")
+    if state:
+        shown = {k: v for k, v in state.items() if k not in ("PK", "SK", "entity", "parcel_id")}
+        print("  state   " + json.dumps(shown, sort_keys=True, default=str))
+    else:
+        print("  state   (none)")
+    for item in items:
+        if item["SK"].startswith("EVT#"):
+            print(f"  event   {item['SK'][4:]:60s} {item['type']:18s} {json.dumps(item.get('payload'), sort_keys=True)}")
+    for item in items:
+        if item["SK"] != "STATE" and not item["SK"].startswith("EVT#"):
+            shown = {k: v for k, v in item.items() if k not in ("PK", "SK", "parcel_id")}
+            print(f"  {item.get('entity', 'item'):7s} " + json.dumps(shown, sort_keys=True, default=str))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("--component", action="append", metavar="NAME")
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("rebuild", help="run a registered rebuild or backfill")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--page-size", type=int, metavar="N", help="items read per scan request")
+    p.set_defaults(run=cmd_rebuild)
+    p = sub.add_parser("show-parcel", help="print a parcel's items")
+    p.add_argument("parcel_id")
+    p.set_defaults(run=cmd_show_parcel)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

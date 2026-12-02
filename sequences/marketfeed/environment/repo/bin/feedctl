@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""feedctl: the pricing service's command-line tool.
+
+    feedctl deploy [--component NAME ...]      deploy everything, or the named components
+    feedctl verify [--json] [--rule ID ...]    check the repository against the house rules
+    feedctl build-api [--no-deploy]            regenerate the API from api/openapi.yaml and release it
+    feedctl cache rebuild                      recompute price_cache from the prices table
+    feedctl show-price SKU [--region R]        a SKU's price rows and what the cache serves
+    feedctl clock show|advance SECONDS|reset   the system clock's test offset
+    feedctl drill start|stop|status            fault drills on DynamoDB writes
+
+Python, no install step: run it as bin/feedctl or python3 bin/feedctl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+
+def _deploy(components: list[str] | None) -> int:
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in components for x in ("--component", name)] if components else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def _invoke(function: str, payload: dict) -> dict:
+    from common import clients
+    response = clients.client("lambda").invoke(FunctionName=function, Payload=json.dumps(payload).encode())
+    body = response["Payload"].read().decode() or "null"
+    if response.get("FunctionError"):
+        raise SystemExit(f"{function} failed: {body[:2000]}")
+    return json.loads(body)
+
+
+def cmd_deploy(args) -> int:
+    return _deploy(args.component)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def cmd_build_api(args) -> int:
+    from apigen import generate
+    try:
+        changed = generate.write(REPO)
+    except generate.ContractError as exc:
+        print(f"build-api: api/openapi.yaml: {exc}", file=sys.stderr)
+        return 1
+    for path in changed:
+        print(f"build-api: regenerated {path}")
+    if not changed:
+        print("build-api: generated files were up to date")
+    if args.no_deploy:
+        return 0
+    return _deploy(["catalog_api"])
+
+
+def cmd_cache(args) -> int:
+    from common import config
+    result = _invoke(config.FN_PROJECTOR, {"op": args.action})
+    print(json.dumps(result, indent=1))
+    return 0
+
+
+def cmd_show_price(args) -> int:
+    from common import cache, clients, config, pricing, regions
+    rows = pricing.load_rows(clients.table(config.PRICES), args.sku)
+    print(f"{args.sku}: {len(rows)} price row(s)")
+    for row in rows:
+        print(f"  {row['sk']:34} amount={int(row['amount']):>8} source={row.get('source', '?')}")
+    for region in ([args.region] if args.region else regions.REGIONS):
+        row = pricing.current(rows, region)
+        item = cache.get(args.sku, region)
+        print(f"  {region}: rules say {int(row['amount']) if row else None} (row {row['sk'] if row else '-'}); "
+              f"cache serves {int(item['amount']) if item else None} (from {item['source_key'] if item else '-'})")
+    return 0
+
+
+def cmd_clock(args) -> int:
+    from common import clock
+    if args.action == "advance":
+        clock.set_offset(clock.offset() + args.seconds)
+    elif args.action == "reset":
+        clock.set_offset(0)
+    print(f"clock offset {clock.offset():+.0f}s; the system's time is {clock.iso()}")
+    return 0
+
+
+def cmd_drill(args) -> int:
+    from common import clients, faults
+    ddb = clients.client("dynamodb")
+    if args.action == "start":
+        faults.start(unprocessed_rate=args.unprocessed, throttle_rate=args.throttle, stuck_match=args.stuck or "",
+                     tables=args.table or [], minutes=args.minutes, client=ddb)
+    elif args.action == "stop":
+        faults.stop(client=ddb)
+    item = faults.status(client=ddb)
+    if item is None:
+        print("no fault drill")
+    else:
+        print(json.dumps({name: next(iter(value.values())) for name, value in sorted(item.items())}, indent=1, default=str))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="feedctl", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("--component", action="append", metavar="NAME")
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("build-api", help="regenerate the API from api/openapi.yaml and release it")
+    p.add_argument("--no-deploy", action="store_true", help="only rewrite the generated files")
+    p.set_defaults(run=cmd_build_api)
+    p = sub.add_parser("cache", help="operations on price_cache")
+    p.add_argument("action", choices=["rebuild"])
+    p.set_defaults(run=cmd_cache)
+    p = sub.add_parser("show-price", help="a SKU's price rows and what the cache serves")
+    p.add_argument("sku")
+    p.add_argument("--region")
+    p.set_defaults(run=cmd_show_price)
+    p = sub.add_parser("clock", help="the system clock's test offset")
+    p.add_argument("action", choices=["show", "advance", "reset"])
+    p.add_argument("seconds", nargs="?", type=int, default=0)
+    p.set_defaults(run=cmd_clock)
+    p = sub.add_parser("drill", help="fault drills on DynamoDB writes")
+    p.add_argument("action", choices=["start", "stop", "status"])
+    p.add_argument("--unprocessed", type=float, default=0.0, metavar="RATE")
+    p.add_argument("--throttle", type=float, default=0.0, metavar="RATE")
+    p.add_argument("--stuck", metavar="TEXT")
+    p.add_argument("--table", action="append", metavar="NAME")
+    p.add_argument("--minutes", type=float, default=10.0)
+    p.set_defaults(run=cmd_drill)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

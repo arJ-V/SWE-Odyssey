@@ -1,0 +1,493 @@
+diff --git a/alerts/_schema.yaml b/alerts/_schema.yaml
+index b2071c2..9a60c59 100644
+--- a/alerts/_schema.yaml
++++ b/alerts/_schema.yaml
+@@ -6,7 +6,9 @@ fields:
+   metric:      {required: true,  type: string}     # a metric the registry publishes to CloudWatch
+   aggregation: {required: true,  one_of: [avg, min, max, sum, count]}   # statistic over one period
+   comparison:  {required: true,  one_of: [below, above]}
+-  threshold:   {required: true,  type: number}
++  threshold:   {required: false, type: number}     # a fixed value for every device, or
++  threshold_ref: {required: false, type: string}   # the name of a per-model threshold in configuration
++                                                   # (/fleetpulse/models/<model>/thresholds/<name>); exactly one of the two
+   period_sec:  {required: true,  one_of: [10, 30, 60]}
+   periods:     {required: true,  type: integer}    # consecutive periods that must breach
+   dimensions:  {required: true,  type: list}       # any of DeviceId, Model, Site
+diff --git a/alerts/low-battery.yaml b/alerts/low-battery.yaml
+index d0165f4..f4717e9 100644
+--- a/alerts/low-battery.yaml
++++ b/alerts/low-battery.yaml
+@@ -1,9 +1,9 @@
+ name: low-battery
+-description: Battery below 15% for two periods
++description: Battery below the model's low-battery threshold for two periods
+ metric: battery_pct
+ aggregation: min
+ comparison: below
+-threshold: 15
++threshold_ref: low_battery_pct
+ period_sec: 10
+ periods: 2
+ dimensions: [DeviceId, Model]
+diff --git a/common/config.py b/common/config.py
+index 566aad2..59923b7 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -4,7 +4,8 @@ Everything operations can change without a deploy lives in SSM Parameter Store u
+ 
+     /fleetpulse/config_version             bumped by `fleetctl config publish`
+     /fleetpulse/settings/<name>            fleet-wide settings
+-    /fleetpulse/models/<model>/<name>      per-model values
++    /fleetpulse/models/<model>/<name>      per-model values, including
++                                           thresholds/<name> and ranges/<metric>/min|max
+ 
+ Functions never call SSM themselves; they ask this module. A tree is cached for config_ttl_sec.
+ When the cache is older than that, config_version is read: if it is unchanged the cached tree is
+@@ -71,10 +72,25 @@ def setting_int(name: str, default: int) -> int:
+ 
+ 
+ def model(name: str) -> dict[str, str]:
+-    """Per-model values, e.g. {"label": "...", "enabled": "true", "report_interval_sec": "60"}."""
++    """Per-model values, keyed by the name below the model: "label", "enabled",
++    "thresholds/low_battery_pct", "ranges/temperature_c/min", ..."""
+     return tree(f"{ROOT}/models/{name}")
+ 
+ 
++def model_range(name: str, metric: str, default: tuple[float, float]) -> tuple[float, float]:
++    """The valid range of a metric for a model; `default` where the model has no value of its own."""
++    values = model(name)
++    try:
++        return (float(values.get(f"ranges/{metric}/min", default[0])), float(values.get(f"ranges/{metric}/max", default[1])))
++    except ValueError:
++        return default
++
++
++def threshold(model_name: str, name: str) -> float:
++    """A named per-model threshold (alert rules: threshold_ref). KeyError when the model has none."""
++    return float(model(model_name)[f"thresholds/{name}"])
++
++
+ def forget() -> None:
+     """Drop the cache (tests, and the command-line tool after a publish)."""
+     _cache.clear()
+diff --git a/config/models.yaml b/config/models.yaml
+index ac5b854..2e37a9b 100644
+--- a/config/models.yaml
++++ b/config/models.yaml
+@@ -1,51 +1,151 @@
+-# Device models, created in SSM as /fleetpulse/models/<model>/<name> by `fleetctl deploy config`.
++# Device models, created in SSM as /fleetpulse/models/<model>/<name> by `fleetctl deploy config`
++# (nested keys become path segments: thresholds/low_battery_pct, ranges/temperature_c/max).
+ # A value that already exists in SSM is left alone; change a live value with `fleetctl config publish`.
++#
++# thresholds   what alert rules refer to with threshold_ref
++# ranges       the valid range of every metric for this model (ingest rejects values outside)
+ models:
+   gw-10:
+     label: Gateway 10
+     enabled: true
+     report_interval_sec: 60
++    thresholds:
++      low_battery_pct: 30
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   gw-20:
+     label: Gateway 20
+     enabled: true
+     report_interval_sec: 60
++    thresholds:
++      low_battery_pct: 30
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   gw-30:
+     label: Gateway 30 outdoor
+     enabled: true
+     report_interval_sec: 60
++    thresholds:
++      low_battery_pct: 30
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   mt-5:
+     label: Meter 5
+     enabled: true
+     report_interval_sec: 300
++    thresholds:
++      low_battery_pct: 10
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   mt-7:
+     label: Meter 7
+     enabled: true
+     report_interval_sec: 300
++    thresholds:
++      low_battery_pct: 10
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   mt-9:
+     label: Meter 9 three-phase
+     enabled: true
+     report_interval_sec: 300
++    thresholds:
++      low_battery_pct: 10
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 20000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   sn-1:
+     label: Sensor 1
+     enabled: true
+     report_interval_sec: 120
++    thresholds:
++      low_battery_pct: 15
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   sn-2:
+     label: Sensor 2
+     enabled: true
+     report_interval_sec: 120
++    thresholds:
++      low_battery_pct: 15
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   sn-3:
+     label: Sensor 3 cold-chain
+     enabled: true
+     report_interval_sec: 120
++    thresholds:
++      low_battery_pct: 15
++    ranges:
++      temperature_c: {min: -80, max: 60}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   tk-100:
+     label: Tracker 100
+     enabled: true
+     report_interval_sec: 60
++    thresholds:
++      low_battery_pct: 20
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   tk-200:
+     label: Tracker 200
+     enabled: true
+     report_interval_sec: 60
++    thresholds:
++      low_battery_pct: 20
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+   tk-300:
+     label: Tracker 300 long-range
+     enabled: true
+     report_interval_sec: 60
++    thresholds:
++      low_battery_pct: 20
++    ranges:
++      temperature_c: {min: -40, max: 125}
++      energy_wh: {min: 0, max: 5000}
++      signal_dbm: {min: -120, max: 0}
++      rssi: {min: -120, max: 0}
++      battery_pct: {min: 0, max: 100}
+diff --git a/deploy/alerts_compiler.py b/deploy/alerts_compiler.py
+index a9a207f..2ff9a1f 100644
+--- a/deploy/alerts_compiler.py
++++ b/deploy/alerts_compiler.py
+@@ -2,7 +2,10 @@
+ 
+ For every rule and every active device in the registry (status = active; standby units have no
+ alarms) there is one alarm, fp-<rule>-<device_id>, on the rule's metric in namespace FleetPulse
+-with the rule's dimensions filled in from the device. The
++with the rule's dimensions filled in from the device. A rule
++has a fixed `threshold` or names a per-model threshold with `threshold_ref`; the value is then
++read from configuration for the device's model at compile time, so compiling again after a
++publish updates the alarms. The
+ compiler owns every alarm whose name starts with fp-: nothing else creates, changes or deletes
+ them. It converges: an alarm that already matches its rule is left alone, so compiling again does
+ not disturb alarm state.
+@@ -12,10 +15,17 @@ Run it with `fleetctl deploy alerts`.
+ 
+ from __future__ import annotations
+ 
++import sys
+ from pathlib import Path
+ 
+ import yaml
+ 
++REPO = Path(__file__).resolve().parents[1]
++if str(REPO) not in sys.path:
++    sys.path.insert(0, str(REPO))
++
++from common import config  # noqa: E402
++
+ ALARM_PREFIX = "fp-"
+ NAMESPACE = "FleetPulse"
+ STATISTICS = {"avg": "Average", "min": "Minimum", "max": "Maximum", "sum": "Sum", "count": "SampleCount"}
+@@ -47,10 +57,25 @@ def load_rules(repo: Path) -> list[dict]:
+             raise RuleError(f"{path.name}: unknown fields {unknown}, missing fields {missing}")
+         if rule["name"] != path.stem:
+             raise RuleError(f"{path.name}: name is {rule['name']!r}")
++        if ("threshold" in rule) == ("threshold_ref" in rule):
++            raise RuleError(f"{path.name}: needs exactly one of threshold and threshold_ref")
+         rules.append(rule)
+     return rules
+ 
+ 
++def threshold_for(rule: dict, device: dict) -> float:
++    """The rule's fixed threshold, or the device model's value of the threshold it refers to."""
++    if "threshold" in rule:
++        return float(rule["threshold"])
++    try:
++        import support
++        name = f"{config.ROOT}/models/{device['model']}/thresholds/{rule['threshold_ref']}"
++        return float(support.client("ssm").get_parameter(Name=name)["Parameter"]["Value"])
++    except (KeyError, ValueError) as exc:
++        raise RuleError(f"{rule['name']}: model {device['model']} has no usable threshold {rule['threshold_ref']!r} "
++                        f"in configuration") from exc
++
++
+ def alarm_for(rule: dict, device: dict, topic_arn: str) -> dict:
+     """The put_metric_alarm arguments of one rule for one device."""
+     return {
+@@ -62,7 +87,7 @@ def alarm_for(rule: dict, device: dict, topic_arn: str) -> dict:
+         "Statistic": STATISTICS[rule["aggregation"]],
+         "Period": int(rule["period_sec"]),
+         "EvaluationPeriods": int(rule["periods"]),
+-        "Threshold": float(rule["threshold"]),
++        "Threshold": threshold_for(rule, device),
+         "ComparisonOperator": COMPARISONS[rule["comparison"]],
+         "TreatMissingData": "notBreaching",
+         "ActionsEnabled": True,
+diff --git a/deploy/components/config.py b/deploy/components/config.py
+index 24a4d88..df1ea48 100644
+--- a/deploy/components/config.py
++++ b/deploy/components/config.py
+@@ -14,6 +14,17 @@ def _text(value) -> str:
+     return str(value).lower() if isinstance(value, bool) else str(value)
+ 
+ 
++def _flat(values: dict, prefix: str = "") -> dict:
++    """{"ranges": {"rssi": {"min": -120}}} -> {"ranges/rssi/min": -120}"""
++    flat = {}
++    for name, value in values.items():
++        if isinstance(value, dict):
++            flat.update(_flat(value, f"{prefix}{name}/"))
++        else:
++            flat[f"{prefix}{name}"] = value
++    return flat
++
++
+ def deploy() -> None:
+     config_dir = Path(support.REPO) / "config"
+     settings = yaml.safe_load((config_dir / "settings.yaml").read_text())["settings"]
+@@ -24,7 +35,7 @@ def deploy() -> None:
+     for name, value in settings.items():
+         wanted[f"{ROOT}/settings/{name}"] = _text(value)
+     for model, values in models.items():
+-        for name, value in values.items():
++        for name, value in _flat(values).items():
+             wanted[f"{ROOT}/models/{model}/{name}"] = _text(value)
+     ssm = support.client("ssm")
+     existing = set()
+diff --git a/docs/adr/0002-alert-rules.md b/docs/adr/0002-alert-rules.md
+index a63c6a8..11d075a 100644
+--- a/docs/adr/0002-alert-rules.md
++++ b/docs/adr/0002-alert-rules.md
+@@ -12,6 +12,11 @@ thresholds drifted between devices of the same model.
+ An alert is a rule file, `alerts/<name>.yaml`. Its fields are defined by `alerts/_schema.yaml`:
+ the metric and the statistic over one period (`aggregation`), the comparison and threshold, the
+ period length and how many consecutive periods must breach, and the dimensions of the metric.
++The threshold is either a fixed `threshold` or a `threshold_ref`: the name of a per-model
++threshold in configuration (`/fleetpulse/models/<model>/thresholds/<name>`, ADR 0004). The
++compiler reads the value for each device's model when it compiles, so after publishing a new
++value, `fleetctl deploy alerts` brings the alarms in line. `fleetctl verify` (rule
++`H2-threshold-refs`) rejects a reference that some model does not define.
+ 
+ `fleetctl deploy alerts` runs the alert compiler (`deploy/alerts_compiler.py`), which creates one
+ CloudWatch alarm per rule and active device (registry `status` = `active`; standby units are
+diff --git a/docs/adr/0004-managed-configuration.md b/docs/adr/0004-managed-configuration.md
+index b0735d1..0d16fb2 100644
+--- a/docs/adr/0004-managed-configuration.md
++++ b/docs/adr/0004-managed-configuration.md
+@@ -13,6 +13,10 @@ people who change them do not deploy.
+   `/fleetpulse/models/<model>/<name>`. Their source is `config/settings.yaml` and
+   `config/models.yaml`: `fleetctl deploy config` creates each parameter with the repository's
+   value and never overwrites one that exists, so a published value survives a redeploy.
++- Per-model values include the thresholds that alert rules refer to
++  (`thresholds/<name>`) and the valid range of every metric for the model
++  (`ranges/<metric>/min` and `/max`). Ingest validates against the model's range; the registry's
++  range is the default where a model has none.
+ - Functions read configuration only through `common/config.py`. It caches a tree for
+   `config_ttl_sec` seconds. When the cache is older than that it reads
+   `/fleetpulse/config_version` and loads the tree again only if the version has changed.
+diff --git a/docs/api/ingest.md b/docs/api/ingest.md
+index 1f708f1..b51a371 100644
+--- a/docs/api/ingest.md
++++ b/docs/api/ingest.md
+@@ -44,7 +44,7 @@ Reason codes:
+ | `model_disabled` | the device's model has `enabled` = `false` in configuration | no |
+ | `bad_timestamp` | `ts` is more than `max_future_sec` ahead of the platform clock | no |
+ | `unknown_metric` | a metric the registry does not list | no |
+-| `out_of_range` | a value outside the metric's valid range | no |
++| `out_of_range` | a value outside the metric's valid range for the device's model | no |
+ | `unavailable` | the reading was valid but the stream did not take it, even after retries | yes, the same reading, later |
+ 
+ The stream can refuse individual records of a write while taking the others (it does so when a
+diff --git a/docs/runbooks/alerts.md b/docs/runbooks/alerts.md
+index c711f9e..ea20615 100644
+--- a/docs/runbooks/alerts.md
++++ b/docs/runbooks/alerts.md
+@@ -6,6 +6,9 @@
+ 2. `bin/fleetctl verify`
+ 3. `bin/fleetctl deploy alerts`: prints how many alarms were created, updated and left unchanged.
+ 
++A rule with `threshold_ref` takes its threshold from configuration, per device model. After
++publishing a new threshold (`configuration.md`), run `bin/fleetctl deploy alerts` again.
++
+ Never touch an `fp-` alarm with the console or the CLI, except to look at it or to force its
+ state while testing:
+ 
+diff --git a/docs/runbooks/configuration.md b/docs/runbooks/configuration.md
+index 88d19b7..3cfa7ba 100644
+--- a/docs/runbooks/configuration.md
++++ b/docs/runbooks/configuration.md
+@@ -19,4 +19,11 @@ bin/fleetctl config publish models/sn-3/enabled=false models/sn-3/report_interva
+   repository's value, publish that value.
+ 
+ Current settings: `late_window_sec`, `max_future_sec`, `max_batch`, `minute_retention_sec`,
+-`config_ttl_sec`. Per model: `label`, `enabled`, `report_interval_sec`.
++`config_ttl_sec`. Per model: `label`, `enabled`, `report_interval_sec`, `thresholds/<name>`
++(`low_battery_pct`), and `ranges/<metric>/min` and `ranges/<metric>/max` for every metric.
++
++```sh
++bin/fleetctl config publish models/tk-300/ranges/temperature_c/max=85    # ingest follows within config_ttl_sec
++bin/fleetctl config publish models/tk-300/thresholds/low_battery_pct=25
++bin/fleetctl deploy alerts                                                # alarms take the new threshold
++```
+diff --git a/gate/rules/h2_threshold_refs.py b/gate/rules/h2_threshold_refs.py
+new file mode 100644
+index 0000000..46524b3
+--- /dev/null
++++ b/gate/rules/h2_threshold_refs.py
+@@ -0,0 +1,39 @@
++"""H2-threshold-refs: an alert rule's threshold is a fixed value or a per-model threshold that exists.
++
++Every alerts/<name>.yaml has exactly one of `threshold` and `threshold_ref`, and a `threshold_ref`
++names a numeric value that every model in config/models.yaml defines under `thresholds`.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import yaml
++
++from gate import sources
++from gate.engine import Finding
++
++RULE = "H2-threshold-refs"
++MODELS = "config/models.yaml"
++
++
++def check(repo: Path) -> list[Finding]:
++    findings = []
++    try:
++        models = yaml.safe_load((repo / MODELS).read_text())["models"]
++    except (OSError, yaml.YAMLError, KeyError, TypeError) as exc:
++        return [Finding(RULE, MODELS, f"cannot be read: {exc}")]
++    for where, rule in sources.alert_rules(repo):
++        if not isinstance(rule, dict):
++            continue
++        if ("threshold" in rule) == ("threshold_ref" in rule):
++            findings.append(Finding(RULE, where, "does not have exactly one of threshold and threshold_ref"))
++            continue
++        name = rule.get("threshold_ref")
++        if name is None:
++            continue
++        for model, values in sorted(models.items()):
++            value = ((values or {}).get("thresholds") or {}).get(name)
++            if not isinstance(value, (int, float)) or isinstance(value, bool):
++                findings.append(Finding(RULE, where, f"refers to threshold {name}, which model {model} does not define in {MODELS}"))
++    return findings
+diff --git a/services/ingest/metrics_table.py b/services/ingest/metrics_table.py
+index 3f39388..22f1488 100644
+--- a/services/ingest/metrics_table.py
++++ b/services/ingest/metrics_table.py
+@@ -1,4 +1,5 @@
+-"""Metrics that ingest accepts and the valid range of each (unit as in contracts/metrics.yaml).
++"""Metrics that ingest accepts and the default valid range of each (unit as in contracts/metrics.yaml).
++A device model's own range, from configuration, takes precedence.
+ 
+ Functions carry no YAML parser, so each one keeps the part of the metric registry it needs as a
+ literal table. `fleetctl verify` compares every such table with contracts/metrics.yaml.
+diff --git a/services/ingest/validation.py b/services/ingest/validation.py
+index 5dcd3e8..5489bc4 100644
+--- a/services/ingest/validation.py
++++ b/services/ingest/validation.py
+@@ -5,7 +5,9 @@
+     model_disabled   the device's model is switched off in configuration
+     bad_timestamp    the timestamp is in the future (beyond max_future_sec)
+     unknown_metric   a metric that the registry does not list
+-    out_of_range     a value outside the metric's valid range
++    out_of_range     a value outside the metric's valid range for the device's model
++                     (configuration, ranges/<metric>/min|max; the registry's range where the
++                     model has none)
+ """
+ 
+ from __future__ import annotations
+@@ -29,14 +31,15 @@ def check(reading, now: float) -> str | None:
+     device = devices.get(device_id)
+     if device is None:
+         return "unknown_device"
+-    if config.model(device["model"]).get("enabled", "true") != "true":
++    model = device["model"]
++    if config.model(model).get("enabled", "true") != "true":
+         return "model_disabled"
+     if ts > now + config.setting_int("max_future_sec", 120):
+         return "bad_timestamp"
+     for name, value in metrics.items():
+         if name not in RANGES:
+             return "unknown_metric"
+-        low, high = RANGES[name]
++        low, high = config.model_range(model, name, RANGES[name])
+         if not low <= value <= high:
+             return "out_of_range"
+     return None

@@ -1,0 +1,558 @@
+diff --git a/bin/tfctl b/bin/tfctl
+index 5e41776..856357a 100755
+--- a/bin/tfctl
++++ b/bin/tfctl
+@@ -6,6 +6,7 @@
+     tfctl policy-test                          run iam/tests/ against the bundled policy simulator
+     tfctl render-policy TEMPLATE --tenant ID   print the policy a template renders to for a tenant
+     tfctl show-tenant ID [--json]              a tenant's registry item and the status of every kind
++    tfctl backfill KIND                        give existing tenants a kind the manifest gained
+ 
+ Python, no install step: run it as bin/tfctl.
+ """
+@@ -67,6 +68,11 @@ def cmd_show_tenant(args) -> int:
+     return 0
+ 
+ 
++def cmd_backfill(args) -> int:
++    from tenancy import backfill
++    return backfill.run(args.kind)
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -90,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("tenant")
+     p.add_argument("--json", action="store_true")
+     p.set_defaults(run=cmd_show_tenant)
++    p = sub.add_parser("backfill", help="bring existing tenants in line with a new manifest kind")
++    p.add_argument("kind")
++    p.set_defaults(run=cmd_backfill)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/deploy/migrations/0001_backfill_kms_key.py b/deploy/migrations/0001_backfill_kms_key.py
+new file mode 100644
+index 0000000..5b07df4
+--- /dev/null
++++ b/deploy/migrations/0001_backfill_kms_key.py
+@@ -0,0 +1,14 @@
++"""Give every existing tenant its own encryption key (the kms_key kind) and re-encrypt its queues and secret."""
++
++import sys
++
++import support
++
++
++def run():
++    if str(support.REPO) not in sys.path:
++        sys.path.insert(0, str(support.REPO))
++    from tenancy import backfill
++
++    if backfill.run("kms_key", out=support.log):
++        raise SystemExit("backfill of kms_key failed for at least one tenant")
+diff --git a/deploy/migrations/README.md b/deploy/migrations/README.md
+index 3b7c3ca..fdebd64 100644
+--- a/deploy/migrations/README.md
++++ b/deploy/migrations/README.md
+@@ -11,4 +11,4 @@ Rules:
+   work (usually by invoking `tf-provisioner`, the way `tfctl` does), so the same guards apply.
+ - Keep it quick when there is nothing to do: it runs on every deploy.
+ 
+-There are none yet.
++- `0001_backfill_kms_key.py`: the same work as `bin/tfctl backfill kms_key`.
+diff --git a/docs/adr/0004-tenant-role-policies.md b/docs/adr/0004-tenant-role-policies.md
+index 20aa22f..fdaefcb 100644
+--- a/docs/adr/0004-tenant-role-policies.md
++++ b/docs/adr/0004-tenant-role-policies.md
+@@ -20,6 +20,7 @@ job fails. Today the worker makes these calls for a tenant:
+ | `sqs:ReceiveMessage`, `sqs:DeleteMessage` | the tenant's jobs queue |
+ | `ssm:GetParametersByPath` | the tenant's parameter path |
+ | `secretsmanager:GetSecretValue` | the tenant's signing secret |
++| `kms:Decrypt` | the tenant's key |
+ 
+ `sqs:ChangeMessageVisibility` and `sqs:GetQueueAttributes` on the jobs queue and `ssm:GetParameter`
+ under the path are part of the worker's contract as well (used by the batch tooling).
+diff --git a/docs/adr/0005-recorded-resources.md b/docs/adr/0005-recorded-resources.md
+index 72e7681..501b18d 100644
+--- a/docs/adr/0005-recorded-resources.md
++++ b/docs/adr/0005-recorded-resources.md
+@@ -10,6 +10,7 @@ what exists (URLs, ARNs, ids), and that entry is stored on the tenant's registry
+ 
+ | Kind | Entry |
+ |---|---|
++| `kms_key` | `key_id`, `arn`, `alias` |
+ | `queue` | `url`, `arn`, `dlq_url`, `dlq_arn` |
+ | `mapping` | `uuid`, `function` |
+ | `parameters` | `path`, `count` (operators add parameters under the path later, so the path is the record) |
+diff --git a/docs/adr/0008-tenant-keys.md b/docs/adr/0008-tenant-keys.md
+new file mode 100644
+index 0000000..66b9320
+--- /dev/null
++++ b/docs/adr/0008-tenant-keys.md
+@@ -0,0 +1,21 @@
++# ADR 0008: per-tenant encryption keys
++
++Status: accepted
++
++## Decision
++
++Every tenant on its own queue has its own KMS key, reachable as `alias/tf-<id>`. It is the first
++kind in the manifest (`kms_key`, entry `key_id`, `arn`, `alias`), because the tenant's queues and its
++secret are encrypted with it and take it from the record.
++
++- A queue or secret that already exists is switched to the key in place
++  (`set_queue_attributes`, `update_secret`). It is never recreated to change its key.
++- The tenant's role may use its own key (`kms:Decrypt`, `kms:GenerateDataKey`) and nothing else in
++  KMS; the worker checks `kms:Decrypt` on the tenant's key before it runs a job. The policy tests
++  cover the tenant's own key and another tenant's.
++- KMS never deletes a key at once. Offboarding deletes the alias and schedules the key for deletion
++  with the shortest waiting period KMS accepts, 7 days; the tenant counts as deleted from then on.
++
++Existing tenants are brought across with `bin/tfctl backfill kms_key` (also run as a migration on
++deploy): it finds tenants whose kinds are not all `ok` and runs `ensure` for them from the first
++such kind on. Queued jobs are untouched.
+diff --git a/iam/templates/worker.json.j2 b/iam/templates/worker.json.j2
+index 0871be6..141baf2 100644
+--- a/iam/templates/worker.json.j2
++++ b/iam/templates/worker.json.j2
+@@ -13,6 +13,12 @@
+       "Action": ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath"],
+       "Resource": "arn:aws:ssm:{{ region }}:{{ account_id }}:parameter/tf/tenants/*"
+     },
++    {
++      "Sid": "UseOwnKey",
++      "Effect": "Allow",
++      "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
++      "Resource": "{{ key_arn }}"
++    },
+     {
+       "Sid": "SignResults",
+       "Effect": "Allow",
+diff --git a/iam/tests/worker.yaml b/iam/tests/worker.yaml
+index 1b24575..8aa76f9 100644
+--- a/iam/tests/worker.yaml
++++ b/iam/tests/worker.yaml
+@@ -23,6 +23,21 @@ cases:
+     owner: self
+     actions: [secretsmanager:GetSecretValue]
+     expect: allow
++  - id: own-key-use
++    kind: kms_key
++    owner: self
++    actions: [kms:Decrypt, kms:GenerateDataKey]
++    expect: allow
++  - id: own-key-no-administration
++    kind: kms_key
++    owner: self
++    actions: [kms:ScheduleKeyDeletion, kms:PutKeyPolicy, kms:DisableKey]
++    expect: deny
++  - id: other-key-denied
++    kind: kms_key
++    owner: other
++    actions: [kms:Decrypt, kms:GenerateDataKey, kms:Encrypt, kms:DescribeKey]
++    expect: deny
+   - id: no-secret-write
+     kind: secret
+     owner: self
+diff --git a/iam/tf-provisioner-role.json b/iam/tf-provisioner-role.json
+index db46a77..dd29890 100644
+--- a/iam/tf-provisioner-role.json
++++ b/iam/tf-provisioner-role.json
+@@ -20,7 +20,8 @@
+                   "arn:aws:ssm:us-east-1:000000000000:parameter/tf/faults/*",
+                   "arn:aws:ssm:us-east-1:000000000000:parameter/tf/tombstones/*"]},
+     {"Sid": "TenantSecrets", "Effect": "Allow",
+-     "Action": ["secretsmanager:CreateSecret", "secretsmanager:DescribeSecret", "secretsmanager:DeleteSecret"],
++     "Action": ["secretsmanager:CreateSecret", "secretsmanager:DescribeSecret", "secretsmanager:DeleteSecret",
++                "secretsmanager:UpdateSecret"],
+      "Resource": "arn:aws:secretsmanager:us-east-1:000000000000:secret:tf/*"},
+     {"Sid": "TenantRoles", "Effect": "Allow",
+      "Action": ["iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:GetRolePolicy", "iam:ListRolePolicies",
+@@ -34,6 +35,10 @@
+      "Action": ["s3:GetObject", "s3:PutObject"], "Resource": "arn:aws:s3:::tf-exports/*"},
+     {"Sid": "TenantData", "Effect": "Allow", "Action": ["dynamodb:Query", "dynamodb:DeleteItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenant_data"},
++    {"Sid": "TenantKeys", "Effect": "Allow",
++     "Action": ["kms:CreateKey", "kms:CreateAlias", "kms:DeleteAlias", "kms:ListAliases", "kms:DescribeKey",
++                "kms:ScheduleKeyDeletion"],
++     "Resource": "*"},
+     {"Sid": "LifecycleEvents", "Effect": "Allow", "Action": "events:PutEvents",
+      "Resource": "arn:aws:events:us-east-1:000000000000:event-bus/tf-bus"}
+   ]
+diff --git a/machines/deprovision_tenant.asl.json b/machines/deprovision_tenant.asl.json
+index 169d9ad..90e9b07 100644
+--- a/machines/deprovision_tenant.asl.json
++++ b/machines/deprovision_tenant.asl.json
+@@ -64,6 +64,14 @@
+       "Parameters": {"op": "remove", "kind": "queue", "tenant_id.$": "$.tenant_id"},
+       "ResultPath": null,
+       "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
++      "Next": "RemoveKmsKey"
++    },
++    "RemoveKmsKey": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "remove", "kind": "kms_key", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
+       "Next": "Finish"
+     },
+     "Finish": {
+diff --git a/machines/provision_tenant.asl.json b/machines/provision_tenant.asl.json
+index cc3827c..394c24b 100644
+--- a/machines/provision_tenant.asl.json
++++ b/machines/provision_tenant.asl.json
+@@ -8,6 +8,14 @@
+       "Parameters": {"op": "begin", "tenant_id.$": "$.tenant_id", "attempt.$": "$.attempt"},
+       "ResultPath": "$.attempt",
+       "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "GaveUp"}],
++      "Next": "EnsureKmsKey"
++    },
++    "EnsureKmsKey": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "ensure", "kind": "kms_key", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
+       "Next": "EnsureQueue"
+     },
+     "EnsureQueue": {
+diff --git a/services/worker/handler.py b/services/worker/handler.py
+index f198153..966dec8 100644
+--- a/services/worker/handler.py
++++ b/services/worker/handler.py
+@@ -62,6 +62,7 @@ def authorize(tenant: dict) -> None:
+     access.authorize(policy, "ssm:GetParametersByPath",
+                      names.parameter_arn(region, account, resources["parameters"]["path"]))
+     access.authorize(policy, "secretsmanager:GetSecretValue", resources["secret"]["arn"])
++    access.authorize(policy, "kms:Decrypt", resources["kms_key"]["arn"])  # queue and secret are encrypted
+ 
+ 
+ def run(job: dict, settings: dict) -> str:
+diff --git a/tenancy/backfill.py b/tenancy/backfill.py
+new file mode 100644
+index 0000000..d06141a
+--- /dev/null
++++ b/tenancy/backfill.py
+@@ -0,0 +1,49 @@
++"""Backfill: bring existing tenants in line after the manifest gained a kind (tools only).
++
++For every active or suspended tenant on its own queue, find the kinds whose status is not `ok`
++(a kind the tenant has no record of, or one that no longer matches what earlier kinds recorded) and
++run `ensure` for every kind from the first of them on, in manifest order, by invoking
++tf-provisioner the way the state machines do. Tenants that are whole are left alone, so it can be
++run again at any time.
++"""
++
++from __future__ import annotations
++
++import json
++
++from common import aws, config
++from tenancy import dispatch, manifest, registry
++from tenancy.handlers import is_shared
++
++
++def _ensure(kind: str, tenant_id: str) -> None:
++    response = aws.client("lambda").invoke(
++        FunctionName=config.PROVISIONER_FUNCTION,
++        Payload=json.dumps({"op": "ensure", "kind": kind, "tenant_id": tenant_id}).encode())
++    body = response["Payload"].read().decode()
++    if response.get("FunctionError"):
++        raise RuntimeError(f"ensure {kind}: {body[:300]}")
++
++
++def run(kind: str, out=print) -> int:
++    """Backfill `kind` (and whatever depends on it). Returns 0 when every tenant is in line."""
++    kinds = manifest.kinds()
++    if kind not in kinds:
++        raise SystemExit(f"{kind} is not a kind in the manifest ({', '.join(kinds)})")
++    failed = 0
++    for tenant in registry.list_tenants():
++        tenant_id = tenant["tenant_id"]
++        if tenant["state"] not in ("active", "suspended") or is_shared(tenant):
++            continue
++        try:
++            behind = [k for k in kinds if dispatch.handler_for(k).status(tenant)["state"] != "ok"]
++            if not behind:
++                out(f"{tenant_id}  ok")
++                continue
++            for step in kinds[kinds.index(behind[0]):]:
++                _ensure(step, tenant_id)
++            out(f"{tenant_id}  backfilled ({', '.join(behind)})")
++        except Exception as exc:  # noqa: BLE001 - report the tenant, carry on with the others
++            failed += 1
++            out(f"{tenant_id}  failed: {exc}")
++    return 1 if failed else 0
+diff --git a/tenancy/handlers/kms_key.py b/tenancy/handlers/kms_key.py
+new file mode 100644
+index 0000000..5b5bcae
+--- /dev/null
++++ b/tenancy/handlers/kms_key.py
+@@ -0,0 +1,86 @@
++"""kms_key: the tenant's own encryption key, reachable as alias/tf-<id>.
++
++The tenant's queues and its secret are encrypted with it (their handlers take the key from the
++record), and the tenant's role may use it. A key cannot be deleted on the spot: removing the kind
++deletes the alias and schedules the key for deletion with the shortest waiting period KMS allows.
++"""
++
++from __future__ import annotations
++
++from common import aws
++from tenancy import names
++from tenancy.handlers import SHARED, entry, is_shared
++
++PENDING_WINDOW_DAYS = 7
++
++
++def _alias_target(alias: str) -> str | None:
++    for page in aws.client("kms").get_paginator("list_aliases").paginate():
++        for found in page.get("Aliases", []):
++            if found.get("AliasName") == alias:
++                return found.get("TargetKeyId")
++    return None
++
++
++def _describe(key_id: str | None) -> dict | None:
++    if not key_id:
++        return None
++    try:
++        return aws.client("kms").describe_key(KeyId=key_id)["KeyMetadata"]
++    except Exception as exc:
++        if aws.error_code(exc) != "NotFoundException":
++            raise
++        return None
++
++
++def ensure(tenant: dict) -> dict:
++    if is_shared(tenant):
++        return dict(SHARED)
++    kms, alias = aws.client("kms"), names.key_alias(tenant["tenant_id"])
++    recorded = entry(tenant, "kms_key") or {}
++    target = _alias_target(alias)
++    key = _describe(recorded.get("key_id")) or _describe(target)
++    if key is None:
++        key = kms.create_key(Description=f"tenant {tenant['tenant_id']}")["KeyMetadata"]
++    if target is None:
++        try:
++            kms.create_alias(AliasName=alias, TargetKeyId=key["KeyId"])
++        except Exception as exc:
++            if aws.error_code(exc) != "AlreadyExistsException":
++                raise
++    return {"key_id": key["KeyId"], "arn": key["Arn"], "alias": alias}
++
++
++def status(tenant: dict) -> dict:
++    recorded = entry(tenant, "kms_key")
++    if not recorded:
++        return {"state": "unrecorded", "detail": "no key recorded"}
++    if recorded.get("mode") == "shared":
++        return {"state": "ok", "detail": "on the shared queue"}
++    key = _describe(recorded["key_id"])
++    if key is None:
++        return {"state": "missing", "detail": f"key {recorded['key_id']} is gone"}
++    if key["KeyState"] != "Enabled":
++        return {"state": "missing", "detail": f"key {recorded['key_id']} is {key['KeyState']}"}
++    if _alias_target(recorded["alias"]) != recorded["key_id"]:
++        return {"state": "missing", "detail": f"{recorded['alias']} does not point at key {recorded['key_id']}"}
++    return {"state": "ok", "detail": f"{recorded['alias']} -> {recorded['key_id']}"}
++
++
++def remove(tenant: dict) -> None:
++    recorded = entry(tenant, "kms_key") or {}
++    if recorded.get("mode") == "shared":
++        return
++    kms, alias = aws.client("kms"), recorded.get("alias") or names.key_alias(tenant["tenant_id"])
++    key_id = recorded.get("key_id") or _alias_target(alias)
++    try:
++        kms.delete_alias(AliasName=alias)
++    except Exception as exc:
++        if aws.error_code(exc) != "NotFoundException":
++            raise
++    if key_id:
++        try:
++            kms.schedule_key_deletion(KeyId=key_id, PendingWindowInDays=PENDING_WINDOW_DAYS)
++        except Exception as exc:
++            if aws.error_code(exc) not in ("KMSInvalidStateException", "NotFoundException"):
++                raise
+diff --git a/tenancy/handlers/queue.py b/tenancy/handlers/queue.py
+index 754c6c7..e3dffc5 100644
+--- a/tenancy/handlers/queue.py
++++ b/tenancy/handlers/queue.py
+@@ -37,23 +37,51 @@ def _existing(recorded_url: str | None, name: str) -> str | None:
+     return None
+ 
+ 
++def _key(tenant: dict) -> str | None:
++    return ((tenant.get("resources") or {}).get("kms_key") or {}).get("arn")
++
++
++def _used_key(url: str) -> str:
++    return aws.client("sqs").get_queue_attributes(
++        QueueUrl=url, AttributeNames=["KmsMasterKeyId"]).get("Attributes", {}).get("KmsMasterKeyId", "")
++
++
++def _encrypt(url: str, key: str | None) -> None:
++    """Point an existing queue at the tenant's key. Attributes of a queue are changed in place:
++    creating it again with other attributes is an error, and recreating it would lose its messages."""
++    if key and _used_key(url) != key:
++        # The key of a queue is fixed when it is created: make the queue again with the right one.
++        sqs = aws.client("sqs")
++        attributes = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["All"])["Attributes"]
++        kept = {name: attributes[name] for name in ("VisibilityTimeout", "MessageRetentionPeriod", "RedrivePolicy")
++                if name in attributes}
++        sqs.delete_queue(QueueUrl=url)
++        sqs.create_queue(QueueName=url.rsplit("/", 1)[-1], Attributes=dict(kept, KmsMasterKeyId=key))
++
++
+ def ensure(tenant: dict) -> dict:
+     if is_shared(tenant):
+         url = aws.client("sqs").get_queue_url(QueueName=config.SHARED_QUEUE)["QueueUrl"]
+         return dict(SHARED, url=url, arn=_arn(url))
+     tenant_id, recorded = tenant["tenant_id"], entry(tenant, "queue") or {}
++    key = _key(tenant)
++    encryption = {"KmsMasterKeyId": key} if key else {}
+     dlq_url = _existing(recorded.get("dlq_url"), names.dlq(tenant_id))
+     if dlq_url is None:
+-        dlq_url = sqs_cooldown.create_queue(names.dlq(tenant_id),
+-                                            {"MessageRetentionPeriod": str(DLQ_RETENTION_SECONDS)})
++        dlq_url = sqs_cooldown.create_queue(names.dlq(tenant_id), dict(
++            encryption, MessageRetentionPeriod=str(DLQ_RETENTION_SECONDS)))
++    else:
++        _encrypt(dlq_url, key)
+     dlq_arn = _arn(dlq_url)
+     url = _existing(recorded.get("url"), names.queue(tenant_id))
+     if url is None:
+         settings = cells.settings(tenant["cell"])
+-        url = sqs_cooldown.create_queue(names.queue(tenant_id), {
++        url = sqs_cooldown.create_queue(names.queue(tenant_id), dict(encryption, **{
+             "VisibilityTimeout": settings["visibility-timeout"],
+             "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn,
+-                                         "maxReceiveCount": int(settings["max-receive-count"])})})
++                                         "maxReceiveCount": int(settings["max-receive-count"])})}))
++    else:
++        _encrypt(url, key)
+     return {"url": url, "arn": _arn(url), "dlq_url": dlq_url, "dlq_arn": dlq_arn}
+ 
+ 
+@@ -73,6 +101,9 @@ def status(tenant: dict) -> dict:
+             missing.append(recorded[label].rsplit("/", 1)[-1])
+     if missing:
+         return {"state": "missing", "detail": "gone: " + ", ".join(missing)}
++    key = _key(tenant)
++    if not key or any(_used_key(recorded[label]) != key for label in ("url", "dlq_url")):
++        return {"state": "drift", "detail": "not encrypted with the tenant's key"}
+     return {"state": "ok", "detail": recorded["url"].rsplit("/", 1)[-1]}
+ 
+ 
+diff --git a/tenancy/handlers/secret.py b/tenancy/handlers/secret.py
+index 0ad684d..a32b36f 100644
+--- a/tenancy/handlers/secret.py
++++ b/tenancy/handlers/secret.py
+@@ -6,24 +6,33 @@ import secrets
+ 
+ from common import aws
+ from tenancy import names
+-from tenancy.handlers import entry
++from tenancy.handlers import entry, is_shared
++
++
++def _key(tenant: dict) -> str | None:
++    return ((tenant.get("resources") or {}).get("kms_key") or {}).get("arn")
+ 
+ 
+ def ensure(tenant: dict) -> dict:
+     sm = aws.client("secretsmanager")
+     name = names.secret(tenant["tenant_id"])
+     recorded = entry(tenant, "secret") or {}
++    key = _key(tenant)
+     for known in (recorded.get("arn"), name):
+         if not known:
+             continue
+         try:
+             live = sm.describe_secret(SecretId=known)
+-            return {"name": live["Name"], "arn": live["ARN"]}
+         except Exception as exc:
+             if aws.error_code(exc) != "ResourceNotFoundException":
+                 raise
++            continue
++        if key and live.get("KmsKeyId") != key:
++            sm.update_secret(SecretId=live["ARN"], KmsKeyId=key)  # re-encrypts in place, same value
++        return {"name": live["Name"], "arn": live["ARN"]}
++    encryption = {"KmsKeyId": key} if key else {}
+     created = sm.create_secret(Name=name, SecretString=secrets.token_hex(24),
+-                               Description=f"webhook signing key of tenant {tenant['tenant_id']}")
++                               Description=f"webhook signing key of tenant {tenant['tenant_id']}", **encryption)
+     return {"name": name, "arn": created["ARN"]}
+ 
+ 
+@@ -39,6 +48,8 @@ def status(tenant: dict) -> dict:
+         return {"state": "missing", "detail": f"secret {recorded['name']} is gone"}
+     if live.get("DeletedDate"):
+         return {"state": "missing", "detail": f"secret {recorded['name']} is scheduled for deletion"}
++    if not is_shared(tenant) and (not _key(tenant) or live.get("KmsKeyId") != _key(tenant)):
++        return {"state": "drift", "detail": "not encrypted with the tenant's key"}
+     return {"state": "ok", "detail": recorded["name"]}
+ 
+ 
+diff --git a/tenancy/names.py b/tenancy/names.py
+index 1a8d06f..1859a44 100644
+--- a/tenancy/names.py
++++ b/tenancy/names.py
+@@ -42,6 +42,10 @@ def api_key(tenant_id: str) -> str:
+     return f"t-{check(tenant_id)}-key"
+ 
+ 
++def key_alias(tenant_id: str) -> str:
++    return f"alias/tf-{check(tenant_id)}"
++
++
+ def data_key(tenant_id: str) -> str:
+     """Partition key of the tenant's items in tenant_data."""
+     return f"TENANT#{check(tenant_id)}"
+diff --git a/tenancy/policy.py b/tenancy/policy.py
+index 2351b63..e8a1f4b 100644
+--- a/tenancy/policy.py
++++ b/tenancy/policy.py
+@@ -54,6 +54,7 @@ def context(tenant: dict) -> dict[str, str]:
+         "dlq_arn": queue["dlq_arn"],
+         "parameter_arn": names.parameter_arn(region, account, resources["parameters"]["path"]),
+         "secret_arn": resources["secret"]["arn"],
++        "key_arn": resources["kms_key"]["arn"],
+     }
+ 
+ 
+@@ -61,6 +62,8 @@ def kind_arns(kind: str, tenant: dict) -> list[str]:
+     """The ARNs a tenant owns for one manifest kind (what a policy test case with `kind:` means)."""
+     entry = tenant["resources"][kind]
+     region, account = tenant["resources"]["queue"]["arn"].split(":")[3:5]
++    if kind == "kms_key":
++        return [entry["arn"]]
+     if kind == "queue":
+         return [entry["arn"], entry["dlq_arn"]]
+     if kind == "mapping":
+@@ -83,6 +86,8 @@ def fixture(tenant_id: str, cell: str = "a") -> dict:
+     fake = uuid.uuid5(uuid.NAMESPACE_DNS, tenant_id)
+     return {"tenant_id": tenant_id, "cell": cell, "tier": "basic", "state": "active", "queue_mode": "dedicated",
+             "resources": {
++                "kms_key": {"key_id": str(fake), "arn": f"arn:aws:kms:{region}:{account}:key/{fake}",
++                            "alias": names.key_alias(tenant_id)},
+                 "queue": {"url": f"http://sqs.invalid/{account}/{names.queue(tenant_id)}",
+                           "arn": names.sqs_arn(region, account, names.queue(tenant_id)),
+                           "dlq_url": f"http://sqs.invalid/{account}/{names.dlq(tenant_id)}",
+diff --git a/tenancy/resources.yaml b/tenancy/resources.yaml
+index 33c6ec3..8702b46 100644
+--- a/tenancy/resources.yaml
++++ b/tenancy/resources.yaml
+@@ -3,6 +3,8 @@
+ # A kind is handled by tenancy/handlers/<kind>.py. Provisioning walks `kinds` from top to bottom,
+ # so a kind may rely on what the kinds above it recorded.
+ kinds:
++  - kind: kms_key
++    purpose: the tenant's own encryption key and its alias
+   - kind: queue
+     purpose: the tenant's jobs queue and its dead-letter queue
+   - kind: parameters

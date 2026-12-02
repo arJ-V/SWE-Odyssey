@@ -1,0 +1,541 @@
+diff --git a/README.md b/README.md
+index 3e193a7..b76fef1 100644
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,7 @@ and KMS.
+ ## Layout
+ 
+ ```
+-bin/mvctl               the command-line tool: deploy, verify, show-asset, rerender, purge
++bin/mvctl               the command-line tool: deploy, verify, show-asset, rerender, purge, reconcile
+ deploy/                 deploy.py, the shared helpers (support.py), one module per component
+ services/<name>/        one directory per Lambda function
+ common/                 code shared by the functions and the tools
+diff --git a/bin/mvctl b/bin/mvctl
+index 3954661..e0bdb6e 100755
+--- a/bin/mvctl
++++ b/bin/mvctl
+@@ -7,6 +7,7 @@
+     mvctl rerender --asset ID [--kind KIND] [--force]
+                                                render an asset's renditions again, or one of them
+     mvctl purge                                remove for good what was deleted before the restore window
++    mvctl reconcile                            repair assets that are stuck in `rendering`
+ 
+ Python, no install step: run it as bin/mvctl. `deploy`, `show-asset` and `rerender` use the AWS
+ environment of the shell (AWS_ENDPOINT_URL, credentials); `verify` reads the repository only.
+@@ -77,6 +78,10 @@ def cmd_rerender(args) -> int:
+     return finish(ops("rerender", **payload))
+ 
+ 
++def cmd_reconcile(args) -> int:
++    return finish(ops("reconcile"))
++
++
+ def cmd_purge(args) -> int:
+     return finish(ops("purge", function=LIFECYCLE_FUNCTION))
+ 
+@@ -103,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
+     p.set_defaults(run=cmd_rerender)
+     p = sub.add_parser("purge", help="remove for good what was deleted before the restore window")
+     p.set_defaults(run=cmd_purge)
++    p = sub.add_parser("reconcile", help="repair assets that are stuck in `rendering`")
++    p.set_defaults(run=cmd_reconcile)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/common/assets.py b/common/assets.py
+index fe139ee..b0116ab 100644
+--- a/common/assets.py
++++ b/common/assets.py
+@@ -269,6 +269,23 @@ def remove(asset: dict) -> bool:
+         return False
+ 
+ 
++def in_state(state: str) -> list[dict]:
++    """Every asset in `state`, across tenants, without bulky attributes."""
++    args = dict(TableName=config.ASSETS_TABLE, FilterExpression="#st = :wanted",
++                ExpressionAttributeNames={"#st": "state"}, ExpressionAttributeValues={":wanted": {"S": state}})
++    found: list[dict] = []
++    while True:
++        page = aws.dynamodb().scan(**args)
++        found += [ddb.from_item(item) for item in page.get("Items", [])]
++        if "LastEvaluatedKey" not in page:
++            break
++        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++    for record in found:
++        for bulky in _BULKY:
++            record.pop(bulky, None)
++    return found
++
++
+ def with_attribute(name: str) -> list[dict]:
+     """Every asset that has the attribute `name`, without bulky attributes."""
+     args = dict(TableName=config.ASSETS_TABLE, FilterExpression="attribute_exists(#name)",
+diff --git a/common/renditions.py b/common/renditions.py
+new file mode 100644
+index 0000000..9515122
+--- /dev/null
++++ b/common/renditions.py
+@@ -0,0 +1,53 @@
++"""What an asset's renditions add up to: closing a run, and telling what is missing.
++
++Shared by the render worker (the machine's last step) and by the operator's reconcile action,
++so that an asset is finished the same way whoever finishes it.
++"""
++
++from __future__ import annotations
++
++from botocore.exceptions import ClientError
++
++from common import assets, aws, config, profiles, tenants
++
++
++def settle(asset: dict, results: list[dict]) -> str:
++    """Close a run for an asset in `rendering`: `results` is one {"kind", "status"} per kind that
++    was attempted. Moves the asset to `ready`, `partial` or `failed` and charges its tenant the
++    difference to what the asset's renditions were counted as before, in one transaction.
++    Returns the new state."""
++    attempted = {result["kind"] for result in results}
++    failed_now = {result["kind"] for result in results if result.get("status") != "ok"}
++    # kinds that failed in an earlier run stay failed until a run renders them
++    failed = sorted((set(asset.get("failed_kinds") or []) - attempted) | failed_now)
++    sizes = {kind: size for kind, size in (asset.get("rendition_sizes") or {}).items() if kind not in failed}
++    total = sum(sizes.values())
++    charge = total - (asset.get("rendition_bytes") or 0)
++    also = [tenants.usage_change({"tenant_id": asset["tenant_id"]}, charge)] if charge else []
++    if failed and not sizes:
++        assets.transition(asset, "failed", {"failure_reason": "render_failed", "failed_kinds": failed,
++                                            "rendition_bytes": total}, also=also)
++        return "failed"
++    state = "partial" if failed else "ready"
++    assets.transition(asset, state, {"rendered_at": assets.now(), "rendition_bytes": total, "failed_kinds": failed},
++                      also=also)
++    return state
++
++
++def _stored(bucket: str, key: str) -> bool:
++    try:
++        aws.s3().head_object(Bucket=bucket, Key=key)
++        return True
++    except ClientError:
++        return False
++
++
++def missing_kinds(asset: dict) -> list[str]:
++    """The kinds that apply to the asset and are not there: no key on the record, or no object
++    behind the key."""
++    missing = []
++    for profile in profiles.applicable(asset.get("media_type") or ""):
++        key = asset.get(profile["catalog_field"])
++        if not key or not _stored(profile.get("bucket") or config.RENDITIONS_BUCKET, key):
++            missing.append(profile["kind"])
++    return missing
+diff --git a/common/sfn.py b/common/sfn.py
+index 80aa609..ee3a1c4 100644
+--- a/common/sfn.py
++++ b/common/sfn.py
+@@ -1,36 +1,43 @@
+-"""Starting and inspecting executions of the rendition machine."""
++"""Starting and inspecting executions of the rendition machine.
++
++An execution gets pointers only (docs/adr/0005-pointers-not-payloads.md): the tenant, the asset,
++the key of the original and the names of the kinds to render. Tasks read everything else from
++the catalog and the profiles.
++
++Execution names are never reused. The service refuses a name that was used before, even long
++after that execution ended, so a name is `render-<asset id>-v<asset version>` for the run that
++belongs to a state change, and gets a unique suffix for every run an operator asks for.
++"""
+ 
+ from __future__ import annotations
+ 
+ import json
++import re
++import uuid
+ 
+ from common import aws, config
+ 
++_OWNER = re.compile(r"^render-(ast-[0-9a-f]+)")
++
+ 
+ class InputTooLarge(Exception):
+     """The execution input is over the service limit (config.MAX_EXECUTION_INPUT_BYTES)."""
+ 
+ 
+-def execution_name(asset: dict) -> str:
+-    return f"render-{asset['asset_id']}"
++def execution_name(asset: dict, version: int | None = None, unique: bool = False) -> str:
++    name = f"render-{asset['asset_id']}-v{asset['version'] if version is None else version}"
++    return f"{name}-{uuid.uuid4().hex[:8]}" if unique else name
+ 
+ 
+-def render_input(asset: dict, profiles: list[dict]) -> dict:
+-    """What one execution needs to render `profiles` for `asset`."""
+-    metadata = asset.get("metadata") or {}
+-    return {
+-        "tenant_id": asset["tenant_id"],
+-        "asset_id": asset["asset_id"],
+-        "original_key": asset["original_key"],
+-        "media_type": asset.get("media_type"),
+-        "asset": asset,
+-        "profiles": [dict(profile, metadata=metadata) for profile in profiles],
+-    }
++def render_input(asset: dict, kinds: list[str]) -> dict:
++    """What one execution needs to render `kinds` for `asset`."""
++    return {"tenant_id": asset["tenant_id"], "asset_id": asset["asset_id"],
++            "original_key": asset["original_key"], "kinds": list(kinds)}
+ 
+ 
+-def start_render(asset: dict, profiles: list[dict], name: str | None = None) -> str:
++def start_render(asset: dict, kinds: list[str], name: str | None = None) -> str:
+     """Start the rendition machine for `asset`. Returns the execution ARN."""
+-    text = json.dumps(render_input(asset, profiles), separators=(",", ":"))
++    text = json.dumps(render_input(asset, kinds), separators=(",", ":"))
+     size = len(text.encode())
+     if size > config.MAX_EXECUTION_INPUT_BYTES:
+         raise InputTooLarge(f"{asset['asset_id']}: execution input is {size} bytes, "
+@@ -41,13 +48,23 @@ def start_render(asset: dict, profiles: list[dict], name: str | None = None) ->
+     return response["executionArn"]
+ 
+ 
+-def executions_for(asset_id: str, status: str | None = None) -> list[dict]:
+-    """Executions of the rendition machine whose name belongs to this asset, newest first."""
+-    client = aws.client("stepfunctions")
++def _executions(status: str | None = None) -> list[dict]:
+     args = {"stateMachineArn": aws.machine_arn(config.RENDITION_MACHINE)}
+     if status:
+         args["statusFilter"] = status
+     found = []
+-    for page in client.get_paginator("list_executions").paginate(**args):
+-        found += [e for e in page["executions"] if e["name"].startswith(f"render-{asset_id}")]
++    for page in aws.client("stepfunctions").get_paginator("list_executions").paginate(**args):
++        found += page["executions"]
++    return found
++
++
++def executions_for(asset_id: str, status: str | None = None) -> list[dict]:
++    """Executions of the rendition machine whose name belongs to this asset, newest first."""
++    found = [e for e in _executions(status) if e["name"].startswith(f"render-{asset_id}")]
+     return sorted(found, key=lambda e: e["startDate"], reverse=True)
++
++
++def assets_being_rendered() -> set[str]:
++    """The ids of the assets that have an execution running right now."""
++    owners = (_OWNER.match(e["name"]) for e in _executions("RUNNING"))
++    return {match.group(1) for match in owners if match}
+diff --git a/deploy/components/ops.py b/deploy/components/ops.py
+index 0e644c7..ac606ea 100644
+--- a/deploy/components/ops.py
++++ b/deploy/components/ops.py
+@@ -11,4 +11,4 @@ def deploy():
+     support.ensure_function(
+         FUNCTION, role_arn=role, runtime="python3.11", handler="handler.handler",
+         code=support.package_service(support.REPO / "services" / "ops"),
+-        environment={"AWS_ENDPOINT_URL": support.FUNCTION_ENDPOINT}, timeout=120, memory=256)
++        environment={"AWS_ENDPOINT_URL": support.FUNCTION_ENDPOINT}, timeout=600, memory=256)
+diff --git a/docs/adr/0005-pointers-not-payloads.md b/docs/adr/0005-pointers-not-payloads.md
+index d64e990..f9d4936 100644
+--- a/docs/adr/0005-pointers-not-payloads.md
++++ b/docs/adr/0005-pointers-not-payloads.md
+@@ -19,6 +19,11 @@ profile up by kind.
+ - The render function returns `{"kind": ..., "status": ...}` and nothing else.
+ - `common/sfn.py` is the one place that starts executions. It measures the input and refuses
+   to start one that is over the limit, so the failure is the same in every environment.
++- An execution's input is `{"tenant_id", "asset_id", "original_key", "kinds"}`. Metadata and
++  profile documents are never part of it.
++- An execution name is used once: `render-<asset id>-v<asset version>` for the run that belongs
++  to a state change, with a unique suffix for runs an operator asks for. Step Functions refuses
++  a name that was used before, for as long as it remembers the earlier execution.
+ 
+ ## Enforcement
+ 
+diff --git a/docs/runbooks/rerender.md b/docs/runbooks/rerender.md
+index d0960ff..5e5b5a7 100644
+--- a/docs/runbooks/rerender.md
++++ b/docs/runbooks/rerender.md
+@@ -12,5 +12,7 @@ wrapper: the work is the `rerender` action of the function `mv-ops`
+ 
+ `--force` also accepts an asset that is already in `rendering`.
+ 
++Every rerender is a run of its own, so an asset can be rendered again as often as needed.
++
+ Watch the result with `bin/mvctl show-asset --asset <id>`: the record's `state` and the list of
+ executions with their status.
+diff --git a/docs/runbooks/stuck-assets.md b/docs/runbooks/stuck-assets.md
+new file mode 100644
+index 0000000..d80eb33
+--- /dev/null
++++ b/docs/runbooks/stuck-assets.md
+@@ -0,0 +1,19 @@
++# Assets stuck in `rendering`
++
++An asset is stuck when it is in `rendering`, nothing is rendering it, and it has not changed
++for a minute. `bin/mvctl show-asset --asset <id>` shows the state and the asset's executions.
++
++`bin/mvctl reconcile` (the `reconcile` action of `mv-ops`) repairs every stuck asset: it
++finishes assets whose renditions are all stored, starts a run for the kinds that are missing,
++and sets links to `ready`. It leaves alone whatever is in flight (a running execution, or a
++change in the last 60 seconds) and everything that is not in `rendering`, so it can be run at
++any time and repeatedly. Its answer lists what it did per asset id: `in_flight`, `completed`,
++`restarted`, `linked`, and `skipped` with a reason.
++
++Why assets got stuck in the past: the probe used to put the asset's whole metadata and the full
++profile documents into the execution input. An asset with a long transcript went over the
++256 KB input limit, the start was refused, and the asset had already been moved to
++`rendering`. Executions were also named after the asset alone, and the service never accepts a
++name twice, so rendering such an asset again failed as well. Both are fixed: the input is
++pointers only (ADR 0005), names carry the asset's version or a unique suffix, and a start that
++fails moves the asset to `failed` (`render_not_started`) instead of leaving it in `rendering`.
+diff --git a/iam/mv-ops-role.json b/iam/mv-ops-role.json
+index ce2a579..fc5dc6b 100644
+--- a/iam/mv-ops-role.json
++++ b/iam/mv-ops-role.json
+@@ -8,6 +8,8 @@
+      "Resource": ["arn:aws:dynamodb:us-east-1:000000000000:table/assets", "arn:aws:dynamodb:us-east-1:000000000000:table/assets/index/by-asset"]},
+     {"Sid": "DrillTags", "Effect": "Allow", "Action": ["s3:PutObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
++    {"Sid": "CheckRenditions", "Effect": "Allow", "Action": ["s3:GetObject"],
++     "Resource": "arn:aws:s3:::mv-renditions/tenants/*"},
+     {"Sid": "Renditions", "Effect": "Allow", "Action": ["states:StartExecution", "states:ListExecutions"],
+      "Resource": "arn:aws:states:us-east-1:000000000000:stateMachine:RenditionMachine"}
+   ]
+diff --git a/services/ops/handler.py b/services/ops/handler.py
+index 38af364..9399f0f 100644
+--- a/services/ops/handler.py
++++ b/services/ops/handler.py
+@@ -3,6 +3,7 @@
+     {"action": "rerender", "asset_id": "...", "kind": "..."}   render an asset's renditions again (all, or one kind)
+     {"action": "drill", "asset_id": "...", "tags": {...}}      replace the asset's drill tags
+     {"action": "retire-kind", "kind": "..."}                   take a retired kind off every record
++    {"action": "reconcile"}                                    repair assets stuck in `rendering`
+ 
+ Each action answers {"ok": true, ...} or {"ok": false, "error": "<code>", "message": "..."}.
+ """
+@@ -10,10 +11,11 @@ Each action answers {"ok": true, ...} or {"ok": false, "error": "<code>", "messa
+ from __future__ import annotations
+ 
+ import drill
++import reconcile
+ import rerender
+ import retire
+ 
+-ACTIONS = {"rerender": rerender.run, "drill": drill.run, "retire-kind": retire.run}
++ACTIONS = {"rerender": rerender.run, "drill": drill.run, "retire-kind": retire.run, "reconcile": reconcile.run}
+ 
+ 
+ class OpsError(Exception):
+diff --git a/services/ops/reconcile.py b/services/ops/reconcile.py
+new file mode 100644
+index 0000000..e83156e
+--- /dev/null
++++ b/services/ops/reconcile.py
+@@ -0,0 +1,54 @@
++"""Bring every asset that is stuck in `rendering` to the state it should be in.
++
++An asset is stuck when it is in `rendering`, no execution of the rendition machine is running
++for it, and it has not changed for STUCK_AFTER_SEC. Anything younger, or with a running
++execution, is in flight and is left alone, so this is safe to run at any time and as often as
++one likes. For a stuck asset:
++
++- a link is `ready` as it is (links are never rendered);
++- when every rendition that applies is stored, the run is closed as the machine would have
++  closed it (state, `rendition_bytes` and the tenant's usage in one transaction);
++- otherwise a new run is started for the kinds that are missing.
++
++Assets in any other state, deleted ones included, are not touched.
++"""
++
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++
++from common import assets, profiles, renditions, sfn
++
++STUCK_AFTER_SEC = 60
++WORKERS = 6
++
++
++def repair(asset: dict) -> tuple[str, str | None]:
++    """Set one stuck asset on its way. Returns (what was done, reason when it was skipped)."""
++    try:
++        if asset.get("linked_to"):
++            assets.transition(asset, "ready", {"rendered_at": assets.now()})
++            return "linked", None
++        applicable = [profile["kind"] for profile in profiles.applicable(asset.get("media_type") or "")]
++        sfn.start_render(asset, applicable, name=sfn.execution_name(asset, unique=True))
++        return "restarted", None
++    except assets.Conflict:
++        return "skipped", "changed while it was being examined"
++    except Exception as exc:  # noqa: BLE001 - one asset must not stop the sweep
++        return "skipped", repr(exc)
++
++
++def run(event: dict) -> dict:
++    report = {"examined": 0, "in_flight": [], "completed": [], "restarted": [], "linked": [], "skipped": {}}
++    rendering = sfn.assets_being_rendered()
++    stuck = []
++    for asset in assets.in_state("rendering"):
++        report["examined"] += 1
++        stuck.append(asset)
++    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
++        for asset, (outcome, reason) in zip(stuck, pool.map(repair, stuck)):
++            if outcome == "skipped":
++                report["skipped"][asset["asset_id"]] = reason
++            else:
++                report[outcome].append(asset["asset_id"])
++    return report
+diff --git a/services/ops/rerender.py b/services/ops/rerender.py
+index 8dc9d28..ebebe98 100644
+--- a/services/ops/rerender.py
++++ b/services/ops/rerender.py
+@@ -1,6 +1,8 @@
+ """Render an asset again: back to `rendering`, then a new run of the rendition machine.
+ 
+-With `kind`, only that rendition is rendered again; the others are left as they are.
++With `kind`, only that rendition is rendered again; the others are left as they are. Every run
++has a name of its own. When the run cannot be started, the asset is put back in the state it
++was in, so a failed rerender leaves nothing behind.
+ """
+ 
+ from __future__ import annotations
+@@ -16,18 +18,21 @@ def run(event: dict) -> dict:
+         raise LookupError(f"no asset {event['asset_id']}")
+     if asset.get("linked_to"):
+         raise ValueError(f"{asset['asset_id']} shares the renditions of {asset['linked_to']}; rerender that asset")
+-    wanted = profiles.applicable(asset["media_type"])
+-    name = sfn.execution_name(asset)
++    kinds = [profile["kind"] for profile in profiles.applicable(asset["media_type"])]
+     kind = event.get("kind")
+     if kind:
+-        wanted = [profile for profile in wanted if profile["kind"] == kind]
+-        if not wanted:
++        if kind not in kinds:
+             raise ValueError(f"{kind} is not a rendition of a {asset['media_type']} asset")
+-        name = f"{name}-{kind}"
+-    if asset["state"] not in RERENDERABLE and not (asset["state"] == "rendering" and event.get("force")):
+-        raise ValueError(f"asset is {asset['state']}; rerender needs one of {', '.join(RERENDERABLE)}")
+-    if asset["state"] != "rendering":
++        kinds = [kind]
++    was = asset["state"]
++    if was not in RERENDERABLE and not (was == "rendering" and event.get("force")):
++        raise ValueError(f"asset is {was}; rerender needs one of {', '.join(RERENDERABLE)}")
++    if was != "rendering":
+         asset = assets.transition(asset, "rendering")
+-    execution = sfn.start_render(asset, wanted, name=name)
+-    return {"asset_id": asset["asset_id"], "state": asset["state"], "kinds": [p["kind"] for p in wanted],
+-            "execution": execution}
++    try:
++        execution = sfn.start_render(asset, kinds, name=sfn.execution_name(asset, unique=True))
++    except Exception:
++        if was != "rendering":
++            assets.transition(asset, was)
++        raise
++    return {"asset_id": asset["asset_id"], "state": asset["state"], "kinds": kinds, "execution": execution}
+diff --git a/services/probe/handler.py b/services/probe/handler.py
+index b11ab55..e4acf12 100644
+--- a/services/probe/handler.py
++++ b/services/probe/handler.py
+@@ -92,7 +92,7 @@ def process(record: dict) -> str:
+     if holder_id != asset["asset_id"] and link(asset, holder_id):
+         return f"linked to {holder_id}"
+ 
+-    wanted = profiles.applicable(asset["media_type"])
++    wanted = [profile["kind"] for profile in profiles.applicable(asset["media_type"])]
+     tenant = tenants.get(asset["tenant_id"]) or {"tenant_id": asset["tenant_id"]}
+     try:
+         asset = assets.transition(asset, "rendering",
+@@ -104,7 +104,11 @@ def process(record: dict) -> str:
+         assets.transition(asset, "failed", {"failure_reason": "quota_exceeded"}, remove=("original_key",))
+         storage.remove_all_versions(config.INGEST_BUCKET, key)
+         return "failed: quota_exceeded"
+-    sfn.start_render(asset, wanted)
++    try:
++        sfn.start_render(asset, wanted)
++    except Exception as exc:  # noqa: BLE001 - whatever stopped the start, the asset must not sit in `rendering`
++        assets.transition(asset, "failed", {"failure_reason": "render_not_started"})
++        return f"failed: render not started ({exc!r})"
+     return "rendering"
+ 
+ 
+diff --git a/services/render/handler.py b/services/render/handler.py
+index d0156d2..f980da0 100644
+--- a/services/render/handler.py
++++ b/services/render/handler.py
+@@ -8,7 +8,7 @@
+ from __future__ import annotations
+ 
+ import handlers
+-from common import assets, aws, config, drills, keys, tenants
++from common import assets, aws, config, drills, keys, profiles, renditions
+ 
+ SOURCE_BYTES = 4096
+ 
+@@ -21,8 +21,10 @@ def _source(original_key: str) -> bytes:
+ 
+ 
+ def render(event: dict) -> dict:
+-    profile = event["profile"]
+-    kind = profile["kind"]
++    kind = event["kind"]
++    profile = profiles.get(kind)
++    if profile is None:
++        raise LookupError(f"no profile for rendition kind {kind}")
+     drills.before_render(drills.tags(config.INGEST_BUCKET, event["original_key"]), kind)
+     asset = assets.get(event["tenant_id"], event["asset_id"])
+     if asset is None:
+@@ -39,24 +41,7 @@ def finalize(event: dict) -> dict:
+     asset = assets.get(event["tenant_id"], event["asset_id"])
+     if asset is None or asset["state"] != "rendering":
+         return {"status": "skipped"}
+-    results = event.get("results") or []
+-    attempted = {result["kind"] for result in results}
+-    failed_now = {result["kind"] for result in results if result.get("status") != "ok"}
+-    # kinds that failed in an earlier run stay failed until a run renders them
+-    failed = sorted((set(asset.get("failed_kinds") or []) - attempted) | failed_now)
+-    sizes = {kind: size for kind, size in (asset.get("rendition_sizes") or {}).items() if kind not in failed}
+-    # the tenant is charged the difference to what this asset's renditions were counted as before
+-    total = sum(sizes.values())
+-    charge = total - (asset.get("rendition_bytes") or 0)
+-    also = [tenants.usage_change({"tenant_id": asset["tenant_id"]}, charge)] if charge else []
+-    if failed and not sizes:
+-        assets.transition(asset, "failed", {"failure_reason": "render_failed", "failed_kinds": failed,
+-                                            "rendition_bytes": total}, also=also)
+-        return {"status": "failed"}
+-    state = "partial" if failed else "ready"
+-    assets.transition(asset, state, {"rendered_at": assets.now(), "rendition_bytes": total, "failed_kinds": failed},
+-                      also=also)
+-    return {"status": state}
++    return {"status": renditions.settle(asset, event.get("results") or [])}
+ 
+ 
+ def fail(event: dict) -> dict:
+diff --git a/statemachines/rendition.asl.json b/statemachines/rendition.asl.json
+index f2718cf..6ce32b4 100644
+--- a/statemachines/rendition.asl.json
++++ b/statemachines/rendition.asl.json
+@@ -4,14 +4,14 @@
+   "States": {
+     "RenderProfiles": {
+       "Type": "Map",
+-      "ItemsPath": "$.profiles",
++      "ItemsPath": "$.kinds",
+       "MaxConcurrency": 2,
+       "ItemSelector": {
+         "action": "render",
+         "tenant_id.$": "$.tenant_id",
+         "asset_id.$": "$.asset_id",
+         "original_key.$": "$.original_key",
+-        "profile.$": "$$.Map.Item.Value"
++        "kind.$": "$$.Map.Item.Value"
+       },
+       "ItemProcessor": {
+         "ProcessorConfig": {"Mode": "INLINE"},
+@@ -32,7 +32,7 @@
+           },
+           "RenderFailed": {
+             "Type": "Pass",
+-            "Parameters": {"kind.$": "$.profile.kind", "status": "failed"},
++            "Parameters": {"kind.$": "$.kind", "status": "failed"},
+             "End": true
+           }
+         }

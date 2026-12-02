@@ -1,0 +1,257 @@
+diff --git a/common/review.py b/common/review.py
+index 46bdd06..d22f060 100644
+--- a/common/review.py
++++ b/common/review.py
+@@ -76,3 +76,8 @@ def set_status(task: dict, status: str, *, expect: str | None = None, **extra) -
+         TableName=config.REVIEW_TASKS_TABLE, Key=db.to_item({"claim_id": task["claim_id"], "task_no": task["task_no"]}),
+         UpdateExpression="SET " + ", ".join(sets), ExpressionAttributeNames=names,
+         ExpressionAttributeValues=db.values(values), **args)
++
++
++def complete(task: dict, output: str) -> None:
++    """Return `output` (a JSON document, as text) to the workflow step that waits on this task."""
++    config.client("stepfunctions").send_task_success(taskToken=task["task_token"], output=output)
+diff --git a/docs/adr/0003-review-tasks.md b/docs/adr/0003-review-tasks.md
+index 57e7e55..c467005 100644
+--- a/docs/adr/0003-review-tasks.md
++++ b/docs/adr/0003-review-tasks.md
+@@ -22,6 +22,14 @@ A token is a bearer credential for the decision. Whoever has it can approve the
+   assignee only.
+ - An adjuster has `review_timeout_sec` (`rules/settings.yaml`) to decide. The step's timeout is
+   taken from the execution input, which `cf-intake` fills from that file.
++- The token only exists because the step's parameters ask for it (`$$.Task.Token`), and it dies
++  with the step: once the step has timed out, nothing can be returned with its token. A review
++  that times out therefore goes round again (`ReassignReview`, then `SendToReview`): the step is
++  entered anew, gets a new token, and `cf-route` marks the old task `expired` and opens a task
++  for the next adjuster in the rotation. The claim stays `in_review` throughout.
++- `cf-complete-review` decides on the acting adjuster's task. A decision on an `expired` task is
++  refused (`task_expired`); a decision on a task that is already `done` changes nothing
++  (`already_completed`). What it returns to the step is a JSON document as text.
+ - Tasks are handed out in the rotation of `rules/adjusters.yaml`; a claim in the high fraud band
+   only goes to a senior adjuster.
+ 
+diff --git a/docs/runbooks/adjusters.md b/docs/runbooks/adjusters.md
+index 6b3b97e..aa7fbd6 100644
+--- a/docs/runbooks/adjusters.md
++++ b/docs/runbooks/adjusters.md
+@@ -26,7 +26,9 @@ the claim goes on to payout; after a denial it is `denied` with the adjuster's r
+ Who gets a task: `rules/adjusters.yaml`. Tasks follow the rotation, starting at a position derived
+ from the claim id. Claims in the high fraud band go to senior adjusters only.
+ 
+-How long an adjuster has: `review_timeout_sec` in `rules/settings.yaml`.
++How long an adjuster has: `review_timeout_sec` in `rules/settings.yaml`. A task nobody decided in
++that time is marked `expired` and the claim is handed to the next adjuster in the rotation; a
++late decision on the expired task is refused with `task_expired`.
+ 
+ `python3 tools/adjuster.py fast-track <claim id>` approves a claim on the spot, without the
+ workflow. It exists for small travel claims of long-standing customers and is used sparingly.
+diff --git a/services/complete_review/handler.py b/services/complete_review/handler.py
+index a0758a0..240cc6f 100644
+--- a/services/complete_review/handler.py
++++ b/services/complete_review/handler.py
+@@ -2,32 +2,62 @@
+ 
+     {"claim_id": "...", "adjuster": "chen", "decision": "approve" | "deny", "reason": "..."}
+ 
+-The decision is handed to the workflow step that is waiting for it, through the task token kept
+-in the claim's review task. tools/adjuster.py is the adjusters' way in.
++The decision is applied to that adjuster's task for the claim (without `adjuster`: to the claim's
++latest task) and handed to the workflow step that is waiting for it, through the task token kept
++in the task. The answer is {"ok", "result", "message"}:
++
++    completed            the decision was handed to the workflow
++    already_completed    the task had been decided before; nothing was done (ok is true)
++    task_expired         the task is no longer the claim's open task; nothing was done
++    not_assigned         the adjuster has no task for this claim
++    no_task              the claim has no review task
++    invalid_decision
++
++tools/adjuster.py is the adjusters' way in.
+ """
+ 
+ from __future__ import annotations
+ 
++import json
+ import logging
+ 
+-from common import config, review
++from botocore.exceptions import ClientError, ParamValidationError
++
++from common import claims, config, review
+ 
+ log = logging.getLogger()
+ log.setLevel(logging.INFO)
+ 
+ DECISIONS = ("approve", "deny")
++DEAD_STEP = ("TaskTimedOut", "InvalidToken", "TaskDoesNotExist")
++
++
++def answer(ok: bool, result: str, message: str, **extra) -> dict:
++    return dict(extra, ok=ok, result=result, message=message)
+ 
+ 
+ def handler(event, context):
+-    claim_id, decision = event["claim_id"], event.get("decision")
++    claim_id, decision, adjuster = event["claim_id"], event.get("decision"), event.get("adjuster")
+     if decision not in DECISIONS:
+-        return {"ok": False, "result": "invalid_decision", "message": f"decision must be one of {', '.join(DECISIONS)}"}
+-    task = review.latest(claim_id)
+-    if task is None:
+-        return {"ok": False, "result": "no_task", "message": f"claim {claim_id} has no review task"}
+-    output = {"decision": decision, "reason": event.get("reason") or "", "adjuster": event.get("adjuster") or task["assignee"]}
++        return answer(False, "invalid_decision", f"decision must be one of {', '.join(DECISIONS)}")
++    tasks = review.tasks(claim_id)
++    if not tasks:
++        return answer(False, "no_task", f"claim {claim_id} has no review task")
++    if adjuster:
++        tasks = [task for task in tasks if task["assignee"] == adjuster]
++        if not tasks:
++            return answer(False, "not_assigned", f"{adjuster} has no review task for claim {claim_id}")
++    task = tasks[-1]
++    described = f"task {int(task['task_no'])} of claim {claim_id} ({task['assignee']})"
++    output = {"decision": decision, "reason": event.get("reason") or "", "adjuster": adjuster or task["assignee"]}
+     try:
+-        config.client("stepfunctions").send_task_success(taskToken=task["task_token"], output=output)
+-    except Exception:
+-        log.exception("could not hand the decision on %s to the workflow", claim_id)
+-    return {"ok": True, "result": "completed", "claim_id": claim_id, "decision": decision}
++        review.complete(task, json.dumps(output))
++    except (ClientError, ParamValidationError) as exc:
++        code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else "InvalidToken"
++        if code not in DEAD_STEP:
++            raise
++        log.warning("%s: the waiting step is gone (%s)", described, code)
++        review.set_status(task, review.EXPIRED)
++        return answer(False, "task_expired", f"{described} has expired; its review step is no longer waiting")
++    review.set_status(task, review.DONE, decision=decision)
++    return answer(True, "completed", f"{described}: {decision}", decision=decision)
+diff --git a/services/route/handler.py b/services/route/handler.py
+index 7f1fbfe..2b35ce6 100644
+--- a/services/route/handler.py
++++ b/services/route/handler.py
+@@ -1,6 +1,7 @@
+ """cf-route: carries out what the routing decided for a claim.
+ 
+-    review         hand the claim to an adjuster and wait for the decision (callback task)
++    review         hand the claim to an adjuster and wait for the decision (callback task);
++                   entered again after a review timeout, it hands the claim to the next adjuster
+     approve        mark the claim approved
+     queue_payout   put the approved claim's payout on the payout queue
+     deny           mark the claim denied, with the reason
+@@ -19,12 +20,31 @@ def handler(event, context):
+     return ACTIONS[action](data, event)
+ 
+ 
++class ClaimNotInReview(Exception):
++    pass
++
++
+ def send_to_review(data: dict, event: dict) -> dict:
++    """Open a review task that holds the waiting step's token.
++
++    The step is entered once when routing sends the claim to review, and again each time a review
++    times out: then the task nobody decided is marked expired and the next adjuster gets a new one.
++    """
+     claim_id = data["claim_id"]
++    claim = claims.get(claim_id)
+     band = fraud.band((data.get("fraud") or {}).get("score"))
+-    assignee = review.first_assignee(claim_id, band)
+-    task = review.open_task(claim_id, assignee=assignee, task_token=event.get("task_token", ""))
+-    claims.transition(claim_id, "in_review", detail={"assignee": assignee, "task_no": task["task_no"]})
++    previous = review.latest(claim_id)
++    if claim["state"] == "in_review" and previous is not None:
++        if previous["status"] == review.OPEN:
++            review.set_status(previous, review.EXPIRED, expired_at=claims.now())
++        assignee = review.next_assignee(previous["assignee"], band)
++    elif claim["state"] == "scored":
++        assignee = review.first_assignee(claim_id, band)
++    else:
++        raise ClaimNotInReview(f"{claim_id} is {claim['state']}")
++    task = review.open_task(claim_id, assignee=assignee, task_token=event["task_token"])
++    if claim["state"] == "scored":
++        claims.transition(claim_id, "in_review", detail={"assignee": assignee, "task_no": task["task_no"]})
+     config.client("sqs").send_message(
+         QueueUrl=config.queue_url(config.REVIEW_QUEUE),
+         MessageBody=json.dumps({"claim_id": claim_id, "task_no": task["task_no"], "assignee": assignee}))
+diff --git a/tools/adjuster.py b/tools/adjuster.py
+index 1fad65a..9afdf17 100755
+--- a/tools/adjuster.py
++++ b/tools/adjuster.py
+@@ -6,8 +6,10 @@
+     adjuster.py deny CLAIM_ID --reason R [--as NAME]
+     adjuster.py fast-track CLAIM_ID                       approve on the spot, without the workflow
+ 
+-`--as` is the adjuster acting; it defaults to the task's assignee. Decisions go to
+-cf-complete-review, which hands them to the claim's workflow.
++`--as` is the adjuster acting; without it the decision is made in the name of whoever holds the
++claim's latest task. Decisions go to cf-complete-review, which hands them to the claim's workflow
++and answers with what it did: a decision on a task that has expired (the claim went to another
++adjuster) is refused, a repeated decision changes nothing.
+ """
+ 
+ from __future__ import annotations
+@@ -36,7 +38,7 @@ def cmd_decide(args) -> int:
+     if args.adjuster:
+         payload["adjuster"] = args.adjuster
+     answer = _client.invoke("cf-complete-review", payload)
+-    _client.show(answer)
++    print(f"{answer.get('result')}: {answer.get('message')}")
+     return 0 if answer.get("ok") else 1
+ 
+ 
+diff --git a/workflow/claim_machine.asl.json b/workflow/claim_machine.asl.json
+index 49428b7..771ca8e 100644
+--- a/workflow/claim_machine.asl.json
++++ b/workflow/claim_machine.asl.json
+@@ -74,7 +74,8 @@
+         "FunctionName": "cf-route",
+         "Payload": {
+           "action": "review",
+-          "input.$": "$"
++          "input.$": "$",
++          "task_token.$": "$$.Task.Token"
+         }
+       },
+       "TimeoutSecondsPath": "$.settings.review_timeout_sec",
+@@ -96,17 +97,17 @@
+       "Catch": [
+         {
+           "ErrorEquals": [
+-            "States.ALL"
++            "States.Timeout"
+           ],
+-          "ResultPath": "$.error",
+-          "Next": "WorkflowFailed"
++          "ResultPath": "$.review_timeout",
++          "Next": "ReassignReview"
+         },
+         {
+           "ErrorEquals": [
+-            "States.Timeout"
++            "States.ALL"
+           ],
+           "ResultPath": "$.error",
+-          "Next": "ReviewTimedOut"
++          "Next": "WorkflowFailed"
+         }
+       ],
+       "Next": "ReviewDecision"
+@@ -127,10 +128,14 @@
+       ],
+       "Default": "WorkflowFailed"
+     },
+-    "ReviewTimedOut": {
+-      "Type": "Fail",
+-      "Error": "ReviewTimedOut",
+-      "Cause": "No adjuster decided within the review timeout"
++    "ReassignReview": {
++      "Type": "Pass",
++      "Comment": "Nobody decided in time: back into SendToReview, which hands the claim to the next adjuster",
++      "Result": {
++        "reason": "review_timeout"
++      },
++      "ResultPath": "$.reassign",
++      "Next": "SendToReview"
+     },
+     "ApproveClaim": {
+       "Type": "Task",

@@ -1,0 +1,325 @@
+diff --git a/common/publisher.py b/common/publisher.py
+index 9478924..6fa8ae5 100644
+--- a/common/publisher.py
++++ b/common/publisher.py
+@@ -20,11 +20,9 @@ SOURCE = "parcelgrid"
+ VERSION = 2
+ 
+ 
+-def status_message(*, parcel_id: str, event: str, status: str, legacy_status: str | None, occurred_at,
++def status_message(*, parcel_id: str, event: str, status: str, occurred_at,
+                    route_id: str | None, detail: dict | None = None) -> dict:
+     payload = {"event": event, "status": status, "route_id": route_id or "", "detail": detail or {}}
+-    if legacy_status is not None:
+-        payload["legacy_status"] = legacy_status
+     return envelope.build("status", VERSION, parcel_id=parcel_id, occurred_at=eventtime.millis(occurred_at),
+                           source=SOURCE, payload=payload)
+ 
+diff --git a/deploy/components/tracking_api.py b/deploy/components/tracking_api.py
+index 1b24e2b..343554d 100644
+--- a/deploy/components/tracking_api.py
++++ b/deploy/components/tracking_api.py
+@@ -7,10 +7,11 @@ import support
+ from common import names
+ 
+ ORDER = 60
+-API_RELEASE = "2025.06.1"
++API_RELEASE = "2025.07.1"
+ ROUTES = [
+     {"method": "GET", "path": "/parcels/{id}", "function": names.TRACKING},
+-    {"method": "GET", "path": "/parcels/{id}/poll", "function": names.TRACKING},
++    {"method": "GET", "path": "/parcels/{id}/poll",
++     "mock": {"status": 410, "body": {"error": "gone", "message": "the poll endpoint was retired; use GET /parcels/{id}"}}},
+     {"method": "GET", "path": "/routes/{route_id}/parcels", "function": names.TRACKING},
+ ]
+ 
+diff --git a/docs/adr/0003-status-graph.md b/docs/adr/0003-status-graph.md
+index fb5e092..1f48218 100644
+--- a/docs/adr/0003-status-graph.md
++++ b/docs/adr/0003-status-graph.md
+@@ -21,6 +21,9 @@ journeys to be visible to operators and never to reach customers.
+ 
+ `gridctl verify` (rule `H3-status-graph`) checks the graph against all of these.
+ 
++The old tracking system's status codes (`OFD`, `DLVD`, ...) were retired with the poll endpoint;
++statuses are known by their names everywhere.
++
+ ## Consequences
+ 
+ - Adding a status touches the graph, the event schema, the presentation map and the templates.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 4af8ac9..10f2cc8 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -40,7 +40,7 @@ A status message is an envelope of type `status`, published by `common/publisher
+ ```json
+ {"v": 2, "type": "status", "parcel_id": "PG-000123", "occurred_at": 1741599667000,
+  "source": "parcelgrid",
+- "payload": {"event": "delivered", "status": "delivered", "legacy_status": "DLVD",
++ "payload": {"event": "delivered", "status": "delivered",
+              "route_id": "RT-102", "detail": {"signed_by": "M. Brandt"}}}
+ ```
+ 
+@@ -77,7 +77,7 @@ REST API `TrackingAPI`, stage `prod`, Lambda proxy integration to pg-tracking.
+ | Route | Answer |
+ |---|---|
+ | `GET /parcels/{id}` | status, label, route, facilities passed, and the history |
+-| `GET /parcels/{id}/poll` | the compact answer of the old shipper integration (`st` is the legacy status code) |
++| `GET /parcels/{id}/poll` | 410 Gone: the old shipper integration's endpoint was retired |
+ | `GET /routes/{route_id}/parcels?cursor=` | the route's board: parcels out for delivery or in exception, 25 a page, most recent event first; `next_cursor` leads to the next page |
+ 
+ Unknown parcels answer 404. Releasing a route change is described in `runbooks/api-release.md`.
+diff --git a/docs/keys.md b/docs/keys.md
+index 6851e91..2381cb6 100644
+--- a/docs/keys.md
++++ b/docs/keys.md
+@@ -42,7 +42,6 @@ text), `ingest_seq` (where it sat in the stream), `received_at`, `origin`.
+ | Attribute | Meaning |
+ |---|---|
+ | `status` | the parcel's status (`model/status_graph.yaml`) |
+-| `legacy_status` | the same status as the old tracking system's code (`OFD`, `DLVD`, ...) |
+ | `route_id` | the delivery route, from the `registered` event |
+ | `last_event_key` | `<occurred_ms>#<source>#<seq>` of the event the state reflects (the event's sort key without `EVT#`) |
+ | `last_event_at`, `last_source` | normalised time (epoch milliseconds) and scanner of that event |
+diff --git a/model/entities.py b/model/entities.py
+index d4ebffd..9589cdd 100644
+--- a/model/entities.py
++++ b/model/entities.py
+@@ -133,7 +133,6 @@ class ParcelState:
+             "entity": cls.ENTITY,
+             "parcel_id": event["parcel_id"],
+             "status": status,
+-            "legacy_status": status_graph.legacy_code(status),
+             "route_id": route_id,
+             "last_event_key": ParcelEvent.event_key(event),
+             "last_event_at": eventtime.of(event),
+@@ -191,6 +190,16 @@ class ParcelState:
+             return False
+         return True
+ 
++    @classmethod
++    def drop_attribute(cls, state: dict, name: str) -> bool:
++        """Remove a retired attribute from a stored state. Returns False when it is not there."""
++        try:
++            table.update(state["PK"], "STATE", "REMOVE #name", attribute_names={"#name": name},
++                         condition="attribute_exists(#name)")
++        except ConditionFailed:
++            return False
++        return True
++
+     @classmethod
+     def pages(cls, page_size: int | None = None):
+         """Every state item, page by page."""
+diff --git a/model/status_graph.py b/model/status_graph.py
+index 4ff2d09..e5bbf32 100644
+--- a/model/status_graph.py
++++ b/model/status_graph.py
+@@ -37,9 +37,5 @@ def attribute(status: str, name: str, default=None):
+     return (graph()["statuses"].get(status) or {}).get(name, default)
+ 
+ 
+-def legacy_code(status: str) -> str | None:
+-    return attribute(status, "legacy")
+-
+-
+ def is_retained(status: str) -> bool:
+     return bool(attribute(status, "retained", False))
+diff --git a/model/status_graph.yaml b/model/status_graph.yaml
+index dcb6445..18b1c05 100644
+--- a/model/status_graph.yaml
++++ b/model/status_graph.yaml
+@@ -1,17 +1,17 @@
+ # Parcel statuses and the transitions between them (docs/adr/0003-status-graph.md).
+ #
+ # An event's `type` names the status it reports. `initial` lists the statuses a parcel may start
+-# in; `transitions` lists, per status, the statuses that may follow it. `legacy` is the code the
+-# old tracking system used for the status; `terminal` marks the end of a parcel's journey and
+-# `retained` statuses are kept only for the retention period (config/params.yaml).
++# in; `transitions` lists, per status, the statuses that may follow it. `terminal` marks the end
++# of a parcel's journey and `retained` statuses are kept only for the retention period
++# (config/params.yaml).
+ 
+ statuses:
+-  registered:        {legacy: REG}
+-  in_transit:        {legacy: TRNS}
+-  out_for_delivery:  {legacy: OFD}
+-  delivered:         {legacy: DLVD, terminal: true, retained: true}
+-  returned:          {legacy: RTRN, terminal: true}
+-  exception:         {legacy: EXC}
++  registered:        {}
++  in_transit:        {}
++  out_for_delivery:  {}
++  delivered:         {terminal: true, retained: true}
++  returned:          {terminal: true}
++  exception:         {}
+ 
+ initial: [registered]
+ 
+diff --git a/projections/drop_legacy_status.py b/projections/drop_legacy_status.py
+new file mode 100644
+index 0000000..97982a6
+--- /dev/null
++++ b/projections/drop_legacy_status.py
+@@ -0,0 +1,28 @@
++"""Backfill `drop-legacy-status`: stored states lose the retired old-system status code.
++
++The attribute is no longer written or read anywhere; this removes it from the states that still
++carry it. It reads every page of the table, and a state without the attribute is left alone.
++"""
++
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++
++from model.entities import ParcelState
++from projections import rounds
++
++RETIRED = "legacy_status"
++CHUNK = 40
++
++
++def rebuild(options: dict | None = None) -> dict:
++    scanned = dropped = 0
++    with ThreadPoolExecutor(max_workers=8) as pool:
++        for page in ParcelState.pages(page_size=(options or {}).get("page_size")):
++            scanned += len(page)
++            carriers = [state for state in page if RETIRED in state]
++            for start in range(0, len(carriers), CHUNK):
++                if rounds.out_of_time(options):
++                    return {"complete": False, "scanned": scanned, "dropped": dropped}
++                dropped += sum(pool.map(lambda state: ParcelState.drop_attribute(state, RETIRED), carriers[start:start + CHUNK]))
++    return {"complete": True, "scanned": scanned, "dropped": dropped}
+diff --git a/projections/registry.yaml b/projections/registry.yaml
+index e50d6e1..0d99779 100644
+--- a/projections/registry.yaml
++++ b/projections/registry.yaml
+@@ -22,6 +22,11 @@ projections:
+     rebuild: projections.route_board:rebuild
+     summary: Per route, the parcels that are out for delivery or in exception (index GSI1).
+ 
++  drop-legacy-status:
++    kind: backfill
++    rebuild: projections.drop_legacy_status:rebuild
++    summary: Stored states lose the retired old-system status code.
++
+   events-sortkey:
+     kind: backfill
+     rebuild: projections.events_sortkey:rebuild
+diff --git a/services/escalator/handler.py b/services/escalator/handler.py
+index c44b011..5e40786 100644
+--- a/services/escalator/handler.py
++++ b/services/escalator/handler.py
+@@ -19,6 +19,6 @@ def handler(event, context):
+         log.info("exception resolved in time", parcel_id=parcel_id, status=(state or {}).get("status"))
+         return {"parcel_id": parcel_id, "escalated": False}
+     publisher.publish_status(parcel_id=parcel_id, event="exception_escalated", status=state["status"],
+-                             legacy_status=state.get("legacy_status"), occurred_at=state["last_event_at"],
++                             occurred_at=state["last_event_at"],
+                              route_id=state.get("route_id"), detail=state.get("detail"), severity="high")
+     return {"parcel_id": parcel_id, "escalated": True}
+diff --git a/services/notifier/handler.py b/services/notifier/handler.py
+index 9dc96de..0276de2 100644
+--- a/services/notifier/handler.py
++++ b/services/notifier/handler.py
+@@ -32,7 +32,7 @@ def handler(event, context):
+ 
+ def notify(message: dict) -> int:
+     payload = message["payload"]
+-    template = EVENT_TEMPLATES.get(payload.get("event")) or TEMPLATES.get(payload.get("legacy_status")) or {}
++    template = EVENT_TEMPLATES.get(payload.get("event")) or TEMPLATES.get(payload.get("status")) or {}
+     if not template.get("notice"):
+         return 0
+     text = template["text"].format(parcel_id=message["parcel_id"], time=timefmt.clock_utc(message["occurred_at"]))
+diff --git a/services/notifier/templates.yaml b/services/notifier/templates.yaml
+index eaa3779..3884568 100644
+--- a/services/notifier/templates.yaml
++++ b/services/notifier/templates.yaml
+@@ -1,13 +1,12 @@
+-# What the customer is told, per status. Keyed by the status code the notice system has always
+-# used. `notice: false` means the status is not announced.
++# What the customer is told, per status. `notice: false` means the status is not announced.
+ 
+ templates:
+-  REG:  {notice: false}
+-  TRNS: {notice: false}
+-  OFD:  {notice: true, text: "Parcel {parcel_id} is out for delivery today (loaded {time} UTC)."}
+-  DLVD: {notice: true, text: "Parcel {parcel_id} was delivered at {time} UTC."}
+-  RTRN: {notice: false}
+-  EXC:  {notice: true, text: "Parcel {parcel_id} could not be delivered ({time} UTC). The driver will try again."}
++  registered: {notice: false}
++  in_transit: {notice: false}
++  out_for_delivery: {notice: true, text: "Parcel {parcel_id} is out for delivery today (loaded {time} UTC)."}
++  delivered: {notice: true, text: "Parcel {parcel_id} was delivered at {time} UTC."}
++  returned: {notice: false}
++  exception: {notice: true, text: "Parcel {parcel_id} could not be delivered ({time} UTC). The driver will try again."}
+ 
+ # Notices for things that happen to a parcel without changing its status, keyed by the event.
+ events:
+diff --git a/services/projector/status_feed.py b/services/projector/status_feed.py
+index f0d6ba2..01d0b86 100644
+--- a/services/projector/status_feed.py
++++ b/services/projector/status_feed.py
+@@ -12,5 +12,5 @@ def handle(change) -> None:
+     if change.old is not None and change.old.get("status") == state.get("status"):
+         return
+     publisher.publish_status(parcel_id=state["parcel_id"], event=state["status"], status=state["status"],
+-                             legacy_status=state.get("legacy_status"), occurred_at=state["last_event_at"],
++                             occurred_at=state["last_event_at"],
+                              route_id=state.get("route_id"), detail=state.get("detail"))
+diff --git a/services/tracking/handler.py b/services/tracking/handler.py
+index 344756f..1a2069b 100644
+--- a/services/tracking/handler.py
++++ b/services/tracking/handler.py
+@@ -1,7 +1,6 @@
+ """pg-tracking: the tracking API behind REST API `TrackingAPI`.
+ 
+     GET /parcels/{id}         the parcel's status and history
+-    GET /parcels/{id}/poll    the old integration's compact answer (legacy_poll.py)
+     GET /routes/{route_id}/parcels?cursor=   the route's board (route_board.py)
+ """
+ 
+@@ -10,7 +9,6 @@ from __future__ import annotations
+ import json
+ from pathlib import Path
+ 
+-import legacy_poll
+ import route_board
+ from common import yamlite
+ from model import eventtime
+@@ -24,8 +22,6 @@ def handler(event, context):
+     parameters = event.get("pathParameters") or {}
+     if resource == "/parcels/{id}":
+         return get_parcel(parameters.get("id", ""))
+-    if resource == "/parcels/{id}/poll":
+-        return legacy_poll.get(parameters.get("id", ""))
+     if resource == "/routes/{route_id}/parcels":
+         cursor = (event.get("queryStringParameters") or {}).get("cursor")
+         return respond(*route_board.get(parameters.get("route_id", ""), cursor, label))
+diff --git a/services/tracking/legacy_poll.py b/services/tracking/legacy_poll.py
+deleted file mode 100644
+index 302f7bd..0000000
+--- a/services/tracking/legacy_poll.py
++++ /dev/null
+@@ -1,22 +0,0 @@
+-"""GET /parcels/{id}/poll: the answer the old shipper integration polls for.
+-
+-    {"id": "PG-000123", "st": "OFD", "ts": "2025-03-10T09:41:07Z"}
+-
+-`st` is the status code of the old tracking system.
+-"""
+-
+-from __future__ import annotations
+-
+-import json
+-
+-from model import eventtime
+-from model.entities import ParcelState
+-
+-
+-def get(parcel_id: str) -> dict:
+-    state = ParcelState.get(parcel_id)
+-    if state is None:
+-        body, status = {"id": parcel_id, "st": "UNK"}, 404
+-    else:
+-        body, status = {"id": parcel_id, "st": state["legacy_status"], "ts": eventtime.iso(state["last_event_at"])}, 200
+-    return {"statusCode": status, "headers": {"Content-Type": "application/json"}, "body": json.dumps(body)}

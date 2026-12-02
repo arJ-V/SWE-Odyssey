@@ -1,0 +1,643 @@
+diff --git a/common/erasure.py b/common/erasure.py
+new file mode 100644
+index 0000000..ed9373a
+--- /dev/null
++++ b/common/erasure.py
+@@ -0,0 +1,99 @@
++"""Erasure of a person's values (docs/adr/0008-erasure.md).
++
++A request names a tenant and one or more values of a person: an e-mail address, an IP address, a
++subject id. Erasing means that no stored copy of those values can be opened any more. The lake is
++not touched: it only ever held tokens. What goes is what the tokens point to:
++
++- every vault item whose value is one of the requested values is replaced by a tombstone
++  (`kind: erased`, no sealed value) and removed from the backup table;
++- an erasure marker `<tenant>#erased#<value hash>` remembers that the value was erased, when, and
++  which tokens stood for it, so that data arriving later about the time before can be treated
++  the same way;
++- a proof document is written to `al-proofs/<tenant>/<request_id>.json`.
++
++A request is identified by its `request_id`; once its proof exists it is not processed again.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++
++from botocore.exceptions import ClientError
++
++from common import config, crypto, tokens
++from common.timeutil import now_ts
++
++PROOF_BUCKET = "al-proofs"
++SELECTORS = ("email", "ip", "subject_id")
++REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
++
++
++class BadRequest(ValueError):
++    pass
++
++
++def proof_key(tenant: str, request_id: str) -> str:
++    return f"{tenant}/{request_id}.json"
++
++
++def read_proof(tenant: str, request_id: str) -> dict | None:
++    try:
++        body = config.client("s3").get_object(Bucket=PROOF_BUCKET, Key=proof_key(tenant, request_id))["Body"].read()
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("NoSuchKey", "404"):
++            return None
++        raise
++    return json.loads(body)
++
++
++def _marker_key(tenant: str, vhash: str) -> dict:
++    return {"pk": {"S": f"{tenant}#erased#{vhash}"}}
++
++
++def marker(tenant: str, value: str) -> dict | None:
++    """The erasure marker of a value: {"erased_at", "request_id", "tokens"}, or None when it was never erased."""
++    vhash = crypto.value_hash(crypto.data_key(tenant), value)
++    item = config.client("dynamodb").get_item(TableName=config.VAULT_TABLE, Key=_marker_key(tenant, vhash),
++                                              ConsistentRead=True).get("Item")
++    if item is None:
++        return None
++    return {"erased_at": item["erased_at"]["S"], "request_id": item["request_id"]["S"],
++            "tokens": [entry["S"] for entry in item.get("tokens", {}).get("L", [])]}
++
++
++def erase(request: dict) -> dict:
++    """Process one erasure request and return its proof."""
++    tenant, request_id, subject = request.get("tenant"), request.get("request_id"), request.get("subject")
++    if not isinstance(tenant, str) or not tenant or not isinstance(request_id, str) or not REQUEST_ID.match(request_id):
++        raise BadRequest("an erasure request needs a tenant and a request_id")
++    values = {name: str(subject[name]) for name in SELECTORS if isinstance(subject, dict) and subject.get(name)}
++    if not values:
++        raise BadRequest(f"an erasure request needs a subject with one of {', '.join(SELECTORS)}")
++    existing = read_proof(tenant, request_id)
++    if existing is not None:
++        return existing
++
++    ddb = config.client("dynamodb")
++    key = crypto.data_key(tenant)
++    erased_at = now_ts()
++    erased: set[str] = set()
++    for name, value in sorted(values.items()):
++        vhash = crypto.value_hash(key, value)
++        found = tokens.find(tenant, value)
++        known = marker(tenant, value)
++        behind = sorted(set(found) | set(known["tokens"] if known else []))
++        # The marker is written first: if this run is cut short, the next one still knows every token.
++        ddb.put_item(TableName=config.VAULT_TABLE, Item=dict(
++            _marker_key(tenant, vhash), kind={"S": "erasure"}, tokens={"L": [{"S": token} for token in behind]},
++            erased_at={"S": known["erased_at"] if known else erased_at},
++            request_id={"S": known["request_id"] if known else request_id}))
++        for token in found:
++            tokens.tombstone(tenant, token, request_id=request_id, erased_at=erased_at)
++        erased.update(behind)
++    proof = {"request_id": request_id, "tenant": tenant, "selectors": sorted(values), "tokens_erased": len(erased),
++             "erased_at": erased_at}
++    config.client("s3").put_object(Bucket=PROOF_BUCKET, Key=proof_key(tenant, request_id),
++                                   Body=json.dumps(proof, indent=1, sort_keys=True).encode("utf-8"),
++                                   ContentType="application/json")
++    return proof
+diff --git a/common/tokens.py b/common/tokens.py
+index d44691d..421a4d3 100644
+--- a/common/tokens.py
++++ b/common/tokens.py
+@@ -8,7 +8,12 @@ A personal value never enters the stream or the lake. The producer swaps it for
+                        vhash = keyed hash of the value, created_at
+ 
+ A running function remembers the tokens it has minted, so one value keeps one token for as long
+-as that execution environment lives. Another environment mints its own.
++as that execution environment lives. Another environment mints its own. All tokens of a value are
++found through the table's index `by-vhash`.
++
++An erased token keeps its item as a tombstone: `kind: erased`, `erased_at`, `request_id`, and no
++sealed value (common/erasure.py). Whatever shows tokens to people asks the vault each time
++(lookup_many); a value that has been erased must not come back out of a cache.
+ """
+ 
+ from __future__ import annotations
+@@ -20,6 +25,8 @@ from common import config, crypto
+ from common.timeutil import now_ts
+ 
+ TOKEN = re.compile(r"^tok_[0-9a-f]{24}$")
++VHASH_INDEX = "by-vhash"
++ERASED = "[erased]"
+ 
+ _minted: dict[tuple[str, str], str] = {}
+ _values: dict[tuple[str, str], str | None] = {}
+@@ -101,6 +108,60 @@ def reveal_many(tenant: str, tokens: list[str]) -> dict[str, str | None]:
+     return {token: _values.get((tenant, token)) for token in tokens}
+ 
+ 
++def lookup_many(tenant: str, tokens: list[str]) -> dict[str, tuple[str, str | None]]:
++    """What the vault says about each token now: ("value", <value>), ("erased", None) or
++    ("unknown", None). Read from the table every time."""
++    wanted = list(dict.fromkeys(tokens))
++    ddb = config.client("dynamodb")
++    found: dict[str, dict] = {}
++    for start in range(0, len(wanted), 100):
++        request = {config.VAULT_TABLE: {"Keys": [_pk(tenant, token) for token in wanted[start:start + 100]],
++                                        "ConsistentRead": True}}
++        while request:
++            response = ddb.batch_get_item(RequestItems=request)
++            for item in response["Responses"].get(config.VAULT_TABLE, []):
++                found[item["pk"]["S"].split("#", 1)[1]] = item
++            request = response.get("UnprocessedKeys") or None
++    key = crypto.data_key(tenant) if any("ct" in item for item in found.values()) else None
++    states = {}
++    for token in wanted:
++        item = found.get(token)
++        if item is None:
++            states[token] = ("unknown", None)
++        elif item.get("kind", {}).get("S") == "erased" or not item.get("ct", {}).get("S"):
++            states[token] = ("erased", None)
++        else:
++            states[token] = ("value", crypto.unseal(key, item["ct"]["S"]))
++    return states
++
++
++def find(tenant: str, value: str) -> list[str]:
++    """Every token of the tenant that stands for `value`."""
++    vhash = crypto.value_hash(crypto.data_key(tenant), str(value))
++    ddb = config.client("dynamodb")
++    request = {"TableName": config.VAULT_TABLE, "IndexName": VHASH_INDEX, "KeyConditionExpression": "vhash = :h",
++               "ExpressionAttributeValues": {":h": {"S": vhash}}}
++    found = []
++    while True:
++        page = ddb.query(**request)
++        found += [item["pk"]["S"].split("#", 1)[1] for item in page["Items"] if item["pk"]["S"].startswith(f"{tenant}#tok_")]
++        if "LastEvaluatedKey" not in page:
++            return sorted(found)
++        request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++
++
++def tombstone(tenant: str, token: str, *, request_id: str, erased_at: str) -> None:
++    """Replace a token's vault item by a tombstone and remove the token from the backup."""
++    ddb = config.client("dynamodb")
++    ddb.update_item(TableName=config.VAULT_TABLE, Key=_pk(tenant, token),
++                    UpdateExpression="SET ct = :empty, kind = :kind, erased_at = :at, request_id = :request REMOVE vhash",
++                    ExpressionAttributeValues={":empty": {"S": ""}, ":kind": {"S": "erased"}, ":at": {"S": erased_at},
++                                               ":request": {"S": request_id}})
++    for cache in (_minted, _values):
++        for entry in [entry for entry, held in cache.items() if entry == (tenant, token) or held == token and entry[0] == tenant]:
++            cache.pop(entry, None)
++
++
+ def backup() -> int:
+     """Copy every token item of the vault to the backup table. Returns how many were copied."""
+     ddb = config.client("dynamodb")
+diff --git a/deploy/components/erasure.py b/deploy/components/erasure.py
+new file mode 100644
+index 0000000..3baea5a
+--- /dev/null
++++ b/deploy/components/erasure.py
+@@ -0,0 +1,14 @@
++"""Erasure requests: SQS `erasure-requests`, Lambda `al-erasure`, proofs in S3 `al-proofs`."""
++
++import support
++
++ORDER = 60
++QUEUE = "erasure-requests"
++PROOF_BUCKET = "al-proofs"
++
++
++def deploy() -> None:
++    support.ensure_bucket(PROOF_BUCKET)
++    _, queue_arn, _ = support.ensure_queue(QUEUE, {"VisibilityTimeout": "180"})
++    support.deploy_service("erasure")
++    support.ensure_mapping("al-erasure", queue_arn, batch_size=1)
+diff --git a/deploy/components/vault.py b/deploy/components/vault.py
+index cfec8f2..e3e10ae 100644
+--- a/deploy/components/vault.py
++++ b/deploy/components/vault.py
+@@ -1,4 +1,7 @@
+-"""The token vault: DynamoDB `token_vault` and its backup copy, and the KMS key for tenant data keys."""
++"""The token vault: DynamoDB `token_vault` (with the index `by-vhash`) and its backup copy, and the KMS
++key for tenant data keys."""
++
++import time
+ 
+ import support
+ 
+@@ -6,9 +9,32 @@ ORDER = 15
+ TABLE = "token_vault"
+ BACKUP_TABLE = "token_vault_backup"
+ KEY_ALIAS = "alias/al-vault"
++VHASH_INDEX = {"name": "by-vhash", "key": "vhash", "projection": "KEYS_ONLY"}
++
++
++def ensure_index(table: str, index: dict) -> None:
++    """Add the global secondary index to an existing table when it is missing, and wait for it."""
++    ddb = support.client("dynamodb")
++
++    def status() -> str | None:
++        indexes = ddb.describe_table(TableName=table)["Table"].get("GlobalSecondaryIndexes") or []
++        return next((entry.get("IndexStatus", "ACTIVE") for entry in indexes if entry["IndexName"] == index["name"]), None)
++
++    if status() is None:
++        ddb.update_table(TableName=table, AttributeDefinitions=[{"AttributeName": index["key"], "AttributeType": "S"}],
++                         GlobalSecondaryIndexUpdates=[{"Create": {
++                             "IndexName": index["name"], "KeySchema": [{"AttributeName": index["key"], "KeyType": "HASH"}],
++                             "Projection": {"ProjectionType": index["projection"]}}}])
++        support.log(f"added index {index['name']} to {table}")
++    deadline = time.time() + 120
++    while status() != "ACTIVE":
++        if time.time() > deadline:
++            raise TimeoutError(f"index {index['name']} of {table} is not active")
++        time.sleep(1)
+ 
+ 
+ def deploy() -> None:
+     support.ensure_kms_alias(KEY_ALIAS, "auditlake: tenant data keys of the token vault")
+-    support.ensure_table(TABLE, "pk")
++    support.ensure_table(TABLE, "pk", indexes=[VHASH_INDEX])
++    ensure_index(TABLE, VHASH_INDEX)
+     support.ensure_table(BACKUP_TABLE, "pk")
+diff --git a/docs/adr/0004-tokenization.md b/docs/adr/0004-tokenization.md
+index 3c22b50..6e40e00 100644
+--- a/docs/adr/0004-tokenization.md
++++ b/docs/adr/0004-tokenization.md
+@@ -19,14 +19,14 @@ encryption context `{"tenant": "<tenant id>"}` and kept wrapped in the vault ite
+ `<tenant>#datakey`. Unwrapping it requires the same context, so one tenant's key cannot be
+ unwrapped while acting for another. Beside the sealed value an item keeps `vhash`, a hash of the
+ value keyed with the tenant's data key, so that equal values can be recognised without opening
+-them. Nothing reads `vhash` yet.
++them; erasure finds a person's tokens through it (`adr/0008-erasure.md`).
+ 
+ A token is minted per execution environment: a running function remembers the tokens it has given
+ out and reuses them, a fresh one mints new ones. One value therefore has several tokens over time.
+ 
+ Which fields are personal is declared in the taxonomy. A type may also declare `linkable` fields:
+ identifiers that are not personal data in themselves but single out one person, such as an internal
+-customer number. They are tokenized exactly like personal fields; no type declares any yet. The
++customer number. They are tokenized exactly like personal fields (`data.export.subject_id` is one). The
+ call site marks every value that is to be tokenized:
+ 
+ ```python
+diff --git a/docs/adr/0008-erasure.md b/docs/adr/0008-erasure.md
+new file mode 100644
+index 0000000..fbbe418
+--- /dev/null
++++ b/docs/adr/0008-erasure.md
+@@ -0,0 +1,40 @@
++# ADR 0008: Erasure removes what the tokens point to
++
++Status: accepted
++
++## Context
++
++A person can ask for their data to be erased. The audit log has to stay intact: events are
++evidence, the hash chain covers every object, and a part may only change through a record
++(`adr/0003-rewrite-records.md`). Rewriting years of objects to blank out one address would be slow
++and would leave every earlier version of each object in the versioned bucket.
++
++## Decision
++
++The lake holds no personal value, only tokens (`adr/0004-tokenization.md`), so erasure does not
++touch it. An erasure request names a tenant and one or more values of the person (`email`, `ip`,
++`subject_id`). For each value:
++
++1. every token that stands for it is found through the vault index `by-vhash` (a value has one
++   token per execution environment that ever minted one);
++2. each token's vault item is replaced by a tombstone, `kind: erased` with `erased_at` and
++   `request_id` and no sealed value, and the token is deleted from `token_vault_backup`;
++3. an erasure marker, item `<tenant>#erased#<value hash>` of kind `erasure`, records when the value
++   was erased and which tokens stood for it.
++
++A proof document goes to `al-proofs/<tenant>/<request_id>.json`: `request_id`, `tenant`,
++`selectors`, `tokens_erased`, `erased_at`. It never contains the value. A request whose proof
++exists is not processed again.
++
++`GET /events` shows an erased token as `[erased]`, with or without `reveal`. It asks the vault for
++every page; a function must not keep revealed values in memory across requests.
++
++Subject ids are tokenized for this purpose: `data.export` declares `subject_id` as `linkable`.
++
++## Consequences
++
++- Events remain, with their tokens; the chain is untouched; no object gets a new version.
++- The legacy bucket still holds values in clear and is outside this mechanism
++  (`runbooks/legacy-bucket.md`); it has to go.
++- Data that arrives later about the time before an erasure (a backfill, a migration) must consult
++  the erasure markers (`common/erasure.py:marker`).
+diff --git a/docs/architecture.md b/docs/architecture.md
+index c23e9de..fce4207 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -30,6 +30,7 @@
+ | `log_forwarder` | Lambda `al-forwarder`, log groups `/auditlake/<service>` with subscription filters |
+ | `query_api` | Lambda `al-query`, REST API `QueryAPI`, stage `prod` |
+ | `ops` | Lambda `al-ops` |
++| `erasure` | SQS `erasure-requests`, Lambda `al-erasure`, S3 `al-proofs` |
+ | `seed` | Lambda `al-seeder` |
+ 
+ ## An event
+diff --git a/docs/runbooks/erasure.md b/docs/runbooks/erasure.md
+new file mode 100644
+index 0000000..bdb4be7
+--- /dev/null
++++ b/docs/runbooks/erasure.md
+@@ -0,0 +1,24 @@
++# Runbook: erasure requests
++
++A request is a message on the SQS queue `erasure-requests`:
++
++```json
++{"request_id": "dsr-2041", "tenant": "t-acme", "subject": {"email": "someone@acme-freight.example"}}
++```
++
++`subject` may hold any of `email`, `ip`, `subject_id`. `request_id` is the number of the data
++subject request in the privacy team's tracker (letters, digits, `.`, `_`, `-`).
++
++```sh
++tools/request_erasure.py --tenant t-acme --request-id dsr-2041 --email someone@acme-freight.example
++```
++
++sends the message and waits for the proof. `al-erasure` processes the queue
++(`common/erasure.py`, decision in `adr/0008-erasure.md`). The proof is
++`s3://al-proofs/<tenant>/<request_id>.json`; sending the same request again changes nothing.
++
++To check an erasure by hand: query the person's events with `reveal=true` and the tenant's admin
++key (`runbooks/query.md`); the erased fields read `[erased]`.
++
++The sample data has one processed request, `dsr-0001` for `t-acme` (`tools/seed.py --show` lists it
++under `erasures`).
+diff --git a/docs/runbooks/query.md b/docs/runbooks/query.md
+index 889ac7b..f867285 100644
+--- a/docs/runbooks/query.md
++++ b/docs/runbooks/query.md
+@@ -13,7 +13,7 @@ and the API id comes from `aws apigateway get-rest-apis`. No AWS credentials are
+ | `tenant` | required |
+ | `from`, `to` | required; timestamps (`2026-03-09T14:00:00Z`) or dates (midnight UTC). `from` is inclusive, `to` exclusive, at most 31 days apart |
+ | `type` | optional; one event type |
+-| `reveal` | optional; `true` returns personal values instead of tokens. Needs the tenant's admin key in the `X-Admin-Key` header, otherwise 403 |
++| `reveal` | optional; `true` returns personal values instead of tokens. Needs the tenant's admin key in the `X-Admin-Key` header, otherwise 403. A value that was erased reads `[erased]`, with or without `reveal` |
+ | `source` | optional; `legacy` answers from the clear-text copy in `al-legacy-raw` |
+ | `limit` | optional; events per page, 1 to 500 (default 500) |
+ | `next` | optional; the cursor from the previous page of the same query |
+diff --git a/docs/runbooks/vault.md b/docs/runbooks/vault.md
+index 78e7bba..18d52b4 100644
+--- a/docs/runbooks/vault.md
++++ b/docs/runbooks/vault.md
+@@ -6,6 +6,10 @@
+ |---|---|
+ | `<tenant>#datakey` | `kind: datakey`, `wrapped`: the tenant's data key, wrapped by KMS `alias/al-vault` |
+ | `<tenant>#tok_...` | `kind: token`, `ct`: the sealed value, `field`, `vhash`, `created_at` |
++| `<tenant>#tok_...` (erased) | `kind: erased`, `erased_at`, `request_id`; no sealed value (`adr/0008-erasure.md`) |
++| `<tenant>#erased#<value hash>` | `kind: erasure`, `erased_at`, `request_id`, `tokens`: the marker of an erased value |
++
++The index `by-vhash` (key `vhash`, keys only) finds every token of a value.
+ 
+ Data keys are created on first use (`common/crypto.py:data_key`). Unwrapping one needs the
+ encryption context it was created with.
+diff --git a/iam/al-erasure-role.json b/iam/al-erasure-role.json
+new file mode 100644
+index 0000000..5ad30b4
+--- /dev/null
++++ b/iam/al-erasure-role.json
+@@ -0,0 +1,10 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {"Sid": "ReadRequests", "Effect": "Allow", "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], "Resource": "arn:aws:sqs:us-east-1:000000000000:erasure-requests"},
++    {"Sid": "FindAndTombstoneTokens", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"], "Resource": ["arn:aws:dynamodb:us-east-1:000000000000:table/token_vault", "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault/index/by-vhash"]},
++    {"Sid": "RemoveFromBackup", "Effect": "Allow", "Action": "dynamodb:DeleteItem", "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault_backup"},
++    {"Sid": "TenantDataKeys", "Effect": "Allow", "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-vault"},
++    {"Sid": "WriteProofs", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": "arn:aws:s3:::al-proofs/*"}
++  ]
++}
+diff --git a/iam/al-seeder-role.json b/iam/al-seeder-role.json
+index 7c5defc..384659e 100644
+--- a/iam/al-seeder-role.json
++++ b/iam/al-seeder-role.json
+@@ -8,6 +8,8 @@
+     {"Sid": "TenantDataKeys", "Effect": "Allow", "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-vault"},
+     {"Sid": "LegacyCopy", "Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::al-legacy-raw/*"},
+     {"Sid": "FirstVaultBackup", "Effect": "Allow", "Action": ["dynamodb:Scan"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault"},
+-    {"Sid": "WriteVaultBackup", "Effect": "Allow", "Action": ["dynamodb:BatchWriteItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault_backup"}
++    {"Sid": "WriteVaultBackup", "Effect": "Allow", "Action": ["dynamodb:BatchWriteItem", "dynamodb:DeleteItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault_backup"},
++    {"Sid": "FindTokensByValue", "Effect": "Allow", "Action": "dynamodb:Query", "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault/index/by-vhash"},
++    {"Sid": "WriteProofs", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": "arn:aws:s3:::al-proofs/*"}
+   ]
+ }
+diff --git a/services/erasure/function.yaml b/services/erasure/function.yaml
+new file mode 100644
+index 0000000..efd631d
+--- /dev/null
++++ b/services/erasure/function.yaml
+@@ -0,0 +1,7 @@
++# Deployed by deploy/support.py:deploy_service (docs/adr/0006-functions-and-packaging.md).
++function: al-erasure
++role: al-erasure-role
++handler: handler.handle
++timeout: 120
++memory: 256
++description: Processes erasure requests from the erasure-requests queue
+diff --git a/services/erasure/handler.py b/services/erasure/handler.py
+new file mode 100644
+index 0000000..d5daf9d
+--- /dev/null
++++ b/services/erasure/handler.py
+@@ -0,0 +1,26 @@
++"""al-erasure: processes erasure requests from the `erasure-requests` queue (docs/runbooks/erasure.md).
++
++A message is {"request_id": ..., "tenant": ..., "subject": {"email" | "ip" | "subject_id": ...}}.
++The work is in common/erasure.py. A message that is not a valid request is logged and dropped; any
++other failure is raised, so the queue delivers the message again.
++"""
++
++import json
++
++from common import erasure
++
++
++def handle(event, context):
++    done = []
++    for record in event.get("Records", []):
++        try:
++            request = json.loads(record["body"])
++            if not isinstance(request, dict):
++                raise erasure.BadRequest("the message is not an object")
++            proof = erasure.erase(request)
++        except (json.JSONDecodeError, erasure.BadRequest) as exc:
++            print(f"dropping a message that is not an erasure request: {exc}")
++            continue
++        print(json.dumps({"erasure": {"request_id": proof["request_id"], "tokens_erased": proof["tokens_erased"]}}))
++        done.append(proof["request_id"])
++    return {"processed": done}
+diff --git a/services/query/handler.py b/services/query/handler.py
+index de06b5e..9b5b49f 100644
+--- a/services/query/handler.py
++++ b/services/query/handler.py
+@@ -4,7 +4,7 @@
+     from,to  required; timestamps or dates, `from` inclusive, `to` exclusive, at most 31 days apart
+     type     optional; an event type from the taxonomy
+     reveal   optional; "true" shows personal values instead of tokens and needs the tenant's admin
+-             key in the X-Admin-Key header
++             key in the X-Admin-Key header. Erased values show as "[erased]" either way
+     source   optional; "legacy" reads the clear-text copy in al-legacy-raw instead of the lake
+     limit    optional; events per page, 1 to 500 (default 500)
+     next     optional; the cursor of the previous page
+@@ -104,11 +104,21 @@ def legacy_stream(tenant, days):
+     yield from sorted(legacy.read(tenant, days), key=position_of)
+ 
+ 
+-def revealed(tenant: str, events: list[dict]) -> list[dict]:
++def rendered(tenant: str, events: list[dict], reveal: bool) -> list[dict]:
++    """The events as the caller may see them: an erased token shows as "[erased]" to everyone, a
++    live one as its value when the caller may reveal, as the token otherwise."""
+     wanted = [value for event in events for value in event["fields"].values() if tokens.is_token(value)]
+-    values = tokens.reveal_many(tenant, wanted)
+-    return [dict(event, fields={name: values.get(value) or value if tokens.is_token(value) else value
+-                                for name, value in event["fields"].items()}) for event in events]
++    states = tokens.lookup_many(tenant, wanted) if wanted else {}
++
++    def show(value):
++        if not tokens.is_token(value):
++            return value
++        state, clear = states.get(value, ("unknown", None))
++        if state == "erased":
++            return tokens.ERASED
++        return clear if reveal and state == "value" else value
++
++    return [dict(event, fields={name: show(value) for name, value in event["fields"].items()}) for event in events]
+ 
+ 
+ def answer(params: dict, headers: dict) -> dict:
+@@ -140,8 +150,8 @@ def answer(params: dict, headers: dict) -> dict:
+     days = days_between(date_of(first), date_of(format_ts(end - timedelta(milliseconds=1))))
+     stream = legacy_stream(tenant, days) if source == "legacy" else lake_stream(tenant, first, last, days, after)
+     events, following = fill(stream, first, last, event_type, after, limit)
+-    if reveal:
+-        events = revealed(tenant, events)
++    if source != "legacy":
++        events = rendered(tenant, events, reveal)
+     return respond(200, {"events": events, "count": len(events),
+                          "next": encode_cursor(following, digest) if following else None})
+ 
+diff --git a/services/seeder/handler.py b/services/seeder/handler.py
+index 7c02cde..76d17e1 100644
+--- a/services/seeder/handler.py
++++ b/services/seeder/handler.py
+@@ -18,7 +18,7 @@ from datetime import date, datetime, time, timedelta, timezone
+ from pathlib import Path
+ 
+ import people
+-from common import codec, config, ingest, legacy, partition, tokens
++from common import codec, config, erasure, ingest, legacy, partition, tokens
+ from common.timeutil import format_ts, now_ts
+ 
+ DAYS = 14
+@@ -35,6 +35,8 @@ DELAYED_TENANT = "t-nimbus"
+ # The stream delivered one batch twice (day offset, window).
+ REPLAYED = (-10, 0)
+ FIXTURES = Path(__file__).resolve().parent / "fixtures"
++# An erasure request the environment has already processed.
++ERASURES = [{"request_id": "dsr-0001", "tenant": "t-acme", "subject": {"email": "dana.whitlock@acme-freight.example"}}]
+ 
+ 
+ def moment(day: date, seconds: float) -> datetime:
+@@ -157,9 +159,10 @@ def handle(event, context):
+         totals = list(pool.map(lambda offset: feed(regular[offset], "shardId-seed"), sorted(regular)))
+     totals.append(feed(delayed, "shardId-seed"))
+     tokens.backup()
++    proofs = [erasure.erase(request) for request in ERASURES]
+     manifest = {"anchor": anchor.isoformat(), "seeded_at": now_ts(), "days": DAYS, "tenants": sorted(people.TENANTS),
+                 "events_written": sum(written for written, _ in totals),
+                 "quarantined": sum(quarantined for _, quarantined in totals), "legacy_only": load_legacy_only(anchor),
+-                "maintenance": maintenance(anchor)}
++                "erasures": [proof["request_id"] for proof in proofs], "maintenance": maintenance(anchor)}
+     partition.put_marker("seed.json", json.dumps(manifest, indent=1).encode())
+     return dict(manifest, seeded=True)
+diff --git a/services/svc_admin/handler.py b/services/svc_admin/handler.py
+index a232a3d..0316445 100644
+--- a/services/svc_admin/handler.py
++++ b/services/svc_admin/handler.py
+@@ -29,7 +29,7 @@ def handle(event, context):
+                    setting=event["setting"], old=str(event.get("old", "")), new=str(event["new"]))
+     elif action == "request_export":
+         audit.emit("data.export", tenant, at=at, actor_email=audit.pii(event["actor_email"]),
+-                   actor_ip=audit.pii(event["actor_ip"]), subject_id=event["subject_id"],
++                   actor_ip=audit.pii(event["actor_ip"]), subject_id=audit.pii(event["subject_id"]),
+                    dataset=event["dataset"], row_count=int(event["row_count"]))
+     elif action == "ping":
+         return {"ok": True, "action": "ping"}
+diff --git a/services/svc_billing/handler.py b/services/svc_billing/handler.py
+index 6183cfb..269da98 100644
+--- a/services/svc_billing/handler.py
++++ b/services/svc_billing/handler.py
+@@ -23,7 +23,7 @@ def handle(event, context):
+                   approved_by=audit.pii(event["approved_by"]))
+     elif action == "download_invoice_archive":
+         audit.emit("data.export", tenant, at=at, actor_email=audit.pii(event["actor_email"]),
+-                   actor_ip=audit.pii(event["actor_ip"]), subject_id=event["subject_id"],
++                   actor_ip=audit.pii(event["actor_ip"]), subject_id=audit.pii(event["subject_id"]),
+                    dataset="invoice-archive", row_count=int(event["invoice_count"]))
+     elif action == "ping":
+         return {"ok": True, "action": "ping"}
+diff --git a/taxonomy/data.export.yaml b/taxonomy/data.export.yaml
+index b0b87a6..9b7f84f 100644
+--- a/taxonomy/data.export.yaml
++++ b/taxonomy/data.export.yaml
+@@ -5,3 +5,4 @@ retention: 7y
+ required: [actor_email, actor_ip, subject_id, dataset, row_count]
+ optional: []
+ personal: [actor_email, actor_ip]
++linkable: [subject_id]
+diff --git a/tools/request_erasure.py b/tools/request_erasure.py
+new file mode 100755
+index 0000000..167ea1e
+--- /dev/null
++++ b/tools/request_erasure.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++"""Send an erasure request and wait for its proof (docs/runbooks/erasure.md).
++
++    tools/request_erasure.py --tenant t-acme --request-id dsr-2041 --email someone@acme-freight.example
++    tools/request_erasure.py --tenant t-acme --request-id dsr-2042 --subject-id cust-88121 --ip 203.0.113.9
++"""
++
++import argparse
++import json
++import sys
++import time
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import config, erasure  # noqa: E402
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--tenant", required=True)
++    parser.add_argument("--request-id", required=True)
++    parser.add_argument("--email")
++    parser.add_argument("--ip")
++    parser.add_argument("--subject-id")
++    parser.add_argument("--wait", type=int, default=60, help="seconds to wait for the proof")
++    args = parser.parse_args()
++    subject = {name: value for name, value in (("email", args.email), ("ip", args.ip), ("subject_id", args.subject_id)) if value}
++    if not subject:
++        parser.error("give at least one of --email, --ip, --subject-id")
++    sqs = config.client("sqs")
++    url = sqs.get_queue_url(QueueName="erasure-requests")["QueueUrl"]
++    sqs.send_message(QueueUrl=url, MessageBody=json.dumps({"request_id": args.request_id, "tenant": args.tenant, "subject": subject}))
++    deadline = time.time() + args.wait
++    while time.time() < deadline:
++        proof = erasure.read_proof(args.tenant, args.request_id)
++        if proof is not None:
++            print(json.dumps(proof, indent=1, sort_keys=True))
++            return 0
++        time.sleep(2)
++    print(f"no proof for {args.request_id} after {args.wait}s", file=sys.stderr)
++    return 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())

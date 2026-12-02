@@ -1,0 +1,591 @@
+diff --git a/README.md b/README.md
+index 566eefc..5f3a0dd 100644
+--- a/README.md
++++ b/README.md
+@@ -9,7 +9,7 @@ Gateway, Lambda, Step Functions, DynamoDB, SQS, SNS, EventBridge and S3.
+ 
+ | Path | What it is |
+ |---|---|
+-| `bin/claimctl` | The repository's tool: `deploy`, `verify`, `build-machine`, `show-claim` |
++| `bin/claimctl` | The repository's tool: `deploy`, `verify`, `build-machine`, `show-claim`, `recover` |
+ | `deploy/` | `deploy.py` and one module per component in `deploy/components/` |
+ | `services/<name>/` | One directory per Lambda function (`handler.handler`) |
+ | `common/` | Code shared by every function |
+diff --git a/bin/claimctl b/bin/claimctl
+index c400fe0..739e706 100755
+--- a/bin/claimctl
++++ b/bin/claimctl
+@@ -5,9 +5,11 @@
+     claimctl verify [--json] [--rule ID ...]   check the repository against the house rules
+     claimctl build-machine [--check]           rebuild the generated routing states of the claim machine
+     claimctl show-claim CLAIM_ID [--json]      a claim with its review tasks, payouts, audit trail and executions
++    claimctl recover [--claim ID] [--apply] [--json]
++                                               claims whose workflow died: list them, or continue them
+ 
+ Python, no install step: run it as bin/claimctl. `verify` and `build-machine` read the repository
+-only; `deploy` and `show-claim` talk to the AWS account in the environment.
++only; `deploy`, `show-claim` and `recover` talk to the AWS account in the environment.
+ """
+ 
+ from __future__ import annotations
+@@ -81,6 +83,25 @@ def cmd_show_claim(args) -> int:
+     return 0
+ 
+ 
++def cmd_recover(args) -> int:
++    from workflow import recovery
++    plans = recovery.affected(args.claim)
++    for plan in plans:
++        plan["started"] = recovery.start(plan) if args.apply else None
++    if args.json:
++        print(json.dumps({"applied": bool(args.apply), "claims": plans}, indent=1, default=str))
++        return 0
++    if not plans:
++        print("no claim needs recovery")
++        return 0
++    for plan in plans:
++        print(f"{plan['claim_id']}  {plan['state']}  (execution {plan['execution'] or '-'}: {plan['execution_status'] or 'none'})")
++        print(f"    found:  {plan['found']}")
++        print(f"    {'done' if args.apply else 'would'}:  {plan['action']} as {plan['start']}")
++    print(f"{len(plans)} claim(s) {'continued' if args.apply else 'need recovery; run again with --apply'}")
++    return 0
++
++
+ def _executions() -> list[dict]:
+     from common import config
+     sfn, found, token = config.client("stepfunctions"), [], None
+@@ -110,6 +131,11 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("claim_id")
+     p.add_argument("--json", action="store_true")
+     p.set_defaults(run=cmd_show_claim)
++    p = sub.add_parser("recover", help="continue claims whose workflow died")
++    p.add_argument("--claim", metavar="ID", help="only this claim")
++    p.add_argument("--apply", action="store_true", help="start the recovery executions (default: only list)")
++    p.add_argument("--json", action="store_true")
++    p.set_defaults(run=cmd_recover)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/common/executions.py b/common/executions.py
+index 8ad8e90..1b7a642 100644
+--- a/common/executions.py
++++ b/common/executions.py
+@@ -10,9 +10,10 @@ from common import config, db, settings
+ ROUTING_FIELDS = ("fraud_score", "fraud_score_v2", "deny_reason", "denied_by", "approved_by")
+ 
+ 
+-def name(claim_id: str, attempt: int) -> str:
+-    """One execution per attempt of a claim."""
+-    return f"{claim_id}-a{int(attempt)}"
++def name(claim_id: str, attempt: int, recovery: int = 0) -> str:
++    """One execution per attempt of a claim: <claim_id>-a<attempt>. An attempt whose execution died
++    is continued by recovery executions, <claim_id>-a<attempt>-r1, -r2, ..."""
++    return f"{claim_id}-a{int(attempt)}" + (f"-r{int(recovery)}" if recovery else "")
+ 
+ 
+ def workflow_input(claim: dict) -> dict:
+diff --git a/docs/adr/0008-attempts.md b/docs/adr/0008-attempts.md
+index d10d798..e1e7df5 100644
+--- a/docs/adr/0008-attempts.md
++++ b/docs/adr/0008-attempts.md
+@@ -24,6 +24,14 @@ the same and fails otherwise, also long after the first execution has finished.
+   `paid`, as with any capped claim) and to what the policy's annual limit still allows (the claim
+   is `paid_partial`); when nothing is left the claim is `denied` with `limit_exhausted`.
+ 
++## Recovery
++
++An attempt whose execution died is continued, not restarted: `claimctl recover` starts
++`<claim_id>-a<attempt>-r1` (then `-r2`, ...) with `resume_at` in its input, the name of the step
++to enter at. The machine's first state sends such an execution through `CheckResume`, which
++refuses a step that does not fit the claim's state (`resume` in `model/claim_states.yaml`), and
++then on to the step. See `runbooks/recovery.md`.
++
+ ## Consequences
+ 
+ - Everything that looks for "the claim's execution" has to look for the latest attempt's.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 10e59e8..d3f4ebb 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -96,5 +96,6 @@ The fraud vendor and the bank are simulated (`runbooks/simulators.md`).
+ - Model and rule files: `adr/0006-model-files.md`
+ - Fields that change their meaning (the fraud score): `adr/0007-versioned-fields.md`
+ - Reopened claims, attempts and execution names: `adr/0008-attempts.md`
++- Claims whose workflow died: `runbooks/recovery.md`
+ 
+ `bin/claimctl verify` checks what can be checked from the repository alone.
+diff --git a/docs/runbooks/failure-drills.md b/docs/runbooks/failure-drills.md
+index cc3c92f..8d51d60 100644
+--- a/docs/runbooks/failure-drills.md
++++ b/docs/runbooks/failure-drills.md
+@@ -14,7 +14,7 @@ python3 tools/drill.py clear cf-route
+ |---|---|
+ | `cf-validate` | `validate` |
+ | `cf-fraud` | `score` |
+-| `cf-route` | `review`, `approve`, `queue_payout`, `deny` |
++| `cf-route` | `review`, `approve`, `queue_payout`, `deny`, `resume` |
+ | `cf-request-docs` | `request_docs` |
+ | `cf-notify` | `notify` |
+ | `cf-payout` | `pay` |
+@@ -29,5 +29,7 @@ An execution can also be stopped from outside
+ (`aws stepfunctions stop-execution --execution-arn ...`); it ends as `ABORTED`, and a step that
+ was waiting for a callback is gone with it.
+ 
++Claims left behind by a drill are picked up with `bin/claimctl recover` (`runbooks/recovery.md`).
++
+ Every function that takes part in the workflow calls `drill.check("<step>")` first thing in each
+ step. Keep that when you add or change a step: the on-call team rehearses with these drills.
+diff --git a/docs/runbooks/recovery.md b/docs/runbooks/recovery.md
+new file mode 100644
+index 0000000..b49fa2a
+--- /dev/null
++++ b/docs/runbooks/recovery.md
+@@ -0,0 +1,42 @@
++# Recovering claims whose workflow died
++
++When a step of the workflow fails (a bad deploy, a drill, an execution stopped by hand), the
++execution ends and the claim stays in the state it had reached. Nothing picks it up again by
++itself.
++
++```sh
++bin/claimctl recover                    # list the affected claims: what was found, what would be done
++bin/claimctl recover --apply            # do it
++bin/claimctl recover --claim CLM-...    # one claim only (with or without --apply)
++bin/claimctl recover --json             # the same as JSON: {"applied", "claims": [{"claim_id", "state", "found", "action", ...}]}
++```
++
++**Affected** means: the latest execution of the claim's current attempt ended `FAILED`, `ABORTED`
++or `TIMED_OUT`. A claim with a running execution is healthy and is never touched.
++
++**What recovery does.** For each affected claim it works out where the claim truly is from what
++the system recorded (the claim's state, its review and documents tasks, its payouts) and starts
++one new execution, `<claim_id>-a<attempt>-r<n>`, that enters the workflow at that step
++(`resume_at` in the input):
++
++| The claim is | Recovery continues at | So that |
++|---|---|---|
++| `received`, `reopened` | `ValidateClaim` | it runs from the start of the attempt |
++| `validated` | `ScoreFraud` | it is scored once |
++| `scored` | `RouteClaim` | it is routed on the score it has; it is not scored again |
++| `in_review`, task open | `SendToReview` | the same adjuster gets a new task with a live token; the dead task is `expired` |
++| `in_review`, task decided | `ReviewDecision` | the adjuster's recorded decision is carried out |
++| `awaiting_docs`, still in time | `AwaitDocuments` | the wait goes on for the time that was left, not a new full wait |
++| `awaiting_docs`, time over | `DocumentsNotProvided` | it is denied, as the wait would have done |
++| `awaiting_docs`, document accepted | `SendToReview` | it returns to its adjuster |
++| `approved`, no payout row | `QueuePayout` | its payout is queued (a payout that was queued after all is recognised by its identity) |
++| `approved` with a payout row, `paid`, `paid_partial`, `denied` | `NotifyClaimant` | the workflow finishes; nothing is paid again |
++
++The workflow checks the step against the claim's state before it does anything
++(`resume` in `model/claim_states.yaml`); an execution asked to enter at a step that does not fit
++fails without touching the claim.
++
++After `--apply` the claims have a running or finished execution again, so a second run finds
++nothing to do.
++
++To rehearse: `runbooks/failure-drills.md`.
+diff --git a/model/claim_states.yaml b/model/claim_states.yaml
+index fdad103..14f7cce 100644
+--- a/model/claim_states.yaml
++++ b/model/claim_states.yaml
+@@ -37,3 +37,16 @@ transitions:
+   reopened:
+     validated: [cf-validate]
+     denied: [cf-route]
++
++# resume.<step>: the states a claim may be in when an execution enters the workflow at that step
++# (`claimctl recover`). The workflow refuses any other combination.
++resume:
++  ValidateClaim: [received, reopened]
++  ScoreFraud: [validated]
++  RouteClaim: [scored]
++  SendToReview: [in_review, awaiting_docs]
++  ReviewDecision: [in_review]
++  AwaitDocuments: [awaiting_docs]
++  DocumentsNotProvided: [awaiting_docs]
++  QueuePayout: [approved]
++  NotifyClaimant: [approved, paid, paid_partial, denied]
+diff --git a/services/complete_review/handler.py b/services/complete_review/handler.py
+index a3d58b8..db6f821 100644
+--- a/services/complete_review/handler.py
++++ b/services/complete_review/handler.py
+@@ -61,8 +61,8 @@ def handler(event, context):
+ 
+     # Take the task first, so that two decisions arriving together cannot both reach the workflow.
+     try:
+-        review.set_status(task, review.DONE, expect=review.OPEN, decision=decision,
+-                          decided_by=adjuster or task["assignee"], decided_at=claims.now())
++        review.set_status(task, review.DONE, expect=review.OPEN, decision=decision, reason=event.get("reason") or "",
++                          what=event.get("what") or "", decided_by=adjuster or task["assignee"], decided_at=claims.now())
+     except ClientError as exc:
+         if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+             raise
+diff --git a/services/request_docs/handler.py b/services/request_docs/handler.py
+index 491a918..2be4cb6 100644
+--- a/services/request_docs/handler.py
++++ b/services/request_docs/handler.py
+@@ -4,6 +4,11 @@ The adjuster asked the claimant for more documents. This step moves the claim to
+ and opens a documents task that holds the waiting step's token; cf-scan returns the token when an
+ upload has passed the scan. If nothing arrives within docs_timeout_sec the step times out and the
+ claim is denied.
++
++A recovery execution can enter this step for a claim that is already `awaiting_docs` (its first
++wait died with its execution). Then nothing is asked anew: the dead wait's task is marked
++expired and a new one takes over what was asked, by whom, and the original deadline. The step's
++timeout for that execution is the time that was left (the recovery puts it into the input).
+ """
+ 
+ from __future__ import annotations
+@@ -17,6 +22,13 @@ def handler(event, context):
+     drill.check("request_docs")
+     data = event["input"]
+     claim_id, asked = data["claim_id"], data.get("review") or {}
++    previous = review.latest(claim_id, kind=review.DOCUMENTS)
++    if claims.get(claim_id)["state"] == "awaiting_docs" and previous is not None:
++        if previous["status"] == review.OPEN:
++            review.set_status(previous, review.EXPIRED, expired_at=claims.now())
++        task = review.open_task(claim_id, kind=review.DOCUMENTS, assignee=previous["assignee"], task_token=event["task_token"],
++                                what=previous.get("what") or "", deadline_at=previous.get("deadline_at"))
++        return {"task_no": task["task_no"], "resumed": True}
+     wait_sec = int((data.get("settings") or {}).get("docs_timeout_sec", 0))
+     deadline = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
+     task = review.open_task(claim_id, kind=review.DOCUMENTS, assignee=asked.get("adjuster") or "",
+diff --git a/services/route/handler.py b/services/route/handler.py
+index f6d4f00..eda5d2f 100644
+--- a/services/route/handler.py
++++ b/services/route/handler.py
+@@ -6,6 +6,8 @@
+     approve        mark the claim approved
+     queue_payout   put the approved claim's payout on the payout queue
+     deny           mark the claim denied, with the reason
++    resume         first step of a recovery execution: check that the step it wants to enter at
++                   fits the state the claim is in
+ """
+ 
+ from __future__ import annotations
+@@ -25,6 +27,21 @@ class ClaimNotInReview(Exception):
+     pass
+ 
+ 
++class ResumeRefused(Exception):
++    pass
++
++
++def check_resume(data: dict, event: dict) -> dict:
++    """A recovery execution may only enter at a step that fits where the claim is."""
++    step, claim = data["resume_at"], claims.get(data["claim_id"])
++    allowed = (claims.model().get("resume") or {}).get(step)
++    if allowed is None:
++        raise ResumeRefused(f"{step!r} is not a step a workflow can be entered at")
++    if claim["state"] not in allowed:
++        raise ResumeRefused(f"{claim['claim_id']} is {claim['state']}; {step} is entered from {', '.join(allowed)}")
++    return {"step": step, "state": claim["state"]}
++
++
+ def send_to_review(data: dict, event: dict) -> dict:
+     """Open a review task that holds the waiting step's token.
+ 
+@@ -32,15 +49,19 @@ def send_to_review(data: dict, event: dict) -> dict:
+     times out: then the task nobody decided is marked expired and the next adjuster gets a new one.
+     It is also entered when the documents an adjuster asked for have arrived: the claim goes back
+     to `in_review` and the same adjuster gets a new task. Every entry has its own token.
++    A recovery execution that enters here (the review step of a dead execution is gone, and its
++    token with it) also keeps the adjuster: the dead task is marked expired and the same adjuster
++    gets a new task. Later timeouts of the recovered review rotate as usual.
+     """
+     claim_id = data["claim_id"]
+     claim = claims.get(claim_id)
+     band = fraud.band_of(data.get("fraud"))
+     previous = review.latest(claim_id)
++    resumed = data.get("resume_at") == "SendToReview" and "reassign" not in data
+     if claim["state"] == "in_review" and previous is not None:
+         if previous["status"] == review.OPEN:
+             review.set_status(previous, review.EXPIRED, expired_at=claims.now())
+-        assignee = review.next_assignee(previous["assignee"], band)
++        assignee = previous["assignee"] if resumed else review.next_assignee(previous["assignee"], band)
+     elif claim["state"] == "awaiting_docs" and previous is not None:
+         assignee = previous["assignee"]
+     elif claim["state"] == "scored":
+@@ -96,4 +117,5 @@ def deny(data: dict, event: dict) -> dict:
+     return {"reason": reason}
+ 
+ 
+-ACTIONS = {"review": send_to_review, "approve": approve, "queue_payout": queue_payout, "deny": deny}
++ACTIONS = {"review": send_to_review, "approve": approve, "queue_payout": queue_payout, "deny": deny,
++           "resume": check_resume}
+diff --git a/tools/drill.py b/tools/drill.py
+index 4563193..ab3bf9c 100755
+--- a/tools/drill.py
++++ b/tools/drill.py
+@@ -5,7 +5,7 @@
+     drill.py clear FUNCTION
+     drill.py status
+ 
+-Steps: cf-validate validate | cf-fraud score | cf-route review, approve, queue_payout, deny |
++Steps: cf-validate validate | cf-fraud score | cf-route review, approve, queue_payout, deny, resume |
+ cf-request-docs request_docs | cf-notify notify | cf-payout pay. A deploy of the function clears its drill as well.
+ """
+ 
+diff --git a/workflow/claim_machine.asl.json b/workflow/claim_machine.asl.json
+index ddb227f..286fb9b 100644
+--- a/workflow/claim_machine.asl.json
++++ b/workflow/claim_machine.asl.json
+@@ -1,7 +1,104 @@
+ {
+   "Comment": "The path of one claim. RouteClaim and the RouteTo... states are generated (claimctl build-machine); the rest is written by hand. Every task first retries the errors that mean the function could not be run at all (the platform's own, and a function that did not start in time); only then its Catch list applies.",
+-  "StartAt": "ValidateClaim",
++  "StartAt": "Entry",
+   "States": {
++    "Entry": {
++      "Type": "Choice",
++      "Comment": "A normal execution starts at ValidateClaim. A recovery execution names the step to enter at (resume_at)",
++      "Choices": [
++        {
++          "Variable": "$.resume_at",
++          "IsPresent": true,
++          "Next": "CheckResume"
++        }
++      ],
++      "Default": "ValidateClaim"
++    },
++    "CheckResume": {
++      "Type": "Task",
++      "Resource": "arn:aws:lambda:us-east-1:000000000000:function:cf-route",
++      "Comment": "Refuses a step that does not fit the claim's state (model/claim_states.yaml: resume)",
++      "Parameters": {
++        "action": "resume",
++        "input.$": "$"
++      },
++      "ResultPath": "$.resume",
++      "Retry": [
++        {
++          "ErrorEquals": [
++            "Lambda.ServiceException",
++            "Lambda.AWSLambdaException",
++            "Lambda.SdkClientException",
++            "Lambda.TooManyRequestsException",
++            "Exception"
++          ],
++          "IntervalSeconds": 2,
++          "MaxAttempts": 3,
++          "BackoffRate": 2.0
++        }
++      ],
++      "Catch": [
++        {
++          "ErrorEquals": [
++            "States.ALL"
++          ],
++          "ResultPath": "$.error",
++          "Next": "WorkflowFailed"
++        }
++      ],
++      "Next": "ResumeAt"
++    },
++    "ResumeAt": {
++      "Type": "Choice",
++      "Choices": [
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "ValidateClaim",
++          "Next": "ValidateClaim"
++        },
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "ScoreFraud",
++          "Next": "ScoreFraud"
++        },
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "RouteClaim",
++          "Next": "RouteClaim"
++        },
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "SendToReview",
++          "Next": "SendToReview"
++        },
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "ReviewDecision",
++          "Next": "ReviewDecision"
++        },
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "AwaitDocuments",
++          "Next": "AwaitDocuments"
++        },
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "DocumentsNotProvided",
++          "Next": "DocumentsNotProvided"
++        },
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "QueuePayout",
++          "Next": "QueuePayout"
++        },
++        {
++          "Variable": "$.resume_at",
++          "StringEquals": "NotifyClaimant",
++          "Next": "NotifyClaimant"
++        }
++      ],
++      "Default": "WorkflowFailed"
++    },
+     "ValidateClaim": {
+       "Type": "Task",
+       "Resource": "arn:aws:lambda:us-east-1:000000000000:function:cf-validate",
+diff --git a/workflow/recovery.py b/workflow/recovery.py
+new file mode 100644
+index 0000000..36eaa69
+--- /dev/null
++++ b/workflow/recovery.py
+@@ -0,0 +1,148 @@
++"""Recovery of claims whose workflow died (docs/runbooks/recovery.md). Used by `claimctl recover`.
++
++A claim is affected when the latest execution of its current attempt ended FAILED, ABORTED or
++TIMED_OUT (or the attempt never got an execution). Its true position is worked out from what the
++system recorded, never from where the dead execution was: the claim's state, its review and
++documents tasks, its payouts. Recovery starts one new execution per claim, named
++`<claim_id>-a<attempt>-r<n>`, whose input says at which step to enter (`resume_at`) and carries
++what the skipped steps would have put into the workflow state. Nothing is written here: every
++change is made by the workflow itself, which first checks that the step fits the claim's state.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from datetime import datetime, timezone
++
++from common import claims, config, db, executions, fraud, payouts, policies, review
++
++DEAD = ("FAILED", "ABORTED", "TIMED_OUT")
++NAME = re.compile(r"^(?P<claim>.+)-a(?P<attempt>\d+)(?:-r(?P<recovery>\d+))?$")
++
++
++def all_executions() -> list[dict]:
++    sfn, found, token = config.client("stepfunctions"), [], None
++    while True:
++        page = sfn.list_executions(stateMachineArn=config.MACHINE_ARN, maxResults=500, **({"nextToken": token} if token else {}))
++        found += page["executions"]
++        token = page.get("nextToken")
++        if not token:
++            return found
++
++
++def by_claim(only: str | None = None) -> dict[str, list[dict]]:
++    """claim id -> its executions as {name, status, attempt, recovery}, oldest first."""
++    grouped: dict[str, list[dict]] = {}
++    for execution in all_executions():
++        match = NAME.match(execution["name"])
++        if not match:
++            continue
++        if only and match["claim"] != only:
++            continue
++        grouped.setdefault(match["claim"], []).append({
++            "name": execution["name"], "status": execution["status"], "attempt": int(match["attempt"]),
++            "recovery": int(match["recovery"] or 0)})
++    for runs in grouped.values():
++        runs.sort(key=lambda run: (run["attempt"], run["recovery"]))
++    return grouped
++
++
++def _seconds_left(deadline: str) -> int:
++    end = datetime.strptime(deadline, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
++    return int((end - datetime.now(timezone.utc)).total_seconds())
++
++
++def diagnose(claim: dict) -> dict:
++    """Where the claim truly is: {"found": text, "resume_at": step, plus what the step needs}."""
++    state, claim_id = claim["state"], claim["claim_id"]
++    if state in ("received", "reopened"):
++        return {"found": "not validated yet", "resume_at": "ValidateClaim"}
++    if state == "validated":
++        return {"found": "validated, not scored", "resume_at": "ScoreFraud"}
++    if state == "scored":
++        return {"found": f"scored ({fraud.out_of_1000(claim)}/1000), not routed", "resume_at": "RouteClaim"}
++    if state == "in_review":
++        task = review.latest(claim_id, kind=review.REVIEW)
++        if task is not None and task["status"] == review.DONE:
++            decided = {"decision": task.get("decision"), "reason": task.get("reason") or "",
++                       "adjuster": task.get("decided_by") or task["assignee"], "what": task.get("what") or ""}
++            return {"found": f"{decided['adjuster']} decided {decided['decision']!r}; the decision was not carried out",
++                    "resume_at": "ReviewDecision", "review": decided}
++        holder = task["assignee"] if task else "nobody"
++        return {"found": f"in review with {holder}; the review step is gone and the task's token is dead",
++                "resume_at": "SendToReview"}
++    if state == "awaiting_docs":
++        wait = review.latest(claim_id, kind=review.DOCUMENTS)
++        if wait is not None and wait["status"] == review.DONE:
++            return {"found": "a document passed the scan; the claim did not get back to review", "resume_at": "SendToReview"}
++        left = _seconds_left(wait["deadline_at"]) if wait and wait.get("deadline_at") else 0
++        asked = {"decision": "request_docs", "adjuster": (wait or {}).get("assignee") or "", "what": (wait or {}).get("what") or "",
++                 "reason": ""}
++        if left <= 0:
++            return {"found": "waiting for documents; the time for them is over", "resume_at": "DocumentsNotProvided", "review": asked}
++        return {"found": f"waiting for documents; {left}s of the wait are left", "resume_at": "AwaitDocuments",
++                "review": asked, "docs_timeout_sec": left}
++    if state == "approved":
++        identity = payouts.payout_id(claim_id, claim["payout_seq"])
++        row = payouts.get(identity)
++        if row is None:
++            return {"found": f"approved; payout {identity} was not queued", "resume_at": "QueuePayout"}
++        return {"found": f"approved; payout {identity} is {row['status']}", "resume_at": "NotifyClaimant"}
++    if state == "denied":
++        return {"found": "denied; the workflow did not finish", "resume_at": "NotifyClaimant",
++                "denial": {"reason": claim.get("deny_reason")}}
++    return {"found": f"{state}; the workflow did not finish", "resume_at": "NotifyClaimant"}
++
++
++def affected(only: str | None = None) -> list[dict]:
++    """The affected claims, each with its diagnosis and the execution recovery would start."""
++    plans = []
++    for claim_id, runs in sorted(by_claim(only).items()):
++        try:
++            claim = claims.get(claim_id)
++        except claims.ClaimNotFound:
++            continue
++        attempt = int(claim.get("attempt", 1))
++        current = [run for run in runs if run["attempt"] == attempt]
++        latest = current[-1] if current else None
++        if latest is not None and latest["status"] not in DEAD:
++            continue
++        if latest is None and claim["state"] in claims.model()["terminal"]:
++            continue
++        plan = diagnose(claim)
++        plan.update(claim_id=claim_id, state=claim["state"], attempt=attempt,
++                    execution=latest["name"] if latest else None, execution_status=latest["status"] if latest else None,
++                    start=executions.name(claim_id, attempt, recovery=(latest["recovery"] + 1) if latest else 0),
++                    action=f"continue at {plan['resume_at']}")
++        plans.append(plan)
++    return plans
++
++
++def workflow_input(claim: dict, plan: dict) -> dict:
++    """The input of the recovery execution: the normal input plus the step to enter at and what the
++    steps before it would have left in the workflow state."""
++    data = executions.workflow_input(claim)
++    data["resume_at"] = plan["resume_at"]
++    score, version = fraud.of(claim)
++    if version is not None:
++        data["fraud"] = {fraud.FIELDS[version][1]: db.plain(score)}
++    try:
++        policy = policies.get(claim["policy_id"])
++        data["validation"] = {"valid": True, "policy_start": policy["start_date"],
++                              "policy_tenure_days": policies.tenure_days(policy)}
++    except policies.PolicyNotFound:
++        pass
++    for key in ("review", "denial"):
++        if key in plan:
++            data[key] = plan[key]
++    if "docs_timeout_sec" in plan:
++        data["settings"] = dict(data["settings"], docs_timeout_sec=max(1, int(plan["docs_timeout_sec"])))
++    return db.plain(data)
++
++
++def start(plan: dict) -> str:
++    claim = claims.get(plan["claim_id"])
++    config.client("stepfunctions").start_execution(
++        stateMachineArn=config.MACHINE_ARN, name=plan["start"], input=json.dumps(workflow_input(claim, plan)))
++    return plan["start"]

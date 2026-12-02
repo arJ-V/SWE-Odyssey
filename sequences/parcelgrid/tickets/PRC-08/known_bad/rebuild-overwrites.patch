@@ -1,0 +1,241 @@
+diff --git a/deploy/components/projector.py b/deploy/components/projector.py
+index 0feda73..f62911d 100644
+--- a/deploy/components/projector.py
++++ b/deploy/components/projector.py
+@@ -1,4 +1,9 @@
+-"""pg-projector on the table stream, and pg-rebuilder for `gridctl rebuild`."""
++"""pg-projector on the table stream, and pg-rebuilder for `gridctl rebuild`.
++
++The projector's mapping to the table stream is created once and kept: its position in the stream
++is what guarantees that no change is skipped or seen twice across a deploy. A deploy updates the
++function behind it and the mapping's settings, never the mapping itself.
++"""
+ 
+ import support
+ from common import names
+@@ -8,7 +13,6 @@ ORDER = 50
+ 
+ def deploy() -> None:
+     stream_arn = support.table_stream_arn(names.TABLE)
+-    support.remove_mappings(names.PROJECTOR, stream_arn)
+     support.ensure_service_function(names.PROJECTOR, "projector", timeout=180)
+     support.ensure_mapping(names.PROJECTOR, stream_arn, batch_size=50, StartingPosition="LATEST")
+-    support.ensure_service_function(names.REBUILDER, "rebuilder", timeout=300, memory=256)
++    support.ensure_service_function(names.REBUILDER, "rebuilder", timeout=900, memory=256)
+diff --git a/docs/runbooks/bulk-load.md b/docs/runbooks/bulk-load.md
+index 7437891..9f1d07b 100644
+--- a/docs/runbooks/bulk-load.md
++++ b/docs/runbooks/bulk-load.md
+@@ -15,4 +15,5 @@ loaded from a spreadsheet. The state becomes an ordinary one (`origin: stream`)
+ parcel's next scan.
+ 
+ Because the projector skips them, **a bulk load is not finished until the projections have been
+-rebuilt** (`rebuild.md`). The `seed` component does this for the reference data set.
++rebuilt** (`rebuild.md`). The `seed` component does this for the reference data set;
++`onboard-depot.md` is the procedure for a depot.
+diff --git a/docs/runbooks/onboard-depot.md b/docs/runbooks/onboard-depot.md
+new file mode 100644
+index 0000000..9a0cdc9
+--- /dev/null
++++ b/docs/runbooks/onboard-depot.md
+@@ -0,0 +1,22 @@
++# Runbook: onboarding a depot
++
++A depot that joins the network brings parcels that are already on their way. They are loaded in
++bulk, and the boards are rebuilt afterwards. In this order:
++
++1. **Load.** `tools/seed.py --route <route id> --count <n> --prefix <depot>` for each of the
++   depot's routes (or the depot's own export through pg-seeder). Bulk-loaded states carry
++   `origin: bulk`; the projector does not project them (`bulk-load.md`).
++2. **Rebuild.** `bin/gridctl rebuild route-board`, then every other projection in
++   `bin/gridctl rebuild --list`. Until this has run, the depot's boards are empty.
++3. **Check.** `GET /routes/<route id>/parcels` lists the route's parcels that are out for
++   delivery or in exception.
++
++The rebuild can run while scanners are live: it never overwrites what a newer event made of a
++board. It can be repeated at any time.
++
++Deploying pg-projector in the middle of this is harmless. Its mapping to the table stream is
++kept across deploys, so it neither loses nor repeats changes; do not delete or recreate the
++mapping by hand to "restart" the projector.
++
++Parcels whose state has expired (`retention.md`) are not on any board: the board entry is part
++of the state item and goes with it.
+diff --git a/docs/runbooks/rebuild.md b/docs/runbooks/rebuild.md
+index cd0317d..61a1c8b 100644
+--- a/docs/runbooks/rebuild.md
++++ b/docs/runbooks/rebuild.md
+@@ -13,8 +13,8 @@ exits non-zero when the rebuild failed.
+ When to rebuild:
+ 
+ - after a bulk load (`bulk-load.md`);
+-- when pg-projector logged `batch skipped` (it never fails a batch back to the stream; the
+-  changes in a skipped batch are not projected until a rebuild);
++- when pg-projector logged `record skipped` (it never fails a batch back to the stream; a
++  record it could not process is not projected until a rebuild);
+ - after fixing a bug in a projection's handler.
+ 
+ A rebuild runs in rounds of about a minute: `gridctl rebuild` prints one line per round and
+diff --git a/model/entities.py b/model/entities.py
+index 9589cdd..e70e4c8 100644
+--- a/model/entities.py
++++ b/model/entities.py
+@@ -278,9 +278,16 @@ class RouteBoardEntry:
+ 
+     @classmethod
+     def sync(cls, state: dict) -> bool:
+-        """Put the parcel on its board, or take it off, according to `state`. Returns True when written."""
++        """Put the parcel on its board, or take it off, according to `state`.
++
++        The write only happens if the stored state still reflects the event `state` reflects
++        (`last_event_key`). A caller that works from an older read (a rebuild, a late stream
++        record) therefore cannot overwrite what a newer event made of the board; whoever sees the
++        newer state writes it. Returns True when written.
++        """
+         wanted = cls.keys_for(state)
+         pk = parcel_pk(state["parcel_id"])
++        current = {":key": state["last_event_key"]}
+         try:
+             if wanted:
+                 table.update(pk, "STATE", "SET GSI1PK = :pk, GSI1SK = :sk",
+diff --git a/projections/change.py b/projections/change.py
+index 5dfb5e5..a3d8cce 100644
+--- a/projections/change.py
++++ b/projections/change.py
+@@ -3,7 +3,9 @@
+ from __future__ import annotations
+ 
+ from model import table
+-from model.entities import BULK_ORIGIN
++from model.entities import BULK_ORIGIN, JANITOR
++
++TTL_SERVICE = "dynamodb.amazonaws.com"
+ 
+ 
+ class Change:
+@@ -16,11 +18,24 @@ class Change:
+         self.new = table.from_wire(data.get("NewImage"))
+         self.old = table.from_wire(data.get("OldImage"))
+         self.entity = (self.new or self.old or {}).get("entity")
++        self.identity = record.get("userIdentity") or {}
+ 
+     @property
+     def is_insert(self) -> bool:
+         return self.event_name == "INSERT"
+ 
++    @property
++    def is_remove(self) -> bool:
++        """The item was deleted: there is an old image and no new one."""
++        return self.event_name == "REMOVE"
++
++    @property
++    def is_expiry(self) -> bool:
++        """A removal because the item's retention passed (docs/runbooks/retention.md): DynamoDB's
++        TTL deletes as a service principal, the janitor marks the item before it deletes it."""
++        return self.is_remove and (self.identity.get("principalId") == TTL_SERVICE
++                                   or (self.old or {}).get("expired_by") == JANITOR)
++
+     @property
+     def is_bulk(self) -> bool:
+         """Items loaded in bulk are not projected one by one: a bulk load ends with a rebuild."""
+diff --git a/projections/route_board.py b/projections/route_board.py
+index fd662a7..ff2dfd1 100644
+--- a/projections/route_board.py
++++ b/projections/route_board.py
+@@ -10,8 +10,8 @@ from projections import rounds
+ 
+ 
+ def handle(change) -> None:
+-    if change.entity != "state":
+-        return
++    if change.entity != "state" or change.is_remove:
++        return          # the board entry lived on the state item and left the index with it
+     state, before = change.new, change.old or {}
+     moved = change.is_insert or before.get("last_event_key") != state.get("last_event_key") \
+         or before.get("status") != state.get("status")
+@@ -20,7 +20,12 @@ def handle(change) -> None:
+ 
+ 
+ def rebuild(options: dict | None = None) -> dict:
+-    """Recompute every board from the state items."""
++    """Recompute every board from the state items.
++
++    Safe while events flow: the scan is strongly consistent, and each write is conditional on the
++    state still being the one that was read (RouteBoardEntry.sync), so a parcel that moved on
++    during the rebuild keeps what the projector made of it.
++    """
+     states = [state for page in ParcelState.pages(page_size=(options or {}).get("page_size")) for state in page]
+     on_board = sum(1 for state in states if RouteBoardEntry.keys_for(state))
+     written = 0
+diff --git a/services/projector/handler.py b/services/projector/handler.py
+index 330d258..0538f2e 100644
+--- a/services/projector/handler.py
++++ b/services/projector/handler.py
+@@ -1,10 +1,11 @@
+ """pg-projector: follows the table stream.
+ 
+-For every change it (1) tells the `parcel-status` topic when a parcel's state was written
++For every change it (1) tells the `parcel-status` topic when a parcel's status changed
+ (status_feed) and (2) hands the change to every projection in projections/registry.yaml.
+ 
+-The projector never fails a batch back to the stream: a batch it cannot process is logged and
+-left behind, and `gridctl rebuild` brings the projections back in line (docs/runbooks/rebuild.md).
++The projector never fails a batch back to the stream, and a record it cannot process costs only
++that record: it is logged and the rest of the batch is processed. `gridctl rebuild` brings the
++projections back in line after such a record (docs/runbooks/rebuild.md).
+ """
+ 
+ from __future__ import annotations
+@@ -17,16 +18,24 @@ from projections.change import Change
+ 
+ def handler(event, context):
+     records = event.get("Records", [])
+-    handled = 0
+-    try:
+-        for record in records:
+-            change = Change(record)
+-            if change.is_bulk:
+-                continue
+-            status_feed.handle(change)
+-            for handle in registry.handlers():
+-                handle(change)
+-            handled += 1
+-    except Exception as exc:  # noqa: BLE001 - see the module docstring
+-        log.error("batch skipped", error=repr(exc), records=len(records), handled=handled)
+-    return {"records": len(records), "handled": handled}
++    handled = failed = 0
++    for record in records:
++        try:
++            handled += process(record)
++        except Exception as exc:  # noqa: BLE001 - see the module docstring
++            failed += 1
++            log.error("record skipped", error=repr(exc), keys=(record.get("dynamodb") or {}).get("Keys"),
++                      event_name=record.get("eventName"))
++    return {"records": len(records), "handled": handled, "failed": failed}
++
++
++def process(record: dict) -> int:
++    change = Change(record)
++    if change.is_bulk:
++        return 0
++    if change.is_remove and change.entity == "state":
++        log.info("state expired" if change.is_expiry else "state removed", parcel_id=(change.old or {}).get("parcel_id"))
++    status_feed.handle(change)
++    for handle in registry.handlers():
++        handle(change)
++    return 1
+diff --git a/services/projector/status_feed.py b/services/projector/status_feed.py
+index 01d0b86..7eb6fbf 100644
+--- a/services/projector/status_feed.py
++++ b/services/projector/status_feed.py
+@@ -6,8 +6,8 @@ from common import publisher
+ 
+ 
+ def handle(change) -> None:
+-    if change.entity != "state":
+-        return
++    if change.entity != "state" or change.is_remove:
++        return          # a state that expired (or was removed) is not a status change
+     state = change.new
+     if change.old is not None and change.old.get("status") == state.get("status"):
+         return

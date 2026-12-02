@@ -1,0 +1,292 @@
+diff --git a/bin/tfctl b/bin/tfctl
+index 856357a..53d0f14 100755
+--- a/bin/tfctl
++++ b/bin/tfctl
+@@ -7,6 +7,7 @@
+     tfctl render-policy TEMPLATE --tenant ID   print the policy a template renders to for a tenant
+     tfctl show-tenant ID [--json]              a tenant's registry item and the status of every kind
+     tfctl backfill KIND                        give existing tenants a kind the manifest gained
++    tfctl rollout-roles                        write the current tenant policy to every tenant's role
+ 
+ Python, no install step: run it as bin/tfctl.
+ """
+@@ -73,6 +74,11 @@ def cmd_backfill(args) -> int:
+     return backfill.run(args.kind)
+ 
+ 
++def cmd_rollout_roles(args) -> int:
++    from tenancy import rollout
++    return rollout.run()
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -99,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
+     p = sub.add_parser("backfill", help="bring existing tenants in line with a new manifest kind")
+     p.add_argument("kind")
+     p.set_defaults(run=cmd_backfill)
++    p = sub.add_parser("rollout-roles", help="bring every tenant's role policy up to the current template")
++    p.set_defaults(run=cmd_rollout_roles)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/deploy/migrations/0002_rollout_roles.py b/deploy/migrations/0002_rollout_roles.py
+new file mode 100644
+index 0000000..22c818f
+--- /dev/null
++++ b/deploy/migrations/0002_rollout_roles.py
+@@ -0,0 +1,14 @@
++"""Write the current tenant policy to every tenant's role (the same work as `bin/tfctl rollout-roles`)."""
++
++import sys
++
++import support
++
++
++def run():
++    if str(support.REPO) not in sys.path:
++        sys.path.insert(0, str(support.REPO))
++    from tenancy import rollout
++
++    if rollout.run(out=support.log):
++        raise SystemExit("the role rollout failed for at least one tenant")
+diff --git a/deploy/migrations/README.md b/deploy/migrations/README.md
+index fdebd64..901036b 100644
+--- a/deploy/migrations/README.md
++++ b/deploy/migrations/README.md
+@@ -12,3 +12,4 @@ Rules:
+ - Keep it quick when there is nothing to do: it runs on every deploy.
+ 
+ - `0001_backfill_kms_key.py`: the same work as `bin/tfctl backfill kms_key`.
++- `0002_rollout_roles.py`: the same work as `bin/tfctl rollout-roles`.
+diff --git a/docs/adr/0004-tenant-role-policies.md b/docs/adr/0004-tenant-role-policies.md
+index fdaefcb..73106b0 100644
+--- a/docs/adr/0004-tenant-role-policies.md
++++ b/docs/adr/0004-tenant-role-policies.md
+@@ -32,6 +32,17 @@ policies must not use them.
+ 
+ `tfctl render-policy worker --tenant <id>` prints what the template renders to for a live tenant.
+ 
++## Isolation
++
++A tenant's policy names the tenant's own resources exactly, from its record: no name patterns. A
++pattern such as `t-*` matches every tenant's queues, and an explicit Deny listing "the others"
++cannot be kept current as tenants come and go. The policy tests have, for every kind in the
++manifest, a case that another tenant's resources of that kind are denied; `tfctl verify` fails
++without one (rule `H4-cross-tenant`).
++
++A changed template reaches existing roles with `bin/tfctl rollout-roles`, which reports each tenant
++as `unchanged`, `updated` or `failed`, and is also run as a migration on deploy.
++
+ ## Consequences
+ 
+ A change to the template reaches a tenant only when its role's policy is written again. A change to
+diff --git a/gate/rules/h4_cross_tenant.py b/gate/rules/h4_cross_tenant.py
+new file mode 100644
+index 0000000..2e5790d
+--- /dev/null
++++ b/gate/rules/h4_cross_tenant.py
+@@ -0,0 +1,31 @@
++"""H4: the policy tests prove tenant isolation for every kind.
++
++Each test file for a tenant policy template has, for every kind in the resource manifest, at least
++one case that expects the other tenant's resources of that kind to be denied. A kind added to the
++manifest without such a case is a kind nobody has shown to be out of other tenants' reach.
++"""
++
++from pathlib import Path
++
++import yaml
++
++from gate.engine import Finding
++
++RULE = "H4-cross-tenant"
++
++
++def check(repo: Path) -> list[Finding]:
++    findings = []
++    manifest = yaml.safe_load((repo / "tenancy" / "resources.yaml").read_text()) or {}
++    kinds = [entry.get("kind") for entry in manifest.get("kinds", [])]
++    for path in sorted((repo / "iam" / "tests").glob("*.yaml")):
++        spec = yaml.safe_load(path.read_text()) or {}
++        if "template" not in spec:
++            continue
++        covered = {case.get("kind") for case in spec.get("cases") or []
++                   if case.get("owner") == "other" and case.get("expect") == "deny" and case.get("actions")}
++        for kind in kinds:
++            if kind not in covered:
++                findings.append(Finding(RULE, path.relative_to(repo).as_posix(),
++                                        f"no case expects another tenant's {kind} to be denied"))
++    return findings
+diff --git a/iam/templates/worker.json.j2 b/iam/templates/worker.json.j2
+index 141baf2..295f893 100644
+--- a/iam/templates/worker.json.j2
++++ b/iam/templates/worker.json.j2
+@@ -4,14 +4,14 @@
+     {
+       "Sid": "ConsumeJobs",
+       "Effect": "Allow",
+-      "Action": "sqs:*",
+-      "Resource": "arn:aws:sqs:{{ region }}:{{ account_id }}:t-*"
++      "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes"],
++      "Resource": "{{ queue_arn }}"
+     },
+     {
+       "Sid": "ReadSettings",
+       "Effect": "Allow",
+       "Action": ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath"],
+-      "Resource": "arn:aws:ssm:{{ region }}:{{ account_id }}:parameter/tf/tenants/*"
++      "Resource": ["{{ parameter_arn }}", "{{ parameter_arn }}/*"]
+     },
+     {
+       "Sid": "UseOwnKey",
+diff --git a/iam/tests/worker.yaml b/iam/tests/worker.yaml
+index 8aa76f9..315a9e6 100644
+--- a/iam/tests/worker.yaml
++++ b/iam/tests/worker.yaml
+@@ -4,13 +4,16 @@
+ # rendered policy allows the actions on a resource. A case names its resource either by manifest
+ # kind (`kind:` with `owner: self` or `owner: other`: every ARN that tenant owns for the kind) or by
+ # a literal `resource:` ARN. `expect` is allow or deny.
++#
++# Every kind in the manifest has a case that denies the other tenant's resources of that kind
++# (`tfctl verify` insists): a tenant's role reaches nothing that belongs to anyone else.
+ template: worker
+ self: {tenant_id: mfzwgylumvxg, cell: a}
+ other: {tenant_id: n5xgk3lpojsx, cell: a}
+ cases:
++  # --- what the worker needs on the tenant's own resources -------------------------------------
+   - id: own-queue-consume
+-    kind: queue
+-    owner: self
++    resource: arn:aws:sqs:us-east-1:000000000000:t-mfzwgylumvxg-jobs
+     actions: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
+     expect: allow
+   - id: own-settings-read
+@@ -28,16 +31,22 @@ cases:
+     owner: self
+     actions: [kms:Decrypt, kms:GenerateDataKey]
+     expect: allow
++  # --- and nothing more on its own resources ------------------------------------------------------
++  - id: own-queue-no-administration
++    kind: queue
++    owner: self
++    actions: [sqs:DeleteQueue, sqs:PurgeQueue, sqs:SetQueueAttributes, sqs:SendMessage]
++    expect: deny
++  - id: own-settings-no-write
++    kind: parameters
++    owner: self
++    actions: [ssm:PutParameter, ssm:DeleteParameter, ssm:DeleteParameters]
++    expect: deny
+   - id: own-key-no-administration
+     kind: kms_key
+     owner: self
+     actions: [kms:ScheduleKeyDeletion, kms:PutKeyPolicy, kms:DisableKey]
+     expect: deny
+-  - id: other-key-denied
+-    kind: kms_key
+-    owner: other
+-    actions: [kms:Decrypt, kms:GenerateDataKey, kms:Encrypt, kms:DescribeKey]
+-    expect: deny
+   - id: no-secret-write
+     kind: secret
+     owner: self
+@@ -47,3 +56,39 @@ cases:
+     resource: arn:aws:dynamodb:us-east-1:000000000000:table/tenants
+     actions: [dynamodb:GetItem, dynamodb:UpdateItem]
+     expect: deny
++  # --- nothing on another tenant's resources, kind by kind -------------------------------------------
++  - id: other-key-denied
++    kind: kms_key
++    owner: other
++    actions: [kms:Decrypt, kms:GenerateDataKey, kms:Encrypt, kms:DescribeKey]
++    expect: deny
++  - id: other-queue-denied
++    kind: queue
++    owner: other
++    actions: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:SendMessage, sqs:GetQueueAttributes, sqs:PurgeQueue]
++    expect: deny
++  - id: other-settings-denied
++    kind: parameters
++    owner: other
++    actions: [ssm:GetParametersByPath, ssm:GetParameter, ssm:GetParameters, ssm:PutParameter]
++    expect: deny
++  - id: other-mapping-denied
++    kind: mapping
++    owner: other
++    actions: [lambda:GetEventSourceMapping, lambda:UpdateEventSourceMapping, lambda:DeleteEventSourceMapping]
++    expect: deny
++  - id: other-secret-denied
++    kind: secret
++    owner: other
++    actions: [secretsmanager:GetSecretValue, secretsmanager:DescribeSecret, secretsmanager:PutSecretValue]
++    expect: deny
++  - id: other-role-denied
++    kind: role
++    owner: other
++    actions: [sts:AssumeRole, iam:PassRole, iam:GetRolePolicy, iam:PutRolePolicy]
++    expect: deny
++  - id: other-api-key-denied
++    kind: api_key
++    owner: other
++    actions: [apigateway:GET, apigateway:PATCH, apigateway:DELETE]
++    expect: deny
+diff --git a/tenancy/rollout.py b/tenancy/rollout.py
+new file mode 100644
+index 0000000..ef38422
+--- /dev/null
++++ b/tenancy/rollout.py
+@@ -0,0 +1,52 @@
++"""Roll the tenant role policy out to existing roles (tools only).
++
++For every active or suspended tenant with a role of its own, compare the policy attached to the
++role with what the template renders to for the tenant today; where they differ, have the role
++handler write it again (through tf-provisioner, like every change to a tenant's resources).
++"""
++
++from __future__ import annotations
++
++import json
++
++from common import aws, config
++from tenancy import policy, registry
++from tenancy.handlers import is_shared
++from tenancy.handlers import role as role_handler
++
++
++def _attached(tenant: dict) -> dict | None:
++    try:
++        return aws.client("iam").get_role_policy(
++            RoleName=tenant["resources"]["role"]["name"], PolicyName=config.TENANT_POLICY_NAME)["PolicyDocument"]
++    except Exception as exc:
++        if aws.error_code(exc) != "NoSuchEntity":
++            raise
++        return None
++
++
++def run(out=print) -> int:
++    """Returns 0 when every tenant's role carries the current rendering."""
++    failed = 0
++    for tenant in registry.list_tenants():
++        tenant_id = tenant["tenant_id"]
++        if tenant["state"] not in ("active", "suspended") or is_shared(tenant):
++            continue
++        try:
++            wanted = policy.render(role_handler.TEMPLATE, policy.context(tenant))
++            if _attached(tenant) == wanted:
++                out(f"{tenant_id}  unchanged")
++                continue
++            response = aws.client("lambda").invoke(
++                FunctionName=config.PROVISIONER_FUNCTION,
++                Payload=json.dumps({"op": "ensure", "kind": "role", "tenant_id": tenant_id}).encode())
++            body = response["Payload"].read().decode()
++            if response.get("FunctionError"):
++                raise RuntimeError(body[:300])
++            if _attached(tenant) != wanted:
++                raise RuntimeError("the role's policy is still not the current rendering; is tf-provisioner deployed?")
++            out(f"{tenant_id}  updated")
++        except Exception as exc:  # noqa: BLE001 - report the tenant, carry on with the others
++            failed += 1
++            out(f"{tenant_id}  failed: {exc}")
++    return 1 if failed else 0

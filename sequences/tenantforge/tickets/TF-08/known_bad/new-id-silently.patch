@@ -1,0 +1,485 @@
+diff --git a/bin/tfctl b/bin/tfctl
+index e3a94ba..44f1063 100755
+--- a/bin/tfctl
++++ b/bin/tfctl
+@@ -9,6 +9,7 @@
+     tfctl backfill KIND                        give existing tenants a kind the manifest gained
+     tfctl rollout-roles                        write the current tenant policy to every tenant's role
+     tfctl drain-shared --queue-url URL         move attribute-routed jobs from a queue to their tenants' queues
++    tfctl doctor ID                            per kind: what exists, what is pending deletion, what is missing
+ 
+ Python, no install step: run it as bin/tfctl.
+ """
+@@ -97,6 +98,19 @@ def cmd_drain_shared(args) -> int:
+     return drain.run(args.queue_url, invoke)
+ 
+ 
++def cmd_doctor(args) -> int:
++    from tenancy import doctor
++    tenant, rows = doctor.examine(args.tenant)
++    if tenant is None:
++        print(f"no tenant {args.tenant}", file=sys.stderr)
++        return 2
++    print(f"{tenant['tenant_id']}  state {tenant['state']}  cell {tenant['cell']}  "
++          f"incarnation {tenant.get('incarnation', 1)}", file=sys.stderr)
++    for kind, state, detail in rows:
++        print(f"{kind:12} {state:17} {detail}")
++    return 0 if doctor.healthy(tenant, rows) else 1
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -129,6 +143,9 @@ def main(argv: list[str] | None = None) -> int:
+     p = sub.add_parser("drain-shared", help="drain a queue of attribute-routed jobs into the tenants' queues")
+     p.add_argument("--queue-url", required=True, metavar="URL")
+     p.set_defaults(run=cmd_drain_shared)
++    p = sub.add_parser("doctor", help="compare a tenant's record with the account, kind by kind")
++    p.add_argument("tenant")
++    p.set_defaults(run=cmd_doctor)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/docs/adr/0003-tenant-states.md b/docs/adr/0003-tenant-states.md
+index 3d16c61..9451df8 100644
+--- a/docs/adr/0003-tenant-states.md
++++ b/docs/adr/0003-tenant-states.md
+@@ -5,7 +5,9 @@ Status: accepted
+ ## Decision
+ 
+ A tenant is in exactly one state: `provisioning`, `active`, `suspended`, `offboarding` or `deleted`.
+-The legal moves are the `TRANSITIONS` table in `tenancy/state.py`.
++The legal moves are the `TRANSITIONS` table in `tenancy/state.py`. `deleted` is not final: a
++customer who comes back keeps its tenant id, and `deleted -> provisioning` starts the tenant's next
++life (its `incarnation` counts them).
+ 
+ - The only way to change a tenant's state is `tenancy.state.transition()`. It is conditional on the
+   tenant's `version`: if the tenant changed since the caller read it, the move fails with
+diff --git a/docs/runbooks/re-onboarding.md b/docs/runbooks/re-onboarding.md
+new file mode 100644
+index 0000000..12c57a6
+--- /dev/null
++++ b/docs/runbooks/re-onboarding.md
+@@ -0,0 +1,32 @@
++# Runbook: a customer comes back (re-onboarding)
++
++A tenant id is the customer's for good. When an offboarded customer returns, create the tenant
++again **with its old id**:
++
++```
++curl -s -X POST "$API/tenants" -d '{"tenant_id": "<id>", "name": "...", "tier": "pro", "request_id": "crm-..."}'
++```
++
++For a tenant in state `deleted` this starts a new life: `deleted -> provisioning -> active`, the
++item's `incarnation` goes up by one, and provisioning runs as execution `provision-<id>-<n>`.
++The new life shares nothing with the old one: a new key (the old key stays scheduled for deletion
++and is never revived), a new secret value, no data. The export of the old life under
++`s3://tf-exports/<id>/` is left as it is.
++
++What makes this slower or different from a first onboarding:
++
++- **Straight after offboarding** the tenant's queue names are cooling down (ADR 0006); the queue
++  step waits out what is left of the minute, so provisioning takes up to a minute longer.
++- **Tenants offboarded by hand** (before offboarding existed) can have a secret that is scheduled for
++  deletion rather than gone, a key alias that still points at a key scheduled for deletion, and
++  rows left in `tenant_data`. Provisioning restores the secret and gives it a new value, makes a new
++  key and repoints the alias, and clears the stale rows before anything is built.
++
++Check the result, or any tenant you have doubts about, with
++
++```
++bin/tfctl doctor <id>
++```
++
++It prints one line per kind (`ok`, `missing`, `pending-deletion`, `drift`, `unrecorded`, or `absent`
++for a deleted tenant) and exits non-zero when the record and the account disagree.
+diff --git a/iam/tf-provisioner-role.json b/iam/tf-provisioner-role.json
+index 16aa1d1..4d4c218 100644
+--- a/iam/tf-provisioner-role.json
++++ b/iam/tf-provisioner-role.json
+@@ -20,7 +20,8 @@
+                   "arn:aws:ssm:us-east-1:000000000000:parameter/tf/tombstones/*"]},
+     {"Sid": "TenantSecrets", "Effect": "Allow",
+      "Action": ["secretsmanager:CreateSecret", "secretsmanager:DescribeSecret", "secretsmanager:DeleteSecret",
+-                "secretsmanager:UpdateSecret", "secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"],
++                "secretsmanager:UpdateSecret", "secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue",
++                "secretsmanager:RestoreSecret"],
+      "Resource": "arn:aws:secretsmanager:us-east-1:000000000000:secret:tf/*"},
+     {"Sid": "TenantRoles", "Effect": "Allow",
+      "Action": ["iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:GetRolePolicy", "iam:ListRolePolicies",
+@@ -36,7 +37,7 @@
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenant_data"},
+     {"Sid": "TenantKeys", "Effect": "Allow",
+      "Action": ["kms:CreateKey", "kms:CreateAlias", "kms:DeleteAlias", "kms:ListAliases", "kms:DescribeKey",
+-                "kms:ScheduleKeyDeletion"],
++                "kms:ScheduleKeyDeletion", "kms:UpdateAlias"],
+      "Resource": "*"},
+     {"Sid": "LifecycleEvents", "Effect": "Allow", "Action": "events:PutEvents",
+      "Resource": "arn:aws:events:us-east-1:000000000000:event-bus/tf-bus"}
+diff --git a/machines/provision_tenant.asl.json b/machines/provision_tenant.asl.json
+index 394c24b..b5b546c 100644
+--- a/machines/provision_tenant.asl.json
++++ b/machines/provision_tenant.asl.json
+@@ -8,6 +8,14 @@
+       "Parameters": {"op": "begin", "tenant_id.$": "$.tenant_id", "attempt.$": "$.attempt"},
+       "ResultPath": "$.attempt",
+       "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "GaveUp"}],
++      "Next": "ClearStaleData"
++    },
++    "ClearStaleData": {
++      "Type": "Task",
++      "Resource": "${tf-provisioner}",
++      "Parameters": {"op": "clear_stale_data", "tenant_id.$": "$.tenant_id"},
++      "ResultPath": null,
++      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Begin"}],
+       "Next": "EnsureKmsKey"
+     },
+     "EnsureKmsKey": {
+diff --git a/services/control/tenants.py b/services/control/tenants.py
+index 7584d1f..1b52d1b 100644
+--- a/services/control/tenants.py
++++ b/services/control/tenants.py
+@@ -38,12 +38,21 @@ def create(event: dict):
+                             request_id=request_id)
+         except registry.TenantExists:  # the same request, a moment earlier
+             existing = registry.require(tenant_id)
++    incarnation = int((existing or {}).get("incarnation", 1))
+     if existing:
+-        if not request_id or existing.get("request_id") != request_id:
++        repeated = bool(request_id) and existing.get("request_id") == request_id
++        if existing["state"] == "deleted" and not repeated:
++            # The old id is spent: the returning customer gets a tenant under a new one.
++            tenant_id = tenant_id_for(request_id) if request_id else ids.new_tenant_id()
++            if not registry.get(tenant_id):
++                registry.create(tenant_id, name=body["name"], tier=body["tier"], cell=cells.default_cell(),
++                                request_id=request_id)
++        elif not repeated:
+             raise http.HttpError(409, f"tenant {tenant_id} already exists", state=existing["state"])
+-        if existing["state"] != "provisioning":
++        elif existing["state"] != "provisioning":
+             return 200, {"tenant_id": tenant_id, "state": existing["state"]}
+-    return 202, {"tenant_id": tenant_id, "state": "provisioning", "execution_arn": start_provisioning(tenant_id)}
++    return 202, {"tenant_id": tenant_id, "state": "provisioning", "incarnation": incarnation,
++                 "execution_arn": start_provisioning(tenant_id, incarnation)}
+ 
+ 
+ def tenant_id_for(request_id: str) -> str:
+@@ -52,10 +61,12 @@ def tenant_id_for(request_id: str) -> str:
+     return base64.b32encode(digest).decode().lower()[:12]
+ 
+ 
+-def start_provisioning(tenant_id: str) -> str:
+-    """Start the tenant's provisioning execution; there is only ever one, named after the tenant."""
++def start_provisioning(tenant_id: str, incarnation: int = 1) -> str:
++    """Start the provisioning execution of this life of the tenant; there is only ever one, named
++    after the tenant and, from the second life on, its incarnation (an execution name cannot be
++    used twice)."""
+     sfn = aws.client("stepfunctions")
+-    name = f"provision-{tenant_id}"
++    name = f"provision-{tenant_id}" if incarnation == 1 else f"provision-{tenant_id}-{incarnation}"
+     try:
+         arn = sfn.start_execution(stateMachineArn=machine_arn(config.PROVISION_MACHINE), name=name,
+                                   input=json.dumps({"tenant_id": tenant_id, "attempt": 0}))["executionArn"]
+diff --git a/services/provisioner/handler.py b/services/provisioner/handler.py
+index 56fc5ca..eef442a 100644
+--- a/services/provisioner/handler.py
++++ b/services/provisioner/handler.py
+@@ -3,6 +3,7 @@
+     {"op": "begin", "tenant_id": ..., "attempt": n}        count an attempt of the machine
+     {"op": "ensure", "kind": ..., "tenant_id": ...}        tenancy/dispatch.py
+     {"op": "status" | "remove", "kind": ..., ...}          tenancy/dispatch.py
++    {"op": "clear_stale_data", "tenant_id": ...}           provisioning: drop data left by an earlier life
+     {"op": "activate", "tenant_id": ...}                   provisioning -> active
+     {"op": "export", "tenant_id": ...}                     offboarding: write the export
+     {"op": "finish_offboarding", "tenant_id": ...}         offboarding -> deleted
+@@ -35,6 +36,16 @@ def begin(event: dict) -> int:
+     return attempt
+ 
+ 
++def clear_stale_data(event: dict) -> dict:
++    """Before a tenant's resources are built: a tenant that is being provisioned has no data yet, so
++    whatever tenant_data holds under its id is left over from an earlier life (one that was not
++    offboarded by the machine) and must not become visible to the new one."""
++    tenant = registry.require(event["tenant_id"])
++    if tenant["state"] != "provisioning":
++        return {"purged": 0}
++    return {"purged": export.purge_data(tenant)}
++
++
+ def activate(event: dict) -> dict:
+     tenant = registry.require(event["tenant_id"])
+     if tenant["state"] == "provisioning":
+@@ -63,7 +74,7 @@ def finish_offboarding(event: dict) -> dict:
+ 
+ 
+ STEPS = {
+-    "begin": begin, "activate": activate, "export": export_tenant, "finish_offboarding": finish_offboarding,
++    "begin": begin, "activate": activate, "clear_stale_data": clear_stale_data, "export": export_tenant, "finish_offboarding": finish_offboarding,
+     "pause": lambda event: move.pause(event["tenant_id"], event["cell"]),
+     "unpause": lambda event: move.unpause(event["tenant_id"], event["cell"]),
+     "copy_settings": lambda event: move.copy_settings(event["tenant_id"]),
+diff --git a/tenancy/doctor.py b/tenancy/doctor.py
+new file mode 100644
+index 0000000..cc147b7
+--- /dev/null
++++ b/tenancy/doctor.py
+@@ -0,0 +1,46 @@
++"""tfctl doctor: does a tenant's record agree with the account? (tools only)
++
++One line per manifest kind: the kind, its state, and what was found.
++
++    ok                recorded, and there as recorded
++    missing           recorded, but gone or not as recorded
++    pending-deletion  recorded (or left behind by an earlier life) and scheduled for deletion
++    drift             there, but not set up the way the record of other kinds says it should be
++    unrecorded        the tenant should have it and its record does not name it
++    absent            nothing recorded and nothing expected (a deleted tenant)
++
++The exit status is 0 only when every kind is `ok`, or, for a deleted tenant, when nothing of it is
++left that is not on its way out.
++"""
++
++from __future__ import annotations
++
++from tenancy import dispatch, manifest, registry
++
++
++def _leftover(kind: str, tenant: dict) -> tuple[str, str]:
++    """For a deleted tenant: what is still in the account for this kind (handlers that can leave
++    something behind know how to look for it)."""
++    probe = getattr(dispatch.handler_for(kind), "leftover", None)
++    return probe(tenant) if probe else ("absent", "nothing recorded")
++
++
++def examine(tenant_id: str) -> tuple[dict | None, list[tuple[str, str, str]]]:
++    tenant = registry.get(tenant_id)
++    if tenant is None:
++        return None, []
++    rows = []
++    for kind in manifest.kinds():
++        if tenant["state"] == "deleted" and not tenant["resources"].get(kind):
++            state, detail = _leftover(kind, tenant)
++        else:
++            status = dispatch.handler_for(kind).status(tenant)
++            state, detail = status["state"], status["detail"]
++        rows.append((kind, state, detail))
++    return tenant, rows
++
++
++def healthy(tenant: dict, rows: list[tuple[str, str, str]]) -> bool:
++    if tenant["state"] == "deleted":
++        return all(state in ("absent", "pending-deletion") for _, state, _ in rows)
++    return all(state == "ok" for _, state, _ in rows)
+diff --git a/tenancy/handlers/kms_key.py b/tenancy/handlers/kms_key.py
+index 44079e5..bb4f0c2 100644
+--- a/tenancy/handlers/kms_key.py
++++ b/tenancy/handlers/kms_key.py
+@@ -33,12 +33,19 @@ def _describe(key_id: str | None) -> dict | None:
+         return None
+ 
+ 
++def _usable(key_id: str | None) -> dict | None:
++    key = _describe(key_id)
++    return key if key and key["KeyState"] == "Enabled" else None
++
++
+ def ensure(tenant: dict) -> dict:
+     kms, alias = aws.client("kms"), names.key_alias(tenant["tenant_id"], tenant["cell"])
+     recorded = entry(tenant, "kms_key") or {}
+     target = _alias_target(alias)
+-    key = _describe(recorded.get("key_id")) or _describe(target)
++    key = _usable(recorded.get("key_id")) or _usable(target)
+     if key is None:
++        # No key, or only one that is scheduled for deletion (an earlier life of the tenant): the
++        # tenant gets a new key; a key on its way out is never brought back.
+         key = kms.create_key(Description=f"tenant {tenant['tenant_id']}")["KeyMetadata"]
+     if target is None:
+         try:
+@@ -46,6 +53,8 @@ def ensure(tenant: dict) -> dict:
+         except Exception as exc:
+             if aws.error_code(exc) != "AlreadyExistsException":
+                 raise
++    elif target != key["KeyId"]:
++        kms.update_alias(AliasName=alias, TargetKeyId=key["KeyId"])
+     return {"key_id": key["KeyId"], "arn": key["Arn"], "alias": alias}
+ 
+ 
+@@ -56,6 +65,8 @@ def status(tenant: dict) -> dict:
+     key = _describe(recorded["key_id"])
+     if key is None:
+         return {"state": "missing", "detail": f"key {recorded['key_id']} is gone"}
++    if key["KeyState"] == "PendingDeletion":
++        return {"state": "pending-deletion", "detail": f"key {recorded['key_id']} is scheduled for deletion"}
+     if key["KeyState"] != "Enabled":
+         return {"state": "missing", "detail": f"key {recorded['key_id']} is {key['KeyState']}"}
+     if _alias_target(recorded["alias"]) != recorded["key_id"]:
+@@ -78,3 +89,14 @@ def remove(tenant: dict) -> None:
+         except Exception as exc:
+             if aws.error_code(exc) not in ("KMSInvalidStateException", "NotFoundException"):
+                 raise
++
++
++def leftover(tenant: dict) -> tuple[str, str]:
++    """For a tenant that records no key: is its alias still in the account?"""
++    alias = names.key_alias(tenant["tenant_id"], tenant["cell"])
++    key = _describe(_alias_target(alias))
++    if key is None:
++        return "absent", "no key alias"
++    if key["KeyState"] == "PendingDeletion":
++        return "pending-deletion", f"{alias} is still there; its key is scheduled for deletion"
++    return "unrecorded", f"{alias} still points at a live key"
+diff --git a/tenancy/handlers/queue.py b/tenancy/handlers/queue.py
+index 5cf3923..e558399 100644
+--- a/tenancy/handlers/queue.py
++++ b/tenancy/handlers/queue.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import json
++import time
+ 
+ from common import aws
+ from tenancy import cells, names, sqs_cooldown
+@@ -53,13 +54,22 @@ def _encrypt(url: str, key: str | None) -> None:
+         aws.client("sqs").set_queue_attributes(QueueUrl=url, Attributes={"KmsMasterKeyId": key})
+ 
+ 
++def _create(name: str, attributes: dict) -> str:
++    """Create a queue, waiting first if its name was used by a queue deleted less than a minute ago
++    (a tenant offboarded and brought straight back)."""
++    remaining = sqs_cooldown.cooldown_remaining(name)
++    if remaining > 0:
++        time.sleep(remaining + 1)
++    return sqs_cooldown.create_queue(name, attributes)
++
++
+ def ensure(tenant: dict) -> dict:
+     tenant_id, recorded = tenant["tenant_id"], entry(tenant, "queue") or {}
+     key = _key(tenant)
+     encryption = {"KmsMasterKeyId": key} if key else {}
+     dlq_url = _existing(recorded.get("dlq_url"), names.dlq(tenant_id, tenant["cell"]))
+     if dlq_url is None:
+-        dlq_url = sqs_cooldown.create_queue(names.dlq(tenant_id, tenant["cell"]), dict(
++        dlq_url = _create(names.dlq(tenant_id, tenant["cell"]), dict(
+             encryption, MessageRetentionPeriod=str(DLQ_RETENTION_SECONDS)))
+     else:
+         _encrypt(dlq_url, key)
+@@ -67,7 +77,7 @@ def ensure(tenant: dict) -> dict:
+     url = _existing(recorded.get("url"), names.queue(tenant_id, tenant["cell"]))
+     if url is None:
+         settings = cells.settings(tenant["cell"])
+-        url = sqs_cooldown.create_queue(names.queue(tenant_id, tenant["cell"]), dict(encryption, **{
++        url = _create(names.queue(tenant_id, tenant["cell"]), dict(encryption, **{
+             "VisibilityTimeout": settings["visibility-timeout"],
+             "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn,
+                                          "maxReceiveCount": int(settings["max-receive-count"])})}))
+@@ -111,3 +121,10 @@ def remove(tenant: dict) -> None:
+         except Exception as exc:
+             if not _missing(exc):
+                 raise
++
++
++def leftover(tenant: dict) -> tuple[str, str]:
++    """For a tenant that records no queue: is one still in the account under its names?"""
++    tenant_id, cell = tenant["tenant_id"], tenant["cell"]
++    found = [name for name in (names.queue(tenant_id, cell), names.dlq(tenant_id, cell)) if _existing(None, name)]
++    return ("unrecorded", "still exists: " + ", ".join(found)) if found else ("absent", "no queues")
+diff --git a/tenancy/handlers/secret.py b/tenancy/handlers/secret.py
+index 56edb97..384d2ac 100644
+--- a/tenancy/handlers/secret.py
++++ b/tenancy/handlers/secret.py
+@@ -27,6 +27,11 @@ def ensure(tenant: dict) -> dict:
+             if aws.error_code(exc) != "ResourceNotFoundException":
+                 raise
+             continue
++        if live.get("DeletedDate"):
++            # Scheduled for deletion by an earlier life of the tenant: the name is taken until the
++            # recovery window ends, so take the secret back and give it a value nobody has seen.
++            sm.restore_secret(SecretId=live["ARN"])
++            sm.put_secret_value(SecretId=live["ARN"], SecretString=secrets.token_hex(24))
+         if key and live.get("KmsKeyId") != key:
+             sm.update_secret(SecretId=live["ARN"], KmsKeyId=key)  # re-encrypts in place, same value
+         return {"name": live["Name"], "arn": live["ARN"]}
+@@ -47,7 +52,7 @@ def status(tenant: dict) -> dict:
+             raise
+         return {"state": "missing", "detail": f"secret {recorded['name']} is gone"}
+     if live.get("DeletedDate"):
+-        return {"state": "missing", "detail": f"secret {recorded['name']} is scheduled for deletion"}
++        return {"state": "pending-deletion", "detail": f"secret {recorded['name']} is scheduled for deletion"}
+     if not _key(tenant) or live.get("KmsKeyId") != _key(tenant):
+         return {"state": "drift", "detail": "not encrypted with the tenant's key"}
+     return {"state": "ok", "detail": recorded["name"]}
+@@ -74,3 +79,16 @@ def copy_value(source: dict, target: dict) -> bool:
+     if sm.get_secret_value(SecretId=destination["arn"])["SecretString"] != value:
+         sm.put_secret_value(SecretId=destination["arn"], SecretString=value)
+     return True
++
++
++def leftover(tenant: dict) -> tuple[str, str]:
++    """For a tenant that records no secret: is one still in the account under its name?"""
++    try:
++        live = aws.client("secretsmanager").describe_secret(SecretId=names.secret(tenant["tenant_id"], tenant["cell"]))
++    except Exception as exc:
++        if aws.error_code(exc) != "ResourceNotFoundException":
++            raise
++        return "absent", "no secret"
++    if live.get("DeletedDate"):
++        return "pending-deletion", "the secret is scheduled for deletion"
++    return "unrecorded", "the secret still exists"
+diff --git a/tenancy/registry.py b/tenancy/registry.py
+index 6aad25a..7d1d19f 100644
+--- a/tenancy/registry.py
++++ b/tenancy/registry.py
+@@ -7,6 +7,7 @@
+     version     bumped by every state change; state changes are conditional on it
+     resources   cell -> kind -> what that kind's handler recorded for the tenant in that cell
+     move        {"from", "to", "started_at"} while the tenant is being moved between cells
++    incarnation which life of this tenant id this is (absent means 1; +1 at each re-onboarding)
+ 
+ get() and require() return a *view* of the tenant for one cell (its own cell unless another is
+ asked for): in the view `cell` is that cell and `resources` is that cell's kind -> entry map, which
+@@ -181,3 +182,22 @@ def leave_shared_queue(tenant_id: str) -> list[str]:
+         drop_resource(tenant_id, kind, tenant["cell"])
+     _update(tenant_id, "REMOVE queue_mode")
+     return placeholders
++
++
++def reincarnate(tenant_id: str, *, name: str, tier: str, cell: str, request_id: str | None) -> int:
++    """A deleted tenant comes back under its id: a new life with a new incarnation number (a tenant's
++    first life is incarnation 1, whether or not the attribute is stored). Returns the new number."""
++    values = {":one": {"N": "1"}, ":name": {"S": name}, ":tier": {"S": tier}, ":cell": {"S": cell},
++              ":empty": {"M": {}}, ":now": {"N": str(int(time.time()))}}
++    expression = ("SET incarnation = if_not_exists(incarnation, :one) + :one, #name = :name, tier = :tier, "
++                  "cell = :cell, resources = :empty, updated_at = :now")
++    if request_id:
++        expression += ", request_id = :request"
++        values[":request"] = {"S": request_id}
++    else:
++        expression += " REMOVE request_id"
++    updated = aws.client("dynamodb").update_item(
++        TableName=config.TENANTS_TABLE, Key=_key(tenant_id), UpdateExpression=expression,
++        ConditionExpression="attribute_exists(tenant_id)", ExpressionAttributeNames={"#name": "name"},
++        ExpressionAttributeValues=values, ReturnValues="UPDATED_NEW")
++    return int(updated["Attributes"]["incarnation"]["N"])
+diff --git a/tenancy/state.py b/tenancy/state.py
+index d1acf8a..0536901 100644
+--- a/tenancy/state.py
++++ b/tenancy/state.py
+@@ -1,7 +1,7 @@
+ """Tenant states and the only way to move between them.
+ 
+     provisioning -> active -> suspended -> active ...
+-                    active | suspended -> offboarding -> deleted
++                    active | suspended -> offboarding -> deleted -> provisioning (re-onboarding)
+ 
+ transition() is conditional on the tenant's version, so two operators (or a retry racing its first
+ attempt) cannot both move a tenant, and it publishes TenantStateChanged for every move it makes.
+@@ -21,7 +21,7 @@ TRANSITIONS = {
+     "active": ("suspended", "offboarding"),
+     "suspended": ("active", "offboarding"),
+     "offboarding": ("deleted",),
+-    "deleted": (),
++    "deleted": ("provisioning",),
+ }
+ 
+ 

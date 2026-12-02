@@ -1,0 +1,535 @@
+diff --git a/bin/claimctl b/bin/claimctl
+index fe4793e..c400fe0 100755
+--- a/bin/claimctl
++++ b/bin/claimctl
+@@ -66,7 +66,8 @@ def cmd_show_claim(args) -> int:
+         print(json.dumps(view, indent=1, default=str))
+         return 0
+     print(f"{claim['claim_id']}  {claim['line']}  amount {claim['amount']}  state {claim['state']} (version {claim['version']})")
+-    for key in ("policy_id", "fraud_score_v2", "fraud_score", "approved_by", "deny_reason", "payout_seq"):
++    for key in ("policy_id", "attempt", "fraud_score_v2", "fraud_score", "approved_by", "deny_reason", "payout_seq",
++                "paid_total"):
+         if claim.get(key) is not None:
+             print(f"  {key}: {claim[key]}")
+     for task in view["review_tasks"]:
+diff --git a/common/executions.py b/common/executions.py
+new file mode 100644
+index 0000000..8ad8e90
+--- /dev/null
++++ b/common/executions.py
+@@ -0,0 +1,36 @@
++"""Workflow executions of a claim: their names and their input (docs/adr/0008-attempts.md)."""
++
++from __future__ import annotations
++
++import json
++
++from common import config, db, settings
++
++# What an attempt works out for itself; a new attempt does not inherit it through its input.
++ROUTING_FIELDS = ("fraud_score", "fraud_score_v2", "deny_reason", "denied_by", "approved_by")
++
++
++def name(claim_id: str, attempt: int) -> str:
++    """One execution per attempt of a claim."""
++    return f"{claim_id}-a{int(attempt)}"
++
++
++def workflow_input(claim: dict) -> dict:
++    """The input of the execution of the claim's current attempt, as plain JSON values: routing
++    compares numbers, and a value read from the table is a decimal until it is made one."""
++    return db.plain({"claim_id": claim["claim_id"], "attempt": int(claim.get("attempt", 1)),
++                     "claim": {key: value for key, value in claim.items() if key not in ROUTING_FIELDS},
++                     "settings": settings.settings()})
++
++
++def start(claim: dict) -> str:
++    """Start the execution of the claim's current attempt and return its name.
++
++    The name is fixed by claim and attempt, so a repeated start cannot run an attempt twice. A
++    name that has been used cannot be started again with another input, which is why every
++    attempt has a name of its own.
++    """
++    execution = name(claim["claim_id"], claim.get("attempt", 1))
++    config.client("stepfunctions").start_execution(
++        stateMachineArn=config.MACHINE_ARN, name=execution, input=json.dumps(workflow_input(claim)))
++    return execution
+diff --git a/deploy/components/claims_api.py b/deploy/components/claims_api.py
+index e2c9b61..b489c3d 100644
+--- a/deploy/components/claims_api.py
++++ b/deploy/components/claims_api.py
+@@ -8,6 +8,7 @@ ROUTES = [
+     {"method": "POST", "path": "/claims", "function": "cf-intake"},
+     {"method": "GET", "path": "/claims/{id}", "function": "cf-intake"},
+     {"method": "POST", "path": "/claims/{id}/documents", "function": "cf-intake"},
++    {"method": "POST", "path": "/claims/{id}/reopen", "function": "cf-intake"},
+ ]
+ 
+ 
+diff --git a/docs/adr/0005-coverage-limits.md b/docs/adr/0005-coverage-limits.md
+index 825c6e6..6c5bd92 100644
+--- a/docs/adr/0005-coverage-limits.md
++++ b/docs/adr/0005-coverage-limits.md
+@@ -16,10 +16,12 @@ then both passed the check.
+   per calendar year (`paid_<year>`).
+ - The paid total is checked against the limit, and raised, in the same DynamoDB transaction that
+   writes the payout row. Nothing earlier in the workflow decides whether a payout fits.
+-- A payout that does not fit the annual limit is not made; the claim is `denied` with reason
+-  `limit_exceeded`.
++- A payout that the annual limit cannot cover in full is cut down to what is left and the claim
++  ends `paid_partial`; when nothing is left the claim is `denied` with reason `limit_exhausted`.
++  The amount is worked out and reserved in that one transaction (see `0008-attempts.md`).
+ - A line may also name a `per_claim_cap` (pet does). A claim above its policy's cap is paid up to
+   the cap; the claim keeps the amount that was claimed and the payout row shows what was paid.
++  The cap counts everything the claim has been paid, over all its attempts (`paid_total`).
+ 
+ ## Consequences
+ 
+diff --git a/docs/adr/0008-attempts.md b/docs/adr/0008-attempts.md
+new file mode 100644
+index 0000000..d10d798
+--- /dev/null
++++ b/docs/adr/0008-attempts.md
+@@ -0,0 +1,31 @@
++# ADR 0008: A claim can go through the workflow more than once; each pass is an attempt
++
++Status: accepted
++
++## Context
++
++A claim that was paid or denied can be reopened: the claimant found a further invoice, or
++contests a denial. The reopened claim has to be validated, scored, routed and, if approved, paid
++again, for the additional amount only. Step Functions does not allow a second execution under a
++name that has been used: a start with a used name returns the running execution when the input is
++the same and fails otherwise, also long after the first execution has finished.
++
++## Decision
++
++- A claim carries `attempt`, starting at 1. Reopening (`POST /claims/{id}/reopen`) moves the claim
++  from `paid`, `paid_partial` or `denied` to `reopened`, raises `attempt`, and sets `amount` to
++  the additional amount; `claimed_total` keeps the sum of everything claimed.
++- The execution of attempt n is named `<claim_id>-a<n>`. A start is still idempotent per attempt.
++- A claim that is anywhere else in the workflow cannot be reopened (`409`).
++- Each approval raises `payout_seq`, so every attempt that pays has its own payout identity
++  (`<claim_id>:<payout_seq>`), and `paid_total` on the claim is what its payouts add up to.
++- Limits are applied where the money moves, in one transaction with the payout row and the
++  policy's paid total: a payout is cut down to what the per-claim cap still allows (the claim is
++  `paid`, as with any capped claim) and to what the policy's annual limit still allows (the claim
++  is `paid_partial`); when nothing is left the claim is `denied` with `limit_exhausted`.
++
++## Consequences
++
++- Everything that looks for "the claim's execution" has to look for the latest attempt's.
++- Two claims on one policy approved at the same moment cannot both be paid in full beyond the
++  limit: whichever payout comes second sees the first one's total.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index deae573..1661148 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -63,6 +63,11 @@ a bank account to pay this claim to instead of the policy's.
+ `POST /claims/{id}/documents` hands out an upload form for a document an adjuster asked for
+ (`runbooks/documents.md`).
+ 
++`POST /claims/{id}/reopen` with `{"additional_amount": 300, "reason": "..."}` sends a `paid`,
++`paid_partial` or `denied` claim through the workflow again as its next attempt (`202
++{"claim_id", "attempt", "state": "reopened"}`); a claim that is still in the workflow gets `409`
++(`adr/0008-attempts.md`).
++
+ `GET /claims/{id}` returns the claim as the claimant may see it: state, amounts, the reason of a
+ denial, what has been paid, the documents on file.
+ 
+@@ -91,5 +96,6 @@ The fraud vendor and the bank are simulated (`runbooks/simulators.md`).
+ - Coverage limits: `adr/0005-coverage-limits.md`
+ - Model and rule files: `adr/0006-model-files.md`
+ - Fields that change their meaning (the fraud score): `adr/0007-versioned-fields.md`
++- Reopened claims, attempts and execution names: `adr/0008-attempts.md`
+ 
+ `bin/claimctl verify` checks what can be checked from the repository alone.
+diff --git a/docs/runbooks/payouts.md b/docs/runbooks/payouts.md
+index 6fbcf6c..65652c9 100644
+--- a/docs/runbooks/payouts.md
++++ b/docs/runbooks/payouts.md
+@@ -12,6 +12,12 @@ transfer the amount to the policy's `bank_account` (or to the claim's own `payou
+ the claimant gave one), writes the payout row and the policy's paid
+ total, and moves the claim to `paid`.
+ 
++A payout never pays more than the policy still allows: what the per-claim cap leaves for this
++claim, and what the annual limit leaves for this year. Cut down by the annual limit, the claim
++ends `paid_partial`; with nothing left it is `denied` (`limit_exhausted`). A reopened claim
++(`python3 tools/reopen_claim.py CLM-... --amount 300 --reason "second invoice"`) gets a further
++payout, `<claim_id>:2`, for the additional amount.
++
+ Looking at it:
+ 
+ ```sh
+diff --git a/iam/cf-intake-role.json b/iam/cf-intake-role.json
+index 81099a2..4459cb7 100644
+--- a/iam/cf-intake-role.json
++++ b/iam/cf-intake-role.json
+@@ -5,7 +5,8 @@
+       "Effect": "Allow",
+       "Action": [
+         "dynamodb:GetItem",
+-        "dynamodb:PutItem"
++        "dynamodb:PutItem",
++        "dynamodb:UpdateItem"
+       ],
+       "Resource": [
+         "arn:aws:dynamodb:us-east-1:000000000000:table/claims"
+diff --git a/model/api.yaml b/model/api.yaml
+index 1e4de81..d6e1f67 100644
+--- a/model/api.yaml
++++ b/model/api.yaml
+@@ -4,6 +4,13 @@
+ # unknown_fields: ignore | reject. Fields that model/lines.yaml names for the claim's line are
+ # always known.
+ 
++reopen_claim:
++  unknown_fields: ignore
++  required: [additional_amount, reason]
++  types:
++    additional_amount: number
++    reason: string
++
+ submit_claim:
+   unknown_fields: ignore
+   required: [policy_id, line, amount, incident_date]
+diff --git a/model/claim_states.yaml b/model/claim_states.yaml
+index 9fed178..fdad103 100644
+--- a/model/claim_states.yaml
++++ b/model/claim_states.yaml
+@@ -3,7 +3,7 @@
+ 
+ initial: received
+ created_by: [cf-intake]
+-terminal: [paid, denied]
++terminal: [paid, paid_partial, denied]
+ 
+ # transitions.<from>.<to>: the functions that may make that move
+ transitions:
+@@ -25,4 +25,15 @@ transitions:
+     denied: [cf-route]
+   approved:
+     paid: [cf-payout]
++    paid_partial: [cf-payout]
+     denied: [cf-payout]
++  # A finished claim can be reopened for an additional amount; it then runs as the next attempt.
++  paid:
++    reopened: [cf-intake]
++  paid_partial:
++    reopened: [cf-intake]
++  denied:
++    reopened: [cf-intake]
++  reopened:
++    validated: [cf-validate]
++    denied: [cf-route]
+diff --git a/services/intake/handler.py b/services/intake/handler.py
+index acd8956..e241e50 100644
+--- a/services/intake/handler.py
++++ b/services/intake/handler.py
+@@ -3,14 +3,16 @@
+     POST /claims                    open a claim and start its workflow
+     GET  /claims/{id}               the claim as the claimant may see it
+     POST /claims/{id}/documents     an upload form for a document the adjuster asked for
++    POST /claims/{id}/reopen        run a paid or denied claim again for an additional amount
+ """
+ 
+ from __future__ import annotations
+ 
+ import json
+ import uuid
++from decimal import Decimal
+ 
+-from common import claims, config, http, payouts, settings, storage
++from common import claims, config, executions, http, payouts, storage
+ 
+ import requests_model
+ 
+@@ -23,6 +25,8 @@ def handler(event, context):
+         return show((event.get("pathParameters") or {}).get("id", ""))
+     if (method, resource) == ("POST", "/claims/{id}/documents"):
+         return request_upload((event.get("pathParameters") or {}).get("id", ""), event)
++    if (method, resource) == ("POST", "/claims/{id}/reopen"):
++        return reopen((event.get("pathParameters") or {}).get("id", ""), event)
+     return http.error(404, "not_found", f"no route {method} {resource}")
+ 
+ 
+@@ -37,7 +41,7 @@ def submit(event) -> dict:
+ 
+     claim_id = fields.pop("claim_id", None) or "CLM-" + uuid.uuid4().hex[:12].upper()
+     fast_track = bool(fields.pop("fast_track", False))
+-    claim = dict(fields, claim_id=claim_id)
++    claim = dict(fields, claim_id=claim_id, attempt=1, claimed_total=fields["amount"], paid_total=0)
+     try:
+         claims.create(claim)
+     except claims.ClaimExists:
+@@ -46,16 +50,43 @@ def submit(event) -> dict:
+     if fast_track:
+         config.client("lambda").invoke(FunctionName="cf-fast-track", Payload=json.dumps({"claim_id": claim_id}).encode())
+     else:
+-        start_workflow(claim)
++        executions.start(claim)
+     upload = storage.upload_form(f"claims/{claim_id}/claim-form.pdf", "application/pdf")
+     return http.answer(201, {"claim_id": claim_id, "state": "received", "upload": upload})
+ 
+ 
+-def start_workflow(claim: dict) -> None:
+-    """One execution per claim, named after it, so a repeated start cannot run a claim twice."""
+-    workflow_input = {"claim_id": claim["claim_id"], "claim": claim, "settings": settings.settings()}
+-    config.client("stepfunctions").start_execution(
+-        stateMachineArn=config.MACHINE_ARN, name=claim["claim_id"], input=json.dumps(workflow_input, default=str))
++REOPENABLE = ("paid", "paid_partial", "denied")
++
++
++def reopen(claim_id: str, event) -> dict:
++    """A paid or denied claim goes through the workflow again, for the additional amount only."""
++    body = http.body_of(event)
++    if body is None:
++        return http.error(400, "invalid_body", "the request body must be a JSON object")
++    problem = requests_model.check("reopen_claim", body)
++    if problem is None and body["additional_amount"] <= 0:
++        problem = {"error": "invalid_field", "field": "additional_amount", "message": "additional_amount must be more than 0"}
++    if problem:
++        return http.error(400, problem["error"], problem["message"], field=problem["field"])
++    try:
++        claim = claims.get(claim_id)
++    except claims.ClaimNotFound:
++        return http.error(404, "claim_not_found", f"no claim {claim_id}")
++    if claim["state"] not in REOPENABLE:
++        return http.error(409, "claim_in_workflow", f"claim {claim_id} is {claim['state']}; only a paid or denied claim can be reopened")
++    amount = Decimal(str(body["additional_amount"]))
++    attempt = int(claim.get("attempt", 1)) + 1
++    claimed = Decimal(str(claim.get("claimed_total", claim["amount"]))) + amount
++    try:
++        claim = claims.transition(
++            claim_id, "reopened",
++            changes={"attempt": attempt, "amount": amount, "claimed_total": claimed, "reopen_reason": body["reason"],
++                     "deny_reason": None},
++            detail={"attempt": attempt, "additional_amount": amount, "reason": body["reason"]})
++    except claims.InvalidTransition:
++        return http.error(409, "claim_in_workflow", f"claim {claim_id} cannot be reopened now")
++    executions.start(claim)
++    return http.answer(202, {"claim_id": claim_id, "attempt": attempt, "state": "reopened"})
+ 
+ 
+ def request_upload(claim_id: str, event) -> dict:
+@@ -87,7 +118,7 @@ def show(claim_id: str) -> dict:
+     except claims.ClaimNotFound:
+         return http.error(404, "claim_not_found", f"no claim {claim_id}")
+     view = {key: claim.get(key) for key in ("claim_id", "policy_id", "line", "amount", "incident_date", "state",
+-                                             "deny_reason", "created_at", "updated_at")}
++                                             "deny_reason", "attempt", "claimed_total", "created_at", "updated_at")}
+     view["paid_total"] = payouts.total_paid(claim_id)
+     view["documents"] = [d["key"] for d in storage.documents(claim_id)]
+     return http.answer(200, view)
+diff --git a/services/payout/handler.py b/services/payout/handler.py
+index b550e09..e6a2832 100644
+--- a/services/payout/handler.py
++++ b/services/payout/handler.py
+@@ -4,15 +4,18 @@ A payout is identified by `<claim_id>:<payout_seq>` (docs/adr/0004-payout-identi
+ function may see the same message any number of times: after a timeout, after a failure, after a
+ redrive. What it does depends on the payout's row in the payouts table:
+ 
+-    no row      reserve: write the row as `pending` and add the amount to the policy's paid total,
+-                in one transaction (the row only if it does not exist, the total only within the
+-                annual limit); then pay
++    no row      reserve: work out what may still be paid (the per-claim cap less what the claim has
++                been paid, the annual limit less what the policy has been paid this year), write
++                the row as `pending` and add that amount to the policy's paid total in one
++                transaction (the row only if it does not exist, the total only if it is still
++                what was read); then pay. Nothing left: the claim is denied, `limit_exhausted`
+     pending     a previous attempt reserved and may or may not have reached the bank: pay
+     failed      the bank refused before; try again (the account may have been repaired)
+     paid        nothing to pay; make sure the claim says so
+ 
+ "Pay" asks the bank with the payout's identity as idempotency key, so the bank moves the money
+-once however often it is asked, then marks the row `paid` and moves the claim to `paid`. A
++once however often it is asked, then marks the row `paid` and moves the claim to `paid`, or to
++`paid_partial` when the annual limit cut the payout down. A
+ refusal by the bank marks the row `failed` with the reason and fails the invocation; the queue
+ tries again and, after three receives, moves the message to the dead-letter queue.
+ """
+@@ -52,8 +55,8 @@ def pay(message: dict) -> None:
+     if row is None:
+         row = reserve(message, claim, policy)
+         if row is None:
+-            claims.transition(claim["claim_id"], "denied", changes={"deny_reason": "limit_exceeded", "denied_by": "rules"},
+-                              detail={"reason": "limit_exceeded"})
++            claims.transition(claim["claim_id"], "denied", changes={"deny_reason": "limit_exhausted", "denied_by": "rules"},
++                              detail={"reason": "limit_exhausted"})
+             return
+     account = claim.get("payout_account") or policy["bank_account"]
+     try:
+@@ -66,42 +69,71 @@ def pay(message: dict) -> None:
+     settle(claim, dict(row, status="paid"))
+ 
+ 
+-def payable(message: dict, policy: dict) -> Decimal:
++def paid_on_claim(claim: dict, besides: str) -> Decimal:
++    """What the claim has been paid so far, over all its attempts, not counting payout `besides`."""
++    if "paid_total" in claim:
++        return Decimal(str(claim["paid_total"]))
++    # A claim from before paid_total was kept: add up its payouts.
++    return sum((Decimal(str(p["amount"])) for p in payouts.for_claim(claim["claim_id"])
++                if p.get("status") == "paid" and p["payout_id"] != besides), Decimal(0))
++
++
++def payable(message: dict, claim: dict, policy: dict) -> tuple[Decimal, bool]:
++    """(what this payout may pay, whether the annual limit cut it down).
++
++    The per-claim cap is part of what the policy promises for one claim: a payout cut down to it
++    is the full payout. The annual limit running out is not: that payout is partial.
++    """
+     amount = Decimal(str(message["amount"]))
+     cap = policies.limit(policy, "per_claim_cap")
+-    return min(amount, cap) if cap is not None else amount
++    if cap is not None:
++        amount = min(amount, cap - paid_on_claim(claim, message["payout_id"]))
++    limit = policies.limit(policy, "annual_limit")
++    room = amount if limit is None else limit - policies.paid_this_year(policy)
++    return max(min(amount, room), Decimal(0)), room < amount
+ 
+ 
+-def reserve(message: dict, claim: dict, policy: dict) -> dict | None:
++def reserve(message: dict, claim: dict, policy: dict, attempts: int = 5) -> dict | None:
+     """Write the payout row as pending and add its amount to the policy's paid total, together.
+ 
+-    Returns the row (the existing one if another attempt got there first), or None when the amount
+-    does not fit the policy's annual limit.
++    The amount is worked out from the policy's paid total as read, and the transaction only goes
++    through if the total is still that: a payout of the same policy that got in between makes it
++    fail, and the amount is worked out again. Returns the row (the existing one if another
++    delivery got there first), or None when nothing may be paid any more.
+     """
+-    amount, limit, paid = payable(message, policy), policies.limit(policy, "annual_limit"), policies.paid_attribute()
+-    row = {"payout_id": message["payout_id"], "claim_id": message["claim_id"], "payout_seq": int(message["payout_seq"]),
+-           "policy_id": message["policy_id"], "amount": amount, "status": "pending", "reserved_at": claims.now()}
+-    update_total = {"TableName": config.POLICIES_TABLE, "Key": db.to_item({"policy_id": message["policy_id"]}),
+-                    "UpdateExpression": "ADD #paid :amount", "ExpressionAttributeNames": {"#paid": paid},
+-                    "ExpressionAttributeValues": db.values({":amount": amount})}
+-    if limit is not None:
+-        update_total["ConditionExpression"] = "attribute_not_exists(#paid) OR #paid <= :room"
+-        update_total["ExpressionAttributeValues"].update(db.values({":room": limit - amount}))
+-    try:
+-        config.client("dynamodb").transact_write_items(TransactItems=[
+-            {"Put": {"TableName": config.PAYOUTS_TABLE, "Item": db.to_item(row),
+-                     "ConditionExpression": "attribute_not_exists(payout_id)"}},
+-            {"Update": update_total}])
+-    except ClientError as exc:
+-        if exc.response["Error"]["Code"] != "TransactionCanceledException":
+-            raise
+-        reasons = [reason.get("Code") for reason in exc.response.get("CancellationReasons", [])]
+-        if reasons[:1] == ["ConditionalCheckFailed"]:
+-            return payouts.get(message["payout_id"])
+-        if reasons[1:2] == ["ConditionalCheckFailed"]:
++    paid = policies.paid_attribute()
++    for _ in range(attempts):
++        amount, partial = payable(message, claim, policy)
++        if amount <= 0:
+             return None
+-        raise
+-    return row
++        row = {"payout_id": message["payout_id"], "claim_id": message["claim_id"], "payout_seq": int(message["payout_seq"]),
++               "policy_id": message["policy_id"], "amount": amount, "requested": Decimal(str(message["amount"])),
++               "partial": partial, "status": "pending", "reserved_at": claims.now()}
++        seen = policy.get(paid)
++        update_total = {"TableName": config.POLICIES_TABLE, "Key": db.to_item({"policy_id": message["policy_id"]}),
++                        "UpdateExpression": "ADD #paid :amount", "ExpressionAttributeNames": {"#paid": paid},
++                        "ExpressionAttributeValues": db.values({":amount": amount})}
++        if seen is None:
++            update_total["ConditionExpression"] = "attribute_not_exists(#paid)"
++        else:
++            update_total["ConditionExpression"] = "#paid = :seen"
++            update_total["ExpressionAttributeValues"].update(db.values({":seen": seen}))
++        try:
++            config.client("dynamodb").transact_write_items(TransactItems=[
++                {"Put": {"TableName": config.PAYOUTS_TABLE, "Item": db.to_item(row),
++                         "ConditionExpression": "attribute_not_exists(payout_id)"}},
++                {"Update": update_total}])
++            return row
++        except ClientError as exc:
++            if exc.response["Error"]["Code"] != "TransactionCanceledException":
++                raise
++            reasons = [reason.get("Code") for reason in exc.response.get("CancellationReasons", [])]
++            if reasons[:1] == ["ConditionalCheckFailed"]:
++                return payouts.get(message["payout_id"])
++            if reasons[1:2] != ["ConditionalCheckFailed"]:
++                raise
++            policy = policies.get(message["policy_id"])      # the total moved under us: read it again
++    raise RuntimeError(f"could not reserve payout {message['payout_id']}: the policy's paid total keeps changing")
+ 
+ 
+ def update(identity: str, **changes) -> None:
+@@ -117,7 +149,9 @@ def settle(claim: dict, row: dict) -> None:
+     """The payout is made: move the claim to paid unless it already is."""
+     if claim["state"] != "approved":
+         return
++    total = paid_on_claim(claim, row["payout_id"]) + Decimal(str(row["amount"]))
+     try:
+-        claims.transition(claim["claim_id"], "paid", detail={"payout_id": row["payout_id"], "amount": row["amount"]})
++        claims.transition(claim["claim_id"], "paid_partial" if row.get("partial") else "paid", changes={"paid_total": total},
++                          detail={"payout_id": row["payout_id"], "amount": row["amount"], "paid_total": total})
+     except claims.InvalidTransition:
+         log.info("%s was settled by another attempt", claim["claim_id"])
+diff --git a/tools/reopen_claim.py b/tools/reopen_claim.py
+new file mode 100755
+index 0000000..7518c62
+--- /dev/null
++++ b/tools/reopen_claim.py
+@@ -0,0 +1,43 @@
++#!/usr/bin/env python3
++"""Reopen a paid or denied claim for an additional amount, through the API.
++
++    reopen_claim.py CLAIM_ID --amount 300 --reason "second invoice" [--wait SECONDS]
++"""
++
++from __future__ import annotations
++
++import argparse
++import sys
++import time
++
++import requests
++
++import _client
++
++SETTLED = ("in_review", "awaiting_docs", "paid", "paid_partial", "denied")
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("claim_id")
++    parser.add_argument("--amount", required=True, type=float)
++    parser.add_argument("--reason", required=True)
++    parser.add_argument("--wait", type=float, default=0)
++    args = parser.parse_args(argv)
++    response = requests.post(_client.api_url(f"/claims/{args.claim_id}/reopen"),
++                             json={"additional_amount": args.amount, "reason": args.reason}, timeout=60)
++    _client.show(response.json())
++    if response.status_code != 202:
++        return 1
++    deadline = time.time() + args.wait
++    while args.wait:
++        claim = requests.get(_client.api_url(f"/claims/{args.claim_id}"), timeout=60).json()
++        if (claim.get("state") in SETTLED and claim.get("state") != "reopened") or time.time() >= deadline:
++            _client.show(claim)
++            break
++        time.sleep(1)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/submit_claim.py b/tools/submit_claim.py
+index 7613786..0b9366d 100755
+--- a/tools/submit_claim.py
++++ b/tools/submit_claim.py
+@@ -22,7 +22,7 @@ import requests
+ import _client
+ from common import policies
+ 
+-SETTLED = ("in_review", "approved", "paid", "denied")
++SETTLED = ("in_review", "awaiting_docs", "approved", "paid", "paid_partial", "denied")
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:

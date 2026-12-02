@@ -1,0 +1,215 @@
+diff --git a/README.md b/README.md
+index 8095da4..d795dc5 100644
+--- a/README.md
++++ b/README.md
+@@ -70,7 +70,8 @@ function, and each function runs it only after its component is deployed.
+ 
+ ## Trying things out
+ 
+-`tools/emit_scan.py` puts a scan on the stream as a scanner would; `gridctl show-parcel` and the
++`tools/emit_scan.py` puts a scan on the stream as a scanner would (`tools/requeue_quarantine.py`
++puts quarantined ones back); `gridctl show-parcel` and the
+ tracking API show the result. The reference data set (300 parcels, `PG-000001` to `PG-000300`,
+ on routes `RT-101` to `RT-105`) is loaded by the `seed` component.
+ 
+diff --git a/docs/runbooks/quarantine.md b/docs/runbooks/quarantine.md
+index 7bf68b8..368daf6 100644
+--- a/docs/runbooks/quarantine.md
++++ b/docs/runbooks/quarantine.md
+@@ -1,23 +1,33 @@
+ # Runbook: the quarantine queue
+ 
+-`quarantine-queue` holds scanner events that pg-enricher refused to store. Messages stay for
++`quarantine-queue` holds stream records that pg-enricher will not store. Messages stay for
+ 14 days. Nothing consumes the queue; operators read it.
+ 
+ ```sh
+-tools/quarantine_peek.py            # print what is there, without removing anything
++tools/quarantine_peek.py                                   # print what is there, without removing anything
++tools/requeue_quarantine.py --reason illegal_transition    # put those records back on the stream
+ ```
+ 
+-A message says why the event was refused and carries the event:
++A message says why the record was refused and carries the record itself:
+ 
+ ```json
+-{"reason": "illegal_transition", "parcel_id": "PG-000123", "detail": "delivered -> in_transit",
+- "event": {"v": 1, "type": "in_transit", "...": "..."}, "quarantined_at": "2025-03-10T09:41:09Z"}
++{"reason": "illegal_transition", "raw": "<the record's data, base64>", "shard": "shardId-000000000001",
++ "sequence_number": "49680545...", "detail": "delivered -> in_transit", "quarantined_at": "2025-03-10T09:41:09Z"}
+ ```
+ 
+ | Reason | Meaning |
+ |---|---|
++| `malformed` | the data is not JSON |
++| `invalid_envelope` | JSON, but not a valid envelope for its type and version |
++| `unknown_type`, `unsupported_version` | no schema for the type, or a version the enricher does not accept |
+ | `illegal_transition` | the status graph has no edge from the parcel's status to the event's (`adr/0003-status-graph.md`) |
+ 
+-What to do with a quarantined event is a judgement call: most are scanner mistakes and are left
+-to expire. If the parcel's history shows that the event was right and an earlier one was missing,
+-the scan can be sent again with `tools/emit_scan.py` once the missing event is there.
++A quarantined record counts as processed: it never holds up the records behind it. A record that
++failed for a reason that may pass (the store refused the write) is not quarantined; the function
++reports it to the stream mapping and it is delivered again.
++
++What to do with a quarantined record is a judgement call: most are scanner mistakes and are left
++to expire. If the parcel's history shows that the event was right and an earlier one was
++missing, requeue it once the missing event is there. `requeue_quarantine.py` sends the raw data
++again unchanged and removes the message; because storing an event twice is storing it once,
++requeueing is safe to repeat.
+diff --git a/services/enricher/handler.py b/services/enricher/handler.py
+index 8aaa766..f1460a1 100644
+--- a/services/enricher/handler.py
++++ b/services/enricher/handler.py
+@@ -6,6 +6,14 @@ not allow is sent to quarantine and not stored (docs/adr/0003-status-graph.md).
+ 
+ Events are ordered by event time, not by arrival (docs/adr/0005-event-time.md): an event that is
+ older than what the state reflects is appended to the history and changes nothing else.
++
++Records are handled one by one, and the function answers with a partial batch response:
++
++- a record that can never be processed (not JSON, not a valid envelope) is quarantined with its
++  raw data and counts as done, so it holds nothing up;
++- a record that failed for a reason that may pass (the store refused the write, any unexpected
++  error) is reported in `batchItemFailures`, and the stream delivers it again;
++- everything is idempotent by event key, so a record that is delivered twice changes nothing.
+ """
+ 
+ from __future__ import annotations
+@@ -21,18 +29,32 @@ from model.entities import ParcelEvent, ParcelState
+ 
+ def handler(event, context):
+     records = event.get("Records", [])
+-    stored = sum(process(record) for record in records)
+-    log.info("batch done", records=len(records), stored=stored)
+-    return {"records": len(records), "stored": stored}
++    stored, failures = 0, []
++    for record in records:
++        try:
++            stored += process(record)
++        except Exception as exc:  # noqa: BLE001 - whatever it was, the stream will hand the record back
++            log.error("record failed, will be retried", error=repr(exc), sequence_number=record["kinesis"]["sequenceNumber"])
++            failures.append({"itemIdentifier": record["kinesis"]["sequenceNumber"]})
++    log.info("batch done", records=len(records), stored=stored, failed=len(failures))
++    return {"batchItemFailures": failures}
+ 
+ 
+ def process(record: dict) -> int:
+-    scan = envelope.parse(base64.b64decode(record["kinesis"]["data"]))
++    data = base64.b64decode(record["kinesis"]["data"])
++    try:
++        scan = envelope.parse(data)
++    except envelope.EnvelopeError as exc:
++        quarantine.send(exc.reason, record, detail=exc.detail)
++        return 0
++    except ValueError as exc:
++        quarantine.send("malformed", record, detail=str(exc))
++        return 0
+     current = ParcelState.get(scan["parcel_id"])
+     status_now = current["status"] if current else None
+     late = current is not None and ParcelEvent.event_key(scan) <= current["last_event_key"]
+     if not late and not status_graph.allows(status_now, scan["type"]):
+-        quarantine.send("illegal_transition", scan, detail=f"{status_now or 'none'} -> {scan['type']}")
++        quarantine.send("illegal_transition", record, detail=f"{status_now or 'none'} -> {scan['type']}")
+         return 0
+     ParcelEvent.put(scan, ingest_seq=record["kinesis"]["sequenceNumber"])
+     if not late and ParcelState.apply(scan, current) is not None and scan["type"] == "exception":
+diff --git a/services/enricher/quarantine.py b/services/enricher/quarantine.py
+index a0a1e6c..763ae04 100644
+--- a/services/enricher/quarantine.py
++++ b/services/enricher/quarantine.py
+@@ -1,4 +1,4 @@
+-"""Quarantine: where events go that the enricher will not store (docs/runbooks/quarantine.md)."""
++"""Quarantine: where records go that the enricher will not store (docs/runbooks/quarantine.md)."""
+ 
+ from __future__ import annotations
+ 
+@@ -8,8 +8,13 @@ from common import aws, log, names
+ from model.entities import now_iso
+ 
+ 
+-def send(reason: str, scan: dict, *, detail: str = "") -> None:
+-    body = {"reason": reason, "parcel_id": scan.get("parcel_id"), "event": scan, "detail": detail,
+-            "quarantined_at": now_iso()}
++def message(reason: str, record: dict, detail: str = "") -> dict:
++    """The quarantine message for a stream record: why, and everything needed to send it again."""
++    return {"reason": reason, "raw": record["kinesis"]["data"], "shard": record["eventID"].split(":")[0],
++            "sequence_number": record["kinesis"]["sequenceNumber"], "detail": detail, "quarantined_at": now_iso()}
++
++
++def send(reason: str, record: dict, *, detail: str = "") -> None:
++    body = message(reason, record, detail)
+     aws.client("sqs").send_message(QueueUrl=aws.queue_url(names.QUARANTINE_QUEUE), MessageBody=json.dumps(body, sort_keys=True))
+-    log.warning("event quarantined", reason=reason, parcel_id=scan.get("parcel_id"), detail=detail)
++    log.warning("record quarantined", reason=reason, shard=body["shard"], sequence_number=body["sequence_number"], detail=detail)
+diff --git a/tools/requeue_quarantine.py b/tools/requeue_quarantine.py
+new file mode 100755
+index 0000000..aed43c5
+--- /dev/null
++++ b/tools/requeue_quarantine.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python3
++"""Put quarantined records back on the `scan-events` stream (docs/runbooks/quarantine.md).
++
++    tools/requeue_quarantine.py --reason illegal_transition [--max 100] [--dry-run]
++
++Takes the quarantine messages with the given reason, puts each record's raw data back on the
++stream exactly as it was (partition key: the parcel id when the data has one), and removes the
++message from the queue. Messages with other reasons stay where they are. Use it once whatever
++made the records unprocessable has been repaired.
++"""
++
++from __future__ import annotations
++
++import argparse
++import base64
++import json
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import aws, names  # noqa: E402
++
++
++def partition_key(data: bytes) -> str:
++    try:
++        parcel = json.loads(data).get("parcel_id")
++    except (ValueError, AttributeError):
++        parcel = None
++    return parcel if isinstance(parcel, str) and parcel else "requeued"
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--reason", required=True)
++    parser.add_argument("--max", type=int, default=100)
++    parser.add_argument("--dry-run", action="store_true")
++    args = parser.parse_args(argv)
++    sqs, kinesis, url = aws.client("sqs"), aws.client("kinesis"), aws.queue_url(names.QUARANTINE_QUEUE)
++    seen, requeued = set(), 0
++    while requeued < args.max:
++        batch = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, VisibilityTimeout=20, WaitTimeSeconds=1).get("Messages", [])
++        fresh = [m for m in batch if m["MessageId"] not in seen]
++        if not fresh:
++            break
++        for message in fresh:
++            seen.add(message["MessageId"])
++            try:
++                body = json.loads(message["Body"])
++                data = base64.b64decode(body["raw"])
++            except (ValueError, KeyError, TypeError):
++                continue
++            if body.get("reason") != args.reason:
++                continue
++            if not args.dry_run:
++                kinesis.put_record(StreamName=names.STREAM, Data=data, PartitionKey=partition_key(data))
++                sqs.delete_message(QueueUrl=url, ReceiptHandle=message["ReceiptHandle"])
++            requeued += 1
++    print(json.dumps({"reason": args.reason, "requeued": requeued, "dry_run": args.dry_run}))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

@@ -1,0 +1,190 @@
+diff --git a/config/subscriptions.yaml b/config/subscriptions.yaml
+index 06ca0a8..2ab841c 100644
+--- a/config/subscriptions.yaml
++++ b/config/subscriptions.yaml
+@@ -3,11 +3,12 @@
+ #   raw           deliver the published message as the queue message body
+ #   filter        the subscription's filter policy
+ #   filter_scope  what the filter policy is matched against (MessageAttributes when omitted)
++#
++# Status messages carry the message attributes `event` and `severity` (common/publisher.py), and
++# the filters below are matched against those attributes. Both consumers read the raw message.
+ 
+ parcel-status:
+   notify-queue:
+-    raw: false
+-    filter:
+-      status: [out_for_delivery, delivered]
++    raw: true
+   billing-queue:
+-    raw: false
++    raw: true
+diff --git a/docs/adr/0007-status-fan-out.md b/docs/adr/0007-status-fan-out.md
+index f659033..87189a3 100644
+--- a/docs/adr/0007-status-fan-out.md
++++ b/docs/adr/0007-status-fan-out.md
+@@ -18,7 +18,15 @@ meant a change to the projector, and one slow consumer held up the others.
+   component makes the subscriptions in the account match that file. Nobody edits a subscription
+   in the account.
+ 
++- Subscriptions filter on the **message attributes** `event` and `severity`, which the publisher
++  sets on every status message. A filter policy is matched against message attributes unless the
++  subscription's `FilterPolicyScope` says `MessageBody`; we do not filter on the body.
++- Subscriptions deliver **raw**: the SQS body is the status message itself, not an SNS
++  notification wrapped around it, and consumers parse it as such.
++
+ ## Consequences
+ 
+ - A new consumer is a queue, a function and an entry in `config/subscriptions.yaml`.
+-- SQS delivers at least once. A consumer can see the same message again.
++- SQS delivers at least once. A consumer can see the same message again, so consumers record
++  what they did under a key derived from the message (parcel, event, event time) and write it
++  with a condition.
+diff --git a/docs/keys.md b/docs/keys.md
+index 7953fc5..6851e91 100644
+--- a/docs/keys.md
++++ b/docs/keys.md
+@@ -53,8 +53,10 @@ text), `ingest_seq` (where it sat in the stream), `received_at`, `origin`.
+ 
+ **FacilityTrail.** `facilities`: the set of facility codes from the parcel's `in_transit` events.
+ 
+-**Notice.** `event`, `text`, `occurred_at`, `created_at`. **Charge.** `route_id`, `amount_minor`,
+-`currency`, `delivered_at`, `created_at`.
++**Notice.** `event`, `text`, `occurred_at`, `created_at`. `<notice_id>` is `<event>#<event time>`:
++one notice per event of a parcel. **Charge.** `route_id`, `amount_minor`, `currency`,
++`delivered_at`, `created_at`. `<charge_id>` is the delivery's event time: one charge per delivery.
++Both are written with a condition, so a status message that is delivered twice is recorded once.
+ 
+ ## The index
+ 
+diff --git a/model/entities.py b/model/entities.py
+index 4bd9144..d4ebffd 100644
+--- a/model/entities.py
++++ b/model/entities.py
+@@ -14,7 +14,6 @@ from __future__ import annotations
+ 
+ import json
+ import time
+-import uuid
+ from datetime import datetime, timezone
+ 
+ from common import names, params
+@@ -34,6 +33,14 @@ def parcel_pk(parcel_id: str) -> str:
+     return f"PARCEL#{parcel_id}"
+ 
+ 
++def _put_once(item: dict) -> bool:
++    try:
++        table.put(item, condition="attribute_not_exists(PK)")
++    except ConditionFailed:
++        return False
++    return True
++
++
+ class ParcelEvent:
+     """One scanner event, kept for ever. A parcel's history is its EVT# items in sort-key order."""
+ 
+@@ -291,13 +298,13 @@ class Notice:
+     SK_TEMPLATE = "NOTICE#{notice_id}"
+ 
+     @classmethod
+-    def put(cls, *, parcel_id: str, event: str, text: str, occurred_at) -> dict:
+-        notice_id = uuid.uuid4().hex
++    def put(cls, *, parcel_id: str, event: str, text: str, occurred_at) -> bool:
++        """Record the notice for this event of this parcel, once. Returns False when it was already there."""
++        notice_id = f"{event}#{eventtime.key(occurred_at)}"
+         item = {"PK": parcel_pk(parcel_id), "SK": f"NOTICE#{notice_id}", "entity": cls.ENTITY, "parcel_id": parcel_id,
+                 "notice_id": notice_id, "event": event, "text": text, "occurred_at": occurred_at,
+                 "created_at": now_iso()}
+-        table.put(item)
+-        return item
++        return _put_once(item)
+ 
+     @classmethod
+     def for_parcel(cls, parcel_id: str) -> list[dict]:
+@@ -313,13 +320,13 @@ class Charge:
+     SK_TEMPLATE = "CHARGE#{charge_id}"
+ 
+     @classmethod
+-    def put(cls, *, parcel_id: str, route_id: str, amount_minor: int, currency: str, delivered_at) -> dict:
+-        charge_id = uuid.uuid4().hex
++    def put(cls, *, parcel_id: str, route_id: str, amount_minor: int, currency: str, delivered_at) -> bool:
++        """Record the charge for this delivery of this parcel, once. Returns False when it was already there."""
++        charge_id = eventtime.key(delivered_at)
+         item = {"PK": parcel_pk(parcel_id), "SK": f"CHARGE#{charge_id}", "entity": cls.ENTITY, "parcel_id": parcel_id,
+                 "charge_id": charge_id, "route_id": route_id, "amount_minor": amount_minor, "currency": currency,
+                 "delivered_at": delivered_at, "created_at": now_iso()}
+-        table.put(item)
+-        return item
++        return _put_once(item)
+ 
+     @classmethod
+     def for_parcel(cls, parcel_id: str) -> list[dict]:
+diff --git a/services/billing/handler.py b/services/billing/handler.py
+index e59997d..29657c0 100644
+--- a/services/billing/handler.py
++++ b/services/billing/handler.py
+@@ -1,12 +1,12 @@
+ """pg-billing: the delivery charge (queue `billing-queue`).
+ 
+ The shipper is charged once a parcel is delivered: one Charge item per delivered parcel, priced
+-by services/billing/tariff.yaml.
++by services/billing/tariff.yaml. The queue only receives `delivered` messages
++(config/subscriptions.yaml), raw; a message that is delivered again does not charge again.
+ """
+ 
+ from __future__ import annotations
+ 
+-import json
+ from pathlib import Path
+ 
+ from common import envelope, log, yamlite
+@@ -20,8 +20,8 @@ def handler(event, context):
+     charged = 0
+     for record in event.get("Records", []):
+         try:
+-            message = envelope.parse(json.loads(record["body"])["Message"])
+-        except (ValueError, KeyError, TypeError, envelope.EnvelopeError) as exc:
++            message = envelope.parse(record["body"])
++        except (ValueError, envelope.EnvelopeError) as exc:
+             log.error("unreadable message dropped", error=str(exc), message_id=record.get("messageId"))
+             continue
+         charged += charge(message)
+@@ -37,6 +37,5 @@ def charge(message: dict) -> int:
+     if payload["status"] != "delivered":
+         return 0
+     route_id = payload.get("route_id") or ""
+-    Charge.put(parcel_id=message["parcel_id"], route_id=route_id, amount_minor=fee_for(route_id),
+-               currency=TARIFF["currency"], delivered_at=eventtime.millis(message["occurred_at"]))
+-    return 1
++    return int(Charge.put(parcel_id=message["parcel_id"], route_id=route_id, amount_minor=fee_for(route_id),
++                          currency=TARIFF["currency"], delivered_at=eventtime.millis(message["occurred_at"])))
+diff --git a/services/notifier/handler.py b/services/notifier/handler.py
+index 9e840d1..dd1a922 100644
+--- a/services/notifier/handler.py
++++ b/services/notifier/handler.py
+@@ -1,6 +1,8 @@
+ """pg-notifier: customer notices from status messages (queue `notify-queue`).
+ 
+-One Notice item per message that has a template with `notice: true`.
++One Notice item per message that has a template with `notice: true`. The queue receives the
++events customers are told about (config/subscriptions.yaml), raw; a message that is delivered
++again does not produce a second notice.
+ """
+ 
+ from __future__ import annotations
+@@ -30,10 +32,11 @@ def handler(event, context):
+ 
+ def notify(message: dict) -> int:
+     payload = message["payload"]
++    if payload.get("event") not in ("out_for_delivery", "delivered", "exception", "exception_escalated"):
++        return 0
+     template = EVENT_TEMPLATES.get(payload.get("event")) or TEMPLATES.get(payload.get("legacy_status")) or {}
+     if not template.get("notice"):
+         return 0
+     text = template["text"].format(parcel_id=message["parcel_id"], time=timefmt.clock_utc(message["occurred_at"]))
+-    Notice.put(parcel_id=message["parcel_id"], event=payload["event"], text=text,
+-               occurred_at=eventtime.millis(message["occurred_at"]))
+-    return 1
++    return int(Notice.put(parcel_id=message["parcel_id"], event=payload["event"], text=text,
++                          occurred_at=eventtime.millis(message["occurred_at"])))

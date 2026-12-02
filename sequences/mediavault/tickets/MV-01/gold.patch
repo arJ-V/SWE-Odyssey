@@ -1,0 +1,238 @@
+diff --git a/common/keys.py b/common/keys.py
+index b91935f..9eae0e3 100644
+--- a/common/keys.py
++++ b/common/keys.py
+@@ -5,14 +5,19 @@
+ `kind` is `original` for the uploaded file and the rendition kind for derived files. Code that
+ needs a key calls one of the functions below; code that receives a key calls parse(). See
+ docs/adr/0002-key-grammar.md.
++
++A client's file name is never part of a key. It travels as the object's `original-name`
++metadata, written with name_metadata() and read back with name_from_metadata().
+ """
+ 
+ from __future__ import annotations
+ 
+ from typing import NamedTuple
++from urllib.parse import quote, unquote, unquote_plus
+ 
+ ROOT = "tenants"
+ ORIGINAL = "original"
++ORIGINAL_FILE = "source"
+ 
+ 
+ class Key(NamedTuple):
+@@ -34,14 +39,29 @@ def asset_prefix(tenant_id: str, asset_id: str) -> str:
+     return f"{ROOT}/{tenant_id}/assets/{asset_id}/"
+ 
+ 
+-def original_key(tenant_id: str, asset_id: str, filename: str) -> str:
+-    return f"{asset_prefix(tenant_id, asset_id)}{ORIGINAL}/{filename}"
++def original_key(tenant_id: str, asset_id: str) -> str:
++    return f"{asset_prefix(tenant_id, asset_id)}{ORIGINAL}/{ORIGINAL_FILE}"
+ 
+ 
+ def rendition_key(tenant_id: str, asset_id: str, kind: str, filename: str) -> str:
+     return f"{asset_prefix(tenant_id, asset_id)}{kind}/{filename}"
+ 
+ 
++def name_metadata(filename: str) -> dict[str, str]:
++    """Object metadata that carries the client's file name (ASCII only, so percent-encoded)."""
++    return {"original-name": quote(filename, safe="")}
++
++
++def name_from_metadata(metadata: dict | None) -> str | None:
++    value = (metadata or {}).get("original-name")
++    return unquote(value) if value else None
++
++
++def from_event(encoded_key: str) -> str:
++    """The object key named by a storage event, which carries it form-encoded."""
++    return unquote_plus(encoded_key)
++
++
+ def parse(key: str) -> Key:
+     parts = key.split("/")
+     if len(parts) < 6 or parts[0] != ROOT or parts[2] != "assets" or not all(parts[:5]):
+diff --git a/docs/api.md b/docs/api.md
+index ef85c2b..f683351 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -24,7 +24,8 @@ Registers an upload.
+ 
+ ```json
+ {"asset_id": "ast-...", "state": "uploaded",
+- "upload": {"method": "PUT", "url": "<presigned URL>", "headers": {"Content-Type": "video/quicktime"},
++ "upload": {"method": "PUT", "url": "<presigned URL>",
++            "headers": {"Content-Type": "video/quicktime", "x-amz-meta-original-name": "clip.mov"},
+             "expires_in": 900}}
+ ```
+ 
+diff --git a/services/deliver/handler.py b/services/deliver/handler.py
+index 4795d3b..5f8b2ac 100644
+--- a/services/deliver/handler.py
++++ b/services/deliver/handler.py
+@@ -35,8 +35,7 @@ def _link(store: stores.Store, key: str, content_type: str | None) -> str:
+ 
+ 
+ def _original(asset: dict) -> tuple[str, str | None]:
+-    name = keys.parse(asset["original_key"]).filename
+-    return keys.original_key(asset["tenant_id"], asset["asset_id"], name), asset.get("content_type")
++    return keys.original_key(asset["tenant_id"], asset["asset_id"]), asset.get("content_type")
+ 
+ 
+ def _rendition(asset: dict, kind: str) -> tuple[str, str | None]:
+diff --git a/services/presign/handler.py b/services/presign/handler.py
+index 522627d..9f37145 100644
+--- a/services/presign/handler.py
++++ b/services/presign/handler.py
+@@ -37,7 +37,8 @@ def create_asset(event: dict) -> dict:
+     tenant = _tenant(event)
+     request = validation.upload_request(http.json_body(event))
+     asset_id = f"ast-{uuid.uuid4().hex[:20]}"
+-    key = keys.original_key(tenant["tenant_id"], asset_id, request["filename"])
++    key = keys.original_key(tenant["tenant_id"], asset_id)
++    name = keys.name_metadata(request["filename"])
+     record = assets.create({
+         "tenant_id": tenant["tenant_id"],
+         "asset_id": asset_id,
+@@ -50,7 +51,8 @@ def create_asset(event: dict) -> dict:
+         "rendition_sizes": {},
+     })
+     headers = {"Content-Type": request["content_type"]}
+-    params = {"Bucket": config.INGEST_BUCKET, "Key": key, "ContentType": request["content_type"]}
++    headers.update({f"x-amz-meta-{field}": value for field, value in name.items()})
++    params = {"Bucket": config.INGEST_BUCKET, "Key": key, "ContentType": request["content_type"], "Metadata": name}
+     if request["drill"]:
+         # drill switches travel as object tags (docs/runbooks/drills.md)
+         params["Tagging"] = headers["x-amz-tagging"] = urlencode(request["drill"])
+diff --git a/services/presign/multipart.py b/services/presign/multipart.py
+index 4ec1a29..f893ba5 100644
+--- a/services/presign/multipart.py
++++ b/services/presign/multipart.py
+@@ -5,13 +5,14 @@ from __future__ import annotations
+ 
+ from botocore.exceptions import ClientError
+ 
+-from common import aws, config, http
++from common import aws, config, http, keys
+ 
+ 
+ def start(asset: dict, parts: int) -> dict:
+     s3 = aws.s3()
+     upload_id = s3.create_multipart_upload(
+-        Bucket=config.INGEST_BUCKET, Key=asset["original_key"], ContentType=asset["content_type"])["UploadId"]
++        Bucket=config.INGEST_BUCKET, Key=asset["original_key"], ContentType=asset["content_type"],
++        Metadata=keys.name_metadata(asset["original_name"]))["UploadId"]
+     urls = [{"part_number": number,
+              "url": s3.generate_presigned_url(
+                  "upload_part", ExpiresIn=config.UPLOAD_TTL_SEC,
+diff --git a/services/probe/handler.py b/services/probe/handler.py
+index 0e4cadf..a119b2f 100644
+--- a/services/probe/handler.py
++++ b/services/probe/handler.py
+@@ -4,6 +4,9 @@ Consumes ingest-queue (storage events for the ingest bucket). For each uploaded
+ the upload, records what it found on the asset and starts the rendition machine for the profiles
+ that apply. A message that cannot be processed is reported back to the queue on its own
+ (partial batch response) and ends in ingest-dlq after three attempts.
++
++Events arrive at least once. An event for an asset that already left `uploaded` is old news and
++changes nothing.
+ """
+ 
+ from __future__ import annotations
+@@ -13,32 +16,38 @@ import json
+ import inspect_media
+ from common import assets, aws, config, drills, keys, profiles, sfn
+ 
+-UPLOAD_EVENTS = ("ObjectCreated:Put",)
++# single-part uploads and assembled multipart uploads announce themselves differently
++UPLOAD_EVENTS = ("ObjectCreated:Put", "ObjectCreated:Post", "ObjectCreated:CompleteMultipartUpload")
+ 
+ 
+ def process(record: dict) -> str:
+     """Handle one storage event record. Returns what was done, for the log."""
+     if record.get("eventName") not in UPLOAD_EVENTS:
+         return "ignored"
+-    key = record["s3"]["object"]["key"]
++    key = keys.from_event(record["s3"]["object"]["key"])
+     try:
+         parsed = keys.parse(key)
+     except keys.BadKey:
+         return "ignored"
+     if parsed.kind != keys.ORIGINAL:
+         return "ignored"
++    asset = assets.get(parsed.tenant_id, parsed.asset_id)
++    if asset is None:
++        return "ignored: no such asset"
++    if asset["state"] != "uploaded":
++        return f"duplicate: already {asset['state']}"
+ 
+     head = aws.s3().head_object(Bucket=config.INGEST_BUCKET, Key=key)
+     finding = inspect_media.inspect(head)
+     drills.probe_hold(drills.tags(config.INGEST_BUCKET, key))
+ 
+-    asset = assets.get(parsed.tenant_id, parsed.asset_id) or {
+-        "tenant_id": parsed.tenant_id, "asset_id": parsed.asset_id, "created_at": assets.now()}
+-    asset.update(
+-        state="probed", version=1, original_name=parsed.filename, original_key=key,
+-        content_type=finding["content_type"], media_type=finding["media_type"],
+-        size_bytes=finding["size_bytes"], duration_ms=finding["duration_ms"], probed_at=assets.now())
+-    assets.put_record(asset)
++    changes = {"original_key": key, "content_type": finding["content_type"], "media_type": finding["media_type"],
++               "size_bytes": finding["size_bytes"], "duration_ms": finding["duration_ms"],
++               "probed_at": assets.now()}
++    try:
++        asset = assets.transition(asset, "probed", {k: v for k, v in changes.items() if v is not None})
++    except assets.Conflict:
++        return "duplicate: lost the race"
+     if finding["problem"]:
+         assets.transition(asset, "failed", {"failure_reason": finding["problem"]})
+         return f"failed: {finding['problem']}"
+diff --git a/services/seed/handler.py b/services/seed/handler.py
+index 573f6e8..5b25c58 100644
+--- a/services/seed/handler.py
++++ b/services/seed/handler.py
+@@ -14,15 +14,15 @@ import plan
+ from common import assets, aws, config, keys, profiles, tenants
+ 
+ 
+-def _put(bucket: str, key: str, data: bytes, content_type: str) -> None:
+-    aws.s3().put_object(Bucket=bucket, Key=key, Body=data, ContentType=content_type)
++def _put(bucket: str, key: str, data: bytes, content_type: str, metadata: dict | None = None) -> None:
++    aws.s3().put_object(Bucket=bucket, Key=key, Body=data, ContentType=content_type, Metadata=metadata or {})
+ 
+ 
+ def _seed_asset(entry: dict, now: int) -> tuple[str, int]:
+     tenant_id, asset_id = entry["tenant_id"], entry["asset_id"]
+     original = plan.blob(f"{tenant_id}/{entry['label']}", entry["size_bytes"])
+-    original_key = keys.original_key(tenant_id, asset_id, entry["filename"])
+-    _put(config.INGEST_BUCKET, original_key, original, entry["content_type"])
++    original_key = keys.original_key(tenant_id, asset_id)
++    _put(config.INGEST_BUCKET, original_key, original, entry["content_type"], keys.name_metadata(entry["filename"]))
+     created = now - entry["age_sec"]
+     record = {
+         "tenant_id": tenant_id, "asset_id": asset_id, "state": entry["state"],
+diff --git a/tests/test_keys.py b/tests/test_keys.py
+index 764fc18..cdc2e3e 100644
+--- a/tests/test_keys.py
++++ b/tests/test_keys.py
+@@ -13,6 +13,18 @@ class KeyGrammar(unittest.TestCase):
+         self.assertEqual(key, "tenants/t-aurora/assets/ast-1/preview/preview.webp")
+         self.assertEqual(keys.parse(key), keys.Key("t-aurora", "ast-1", "preview", "preview.webp"))
+ 
++    def test_original_key_has_no_client_text(self):
++        self.assertEqual(keys.original_key("t-aurora", "ast-1"), "tenants/t-aurora/assets/ast-1/original/source")
++
++    def test_name_metadata_round_trip(self):
++        name = "Q3 report + final (v2) \u2013 r\u00e9sum\u00e9.mov"
++        metadata = keys.name_metadata(name)
++        self.assertTrue(metadata["original-name"].isascii())
++        self.assertEqual(keys.name_from_metadata(metadata), name)
++
++    def test_event_keys_are_form_encoded(self):
++        self.assertEqual(keys.from_event("tenants/t/assets/a/original/a+b%2Bc"), "tenants/t/assets/a/original/a b+c")
++
+     def test_prefixes(self):
+         self.assertTrue(keys.rendition_key("t", "a", "k", "f").startswith(keys.asset_prefix("t", "a")))
+         self.assertTrue(keys.asset_prefix("t", "a").startswith(keys.tenant_prefix("t")))

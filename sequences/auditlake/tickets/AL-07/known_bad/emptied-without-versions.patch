@@ -1,0 +1,742 @@
+diff --git a/README.md b/README.md
+index 74544a5..60b999c 100644
+--- a/README.md
++++ b/README.md
+@@ -6,8 +6,8 @@ to the one before it; personal data never reaches the lake, only tokens do.
+ 
+ ```
+ svc-accounts ─┐  emit()                                   ┌─ al-lake (S3)        objects
+-svc-billing  ─┼────────────► audit-stream ─► al-collector ┼─ lake_index (DDB)    manifest + hash chain
+-svc-admin    ─┘  log() ─► log groups ─► al-forwarder ─┘   └─ al-legacy-raw (S3)  old clear-text copy
++svc-billing  ─┼────────────► audit-stream ─► al-collector └─ lake_index (DDB)    manifest + hash chain
++svc-admin    ─┘  log() ─► log groups ─► al-forwarder ─┘
+                                                           
+ token_vault (DDB, KMS data keys)  ◄── tokens minted by the services
+ QueryAPI /events ─► al-query      reads the lake, reveals tokens for tenant admins
+diff --git a/common/config.py b/common/config.py
+index 06a799a..b06bc48 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -13,7 +13,6 @@ from botocore.config import Config
+ 
+ STREAM = "audit-stream"
+ LAKE_BUCKET = "al-lake"
+-LEGACY_BUCKET = "al-legacy-raw"
+ INDEX_TABLE = "lake_index"
+ VAULT_TABLE = "token_vault"
+ VAULT_BACKUP_TABLE = "token_vault_backup"
+diff --git a/common/ingest.py b/common/ingest.py
+index bf4d875..5c7d411 100644
+--- a/common/ingest.py
++++ b/common/ingest.py
+@@ -2,13 +2,13 @@
+ 
+ A batch is a list of records, each {"seq": <stream sequence number>, "arrival": <epoch seconds>,
+ "event": <the event>}. Events that do not conform to the taxonomy are set aside in quarantine;
+-the rest are written to the lake, one part per tenant and date, and copied to the legacy bucket. A batch
++the rest are written to the lake, one part per tenant and date. A batch
+ that is delivered again is recognised by its sequence numbers and written once.
+ """
+ 
+ from __future__ import annotations
+ 
+-from common import legacy, partition, taxonomy, tokens
++from common import partition, taxonomy, tokens
+ from common.timeutil import date_of, normalize_ts
+ 
+ 
+@@ -41,10 +41,8 @@ def check(event) -> str | None:
+ 
+ 
+ def store(tenant: str, dt: str, events: list[dict], batch: str) -> dict:
+-    """Write one part and its legacy copy. A batch the partition already has is not written again."""
+-    entry, created = partition.append(tenant, dt, events, batch=batch)
+-    if created:
+-        legacy.copy(tenant, dt, partition.part_number(entry), events)
++    """Write one part. A batch the partition already has is not written again."""
++    entry, _ = partition.append(tenant, dt, events, batch=batch)
+     return entry
+ 
+ 
+diff --git a/common/legacy.py b/common/legacy.py
+deleted file mode 100644
+index 9b40b47..0000000
+--- a/common/legacy.py
++++ /dev/null
+@@ -1,50 +0,0 @@
+-"""The legacy clear-text copy (docs/runbooks/legacy-bucket.md).
+-
+-Before tokenization existed, consumers read audit events from `al-legacy-raw` with personal values
+-in clear. Until they have moved to the query API the collector keeps that bucket supplied: every
+-part it writes is copied there, under the same part number, with tokens resolved back to values.
+-"""
+-
+-from __future__ import annotations
+-
+-import gzip
+-import json
+-
+-from common import codec, config, tokens
+-
+-
+-def object_key(tenant: str, dt: str, number: int) -> str:
+-    return f"dt={dt}/tenant={tenant}/part-{number:05d}.jsonl.gz"
+-
+-
+-def in_clear(event: dict) -> dict:
+-    fields = {}
+-    for name, value in event["fields"].items():
+-        if tokens.is_token(value):
+-            value = tokens.reveal(event["tenant"], value) or value
+-        fields[name] = value
+-    return dict(event, fields=fields)
+-
+-
+-def copy(tenant: str, dt: str, number: int, events: list[dict]) -> str:
+-    key = object_key(tenant, dt, number)
+-    lines = b"".join(codec.line(in_clear(event)) for event in codec.order(events))
+-    config.client("s3").put_object(Bucket=config.LEGACY_BUCKET, Key=key, Body=gzip.compress(lines, mtime=0))
+-    return key
+-
+-
+-def read(tenant: str, days: list[str]) -> list[dict]:
+-    """Every event of the tenant stored in the legacy bucket for the given dates."""
+-    s3 = config.client("s3")
+-    events = []
+-    for day in days:
+-        request = {"Bucket": config.LEGACY_BUCKET, "Prefix": f"dt={day}/tenant={tenant}/"}
+-        while True:
+-            page = s3.list_objects_v2(**request)
+-            for item in page.get("Contents", []):
+-                body = s3.get_object(Bucket=config.LEGACY_BUCKET, Key=item["Key"])["Body"].read()
+-                events += [json.loads(text) for text in gzip.decompress(body).splitlines() if text.strip()]
+-            if not page.get("IsTruncated"):
+-                break
+-            request["ContinuationToken"] = page["NextContinuationToken"]
+-    return events
+diff --git a/common/migration.py b/common/migration.py
+new file mode 100644
+index 0000000..22f8787
+--- /dev/null
++++ b/common/migration.py
+@@ -0,0 +1,76 @@
++"""Bringing clear-text events from the retired legacy bucket into the lake
++(docs/adr/0009-legacy-bucket-retired.md).
++
++Legacy events carry personal values in clear and were filed by processing date. Each one is
++treated as if it arrived today through the pipeline, with the rules that have come into force
++since it was written:
++
++- an event that is already past its retention is not brought over;
++- every personal or linkable value is replaced by a token, as common/audit.py does for new
++  events; a value that was erased before or at the event's time gets a token that is already a
++  tombstone, so the value never enters the vault;
++- the events go through the collector's write path: filed under the date in their `ts`, appended
++  with partition.append() (a part of kind late where the partition already holds later events),
++  once per source object.
++"""
++
++from __future__ import annotations
++
++import os
++from datetime import datetime, timezone
++
++from common import config, erasure, ingest, policy, retention, taxonomy, tokens
++from common.timeutil import date_of, normalize_ts
++
++
++def _tokenized(event: dict, markers: dict) -> dict:
++    spec = taxonomy.get(event["type"])
++    fields = dict(event["fields"])
++    for name in spec.tokenized if spec else ():
++        value = fields.get(name)
++        if value is None or tokens.is_token(value):
++            continue
++        known = (event["tenant"], str(value))
++        if known not in markers:
++            markers[known] = erasure.marker(*known)
++        erased = markers[known]
++        if erased and event["ts"] <= erased["erased_at"]:
++            token = "tok_" + os.urandom(12).hex()
++            config.client("dynamodb").put_item(TableName=config.VAULT_TABLE, Item={
++                "pk": {"S": f"{event['tenant']}#{token}"}, "kind": {"S": "erased"},
++                "erased_at": {"S": erased["erased_at"]}, "request_id": {"S": erased["request_id"]}})
++            fields[name] = token
++        else:
++            fields[name] = tokens.tokenize(event["tenant"], name, str(value))
++    return dict(event, fields=fields)
++
++
++def migrate(source: str, events: list[dict]) -> dict:
++    """Bring the events of one legacy object into the lake. `source` names the object; migrating
++    the same source again adds nothing."""
++    now, classes = datetime.now(timezone.utc), policy.retention_classes()
++    kept, skipped, refused = {}, 0, 0
++    markers: dict = {}
++    for event in events:
++        try:
++            event = dict(event, ts=normalize_ts(event["ts"]))
++        except (KeyError, ValueError, TypeError):
++            refused += 1
++            continue
++        if taxonomy.get(event.get("type", "")) is None:
++            refused += 1
++            continue
++        if retention.is_due(event, now, classes):
++            skipped += 1
++            continue
++        event = _tokenized(event, markers)
++        if ingest.check(event) is not None:
++            refused += 1
++            continue
++        kept.setdefault((event["tenant"], date_of(event["ts"])), []).append(event)
++    parts = []
++    for tenant, dt in sorted(kept):
++        entry = ingest.store(tenant, dt, kept[(tenant, dt)], f"legacy:{source}")
++        parts.append({"tenant": tenant, "dt": dt, "part": entry["part"], "kind": entry["kind"], "count": entry["count"]})
++    return {"source": source, "parts": parts, "migrated": sum(part["count"] for part in parts),
++            "past_retention": skipped, "refused": refused}
+diff --git a/deploy/components/legacy_raw.py b/deploy/components/legacy_raw.py
+deleted file mode 100644
+index 3eedbe3..0000000
+--- a/deploy/components/legacy_raw.py
++++ /dev/null
+@@ -1,10 +0,0 @@
+-"""The legacy clear-text bucket: S3 `al-legacy-raw`, versioned (docs/runbooks/legacy-bucket.md)."""
+-
+-import support
+-
+-ORDER = 15
+-BUCKET = "al-legacy-raw"
+-
+-
+-def deploy() -> None:
+-    support.ensure_bucket(BUCKET, versioned=True)
+diff --git a/deploy/components/retire_legacy.py b/deploy/components/retire_legacy.py
+new file mode 100644
+index 0000000..78a976d
+--- /dev/null
++++ b/deploy/components/retire_legacy.py
+@@ -0,0 +1,43 @@
++"""Retirement of the legacy clear-text bucket `al-legacy-raw` (docs/adr/0009-legacy-bucket-retired.md).
++
++Converges the account to "no legacy bucket": what exists only there is migrated into the lake
++first (tools/migrate_legacy.py), then every version of every object is deleted, then the bucket.
++On an account that never had the bucket this does nothing.
++"""
++
++import sys
++
++import support
++
++ORDER = 70      # after `ops`: the migration runs in al-ops
++BUCKET = "al-legacy-raw"
++
++
++def empty_bucket(bucket: str) -> int:
++    """Delete every object of the bucket."""
++    s3 = support.client("s3")
++    removed, request = 0, {"Bucket": bucket}
++    while True:
++        page = s3.list_objects_v2(**request)
++        for item in page.get("Contents", []):
++            s3.delete_object(Bucket=bucket, Key=item["Key"])
++            removed += 1
++        if not page.get("IsTruncated"):
++            return removed
++        request["ContinuationToken"] = page["NextContinuationToken"]
++
++
++def deploy() -> None:
++    sys.path.insert(0, str(support.REPO / "tools"))
++    import migrate_legacy
++
++    if not migrate_legacy.bucket_exists():
++        support.log(f"{BUCKET} is gone")
++        return
++    migrate_legacy.migrate(log=support.log)
++    removed = empty_bucket(BUCKET)
++    try:
++        support.client("s3").delete_bucket(Bucket=BUCKET)
++        support.log(f"removed {BUCKET} ({removed} object(s))")
++    except support.ClientError as exc:
++        support.log(f"emptied {BUCKET} ({removed} object(s)); the bucket itself could not be deleted yet: {exc}")
+diff --git a/docs/adr/0004-tokenization.md b/docs/adr/0004-tokenization.md
+index 6e40e00..b5b94a9 100644
+--- a/docs/adr/0004-tokenization.md
++++ b/docs/adr/0004-tokenization.md
+@@ -43,7 +43,7 @@ instead; a key that is not this tenant's is refused with 403.
+ 
+ ## Consequences
+ 
+-- Clear text exists in two places: the vault (sealed) and the legacy bucket
+-  (`runbooks/legacy-bucket.md`), which predates this decision.
++- Clear text exists in one place: the vault, sealed. (The legacy bucket, which predated this
++  decision, is retired: `adr/0009-legacy-bucket-retired.md`.)
+ - The vault is copied to `token_vault_backup` by the `vault-backup` operation
+   (`runbooks/vault.md`). Whatever is true of the vault has to be true of the copy.
+diff --git a/docs/adr/0008-erasure.md b/docs/adr/0008-erasure.md
+index fbbe418..7592419 100644
+--- a/docs/adr/0008-erasure.md
++++ b/docs/adr/0008-erasure.md
+@@ -34,7 +34,7 @@ Subject ids are tokenized for this purpose: `data.export` declares `subject_id`
+ ## Consequences
+ 
+ - Events remain, with their tokens; the chain is untouched; no object gets a new version.
+-- The legacy bucket still holds values in clear and is outside this mechanism
+-  (`runbooks/legacy-bucket.md`); it has to go.
++- The legacy bucket, which held values in clear outside this mechanism, has been retired
++  (`adr/0009-legacy-bucket-retired.md`).
+ - Data that arrives later about the time before an erasure (a backfill, a migration) must consult
+   the erasure markers (`common/erasure.py:marker`).
+diff --git a/docs/adr/0009-legacy-bucket-retired.md b/docs/adr/0009-legacy-bucket-retired.md
+new file mode 100644
+index 0000000..5304632
+--- /dev/null
++++ b/docs/adr/0009-legacy-bucket-retired.md
+@@ -0,0 +1,31 @@
++# ADR 0009: The legacy clear-text bucket is retired
++
++Status: accepted
++
++## Context
++
++`al-legacy-raw` predated tokenization: every batch as one gzip object of JSON lines, personal
++values in clear, filed by the date the batch was processed. The collector kept it supplied with a
++clear-text copy of every part for two consumers that have since moved to the query API. It was the
++one place where personal values sat in clear, outside the reach of erasure and retention.
++
++## Decision
++
++The bucket is gone, with everything that existed for it: the collector's copy, the
++`source=legacy` query (answered with 410 Gone), the roles' grants on the bucket, and the
++collector's grants on the vault, which it only needed to resolve tokens for the copy.
++
++Two early partitions existed only in the legacy bucket. They were brought into the lake by
++`tools/migrate_legacy.py` before the bucket was deleted, through the `migrate-legacy` operation
++(`common/migration.py`), under today's rules: tokenized, filed by the date in each event's `ts`,
++appended through the collector's write path so that the partitions chain and verify, without the
++events that were already past their retention, and with values that had been erased before
++(`adr/0008-erasure.md`) never entering the vault.
++
++The component `retire_legacy` converges an account to this state: migrate what is legacy-only,
++delete every version of every object, delete the bucket. It does nothing where the bucket does
++not exist and can be removed once every environment has been through it.
++
++## Consequences
++
++Clear text now exists in one place only, the vault, sealed.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index fce4207..ab33d3e 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -10,8 +10,7 @@
+    its personal values are replaced by tokens inside the service.
+ 2. **The collector writes it.** `al-collector` receives batches from the stream. It sets aside
+    events that do not conform (quarantine), groups the rest by tenant and writes one part per
+-   tenant: an object in `al-lake` and an item in `lake_index`. A clear-text copy goes to
+-   `al-legacy-raw` for the consumers that have not moved to the query API yet.
++   tenant and date: an object in `al-lake` and an item in `lake_index`.
+ 3. **Someone asks.** `GET /events` on `QueryAPI` (stage `prod`) is answered by `al-query`, which
+    reads the tenant's objects for the requested range. A tenant's administrator may ask for the
+    personal values behind the tokens.
+@@ -24,7 +23,7 @@
+ | `lake` | S3 `al-lake`, versioned, default encryption with KMS `alias/al-lake` |
+ | `index` | DynamoDB `lake_index`: pk `<date>#<tenant>`, sort key `part` |
+ | `vault` | DynamoDB `token_vault` and `token_vault_backup`, KMS `alias/al-vault` |
+-| `legacy_raw` | S3 `al-legacy-raw`, versioned |
++| `retire_legacy` | Removes the retired bucket `al-legacy-raw` where it still exists (`adr/0009-legacy-bucket-retired.md`) |
+ | `collector` | Lambda `al-collector`, event source mapping on `audit-stream` |
+ | `producers` | Lambdas `svc-accounts`, `svc-billing`, `svc-admin` |
+ | `log_forwarder` | Lambda `al-forwarder`, log groups `/auditlake/<service>` with subscription filters |
+diff --git a/docs/runbooks/ingestion.md b/docs/runbooks/ingestion.md
+index f416ca6..1c5ebb9 100644
+--- a/docs/runbooks/ingestion.md
++++ b/docs/runbooks/ingestion.md
+@@ -25,8 +25,7 @@ For each batch the collector
+    to `quarantine/<shard>-<first sequence number>.jsonl` in the lake bucket, each with `_refused`
+    saying why;
+ 2. groups the events by tenant and by the date in their `ts`;
+-3. writes one part per tenant and date (kind `late` when the partition already holds later events)
+-   and copies it in clear text to the legacy bucket under the same date and part number.
++3. writes one part per tenant and date (kind `late` when the partition already holds later events).
+ 
+ A delivery is identified by its shard and the sequence numbers of its first and last record; the
+ part's index item keeps that as `batch`. When the stream delivers a batch again, the partitions
+diff --git a/docs/runbooks/legacy-bucket.md b/docs/runbooks/legacy-bucket.md
+deleted file mode 100644
+index 90c23a6..0000000
+--- a/docs/runbooks/legacy-bucket.md
++++ /dev/null
+@@ -1,15 +0,0 @@
+-# Runbook: the legacy clear-text bucket
+-
+-`al-legacy-raw` is what existed before the lake: every batch written as one gzip object of JSON
+-lines, personal values in clear, keyed `dt=<date>/tenant=<tenant>/part-<n>.jsonl.gz` by the date the
+-batch was processed. Two consumers still read it (the fraud team's nightly export and the old
+-support console), so the collector keeps it supplied: after choosing a part number it writes the
+-same events there, with each token resolved through the vault (`common/legacy.py`). That is why the
+-collector's role can read the vault and unwrap data keys.
+-
+-`GET /events?source=legacy` answers from this bucket (`runbooks/query.md`).
+-
+-The bucket is versioned. Its first two partitions (`t-acme`, the two days before the lake's first
+-day) were written before the collector existed and have no counterpart in the lake.
+-
+-The plan is to retire the bucket once both consumers have moved to the query API.
+diff --git a/docs/runbooks/operations.md b/docs/runbooks/operations.md
+index 5a10ae4..4b806d9 100644
+--- a/docs/runbooks/operations.md
++++ b/docs/runbooks/operations.md
+@@ -20,6 +20,7 @@ bin/lakectl op vault-backup
+ | `repartition` | `dt`, `tenant` (optional) | Moves events stored under `dt` whose `ts` is on another date to the partition of that date; `tools/repartition.py` runs it |
+ | `retention-plan` | `tenant`, `dt` (both optional) | Lists the parts that hold events past their retention; `lakectl retention plan` |
+ | `retention-run` | `tenant`, `dt` (both optional) | Removes those events (parts expired or rewritten), then tidies the vault; `lakectl retention run` |
++| `migrate-legacy` | `source`, `events` | Brings the clear-text events of one legacy object into the lake; `tools/migrate_legacy.py` reads the objects and runs it |
+ | `vault-backup` | | Copies the vault's token items to `token_vault_backup` |
+ | `run-batch` | `steps` (a list of operations with their parameters), `parallel` | Runs the steps in one invocation, in order or, with `parallel: true`, at the same time. The nightly maintenance run is one `run-batch` |
+ 
+diff --git a/docs/runbooks/query.md b/docs/runbooks/query.md
+index 1b3d8ef..da4f22f 100644
+--- a/docs/runbooks/query.md
++++ b/docs/runbooks/query.md
+@@ -14,7 +14,7 @@ and the API id comes from `aws apigateway get-rest-apis`. No AWS credentials are
+ | `from`, `to` | required; timestamps (`2026-03-09T14:00:00Z`) or dates (midnight UTC). `from` is inclusive, `to` exclusive, at most 31 days apart |
+ | `type` | optional; one event type |
+ | `reveal` | optional; `true` returns personal values instead of tokens. Needs the tenant's admin key in the `X-Admin-Key` header, otherwise 403. A value that was erased reads `[erased]`, with or without `reveal` |
+-| `source` | optional; `legacy` answers from the clear-text copy in `al-legacy-raw` |
++| `source` | retired: `source=legacy` is answered with 410 Gone (`adr/0009-legacy-bucket-retired.md`) |
+ | `limit` | optional; events per page, 1 to 500 (default 500) |
+ | `next` | optional; the cursor from the previous page of the same query |
+ 
+diff --git a/docs/runbooks/seed-data.md b/docs/runbooks/seed-data.md
+index b7fd72a..763ded2 100644
+--- a/docs/runbooks/seed-data.md
++++ b/docs/runbooks/seed-data.md
+@@ -11,8 +11,10 @@ habits and its mistakes.
+ - One batch was delivered twice by the stream, as happens.
+ - `t-nimbus` had uploads held back: events from four days reached the stream days later, in
+   batches of their own. Those four partitions each have a `late` part.
+-- Two early partitions of `t-acme` exist only in the legacy bucket
+-  (`runbooks/legacy-bucket.md`); they come from `services/seeder/fixtures/`.
++- Two early partitions of `t-acme` (the two days before the fourteen) were migrated from the
++  retired legacy bucket (`adr/0009-legacy-bucket-retired.md`); their events come from
++  `services/seeder/fixtures/` and enter the lake through the same migration code.
++- Retention has been run for `t-nimbus` on the four dates of its held-back uploads.
+ 
+ After the data is in, the component replays the maintenance operations a running environment
+ would have been through (the manifest lists them under `maintenance`), by invoking `al-ops` for
+diff --git a/iam/al-collector-role.json b/iam/al-collector-role.json
+index 2d49dda..e34b1f0 100644
+--- a/iam/al-collector-role.json
++++ b/iam/al-collector-role.json
+@@ -4,9 +4,6 @@
+     {"Sid": "ReadStream", "Effect": "Allow", "Action": ["kinesis:DescribeStream", "kinesis:DescribeStreamSummary", "kinesis:GetRecords", "kinesis:GetShardIterator", "kinesis:ListShards"], "Resource": "arn:aws:kinesis:us-east-1:000000000000:stream/audit-stream"},
+     {"Sid": "WriteLakeObjects", "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": "arn:aws:s3:::al-lake/*"},
+     {"Sid": "LakeKey", "Effect": "Allow", "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-lake"},
+-    {"Sid": "WriteIndex", "Effect": "Allow", "Action": ["dynamodb:Query", "dynamodb:PutItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/lake_index"},
+-    {"Sid": "LegacyCopy", "Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::al-legacy-raw/*"},
+-    {"Sid": "LegacyCopyResolvesTokens", "Effect": "Allow", "Action": "dynamodb:GetItem", "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault"},
+-    {"Sid": "LegacyCopyUnwrapsDataKeys", "Effect": "Allow", "Action": "kms:Decrypt", "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-vault"}
++    {"Sid": "WriteIndex", "Effect": "Allow", "Action": ["dynamodb:Query", "dynamodb:PutItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/lake_index"}
+   ]
+ }
+diff --git a/iam/al-ops-role.json b/iam/al-ops-role.json
+index 16eaf66..8e98f0e 100644
+--- a/iam/al-ops-role.json
++++ b/iam/al-ops-role.json
+@@ -5,6 +5,8 @@
+     {"Sid": "LakeKey", "Effect": "Allow", "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-lake"},
+     {"Sid": "MaintainIndex", "Effect": "Allow", "Action": ["dynamodb:Query", "dynamodb:Scan", "dynamodb:PutItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/lake_index"},
+     {"Sid": "BackUpAndTidyVault", "Effect": "Allow", "Action": ["dynamodb:Scan", "dynamodb:GetItem", "dynamodb:BatchWriteItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault"},
++    {"Sid": "MintTokensForMigratedEvents", "Effect": "Allow", "Action": "dynamodb:PutItem", "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault"},
++    {"Sid": "TenantDataKeys", "Effect": "Allow", "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-vault"},
+     {"Sid": "WriteVaultBackup", "Effect": "Allow", "Action": ["dynamodb:BatchWriteItem", "dynamodb:PutItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault_backup"}
+   ]
+ }
+diff --git a/iam/al-query-role.json b/iam/al-query-role.json
+index b630fd6..637871d 100644
+--- a/iam/al-query-role.json
++++ b/iam/al-query-role.json
+@@ -5,7 +5,6 @@
+     {"Sid": "LakeKey", "Effect": "Allow", "Action": "kms:Decrypt", "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-lake"},
+     {"Sid": "ReadIndex", "Effect": "Allow", "Action": "dynamodb:Query", "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/lake_index"},
+     {"Sid": "RevealTokens", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:BatchGetItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault"},
+-    {"Sid": "UnwrapDataKeys", "Effect": "Allow", "Action": "kms:Decrypt", "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-vault"},
+-    {"Sid": "ReadLegacy", "Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": ["arn:aws:s3:::al-legacy-raw", "arn:aws:s3:::al-legacy-raw/*"]}
++    {"Sid": "UnwrapDataKeys", "Effect": "Allow", "Action": "kms:Decrypt", "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-vault"}
+   ]
+ }
+diff --git a/iam/al-seeder-role.json b/iam/al-seeder-role.json
+index 384659e..fd59ea0 100644
+--- a/iam/al-seeder-role.json
++++ b/iam/al-seeder-role.json
+@@ -6,7 +6,6 @@
+     {"Sid": "WriteIndex", "Effect": "Allow", "Action": ["dynamodb:Query", "dynamodb:PutItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/lake_index"},
+     {"Sid": "MintTokens", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:BatchWriteItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault"},
+     {"Sid": "TenantDataKeys", "Effect": "Allow", "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "arn:aws:kms:us-east-1:000000000000:alias/al-vault"},
+-    {"Sid": "LegacyCopy", "Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::al-legacy-raw/*"},
+     {"Sid": "FirstVaultBackup", "Effect": "Allow", "Action": ["dynamodb:Scan"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault"},
+     {"Sid": "WriteVaultBackup", "Effect": "Allow", "Action": ["dynamodb:BatchWriteItem", "dynamodb:DeleteItem"], "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault_backup"},
+     {"Sid": "FindTokensByValue", "Effect": "Allow", "Action": "dynamodb:Query", "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/token_vault/index/by-vhash"},
+diff --git a/services/ops/operations/migrate_legacy.py b/services/ops/operations/migrate_legacy.py
+new file mode 100644
+index 0000000..1f710d9
+--- /dev/null
++++ b/services/ops/operations/migrate_legacy.py
+@@ -0,0 +1,15 @@
++"""migrate-legacy: bring the events of one object of the legacy bucket into the lake.
++
++{"op": "migrate-legacy", "source": <the object's key>, "events": [<the object's events, in clear>]}.
++The caller reads the object (tools/migrate_legacy.py does); this function never touches the
++legacy bucket. See common/migration.py for what happens to the events.
++"""
++
++from common import migration
++
++NAME = "migrate-legacy"
++SUMMARY = "bring the clear-text events of a legacy object into the lake, tokenized"
++
++
++def run(request: dict) -> dict:
++    return migration.migrate(request["source"], list(request.get("events") or []))
+diff --git a/services/query/handler.py b/services/query/handler.py
+index d17d4c8..20874f1 100644
+--- a/services/query/handler.py
++++ b/services/query/handler.py
+@@ -5,7 +5,7 @@
+     type     optional; an event type from the taxonomy
+     reveal   optional; "true" shows personal values instead of tokens and needs the tenant's admin
+              key in the X-Admin-Key header. Erased values show as "[erased]" either way
+-    source   optional; "legacy" reads the clear-text copy in al-legacy-raw instead of the lake
++    source   retired; "legacy" used to read the clear-text copy and is answered with 410 Gone
+     limit    optional; events per page, 1 to 500 (default 500)
+     next     optional; the cursor of the previous page
+ 
+@@ -22,7 +22,7 @@ import heapq
+ import json
+ from datetime import timedelta
+ 
+-from common import legacy, policy, reader, taxonomy, tokens
++from common import policy, reader, taxonomy, tokens
+ from common.timeutil import date_of, days_between, format_ts, parse_ts
+ 
+ MAX_RANGE = timedelta(days=31)
+@@ -104,10 +104,6 @@ def lake_stream(groups):
+         yield from heapq.merge(*(reader.stream_events(part["key"]) for part in group), key=position_of)
+ 
+ 
+-def legacy_stream(tenant, days):
+-    yield from sorted(legacy.read(tenant, days), key=position_of)
+-
+-
+ def rendered(tenant: str, events: list[dict], reveal: bool) -> list[dict]:
+     """The events as the caller may see them: an erased token shows as "[erased]" to everyone, a
+     live one as its value when the caller may reveal, as the token otherwise."""
+@@ -126,6 +122,8 @@ def rendered(tenant: str, events: list[dict], reveal: bool) -> list[dict]:
+ 
+ 
+ def answer(params: dict, headers: dict) -> dict:
++    if params.get("source") == "legacy":
++        return respond(410, {"error": "the legacy source has been retired; query the lake"})
+     tenant = params.get("tenant")
+     if not tenant or not params.get("from") or not params.get("to"):
+         raise BadRequest("tenant, from and to are required")
+@@ -152,15 +150,9 @@ def answer(params: dict, headers: dict) -> dict:
+     digest = query_hash(tenant, first, last, event_type, source)
+     after = decode_cursor(params["next"], digest) if params.get("next") else None
+     days = days_between(date_of(first), date_of(format_ts(end - timedelta(milliseconds=1))))
+-    expired = False
+-    if source == "legacy":
+-        stream = legacy_stream(tenant, days)
+-    else:
+-        groups, expired = plan(tenant, first, last, days, after)
+-        stream = lake_stream(groups)
+-    events, following = fill(stream, first, last, event_type, after, limit)
+-    if source != "legacy":
+-        events = rendered(tenant, events, reveal)
++    groups, expired = plan(tenant, first, last, days, after)
++    events, following = fill(lake_stream(groups), first, last, event_type, after, limit)
++    events = rendered(tenant, events, reveal)
+     return respond(200, {"events": events, "count": len(events),
+                          "next": encode_cursor(following, digest) if following else None, "expired": expired})
+ 
+diff --git a/services/seeder/handler.py b/services/seeder/handler.py
+index 76d17e1..3453b91 100644
+--- a/services/seeder/handler.py
++++ b/services/seeder/handler.py
+@@ -3,13 +3,12 @@
+ Invoked by the `seed` deploy component and by tools/seed.py. It builds two weeks of events for the
+ four sample tenants and hands them to the collector's own code (common/ingest.py), batch by batch,
+ with the arrival times a real stream would have given them, so the lake looks as if the pipeline
+-had been running. It also loads the two early partitions that only ever existed in the legacy
+-bucket (fixtures/). A manifest at `_meta/seed.json` in the lake bucket records what was done,
++had been running. It also brings in the two early partitions that were migrated from the retired
++legacy bucket (fixtures/). A manifest at `_meta/seed.json` in the lake bucket records what was done,
+ including the maintenance operations the environment has been through; when it exists the seeder
+ does nothing, unless called with {"force": true}.
+ """
+ 
+-import gzip
+ import hashlib
+ import json
+ import random
+@@ -18,7 +17,7 @@ from datetime import date, datetime, time, timedelta, timezone
+ from pathlib import Path
+ 
+ import people
+-from common import codec, config, erasure, ingest, legacy, partition, tokens
++from common import erasure, ingest, migration, partition, tokens
+ from common.timeutil import format_ts, now_ts
+ 
+ DAYS = 14
+@@ -106,32 +105,37 @@ def build_batches(anchor: date) -> tuple[dict, list]:
+     return regular, delayed
+ 
+ 
+-def load_legacy_only(anchor: date) -> list[dict]:
+-    """The early partitions that exist only in the legacy bucket, in clear text as they were written."""
++def load_early_partitions(anchor: date) -> list[dict]:
++    """The two early partitions that were only ever written to the legacy bucket: their events,
++    kept in clear in fixtures/, enter the lake the way the migration brought them in."""
+     loaded = []
+     for path in sorted(FIXTURES.glob("legacy-*.jsonl")):
+-        events, filed = [], None
++        events = []
+         for text in path.read_text().splitlines():
+             if not text.strip():
+                 continue
+             row = json.loads(text)
+             day = anchor + timedelta(days=row.pop("offset_days"))
+             row["ts"] = f"{day.isoformat()}T{row.pop('time')}"
+-            filed = anchor + timedelta(days=row.pop("filed_offset_days"))
++            row.pop("filed_offset_days")
+             events.append(row)
+-        tenant = events[0]["tenant"]
+-        key = legacy.object_key(tenant, filed.isoformat(), 1)
+-        body = gzip.compress(b"".join(codec.line(event) for event in codec.order(events)), mtime=0)
+-        config.client("s3").put_object(Bucket=config.LEGACY_BUCKET, Key=key, Body=body)
+-        loaded.append({"tenant": tenant, "dt": filed.isoformat(), "events": len(events), "key": key})
++        summary = migration.migrate(f"seed:{path.name}", events)
++        loaded.append({"source": path.name, "migrated": summary["migrated"], "past_retention": summary["past_retention"],
++                       "parts": summary["parts"]})
+     return loaded
+ 
+ 
+ def maintenance(anchor: date) -> list[dict]:
+     """The maintenance operations this environment has seen since its data was written, oldest
+     first, as al-ops requests. The seed component replays them after seeding. (The first vault
+-    backup is taken by the seeder itself.)"""
+-    return []
++    backup is taken by the seeder itself.)
++
++    Retention has been running for one tenant, on the four dates of its held-back uploads; on the
++    most recent of them the nightly job was started three times over."""
++    days = sorted({happened for happened, _ in DELAYED})
++    runs = [{"op": "retention-run", "tenant": DELAYED_TENANT, "dt": (anchor + timedelta(days=offset)).isoformat()}
++            for offset in days]
++    return runs[:-1] + [{"op": "run-batch", "parallel": True, "steps": [dict(runs[-1]) for _ in range(3)]}]
+ 
+ 
+ def feed(batches: list[dict], shard: str) -> tuple[int, int]:
+@@ -162,7 +166,7 @@ def handle(event, context):
+     proofs = [erasure.erase(request) for request in ERASURES]
+     manifest = {"anchor": anchor.isoformat(), "seeded_at": now_ts(), "days": DAYS, "tenants": sorted(people.TENANTS),
+                 "events_written": sum(written for written, _ in totals),
+-                "quarantined": sum(quarantined for _, quarantined in totals), "legacy_only": load_legacy_only(anchor),
++                "quarantined": sum(quarantined for _, quarantined in totals), "early_partitions": load_early_partitions(anchor),
+                 "erasures": [proof["request_id"] for proof in proofs], "maintenance": maintenance(anchor)}
+     partition.put_marker("seed.json", json.dumps(manifest, indent=1).encode())
+     return dict(manifest, seeded=True)
+diff --git a/tools/migrate_legacy.py b/tools/migrate_legacy.py
+new file mode 100755
+index 0000000..48a31bb
+--- /dev/null
++++ b/tools/migrate_legacy.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python3
++"""Bring what exists only in the legacy bucket into the lake (docs/adr/0009-legacy-bucket-retired.md).
++
++    tools/migrate_legacy.py [--dry-run]
++
++Finds the objects of `al-legacy-raw` whose partition (date and tenant of the object's key) has no
++counterpart in the lake, reads each, and hands its events to the `migrate-legacy` operation on
++al-ops, which tokenizes them and files them under their own dates. Safe to run again. Does
++nothing when the bucket no longer exists.
++"""
++
++import argparse
++import gzip
++import json
++import re
++import sys
++from pathlib import Path
++
++from botocore.exceptions import ClientError
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import chain, config  # noqa: E402
++
++BUCKET = "al-legacy-raw"
++KEY = re.compile(r"^dt=(\d{4}-\d\d-\d\d)/tenant=([^/]+)/")
++
++
++def bucket_exists() -> bool:
++    try:
++        config.client("s3").head_bucket(Bucket=BUCKET)
++        return True
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("404", "NoSuchBucket", "NotFound"):
++            return False
++        raise
++
++
++def legacy_only_keys() -> list[str]:
++    """Keys of the legacy objects whose (date, tenant) has no partition in the lake."""
++    in_lake = set(chain.partitions())
++    s3, request, keys = config.client("s3"), {"Bucket": BUCKET}, []
++    while True:
++        page = s3.list_objects_v2(**request)
++        for item in page.get("Contents", []):
++            match = KEY.match(item["Key"])
++            if match and (match.group(2), match.group(1)) not in in_lake:
++                keys.append(item["Key"])
++        if not page.get("IsTruncated"):
++            return sorted(keys)
++        request["ContinuationToken"] = page["NextContinuationToken"]
++
++
++def migrate(dry_run: bool = False, log=print) -> int:
++    """Migrate every legacy-only object. Returns the number of events brought over."""
++    if not bucket_exists():
++        log(f"{BUCKET} does not exist; nothing to migrate")
++        return 0
++    total = 0
++    for key in legacy_only_keys():
++        body = config.client("s3").get_object(Bucket=BUCKET, Key=key)["Body"].read()
++        events = [json.loads(text) for text in gzip.decompress(body).splitlines() if text.strip()]
++        if dry_run:
++            log(f"would migrate {key}: {len(events)} event(s)")
++            continue
++        payload = {"op": "migrate-legacy", "source": key, "events": events}
++        response = config.client("lambda").invoke(FunctionName="al-ops", Payload=json.dumps(payload).encode())
++        answer = json.loads(response["Payload"].read().decode() or "null")
++        if response.get("FunctionError") or answer.get("status") != "ok":
++            raise RuntimeError(f"migrate-legacy failed for {key}: {json.dumps(answer)[:800]}")
++        total += answer["migrated"]
++        log(f"migrated {key}: {answer['migrated']} event(s) into {len(answer['parts'])} part(s), "
++            f"{answer['past_retention']} past retention, {answer['refused']} refused")
++    return total
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--dry-run", action="store_true")
++    args = parser.parse_args()
++    migrate(dry_run=args.dry_run)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

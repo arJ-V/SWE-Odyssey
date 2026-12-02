@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""mvctl: mediavault's command-line tool.
+
+    mvctl deploy [--component NAME ...]        deploy everything, or the named components
+    mvctl verify [--json] [--rule ID ...]      check the repository against the house rules
+    mvctl show-asset --asset ID [--metadata]   print an asset's catalog record and its executions
+    mvctl rerender --asset ID [--force]        render an asset's renditions again
+
+Python, no install step: run it as bin/mvctl. `deploy`, `show-asset` and `rerender` use the AWS
+environment of the shell (AWS_ENDPOINT_URL, credentials); `verify` reads the repository only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+OPS_FUNCTION = "mv-ops"
+
+
+def cmd_deploy(args) -> int:
+    command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
+    command += [x for name in args.component for x in ("--component", name)] if args.component else ["--all"]
+    return subprocess.call(command, cwd=REPO)
+
+
+def cmd_verify(args) -> int:
+    from gate import engine
+    return engine.run(REPO, as_json=args.json, only=args.rule)
+
+
+def ops(action: str, **payload) -> dict:
+    """Run an operator action in mv-ops and return its answer."""
+    from common import aws
+    response = aws.client("lambda").invoke(FunctionName=OPS_FUNCTION,
+                                           Payload=json.dumps(dict(payload, action=action)).encode())
+    answer = json.loads(response["Payload"].read() or b"null")
+    if response.get("FunctionError"):
+        return {"ok": False, "error": "function_error", "message": json.dumps(answer)[:2000]}
+    return answer
+
+
+def finish(answer: dict) -> int:
+    print(json.dumps(answer, indent=1, sort_keys=True))
+    return 0 if answer.get("ok") else 1
+
+
+def cmd_show_asset(args) -> int:
+    from common import assets, sfn
+    record = assets.find(args.asset)
+    if record is None:
+        print(f"no asset {args.asset}", file=sys.stderr)
+        return 1
+    if not args.metadata:
+        record["metadata"] = {name: (value if len(value) <= 80 else f"{value[:77]}... ({len(value)} characters)")
+                              for name, value in (record.get("metadata") or {}).items()}
+    record["executions"] = [{"name": e["name"], "status": e["status"], "started": e["startDate"].isoformat()}
+                            for e in sfn.executions_for(args.asset)]
+    print(json.dumps(record, indent=1, sort_keys=True, ensure_ascii=False))
+    return 0
+
+
+def cmd_rerender(args) -> int:
+    return finish(ops("rerender", asset_id=args.asset, force=args.force))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("deploy", help="deploy components from this repository")
+    p.add_argument("--component", action="append", metavar="NAME")
+    p.set_defaults(run=cmd_deploy)
+    p = sub.add_parser("verify", help="check the repository against the house rules")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rule", action="append", metavar="ID")
+    p.set_defaults(run=cmd_verify)
+    p = sub.add_parser("show-asset", help="print an asset's catalog record")
+    p.add_argument("--asset", required=True, metavar="ID")
+    p.add_argument("--metadata", action="store_true", help="print metadata values in full")
+    p.set_defaults(run=cmd_show_asset)
+    p = sub.add_parser("rerender", help="render an asset's renditions again")
+    p.add_argument("--asset", required=True, metavar="ID")
+    p.add_argument("--force", action="store_true", help="also when the asset is already in `rendering`")
+    p.set_defaults(run=cmd_rerender)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

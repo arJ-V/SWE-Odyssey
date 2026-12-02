@@ -1,0 +1,847 @@
+diff --git a/README.md b/README.md
+index 5fbe23e..566eefc 100644
+--- a/README.md
++++ b/README.md
+@@ -29,7 +29,7 @@ bin/claimctl deploy                       # everything (python3 deploy/deploy.py
+ bin/claimctl deploy --component workflow  # one component (python3 deploy/deploy.py --component workflow)
+ python3 deploy/deploy.py --list           # components in deploy order
+ bin/claimctl show-claim CLM-OPEN-0001     # a claim with its tasks, payouts, audit trail, executions
+-python3 tools/submit_claim.py --policy POL-HOME-0005 --amount 420.00 --wait 30
++python3 tools/submit_claim.py --policy POL-HOME-0005 --amount 420 --wait 30
+ ```
+ 
+ Changes ship through `deploy/deploy.py`: it packages each function from this repository, so what
+diff --git a/docs/adr/0001-routing-table.md b/docs/adr/0001-routing-table.md
+index 03c570e..3f49602 100644
+--- a/docs/adr/0001-routing-table.md
++++ b/docs/adr/0001-routing-table.md
+@@ -44,6 +44,8 @@ safety net, not a route to rely on.
+ - `claimctl verify` fails when the generated states in the file are not what the tables give
+   (`H1-machine-generated`), and when, for any line and fraud band, the amount bands do not run
+   from 0 upwards without a gap or an overlap (`H1-routing-table`).
+-- The three launch lines (auto, home, travel) take their amounts from the API as text. Their
+-  rules compare `amount_text`, the zero-padded form `cf-intake` keeps beside the amount, so that
+-  text compares in numeric order. The generator knows these lines by name.
++- Amounts are compared as numbers, for every line. The API only takes a JSON number as `amount`
++  (`model/api.yaml`), so that is what the workflow input carries. A numeric rule does not match an
++  amount that arrives as text; such a claim falls through to the safety net. (Until the pet line
++  was added, the three launch lines sent amounts as text and their rules compared a zero-padded
++  copy; that is gone.)
+diff --git a/docs/adr/0005-coverage-limits.md b/docs/adr/0005-coverage-limits.md
+index 18ccc91..825c6e6 100644
+--- a/docs/adr/0005-coverage-limits.md
++++ b/docs/adr/0005-coverage-limits.md
+@@ -18,6 +18,8 @@ then both passed the check.
+   writes the payout row. Nothing earlier in the workflow decides whether a payout fits.
+ - A payout that does not fit the annual limit is not made; the claim is `denied` with reason
+   `limit_exceeded`.
++- A line may also name a `per_claim_cap` (pet does). A claim above its policy's cap is paid up to
++  the cap; the claim keeps the amount that was claimed and the payout row shows what was paid.
+ 
+ ## Consequences
+ 
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 46a664b..eeee9be 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -48,13 +48,13 @@ by claim id and the claim's version).
+ the fields of the claim's line in `model/lines.yaml`:
+ 
+ ```json
+-{"policy_id": "POL-AUTO-0014", "line": "auto", "amount": "1250.00", "incident_date": "2026-02-11",
++{"policy_id": "POL-AUTO-0014", "line": "auto", "amount": 1250.00, "incident_date": "2026-02-11",
+  "vehicle_reg": "KX21 MNO", "description": "rear-ended at a junction"}
+ ```
+ 
+ It answers `201 {"claim_id", "state": "received", "upload": {...}}`; `upload` is a form for the
+ claim form document (see `runbooks/documents.md`). A request the model refuses gets
+-`400 {"error", "field", "message"}`. A client may choose the claim id (`claim_id`, `CLM-` followed
++`400 {"error", "field", "message"}`; `amount` is a JSON number, and text is refused. A client may choose the claim id (`claim_id`, `CLM-` followed
+ by capitals, digits and dashes); a second claim with the same id gets `409`. `payout_account` names
+ a bank account to pay this claim to instead of the policy's.
+ 
+diff --git a/docs/runbooks/documents.md b/docs/runbooks/documents.md
+index 1b0a444..6559bb4 100644
+--- a/docs/runbooks/documents.md
++++ b/docs/runbooks/documents.md
+@@ -21,7 +21,7 @@ an access key it knows. A browser-style form post names none and is answered wit
+ `Authorization` header; `tools/_client.py:post_form()` does that, and
+ 
+ ```sh
+-python3 tools/submit_claim.py --policy POL-HOME-0005 --amount 420.00 --attach claim-form.pdf
++python3 tools/submit_claim.py --policy POL-HOME-0005 --amount 420 --attach claim-form.pdf
+ ```
+ 
+ uses it. Requests signed in the usual way (the AWS CLI, boto3, presigned URLs) carry a key anyway.
+diff --git a/model/api.yaml b/model/api.yaml
+index bea9075..1e4de81 100644
+--- a/model/api.yaml
++++ b/model/api.yaml
+@@ -1,6 +1,6 @@
+ # Request bodies of ClaimsAPI, as cf-intake accepts them. See docs/architecture.md, "API".
+ #
+-# types: string | number | boolean | date (YYYY-MM-DD) | amount_text | claim_id
++# types: string | number | boolean | date (YYYY-MM-DD) | claim_id
+ # unknown_fields: ignore | reject. Fields that model/lines.yaml names for the claim's line are
+ # always known.
+ 
+@@ -10,7 +10,7 @@ submit_claim:
+   types:
+     policy_id: string
+     line: string
+-    amount: amount_text
++    amount: number
+     incident_date: date
+     description: string
+     claim_id: claim_id
+diff --git a/model/lines.yaml b/model/lines.yaml
+index 111dba6..d67375c 100644
+--- a/model/lines.yaml
++++ b/model/lines.yaml
+@@ -17,3 +17,9 @@ lines:
+     choices:
+       trip_type: [leisure, business]
+     checks: [incident_not_in_future]
++  pet:
++    limits: [annual_limit, per_claim_cap]
++    required: [species]
++    choices:
++      species: [dog, cat, other]
++    checks: [incident_not_in_future, incident_not_before_policy_start]
+diff --git a/services/intake/handler.py b/services/intake/handler.py
+index f9f3f96..50826f9 100644
+--- a/services/intake/handler.py
++++ b/services/intake/handler.py
+@@ -34,8 +34,7 @@ def submit(event) -> dict:
+ 
+     claim_id = fields.pop("claim_id", None) or "CLM-" + uuid.uuid4().hex[:12].upper()
+     fast_track = bool(fields.pop("fast_track", False))
+-    amount = str(fields.pop("amount")).strip()
+-    claim = dict(fields, claim_id=claim_id, amount=amount, amount_text=requests_model.padded(amount))
++    claim = dict(fields, claim_id=claim_id)
+     try:
+         claims.create(claim)
+     except claims.ClaimExists:
+diff --git a/services/intake/requests_model.py b/services/intake/requests_model.py
+index cbd97ad..536e794 100644
+--- a/services/intake/requests_model.py
++++ b/services/intake/requests_model.py
+@@ -8,7 +8,6 @@ from functools import lru_cache
+ 
+ from common import config, lines, yamlish
+ 
+-AMOUNT_TEXT = re.compile(r"^\d{1,10}(\.\d{1,2})?$")
+ CLAIM_ID = re.compile(r"^CLM-[A-Z0-9-]{4,40}$")
+ 
+ 
+@@ -17,12 +16,6 @@ def models() -> dict:
+     return yamlish.load(config.ROOT / "model" / "api.yaml")
+ 
+ 
+-def padded(amount: str) -> str:
+-    """The amount as fixed-width text, so that amounts compare as text: "0000001200.00"."""
+-    whole, _, cents = amount.partition(".")
+-    return f"{whole.rjust(10, '0')}.{cents.ljust(2, '0')}"
+-
+-
+ def _is(kind: str, value) -> bool:
+     if kind == "string":
+         return isinstance(value, str) and value.strip() != ""
+@@ -35,8 +28,6 @@ def _is(kind: str, value) -> bool:
+             return isinstance(value, str) and bool(date.fromisoformat(value))
+         except ValueError:
+             return False
+-    if kind == "amount_text":
+-        return not isinstance(value, bool) and isinstance(value, (str, int, float)) and bool(AMOUNT_TEXT.match(str(value).strip()))
+     if kind == "claim_id":
+         return isinstance(value, str) and bool(CLAIM_ID.match(value))
+     raise ValueError(f"model/api.yaml names an unknown type {kind!r}")
+diff --git a/services/payout/handler.py b/services/payout/handler.py
+index 86428dc..5866323 100644
+--- a/services/payout/handler.py
++++ b/services/payout/handler.py
+@@ -28,6 +28,10 @@ def pay(message: dict) -> None:
+         return
+     policy = policies.get(message["policy_id"])
+     amount = Decimal(str(message["amount"]))
++    cap = policies.limit(policy, "per_claim_cap")
++    if cap is not None and amount > cap:
++        log.info("%s: %s claimed, paying the per-claim cap of %s", claim["claim_id"], amount, cap)
++        amount = cap
+     limit = policies.limit(policy, "annual_limit")
+     if limit is not None and policies.paid_this_year(policy) + amount > limit:
+         claims.transition(claim["claim_id"], "denied", changes={"deny_reason": "limit_exceeded", "denied_by": "rules"},
+diff --git a/services/seed/policy_plans.json b/services/seed/policy_plans.json
+index a01f779..e000ee1 100644
+--- a/services/seed/policy_plans.json
++++ b/services/seed/policy_plans.json
+@@ -1,17 +1,73 @@
+ {
+   "auto": {
+     "count": 50,
+-    "limits": {"annual_limit": [20000, 35000, 50000]},
+-    "claim_fields": {"vehicle_reg": ["KX21 MNO", "LB70 RTV", "YD19 PLE", "WN68 HHJ"]}
++    "limits": {
++      "annual_limit": [
++        20000,
++        35000,
++        50000
++      ]
++    },
++    "claim_fields": {
++      "vehicle_reg": [
++        "KX21 MNO",
++        "LB70 RTV",
++        "YD19 PLE",
++        "WN68 HHJ"
++      ]
++    }
+   },
+   "home": {
+     "count": 50,
+-    "limits": {"annual_limit": [50000, 80000, 120000]},
++    "limits": {
++      "annual_limit": [
++        50000,
++        80000,
++        120000
++      ]
++    },
+     "claim_fields": {}
+   },
+   "travel": {
+     "count": 50,
+-    "limits": {"annual_limit": [5000, 8000]},
+-    "claim_fields": {"destination": ["PT", "JP", "MX", "NZ", "IS"], "trip_type": ["leisure", "business"]}
++    "limits": {
++      "annual_limit": [
++        5000,
++        8000
++      ]
++    },
++    "claim_fields": {
++      "destination": [
++        "PT",
++        "JP",
++        "MX",
++        "NZ",
++        "IS"
++      ],
++      "trip_type": [
++        "leisure",
++        "business"
++      ]
++    }
++  },
++  "pet": {
++    "count": 30,
++    "limits": {
++      "annual_limit": [
++        3000,
++        5000
++      ],
++      "per_claim_cap": [
++        1000,
++        1500
++      ]
++    },
++    "claim_fields": {
++      "species": [
++        "dog",
++        "cat",
++        "other"
++      ]
++    }
+   }
+ }
+diff --git a/services/validate/handler.py b/services/validate/handler.py
+index daa96c9..247f3fd 100644
+--- a/services/validate/handler.py
++++ b/services/validate/handler.py
+@@ -17,7 +17,14 @@ def incident_not_in_future(claim: dict, policy: dict) -> str | None:
+     return None
+ 
+ 
+-CHECKS = {"incident_not_in_future": incident_not_in_future}
++def incident_not_before_policy_start(claim: dict, policy: dict) -> str | None:
++    if date.fromisoformat(claim["incident_date"]) < date.fromisoformat(policy["start_date"]):
++        return "before_policy_start"
++    return None
++
++
++CHECKS = {"incident_not_in_future": incident_not_in_future,
++          "incident_not_before_policy_start": incident_not_before_policy_start}
+ 
+ 
+ def handler(event, context):
+diff --git a/tools/submit_claim.py b/tools/submit_claim.py
+index 7ff5be4..7613786 100755
+--- a/tools/submit_claim.py
++++ b/tools/submit_claim.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ """Submit a claim through the API, as a claimant's app would.
+ 
+-    submit_claim.py --policy POL-HOME-0005 --amount 420.00 [--line home] [--incident-date 2026-01-31]
++    submit_claim.py --policy POL-HOME-0005 --amount 420 [--line home] [--incident-date 2026-01-31]
+                     [--field key=value ...] [--attach claim-form.pdf] [--fast-track] [--wait SECONDS]
+ 
+ The line defaults to the policy's. --field adds the fields the line asks for (model/lines.yaml).
+@@ -28,7 +28,7 @@ SETTLED = ("in_review", "approved", "paid", "denied")
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     parser.add_argument("--policy", required=True)
+-    parser.add_argument("--amount", required=True)
++    parser.add_argument("--amount", required=True, type=float)
+     parser.add_argument("--line")
+     parser.add_argument("--incident-date", default=date.today().isoformat())
+     parser.add_argument("--description", default="")
+diff --git a/workflow/claim_machine.asl.json b/workflow/claim_machine.asl.json
+index 771ca8e..0b8f7a8 100644
+--- a/workflow/claim_machine.asl.json
++++ b/workflow/claim_machine.asl.json
+@@ -281,12 +281,12 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000001000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 1000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -306,12 +306,12 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000001000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 1000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -331,12 +331,12 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000001000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 1000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -352,12 +352,12 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000001000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 1000
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000010000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 10000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -377,12 +377,12 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000001000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 1000
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000010000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 10000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -402,12 +402,12 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000001000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 1000
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000010000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 10000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -423,8 +423,8 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000010000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -444,8 +444,8 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000010000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -465,8 +465,8 @@
+               "StringEquals": "auto"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000010000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -482,12 +482,12 @@
+               "StringEquals": "home"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000002500.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -507,12 +507,12 @@
+               "StringEquals": "home"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000002500.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -532,12 +532,12 @@
+               "StringEquals": "home"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000002500.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -553,8 +553,8 @@
+               "StringEquals": "home"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000002500.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -574,8 +574,8 @@
+               "StringEquals": "home"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000002500.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -595,8 +595,8 @@
+               "StringEquals": "home"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000002500.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -612,12 +612,12 @@
+               "StringEquals": "travel"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000003000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -637,12 +637,12 @@
+               "StringEquals": "travel"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000003000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -662,12 +662,12 @@
+               "StringEquals": "travel"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000000000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringLessThan": "0000003000.00"
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -683,8 +683,8 @@
+               "StringEquals": "travel"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000003000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 3000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -704,8 +704,8 @@
+               "StringEquals": "travel"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000003000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 3000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -725,8 +725,8 @@
+               "StringEquals": "travel"
+             },
+             {
+-              "Variable": "$.claim.amount_text",
+-              "StringGreaterThanEquals": "0000003000.00"
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 3000
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -734,6 +734,207 @@
+             }
+           ],
+           "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 200
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
++            }
++          ],
++          "Next": "RouteToAutoApprove"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 200
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 200
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.7
++            }
++          ],
++          "Next": "RouteToDeny_outside_auto_limits"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 200
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 200
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 200
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.7
++            }
++          ],
++          "Next": "RouteToDeny_outside_auto_limits"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
++            }
++          ],
++          "Next": "RouteToDeny_outside_auto_limits"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
++            }
++          ],
++          "Next": "RouteToDeny_outside_auto_limits"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "pet"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.7
++            }
++          ],
++          "Next": "RouteToDeny_outside_auto_limits"
+         }
+       ],
+       "Default": "RouteToReview_no_matching_rule"
+diff --git a/workflow/generator.py b/workflow/generator.py
+index 549c09b..c7cc981 100644
+--- a/workflow/generator.py
++++ b/workflow/generator.py
+@@ -22,11 +22,6 @@ BANDS = ("low", "medium", "high")
+ CHOICE_STATE = "RouteClaim"
+ UNMATCHED = {"route": "review", "reason": "no_matching_rule"}
+ 
+-# The three launch lines send their amount as text; their bands are compared on the zero-padded
+-# text that cf-intake keeps beside it.
+-TEXT_AMOUNT_LINES = ("auto", "home", "travel")
+-TEXT_WIDTH = 13      # "0000001000.00"
+-
+ 
+ class RoutingError(ValueError):
+     pass
+@@ -91,16 +86,8 @@ def _json_number(value: Decimal):
+     return int(value) if value == value.to_integral_value() else float(value)
+ 
+ 
+-def _padded(value: Decimal) -> str:
+-    return f"{value:.2f}".rjust(TEXT_WIDTH, "0")
+-
+-
+ def _amount_conditions(row: dict) -> list[dict]:
+-    if row["line"] in TEXT_AMOUNT_LINES:
+-        conditions = [{"Variable": "$.claim.amount_text", "StringGreaterThanEquals": _padded(row["amount_from"])}]
+-        if row["amount_to"] is not None:
+-            conditions.append({"Variable": "$.claim.amount_text", "StringLessThan": _padded(row["amount_to"])})
+-        return conditions
++    """Amounts are numbers in the workflow input; a comparison never matches an amount sent as text."""
+     conditions = [{"Variable": "$.claim.amount", "NumericGreaterThanEquals": _json_number(row["amount_from"])}]
+     if row["amount_to"] is not None:
+         conditions.append({"Variable": "$.claim.amount", "NumericLessThan": _json_number(row["amount_to"])})

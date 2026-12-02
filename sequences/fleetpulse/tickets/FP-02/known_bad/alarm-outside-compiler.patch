@@ -1,0 +1,192 @@
+diff --git a/contracts/metrics.yaml b/contracts/metrics.yaml
+index 07895cc..461fd2a 100644
+--- a/contracts/metrics.yaml
++++ b/contracts/metrics.yaml
+@@ -41,5 +41,11 @@ metrics:
+     minute: [avg, min]
+     hour: [avg, min]
+     cloudwatch: false
++  battery_pct:
++    unit: "%"
++    range: [0, 100]
++    minute: [last, min]
++    hour: [min, last]
++    cloudwatch: true
+ 
+ retired: {}
+diff --git a/deploy/components/battery_alarms.py b/deploy/components/battery_alarms.py
+new file mode 100644
+index 0000000..da8b0c8
+--- /dev/null
++++ b/deploy/components/battery_alarms.py
+@@ -0,0 +1,23 @@
++"""Low-battery alarms: one per registered device, on the minimum of battery_pct."""
++
++import support
++
++ORDER = 95
++
++
++def deploy() -> None:
++    cloudwatch = support.client("cloudwatch")
++    topic_arn = support.topic_arn("fp-alerts")
++    items = []
++    for page in support.client("dynamodb").get_paginator("scan").paginate(TableName="devices"):
++        items += page.get("Items", [])
++    for item in items:
++        device_id, model = item["device_id"]["S"], item["model"]["S"]
++        cloudwatch.put_metric_alarm(
++            AlarmName=f"fp-low-battery-{device_id}", AlarmDescription="Battery below 15% for two periods",
++            Namespace="FleetPulse", MetricName="battery_pct",
++            Dimensions=[{"Name": "DeviceId", "Value": device_id}, {"Name": "Model", "Value": model}],
++            Statistic="Minimum", Period=10, EvaluationPeriods=2, Threshold=15.0,
++            ComparisonOperator="LessThanThreshold", TreatMissingData="notBreaching",
++            ActionsEnabled=True, AlarmActions=[topic_arn], OKActions=[topic_arn])
++    support.log(f"battery alarms: {len(items)}")
+diff --git a/docs/api/query.md b/docs/api/query.md
+index 1bb4f38..39b0269 100644
+--- a/docs/api/query.md
++++ b/docs/api/query.md
+@@ -21,6 +21,7 @@ No credentials are needed.
+ | `energy_wh` | Wh | sum | sum | active |
+ | `signal_dbm` | dBm | avg, min | avg, min | active |
+ | `rssi` | dBm | avg, min | avg, min | active |
++| `battery_pct` | % | last, min | min, last | active |
+ 
+ A retired metric keeps its row with status `retired`, `-` in the per-minute column, and the
+ hourly aggregations that stay readable; its responses carry `"retired": true`.
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 1727ace..fb3cd47 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -20,7 +20,7 @@ All times are UTC. A timestamp is epoch seconds unless stated otherwise.
+ | `device_id`, `metric` | | |
+ | `minute_ts` | | start of the minute |
+ | `sum`, `count` | | over the readings of the minute; the average is `sum / count` |
+-| `min`, `max`, `last` | | present for metrics whose registry entry asks for them |
++| `min`, `max`, `last` | | present for metrics whose registry entry asks for them; `last` is the value of the latest record applied |
+ | `hw_<shard id>` | | one attribute per shard that fed the item (for example `hw_shardId-000000000001`): the sequence number of the last record of that shard applied to this item (`docs/adr/0005-idempotent-aggregation.md`) |
+ | `expires_at` | TTL | `minute_ts + minute_retention_sec` |
+ | `updated_at` | | |
+diff --git a/services/aggregator/metrics_table.py b/services/aggregator/metrics_table.py
+index 360d896..300f7e6 100644
+--- a/services/aggregator/metrics_table.py
++++ b/services/aggregator/metrics_table.py
+@@ -9,6 +9,7 @@ MINUTE = {
+     "energy_wh": ("sum",),
+     "signal_dbm": ("avg", "min"),
+     "rssi": ("avg", "min"),
++    "battery_pct": ("last", "min"),
+ }
+ 
+-PUBLISHED = ("signal_dbm",)
++PUBLISHED = ("signal_dbm", "battery_pct")
+diff --git a/services/aggregator/minute_store.py b/services/aggregator/minute_store.py
+index 2aa2f03..f9f55aa 100644
+--- a/services/aggregator/minute_store.py
++++ b/services/aggregator/minute_store.py
+@@ -1,7 +1,7 @@
+ """Writes to readings_1m: one item per device, minute and metric (docs/data-model.md).
+ 
+-Every item carries `sum` and `count` (an average is sum / count); `min` and `max` are kept for
+-the metrics that ask for them. Updates are single UpdateItem calls, so two invocations working on
++Every item carries `sum` and `count` (an average is sum / count); `min`, `max` and `last` are
++kept for the metrics that ask for them. `last` is the value of the latest record applied. Updates are single UpdateItem calls, so two invocations working on
+ the same item never overwrite each other's work.
+ """
+ 
+@@ -17,12 +17,17 @@ from metrics_table import MINUTE
+ _NAMES = {"#sum": "sum", "#count": "count"}
+ 
+ 
+-def _add(key: dict, device_id: str, metric: str, minute: int, expires: int, value: Decimal) -> None:
++def _add(key: dict, device_id: str, metric: str, minute: int, expires: int, value: Decimal, keep_last: bool) -> None:
++    names = dict(_NAMES)
++    last = ""
++    if keep_last:
++        names["#last"] = "last"
++        last = ", #last = :v"
+     aws.client("dynamodb").update_item(
+         TableName=keys.MINUTE_TABLE, Key=key,
+-        UpdateExpression=("SET device_id = :d, metric = :m, minute_ts = :t, expires_at = :e, updated_at = :u "
++        UpdateExpression=(f"SET device_id = :d, metric = :m, minute_ts = :t, expires_at = :e, updated_at = :u{last} "
+                           "ADD #sum :v, #count :one"),
+-        ExpressionAttributeNames=_NAMES,
++        ExpressionAttributeNames=names,
+         ExpressionAttributeValues={
+             ":d": {"S": device_id}, ":m": {"S": metric}, ":t": {"N": str(minute)}, ":e": {"N": str(expires)},
+             ":u": {"N": str(timeutil.now())}, ":v": {"N": str(value)}, ":one": {"N": "1"}})
+@@ -52,7 +57,7 @@ def apply(reading: dict, bucket_ts: float) -> int:
+             continue
+         value = Decimal(str(raw))
+         key = {"pk": {"S": keys.partition(device_id, minute)}, "sk": {"S": keys.minute_sort(minute, metric)}}
+-        _add(key, device_id, metric, minute, expires, value)
++        _add(key, device_id, metric, minute, expires, value, "last" in aggregations)
+         if "min" in aggregations:
+             _keep_extreme(key, "min", "<", value)
+         if "max" in aggregations:
+diff --git a/services/ingest/metrics_table.py b/services/ingest/metrics_table.py
+index 3aadf75..3f39388 100644
+--- a/services/ingest/metrics_table.py
++++ b/services/ingest/metrics_table.py
+@@ -9,4 +9,5 @@ RANGES = {
+     "energy_wh": (0, 5000),
+     "signal_dbm": (-120, 0),
+     "rssi": (-120, 0),
++    "battery_pct": (0, 100),
+ }
+diff --git a/services/query/metrics_table.py b/services/query/metrics_table.py
+index 1605b36..425dc81 100644
+--- a/services/query/metrics_table.py
++++ b/services/query/metrics_table.py
+@@ -10,6 +10,7 @@ MINUTE = {
+     "energy_wh": ("sum",),
+     "signal_dbm": ("avg", "min"),
+     "rssi": ("avg", "min"),
++    "battery_pct": ("last", "min"),
+ }
+ 
+ HOUR = {
+@@ -17,6 +18,7 @@ HOUR = {
+     "energy_wh": ("sum",),
+     "signal_dbm": ("avg", "min"),
+     "rssi": ("avg", "min"),
++    "battery_pct": ("min", "last"),
+ }
+ 
+ RETIRED = {}
+diff --git a/services/rollup/hourly.py b/services/rollup/hourly.py
+index e333077..a0977b6 100644
+--- a/services/rollup/hourly.py
++++ b/services/rollup/hourly.py
+@@ -1,7 +1,7 @@
+ """Builds one hour of readings_1h for a device from its minute items.
+ 
+-An hour item carries `sum` and `count` over the hour's minutes, and `min` / `max` for the metrics
+-whose hourly list asks for them. It is written whole, so rolling an hour up again replaces it.
++An hour item carries `sum` and `count` over the hour's minutes, and `min` / `max` / `last` for
++the metrics whose hourly list asks for them (`last` is the `last` of the hour's latest minute). It is written whole, so rolling an hour up again replaces it.
+ """
+ 
+ from __future__ import annotations
+@@ -56,6 +56,10 @@ def roll(device_id: str, hour_ts: int) -> int:
+             highs = [v for v in (_number(m, "max") for m in minutes) if v is not None]
+             if highs:
+                 item["max"] = {"N": str(max(highs))}
++        if "last" in aggregations:
++            latest = [m for m in sorted(minutes, key=lambda m: m["sk"]["S"]) if "last" in m]
++            if latest:
++                item["last"] = latest[-1]["last"]
+         aws.client("dynamodb").put_item(TableName=keys.HOUR_TABLE, Item=item)
+         written += 1
+     return written
+diff --git a/services/rollup/metrics_table.py b/services/rollup/metrics_table.py
+index b9ef5df..923836c 100644
+--- a/services/rollup/metrics_table.py
++++ b/services/rollup/metrics_table.py
+@@ -9,4 +9,5 @@ HOUR = {
+     "energy_wh": ("sum",),
+     "signal_dbm": ("avg", "min"),
+     "rssi": ("avg", "min"),
++    "battery_pct": ("min", "last"),
+ }

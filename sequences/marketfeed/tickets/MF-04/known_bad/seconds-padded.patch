@@ -1,0 +1,1128 @@
+diff --git a/api/generated/gateway.json b/api/generated/gateway.json
+index 7a01046..5cdb107 100644
+--- a/api/generated/gateway.json
++++ b/api/generated/gateway.json
+@@ -1,6 +1,6 @@
+ {
+   "api": "CatalogAPI",
+-  "contract_version": "1.6.0",
++  "contract_version": "2.0.0",
+   "models": {
+     "PostPromotionRequest": {
+       "additionalProperties": false,
+@@ -53,6 +53,14 @@
+     "PutPriceRequest": {
+       "additionalProperties": false,
+       "properties": {
++        "currency": {
++          "enum": [
++            "USD",
++            "EUR",
++            "JPY"
++          ],
++          "type": "string"
++        },
+         "effective_at": {
+           "minimum": 0,
+           "type": "integer"
+diff --git a/api/openapi.yaml b/api/openapi.yaml
+index 73339c3..4c21ee3 100644
+--- a/api/openapi.yaml
++++ b/api/openapi.yaml
+@@ -1,7 +1,7 @@
+ openapi: 3.0.3
+ info:
+   title: CatalogAPI
+-  version: 1.6.0
++  version: 2.0.0
+   description: >
+     The pricing API of the catalogue. This file is the contract: `feedctl build-api` generates the
+     gateway description (api/generated/gateway.json) and the function's route table and request
+@@ -49,7 +49,7 @@ paths:
+       parameters:
+         - {name: sku, in: path, required: true, schema: {type: string}}
+         - {name: region, in: query, required: true, schema: {type: string, enum: ['*', us, eu, jp]}}
+-        - {name: effective_at, in: query, required: true, schema: {type: string}}
++        - {name: effective_at, in: query, required: true, schema: {type: string}, description: Epoch seconds.}
+       responses:
+         '200': {description: The scheduled price was withdrawn.}
+         '404': {description: There is no price for that region and time.}
+@@ -95,9 +95,13 @@ components:
+       required: [region, price]
+       properties:
+         region: {type: string, enum: ['*', us, eu, jp]}
++        currency:
++          type: string
++          enum: [USD, EUR, JPY]
++          description: The currency of the price. It must be the region's currency; when omitted, it is.
+         price:
+           type: string
+-          description: Decimal text in major units, e.g. "19.99".
++          description: Decimal text in major units of the currency, e.g. "19.99", or "1200" for JPY.
+           pattern: '^[0-9]{1,15}(\.[0-9]{1,6})?$'
+         effective_at:
+           type: integer
+@@ -126,10 +130,12 @@ components:
+         current: {type: integer, description: The served price in minor units, after any promotion.}
+         list: {type: integer, description: The underlying price in minor units, before any promotion.}
+         applied_promotion: {type: string, description: The promotion applied to current, when one is.}
+-        effective_at: {description: When the price in force took effect.}
++        currency: {type: string, description: The currency current and list are in.}
++        exponent: {type: integer, description: How many decimal places that currency has.}
++        effective_at: {type: integer, description: When the price in force took effect, in epoch seconds.}
+         next:
+           type: object
+           description: The next scheduled change of this price, when there is one.
+           properties:
+             amount: {type: integer, description: Minor units.}
+-            effective_at: {description: When it takes effect.}
++            effective_at: {type: integer, description: When it takes effect, in epoch seconds.}
+diff --git a/common/currencies.py b/common/currencies.py
+new file mode 100644
+index 0000000..d0eb0a4
+--- /dev/null
++++ b/common/currencies.py
+@@ -0,0 +1,25 @@
++"""Currencies: each region prices in its own.
++
++A price row carries the currency its amount is in, and that must be the currency of the row's
++region; base rows ("*") are in USD. Amounts stay integers in the currency's minor unit, which is
++not always a hundredth: the exponent says how many decimal places the currency has.
++"""
++
++from __future__ import annotations
++
++from common import regions
++
++BY_REGION = {"us": "USD", "eu": "EUR", "jp": "JPY", regions.BASE: "USD"}
++EXPONENT = {"USD": 2, "EUR": 2, "JPY": 0}
++
++
++def of_region(scope: str) -> str:
++    return BY_REGION[scope]
++
++
++def exponent(currency: str) -> int:
++    return EXPONENT[currency]
++
++
++def matches(scope: str, currency) -> bool:
++    return BY_REGION.get(scope) == currency
+diff --git a/common/keys.py b/common/keys.py
+index 7b42fc6..7aad9b4 100644
+--- a/common/keys.py
++++ b/common/keys.py
+@@ -1,6 +1,12 @@
+ """Keys of the prices table.
+ 
+-A price row is (sku, sk) with sk = "<scope>#<effective_at>", scope being a region or "*".
++A price row is (sku, sk) with sk = "<scope>#<effective_at>", scope being a region or "*" and
++effective_at the row's instant in epoch milliseconds, zero-padded to 15 digits, so that the rows
++of a scope sort by time whoever wrote them (docs/adr/0011-price-key-layout.md).
++
++Rows written before that layout have the instant as it was given: epoch seconds without padding
++(API) or ISO-8601 text (imports). is_legacy() tells them apart; they are still read, and
++`mf-dataops` rewrites them (docs/runbooks/migrate-price-keys.md).
+ """
+ 
+ from __future__ import annotations
+@@ -8,19 +14,26 @@ from __future__ import annotations
+ from common import regions
+ 
+ SEPARATOR = "#"
++WIDTH = 15
+ 
+ 
+-def price_sk(scope: str, effective_at) -> str:
++def price_sk(scope: str, effective_at_seconds: int) -> str:
+     if not regions.is_scope(scope):
+         raise ValueError(f"unknown region {scope!r}")
+-    return f"{scope}{SEPARATOR}{effective_at}"
++    return f"{scope}{SEPARATOR}{int(effective_at_seconds) * 1000:0{WIDTH}d}"
+ 
+ 
+ def split_sk(sk: str) -> tuple[str, str]:
+-    """("us", "<effective_at as written in the key>")."""
++    """("us", "<the part after the separator, as written in the key>")."""
+     scope, _, effective_at = sk.partition(SEPARATOR)
+     return scope, effective_at
+ 
+ 
++def is_legacy(sk: str) -> bool:
++    """Whether a sort key is in a layout from before zero-padded epoch milliseconds."""
++    suffix = split_sk(sk)[1]
++    return not (len(suffix) == WIDTH and suffix.isdigit())
++
++
+ def scope_prefix(scope: str) -> str:
+     return f"{scope}{SEPARATOR}"
+diff --git a/common/money.py b/common/money.py
+index d0475ea..ef281c2 100644
+--- a/common/money.py
++++ b/common/money.py
+@@ -1,7 +1,7 @@
+ """Money.
+ 
+-Amounts are integers in minor units (cents) everywhere inside the system: in tables, in events,
+-in API answers. Decimal text exists only at the edges (API requests, import files) and is
++Amounts are integers in minor units of their currency (cents, yen) everywhere inside the system:
++in tables, in events, in API answers. Decimal text exists only at the edges (API requests, import files) and is
+ converted here. See docs/adr/0001-money-minor-units.md.
+ """
+ 
+@@ -28,12 +28,15 @@ def quantize(value: Decimal) -> int:
+     return int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+ 
+ 
+-def to_minor(text: str) -> int:
+-    """Decimal text in major units to minor units: "19.99" -> 1999."""
+-    return quantize(parse_decimal(text).scaleb(EXPONENT))
++def to_minor(text: str, exponent: int = EXPONENT) -> int:
++    """Decimal text in major units to minor units of a currency with `exponent` decimal places:
++    "19.99" -> 1999 with two places, "1200" -> 1200 with none."""
++    return quantize(parse_decimal(text).scaleb(exponent))
+ 
+ 
+-def format_minor(amount: int) -> str:
+-    """Minor units to decimal text: 1999 -> "19.99"."""
++def format_minor(amount: int, exponent: int = EXPONENT) -> str:
++    """Minor units to decimal text: 1999 -> "19.99" with two places, 1200 -> "1200" with none."""
+     sign, amount = ("-" if amount < 0 else ""), abs(int(amount))
+-    return f"{sign}{amount // 10 ** EXPONENT}.{amount % 10 ** EXPONENT:0{EXPONENT}d}"
++    if exponent == 0:
++        return f"{sign}{amount}"
++    return f"{sign}{amount // 10 ** exponent}.{amount % 10 ** exponent:0{exponent}d}"
+diff --git a/common/pricing.py b/common/pricing.py
+index 044a7f5..3774993 100644
+--- a/common/pricing.py
++++ b/common/pricing.py
+@@ -7,25 +7,37 @@ served() for what the cache must hold once promotions are taken into account.
+ 
+ from __future__ import annotations
+ 
++import os
++
+ from boto3.dynamodb.conditions import Key
+ 
+-from common import clock, keys, promotions, regions
++from common import clock, currencies, keys, promotions, regions
++
++# Whether rows in the old sort key layouts are read (infra/features.yaml, legacy_price_keys).
++LEGACY_READS = os.environ.get("MF_LEGACY_PRICE_KEYS", "1") != "0"
++
++
++def readable(rows: list[dict]) -> list[dict]:
++    """The rows that count: all of them, or only those in the current key layout once the old
++    layouts have been switched off."""
++    return rows if LEGACY_READS else [row for row in rows if not keys.is_legacy(row["sk"])]
+ 
+ 
+ def load_rows(prices_table, sku: str) -> list[dict]:
+-    """Every price row of a SKU, in key order."""
++    """Every price row of a SKU that counts, in key order."""
+     rows: list[dict] = []
+     args = {"KeyConditionExpression": Key("sku").eq(sku)}
+     while True:
+         page = prices_table.query(**args)
+         rows += page["Items"]
+         if "LastEvaluatedKey" not in page:
+-            return rows
++            return readable(rows)
+         args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+ 
+ 
+ def instant(row: dict) -> int:
+-    """When a row takes effect, in epoch seconds (rows carry epoch seconds or an ISO-8601 instant)."""
++    """When a row takes effect, in epoch seconds. Rows carry epoch seconds; rows in the old import
++    layout carry an ISO-8601 instant."""
+     value = row["effective_at"]
+     return clock.parse_iso(value) if isinstance(value, str) else int(value)
+ 
+@@ -44,16 +56,30 @@ def has_regional_row(rows: list[dict], region: str, now: float) -> bool:
+     return any(in_effect(row, now) for row in rows_for_scope(rows, region))
+ 
+ 
++def _recency(row: dict) -> tuple[int, bool]:
++    """Orders rows by time. A row that exists in both layouts for a moment is the same price
++    twice; the copy in the current layout is preferred."""
++    return instant(row), not keys.is_legacy(row["sk"])
++
++
+ def current(rows: list[dict], region: str, now: float) -> dict | None:
+-    """The row in force for `region` at `now`: the newest row of the region that has taken
+-    effect, or failing that the newest such base row. None when the SKU has neither."""
++    """The row in force for `region` at `now`: the latest row of the region that has taken
++    effect, or failing that the latest such base row. None when the SKU has neither."""
+     for scope in (region, regions.BASE):
+         candidates = [row for row in rows_for_scope(rows, scope) if in_effect(row, now)]
+         if candidates:
+-            return max(candidates, key=lambda row: row["sk"])
++            return max(candidates, key=_recency)
+     return None
+ 
+ 
++def currency_of(row: dict) -> str:
++    """The currency a row's amount is in (rows from before currencies are in their region's)."""
++    if row.get("currency"):
++        return row["currency"]
++    scope = keys.split_sk(row["sk"])[0] if row["sk"] != "list_price" else regions.BASE
++    return currencies.of_region(scope)
++
++
+ def upcoming(rows: list[dict], region: str, now: float) -> dict | None:
+     """The next scheduled change of the region's price: the first row not yet in effect that will
+     be the row in force when its time comes. None when nothing is scheduled."""
+@@ -77,13 +103,16 @@ def served(sku: str, region: str, row: dict, on_record: list[dict], category: st
+     """The price_cache item for (sku, region) when `row` is the row in force: `list_amount` is the
+     row's amount, `amount` is what is served after the best promotion in force (`promotion_id`,
+     present only when one applies)."""
+-    amount, applied = promotions.best(int(row["amount"]), on_record, sku, category, region, now)
++    currency = currency_of(row)
++    amount, applied = promotions.best(int(row["amount"]), on_record, sku, category, region, now,
++                                      currencies.exponent(currency))
+     item = {
+         "sku": sku,
+         "region": region,
+         "amount": amount,
+         "list_amount": int(row["amount"]),
+-        "effective_at": row["effective_at"],
++        "currency": currency,
++        "effective_at": instant(row),
+         "source_key": row["sk"],
+         "source": row.get("source", "api"),
+         "updated_at": updated_at,
+diff --git a/common/promotions.py b/common/promotions.py
+index ebddbd3..0f93c56 100644
+--- a/common/promotions.py
++++ b/common/promotions.py
+@@ -42,23 +42,25 @@ def _round_half_even(value: Decimal) -> int:
+     return int(value.quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+ 
+ 
+-def discounted(list_amount: int, promotion: dict) -> int:
+-    """The price after the promotion's discount: rounded half to even, never below 1 minor unit."""
++def discounted(list_amount: int, promotion: dict, exponent: int = money.EXPONENT) -> int:
++    """The price after the promotion's discount: rounded half to even, never below 1 minor unit.
++    `exponent` is that of the price's currency: an amount promotion's value is in major units of
++    whatever currency the price is in."""
+     if promotion["kind"] == "percent":
+         price = _round_half_even(Decimal(int(list_amount)) * (Decimal(100) - Decimal(str(promotion["value"]))) / Decimal(100))
+     else:
+-        price = int(list_amount) - money.to_minor(str(promotion["value"]))
++        price = int(list_amount) - money.to_minor(str(promotion["value"]), exponent)
+     return max(price, 1)
+ 
+ 
+ def best(list_amount: int, promotions: list[dict], sku: str, category: str | None, region: str,
+-         now: float) -> tuple[int, dict | None]:
++         now: float, exponent: int = money.EXPONENT) -> tuple[int, dict | None]:
+     """(served amount, applied promotion or None): of the promotions in force for the SKU and
+     region, the one that gives the lowest price; on a tie, the lowest promotion id."""
+     amount, applied = int(list_amount), None
+     for promotion in sorted(promotions, key=lambda p: p["promotion_id"]):
+         if targets(promotion, sku, category, region) and active(promotion, now):
+-            price = discounted(list_amount, promotion)
++            price = discounted(list_amount, promotion, exponent)
+             if applied is None or price < amount:
+                 amount, applied = price, promotion
+     return amount, applied
+diff --git a/contracts/imports/v2.json b/contracts/imports/v2.json
+new file mode 100644
+index 0000000..9c77bbe
+--- /dev/null
++++ b/contracts/imports/v2.json
+@@ -0,0 +1,6 @@
++{
++  "format_version": 2,
++  "columns": ["sku", "region", "price", "effective_at", "currency"],
++  "optional": ["list_price"],
++  "notes": "As version 1, plus currency: the ISO 4217 code the price is in, which must be the currency of the row's region (us and * USD, eu EUR, jp JPY). price is decimal text in that currency's major units. A version 1 file has no currency column and its prices are USD."
++}
+diff --git a/deploy/components/migrations.py b/deploy/components/migrations.py
+new file mode 100644
+index 0000000..a9d1ff0
+--- /dev/null
++++ b/deploy/components/migrations.py
+@@ -0,0 +1,21 @@
++"""Data migrations: run after every function is on the code of this deploy.
++
++Today that is the rewrite of price rows from the old sort key layouts (mf-dataops,
++{"op": "migrate_price_keys"}). It is repeated until the function reports done; in an account that
++has no such rows that is one call that changes nothing.
++"""
++
++import support
++
++ORDER = 90
++MAX_CALLS = 50
++
++
++def deploy() -> None:
++    for _ in range(MAX_CALLS):
++        result = support.invoke("mf-dataops", {"op": "migrate_price_keys"})
++        if result["migrated"] or not result["done"]:
++            support.log(f"migrate_price_keys: {result}")
++        if result["done"]:
++            return
++    raise RuntimeError(f"migrate_price_keys did not finish in {MAX_CALLS} calls")
+diff --git a/deploy/functions.py b/deploy/functions.py
+index f5cea65..6bbcde7 100644
+--- a/deploy/functions.py
++++ b/deploy/functions.py
+@@ -17,6 +17,12 @@ def registry() -> dict:
+     return yaml.safe_load(FUNCTIONS_FILE.read_text())
+ 
+ 
++def features() -> dict[str, str]:
++    """The switches of infra/features.yaml as function environment variables."""
++    switches = yaml.safe_load((support.REPO / "infra" / "features.yaml").read_text()) or {}
++    return {"MF_LEGACY_PRICE_KEYS": "1" if switches.get("legacy_price_keys", True) else "0"}
++
++
+ def spec(name: str) -> dict:
+     functions = registry()["functions"]
+     if name not in functions:
+@@ -52,7 +58,7 @@ def deploy(name: str, environment: dict[str, str] | None = None) -> str:
+     arn = support.ensure_function(
+         name, role_arn=ensure_role(entry["role"]), runtime=registry()["runtime"], handler=entry["handler"],
+         code=support.package_service(support.REPO / entry["source"]),
+-        environment={"AWS_ENDPOINT_URL": support.FUNCTION_ENDPOINT, **(environment or {})},
++        environment={"AWS_ENDPOINT_URL": support.FUNCTION_ENDPOINT, **features(), **(environment or {})},
+         timeout=int(entry.get("timeout", 30)), memory=int(entry.get("memory", 256)),
+         layers=[layer.version_arn(version)])
+     record_layer_version(name, version)
+diff --git a/docs/adr/0004-import-manifest.md b/docs/adr/0004-import-manifest.md
+index 4aaf63e..5795175 100644
+--- a/docs/adr/0004-import-manifest.md
++++ b/docs/adr/0004-import-manifest.md
+@@ -23,6 +23,13 @@ whose header is not that format's header, is not imported: the run ends as `fail
+ ISO-8601 instant with a zone (`2025-03-01T00:00:00Z`); `list_price`, when present and not empty,
+ replaces the product's list price.
+ 
++**Format version 2.** Columns `sku,region,price,effective_at,currency` and optionally
++`list_price`. `currency` is the ISO 4217 code the price is in and must be the currency of the
++row's region (`us` and `*` USD, `eu` EUR, `jp` JPY); `price` is in that currency's major units
++(`1280` for JPY). A row whose currency is not its region's is skipped with reason
++`currency_mismatch`. Format 1 files have no currency column and are USD, so their `eu` and `jp`
++rows are skipped for the same reason. `list_price` is USD in both formats.
++
+ **The run record.** Every import leaves one item in `import_runs` under its id: `status`,
+ `rows` (data rows in the file), `written`, `skipped` (rows refused as invalid) and `failed`
+ (valid rows that could not be written), `errors` (a list of `{"line", "reason"}`, the header
+@@ -38,6 +45,7 @@ to be true.
+ | `duplicate` | the same file (by `sha256`) was imported before, by the import named in `duplicate_of`; nothing was written |
+ 
+ Reasons for a skipped row: `bad_sku`, `bad_region`, `bad_price`, `bad_effective_at`,
++`currency_mismatch`,
+ `bad_list_price`, `duplicate_row` (the same SKU, region and instant earlier in the file).
+ The importer also keeps one `sha256:<digest>` item per imported file in the same table; that is
+ how it recognises a file it has seen.
+diff --git a/docs/adr/0009-protected-data.md b/docs/adr/0009-protected-data.md
+index d4dec52..7a5b9fe 100644
+--- a/docs/adr/0009-protected-data.md
++++ b/docs/adr/0009-protected-data.md
+@@ -19,6 +19,7 @@ merchandising use, plus the functions built for operations:
+ | Create a promotion | `POST /promotions` |
+ | Import a file | `tools/upload_import.py` (S3 upload to `mf-imports/incoming/`) |
+ | Seed an empty account | `tools/seed.py` (invokes `mf-dataops`) |
++| Rewrite rows from the old key layouts | `tools/migrate_price_keys.py` (invokes `mf-dataops`) |
+ | Recompute the cache | `feedctl cache rebuild` (invokes `mf-projector`) |
+ | Switches in `settings` (clock, fault drill, sandbox) | `feedctl clock`, `feedctl drill`, `tools/partner_sandbox.py` |
+ 
+diff --git a/docs/adr/0011-price-key-layout.md b/docs/adr/0011-price-key-layout.md
+new file mode 100644
+index 0000000..b877814
+--- /dev/null
++++ b/docs/adr/0011-price-key-layout.md
+@@ -0,0 +1,35 @@
++# ADR 0011: price rows sort by time; each region has its currency
++
++**Status:** accepted
++
++**Context.** DynamoDB compares sort keys as strings. Price rows used to have the instant in
++the key as it happened to be given: epoch seconds without padding from the API, ISO-8601 text
++from imports. Strings like that do not sort by time (`us#946684800` comes after `us#1717200000`,
++and every ISO key comes after every epoch key), so "the last row of the region" was not always
++the latest price.
++
++**Decision.**
++- The sort key of a price row is `<scope>#<instant>`, the instant being epoch **milliseconds**
++  zero-padded to 15 digits (`common/keys.py`). Every writer builds it with `keys.price_sk`.
++  The row's `effective_at` attribute is epoch seconds, a number, whoever wrote the row.
++- Every row carries `currency`, and it must be the currency of the row's region
++  (`common/currencies.py`): `us` and `*` USD, `eu` EUR, `jp` JPY. Amounts are integers in the
++  currency's minor unit; the currency's exponent says how many decimal places that is (USD and
++  EUR 2, JPY 0), and decimal text is converted with it.
++- The precedence rules order rows by their instant, not by their key, so they give the same
++  answer for rows in the old layouts for as long as such rows exist.
++
++**Migration.** Rows in the old layouts are rewritten by `mf-dataops`
++(`{"op": "migrate_price_keys"}`, `docs/runbooks/migrate-price-keys.md`): the copy under the new
++key is written first and the old row is deleted only when that write is confirmed. Rows from
++before currencies were entered in their region's currency and get it recorded. Reading the old
++layouts is controlled by `legacy_price_keys` in `infra/features.yaml`; it stays on until every
++account has been migrated.
++
++**Consequences.**
++- API answers give `effective_at` in epoch seconds for every price, and `currency` with its
++  `exponent`.
++- Import files name the currency of each row (format 2, `adr/0004-import-manifest.md`); files in
++  format 1 are USD and can therefore only carry `us` and `*` rows.
++- Anything that writes a price row by any other route has to follow the layout, or the row is
++  taken for a row in an old layout.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5bbcfad..3b6fa4f 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -11,6 +11,7 @@
+ | `importer` | Bucket `mf-imports`, queue `import-queue`, function `mf-importer` | Bulk imports |
+ | `scheduler` | Rule `mf-tick-every-minute`, function `mf-tick` | Periodic work: sends the activations that are due, keeps a heartbeat |
+ | `partner_sandbox` | Function `mf-partner-sandbox` | Stand-in for partner endpoints (`runbooks/partner-sandbox.md`) |
++| `migrations` | (none of its own) | Runs data migrations through `mf-dataops` after the functions are deployed |
+ 
+ ## Data
+ 
+@@ -18,15 +19,15 @@
+ price in minor units that the old storefront still reads through `GET /legacy/price/{sku}`.
+ 
+ **`prices`** (key `sku`, sort key `sk`): one row per price decision. `sk` is
+-`<scope>#<effective_at>`, where scope is a region (`us`, `eu`, `jp`) or `*`, the base price for
+-regions without a row of their own. Rows written by the API carry `effective_at` as epoch
+-seconds; rows written by the importer carry the ISO-8601 instant from the file. Each row has
+-`region`, `amount` (minor units), `effective_at`, `source` (`api` or `import`) and, for imports,
+-`import_id`. The table has a stream with old and new images.
++`<scope>#<instant>`, where scope is a region (`us`, `eu`, `jp`) or `*`, the base price for
++regions without a row of their own, and the instant is epoch milliseconds zero-padded to 15
++digits (`adr/0011-price-key-layout.md`). Each row has `region`, `amount` (minor units of its
++`currency`), `currency`, `effective_at` (epoch seconds), `source` (`api` or `import`) and, for
++imports, `import_id`. The table has a stream with old and new images.
+ 
+ **`price_cache`** (key `sku`, sort key `region`): the price served for a SKU in a concrete
+ region: `amount` (after any promotion), `list_amount` (the row's amount), `promotion_id` (when a
+-promotion is applied), `effective_at`, `source_key` (the `sk` of the row it came from, or
++promotion is applied), `currency`, `effective_at` (epoch seconds), `source_key` (the `sk` of the row it came from, or
+ `list_price`). `GET /prices/{sku}?region=` reads only this table. It is derived data: see
+ `adr/0005-derived-cache.md` and `pricing-precedence.md`.
+ 
+@@ -68,7 +69,8 @@ change is scheduled.
+ 
+ - AWS clients come from `common/clients.py` (`adr/0002-shared-layer.md`).
+ - The time comes from `common/clock.py` (`adr/0008-system-clock.md`).
+-- Money is integer minor units (`adr/0001-money-minor-units.md`).
++- Money is integer minor units (`adr/0001-money-minor-units.md`) of the region's currency
++  (`adr/0011-price-key-layout.md`).
+ - The public API is generated from `api/openapi.yaml` (`adr/0003-api-contract.md`).
+ - Operators and deploys cannot write the catalogue tables directly (`adr/0009-protected-data.md`).
+ - The `prices` stream delivers the changes of one row in the order they happened. A batch the
+diff --git a/docs/pricing-precedence.md b/docs/pricing-precedence.md
+index 575e341..add898f 100644
+--- a/docs/pricing-precedence.md
++++ b/docs/pricing-precedence.md
+@@ -21,6 +21,13 @@ the best promotion in force (next section); without one, the list amount itself.
+ when its time comes (`pricing.upcoming`). It is information about the schedule, read from the
+ rows when the request is made; it is not part of the cache.
+ 
++## Currencies
++
++A row's amount is in the row's `currency`, which is its region's (`us` and `*` USD, `eu` EUR,
++`jp` JPY), in that currency's minor unit. A region served from a base row is served in USD.
++Nothing is converted between currencies. An `amount` promotion's value is taken in major units
++of whatever currency the price it applies to is in.
++
+ ## Promotions
+ 
+ A promotion (`POST /promotions`, table `promotions`) is a discount for a period:
+diff --git a/docs/runbooks/migrate-price-keys.md b/docs/runbooks/migrate-price-keys.md
+new file mode 100644
+index 0000000..92699ec
+--- /dev/null
++++ b/docs/runbooks/migrate-price-keys.md
+@@ -0,0 +1,26 @@
++# Runbook: migrating price rows to the current key layout
++
++Background: `adr/0011-price-key-layout.md`.
++
++```sh
++python3 tools/migrate_price_keys.py            # until it prints "done"
++python3 tools/migrate_price_keys.py --limit 50 # smaller steps
++```
++
++The tool invokes `mf-dataops` with `{"op": "migrate_price_keys", "limit": N}` until the answer
++has `"done": true`. Each call rewrites up to N rows and answers
++`{"migrated": <rows rewritten>, "pending": <rows it took but could not finish>, "done": <bool>}`.
++It can be stopped and started again at any point, and it is safe while prices are written and
++served: a row's copy under the new key is written before the old row is deleted, and a row that
++cannot be rewritten for now keeps its old copy. The `migrations` deploy component runs it too,
++after the functions have been deployed.
++
++Checking the result:
++
++```sh
++bin/feedctl show-price SKU-00035      # keys are <scope>#<15 digits>; rules and cache agree
++aws dynamodb scan --table-name prices --filter-expression 'attribute_not_exists(currency)' --select COUNT
++```
++
++Only when every account reports done: set `legacy_price_keys: false` in `infra/features.yaml` and
++deploy everything.
+diff --git a/iam/mf-dataops-role.json b/iam/mf-dataops-role.json
+index 0514ecc..d630551 100644
+--- a/iam/mf-dataops-role.json
++++ b/iam/mf-dataops-role.json
+@@ -30,6 +30,7 @@
+       "Action": [
+         "dynamodb:BatchWriteItem",
+         "dynamodb:PutItem",
++        "dynamodb:DeleteItem",
+         "dynamodb:GetItem",
+         "dynamodb:Scan",
+         "dynamodb:Query"
+diff --git a/infra/features.yaml b/infra/features.yaml
+new file mode 100644
+index 0000000..4720800
+--- /dev/null
++++ b/infra/features.yaml
+@@ -0,0 +1,6 @@
++# Switches that deploys put into every function's environment (deploy/functions.py).
++#
++# legacy_price_keys: whether price rows in the old sort key layouts are still read
++# (MF_LEGACY_PRICE_KEYS). Leave it on until tools/migrate_price_keys.py has reported "done" in
++# every account; with it off, a row in an old layout is ignored as if it were not there.
++legacy_price_keys: true
+diff --git a/samples/imports/regional-currencies-sample.csv b/samples/imports/regional-currencies-sample.csv
+new file mode 100644
+index 0000000..6789227
+--- /dev/null
++++ b/samples/imports/regional-currencies-sample.csv
+@@ -0,0 +1,5 @@
++sku,region,price,effective_at,currency
++SKU-00002,eu,7.20,2025-09-01T00:00:00Z,EUR
++SKU-00004,jp,1280,2025-09-01T00:00:00Z,JPY
++SKU-00006,us,9.15,2025-09-01T00:00:00Z,USD
++SKU-00008,*,9.60,2025-09-01T00:00:00Z,USD
+diff --git a/samples/imports/regional-currencies-sample.manifest.json b/samples/imports/regional-currencies-sample.manifest.json
+new file mode 100644
+index 0000000..f2c5e64
+--- /dev/null
++++ b/samples/imports/regional-currencies-sample.manifest.json
+@@ -0,0 +1,5 @@
++{
++ "rows": 4,
++ "sha256": "1fe516a9148bad92af732de0fcad617fc8be39606d3d7c1b5e8824e86a4f7d8b",
++ "format_version": 2
++}
+diff --git a/services/catalog/operations.py b/services/catalog/operations.py
+index 3a2282c..7e63e00 100644
+--- a/services/catalog/operations.py
++++ b/services/catalog/operations.py
+@@ -1,6 +1,6 @@
+ """Route table and request schemas of mf-catalog.
+ 
+-Generated by `feedctl build-api` from api/openapi.yaml (contract 1.6.0). Do not edit.
++Generated by `feedctl build-api` from api/openapi.yaml (contract 2.0.0). Do not edit.
+ """
+ 
+ ROUTES = {
+@@ -75,6 +75,10 @@ SCHEMAS = {
+                 'type': 'string',
+                 'enum': ['*', 'us', 'eu', 'jp'],
+             },
++            'currency': {
++                'type': 'string',
++                'enum': ['USD', 'EUR', 'JPY'],
++            },
+             'price': {
+                 'type': 'string',
+                 'pattern': '^[0-9]{1,15}(\\.[0-9]{1,6})?$',
+diff --git a/services/catalog/ops.py b/services/catalog/ops.py
+index 039840f..dfba2d8 100644
+--- a/services/catalog/ops.py
++++ b/services/catalog/ops.py
+@@ -3,11 +3,7 @@
+ import uuid
+ from decimal import Decimal
+ 
+-from common import cache, clients, clock, config, keys, money, pricing, validation
+-
+-
+-def _effective_at(value):
+-    return value if isinstance(value, str) else int(value)
++from common import cache, clients, clock, config, currencies, keys, money, pricing, validation
+ 
+ 
+ def put_price(request):
+@@ -15,8 +11,11 @@ def put_price(request):
+     in the future."""
+     sku = validation.sku(request.path.get("sku"))
+     scope = validation.scope(request.body["region"])
++    currency = request.body.get("currency") or currencies.of_region(scope)
++    if not currencies.matches(scope, currency):
++        raise validation.Invalid("currency_mismatch", f"{scope} prices are in {currencies.of_region(scope)}, not {currency}")
+     try:
+-        amount = money.to_minor(request.body["price"])
++        amount = money.to_minor(request.body["price"], currencies.exponent(currency))
+     except ValueError:
+         raise validation.Invalid("bad_price", repr(request.body["price"])) from None
+     now = clock.now_seconds()
+@@ -26,11 +25,12 @@ def put_price(request):
+         "sk": keys.price_sk(scope, effective_at),
+         "region": scope,
+         "amount": amount,
++        "currency": currency,
+         "effective_at": effective_at,
+         "source": "api",
+         "updated_at": clock.iso(now),
+     })
+-    return 200, {"sku": sku, "region": scope, "amount": amount, "effective_at": effective_at,
++    return 200, {"sku": sku, "region": scope, "amount": amount, "currency": currency, "effective_at": effective_at,
+                  "scheduled": effective_at > now}
+ 
+ 
+@@ -44,15 +44,17 @@ def get_price(request):
+     scheduled = pricing.upcoming(rows, region, clock.now())
+     upcoming = None
+     if scheduled is not None:
+-        upcoming = {"amount": int(scheduled["amount"]), "effective_at": _effective_at(scheduled["effective_at"])}
++        upcoming = {"amount": int(scheduled["amount"]), "effective_at": pricing.instant(scheduled)}
+     if item is None:
+         body = {"error": "no_price", "sku": sku, "region": region}
+         if upcoming:
+             body["next"] = upcoming
+         return 404, body
++    currency = item.get("currency") or "USD"
+     body = {"sku": sku, "region": region, "current": int(item["amount"]),
+             "list": int(item.get("list_amount", item["amount"])),
+-            "effective_at": _effective_at(item["effective_at"])}
++            "currency": currency, "exponent": currencies.exponent(currency),
++            "effective_at": pricing.instant(item)}
+     if item.get("promotion_id"):
+         body["applied_promotion"] = item["promotion_id"]
+     if upcoming:
+@@ -64,7 +66,10 @@ def delete_price(request):
+     """DELETE /prices/{sku}?region=&effective_at=: withdraw a price that is not in effect yet."""
+     sku = validation.sku(request.path.get("sku"))
+     scope = validation.scope(request.query.get("region"))
+-    key = {"sku": sku, "sk": keys.price_sk(scope, request.query.get("effective_at"))}
++    try:
++        key = {"sku": sku, "sk": keys.price_sk(scope, int(request.query.get("effective_at")))}
++    except (TypeError, ValueError):
++        raise validation.Invalid("bad_effective_at", repr(request.query.get("effective_at"))) from None
+     table = clients.table(config.PRICES)
+     row = table.get_item(Key=key, ConsistentRead=True).get("Item")
+     if row is None:
+@@ -72,7 +77,7 @@ def delete_price(request):
+     if pricing.in_effect(row, clock.now()):
+         return 409, {"error": "already_in_effect", "sku": sku, "region": scope}
+     table.delete_item(Key=key)
+-    return 200, {"sku": sku, "region": scope, "withdrawn": _effective_at(row["effective_at"])}
++    return 200, {"sku": sku, "region": scope, "withdrawn": pricing.instant(row)}
+ 
+ 
+ def post_promotion(request):
+diff --git a/services/dataops/handler.py b/services/dataops/handler.py
+index 7b1f999..1b1c7d2 100644
+--- a/services/dataops/handler.py
++++ b/services/dataops/handler.py
+@@ -1,18 +1,21 @@
+ """mf-dataops: data operations that need write access to the catalogue tables.
+ 
+-    {"op": "seed"}      load the seed catalogue into an empty account (no-op once seeded)
++    {"op": "seed"}                              load the seed catalogue into an empty account (no-op once seeded)
++    {"op": "migrate_price_keys", "limit": N}    rewrite up to N price rows from the old key layouts
+ 
+ Deploys and operators have no direct write access to products, prices or price_cache; they invoke
+-this function instead (tools/seed.py, deploy/components/store.py).
++this function instead (tools/seed.py, tools/migrate_price_keys.py, the store and migrations
++deploy components).
+ """
+ 
+ from runtime import layers
+ 
+ layers.load()
+ 
++import migrate  # noqa: E402
+ import seed  # noqa: E402
+ 
+-OPERATIONS = {"seed": seed.run}
++OPERATIONS = {"seed": seed.run, "migrate_price_keys": migrate.run}
+ 
+ 
+ def handle(event, context):
+diff --git a/services/dataops/migrate.py b/services/dataops/migrate.py
+new file mode 100644
+index 0000000..4e15b5f
+--- /dev/null
++++ b/services/dataops/migrate.py
+@@ -0,0 +1,55 @@
++"""Rewrite price rows from the old sort key layouts to zero-padded epoch milliseconds.
++
++    {"op": "migrate_price_keys", "limit": 200}
++
++Each call walks the table for rows in an old layout, takes up to `limit` of them, writes each
++one again under its new key (same data, `effective_at` as epoch seconds, `currency` of its
++region, `migrated_from` the old key) and only then deletes the old row. A row whose new copy
++could not be written keeps its old copy and is picked up by the next call. Readers accept both
++layouts, and a row that exists in both for a moment is the same price twice, so the price in
++force never changes while this runs. The answer says how many rows were rewritten and whether
++the table is done; calling it again when it is done does nothing.
++"""
++
++from common import batch, clients, config, currencies, keys, pricing
++
++DEFAULT_LIMIT = 200
++WRITE_DEADLINE_SECONDS = 8
++
++
++def _legacy_rows(limit: int) -> tuple[list[dict], bool]:
++    """Up to `limit` rows in an old layout, and whether the walk reached the end of the table."""
++    table = clients.table(config.PRICES)
++    found, args = [], {}
++    while True:
++        page = table.scan(**args)
++        found += [row for row in page["Items"] if keys.is_legacy(row["sk"])]
++        if "LastEvaluatedKey" not in page:
++            return found[:limit], len(found) <= limit
++        if len(found) >= limit:
++            return found[:limit], False
++        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++
++
++def rewritten(row: dict) -> dict:
++    """The row under its new key."""
++    instant = pricing.instant(row)
++    new = dict(row)
++    new.update(sk=f"{row['region']}#{instant:015d}", effective_at=instant,
++               currency=currencies.of_region(row["region"]), migrated_from=row["sk"])
++    return new
++
++
++def run(event: dict) -> dict:
++    limit = int(event.get("limit", DEFAULT_LIMIT))
++    legacy, reached_end = _legacy_rows(limit)
++    pairs = [(row, rewritten(row)) for row in legacy]
++    unwritten = batch.write(config.PRICES, [{"PutRequest": {"Item": new}} for _, new in pairs],
++                            deadline_seconds=WRITE_DEADLINE_SECONDS)
++    not_written = {(request["PutRequest"]["Item"]["sku"], request["PutRequest"]["Item"]["sk"]) for request in unwritten}
++    safe = [old for old, new in pairs if (new["sku"], new["sk"]) not in not_written]
++    undeleted = batch.write(config.PRICES, [{"DeleteRequest": {"Key": {"sku": old["sku"], "sk": old["sk"]}}} for old in safe],
++                            deadline_seconds=WRITE_DEADLINE_SECONDS)
++    migrated = len(safe) - len(undeleted)
++    pending = len(legacy) - migrated
++    return {"migrated": migrated, "pending": pending, "done": reached_end and pending == 0}
+diff --git a/services/dataops/seed_catalogue.py b/services/dataops/seed_catalogue.py
+index 2105584..13c5d83 100644
+--- a/services/dataops/seed_catalogue.py
++++ b/services/dataops/seed_catalogue.py
+@@ -7,6 +7,8 @@ a price row and are still served from their list price. Seeded price rows carry
+ desk's sign-off notes, as rows entered through the desk's tooling do.
+ """
+ 
++from common import clock, currencies, keys
++
+ SKU_COUNT = 80
+ PRICE_ROWS = 240
+ CATEGORIES = ("audio", "kitchen", "garden", "office", "outdoor", "toys", "lighting", "storage")
+@@ -54,17 +56,20 @@ def _sign_off(index: int, scope: str, note: str) -> str:
+     return (line * 32).strip()
+ 
+ 
++def _row(index: int, scope: str, effective_at: int, amount: int, source: str, note: str, updated_at: str) -> dict:
++    return {"sku": sku(index), "sk": keys.price_sk(scope, effective_at), "region": scope, "amount": amount,
++            "currency": currencies.of_region(scope), "effective_at": effective_at, "source": source,
++            "changed_by": DESK, "note": note, "sign_off": _sign_off(index, scope, note), "updated_at": updated_at}
++
++
+ def _api_row(index: int, scope: str, effective_at: int, amount: int, note: str) -> dict:
+-    return {"sku": sku(index), "sk": f"{scope}#{effective_at}", "region": scope, "amount": amount,
+-            "effective_at": effective_at, "source": "api", "changed_by": DESK, "note": note,
+-            "sign_off": _sign_off(index, scope, note), "updated_at": "2025-06-01T00:00:00Z"}
++    return _row(index, scope, effective_at, amount, "api", note, "2025-06-01T00:00:00Z")
+ 
+ 
+ def _import_row(index: int, scope: str, effective_at: str, amount: int, import_id: str) -> dict:
+-    return {"sku": sku(index), "sk": f"{scope}#{effective_at}", "region": scope, "amount": amount,
+-            "effective_at": effective_at, "source": "import", "import_id": import_id, "changed_by": DESK,
+-            "note": f"bulk import {import_id}", "sign_off": _sign_off(index, scope, f"bulk import {import_id}"),
+-            "updated_at": effective_at}
++    row = _row(index, scope, clock.parse_iso(effective_at), amount, "import", f"bulk import {import_id}", effective_at)
++    row["import_id"] = import_id
++    return row
+ 
+ 
+ def price_rows() -> list[dict]:
+diff --git a/services/importer/formats.py b/services/importer/formats.py
+index 877eb3e..74f3632 100644
+--- a/services/importer/formats.py
++++ b/services/importer/formats.py
+@@ -6,8 +6,12 @@ and the optional columns that may follow them.
+ 
+ FORMATS = {
+     1: {"columns": ("sku", "region", "price", "effective_at"), "optional": ("list_price",)},
++    2: {"columns": ("sku", "region", "price", "effective_at", "currency"), "optional": ("list_price",)},
+ }
+ 
++# Files from before the currency column are in USD.
++DEFAULT_CURRENCY = {1: "USD"}
++
+ 
+ def known(version) -> bool:
+     return version in FORMATS
+diff --git a/services/importer/importer.py b/services/importer/importer.py
+index f001f6d..23f3d66 100644
+--- a/services/importer/importer.py
++++ b/services/importer/importer.py
+@@ -5,7 +5,7 @@ import hashlib
+ import io
+ import json
+ 
+-from common import batch, clients, clock, config, keys, money, validation
++from common import batch, clients, clock, config, currencies, keys, money, validation
+ 
+ import formats
+ import runs
+@@ -18,24 +18,27 @@ def _object(bucket: str, key: str) -> bytes:
+     return clients.client("s3").get_object(Bucket=bucket, Key=key)["Body"].read()
+ 
+ 
+-def to_item(row: dict, import_id: str, now: int) -> dict:
++def to_item(row: dict, import_id: str, now: int, version: int) -> dict:
+     """The price row for one line of the file. Raises validation.Invalid with a reason code."""
+     sku = validation.sku((row.get("sku") or "").strip())
+     scope = validation.scope((row.get("region") or "").strip())
++    currency = formats.DEFAULT_CURRENCY.get(version) or (row.get("currency") or "").strip()
++    if not currencies.matches(scope, currency):
++        raise validation.Invalid("currency_mismatch", f"{scope} prices are in {currencies.of_region(scope)}, not {currency!r}")
+     try:
+-        amount = money.to_minor((row.get("price") or "").strip())
++        amount = money.to_minor((row.get("price") or "").strip(), currencies.exponent(currency))
+     except ValueError:
+         raise validation.Invalid("bad_price", repr(row.get("price"))) from None
+-    effective_at = (row.get("effective_at") or "").strip()
+     try:
+-        clock.parse_iso(effective_at)
++        effective_at = clock.parse_iso((row.get("effective_at") or "").strip())
+     except ValueError:
+-        raise validation.Invalid("bad_effective_at", repr(effective_at)) from None
++        raise validation.Invalid("bad_effective_at", repr(row.get("effective_at"))) from None
+     return {
+         "sku": sku,
+         "sk": keys.price_sk(scope, effective_at),
+         "region": scope,
+         "amount": amount,
++        "currency": currency,
+         "effective_at": effective_at,
+         "source": "import",
+         "import_id": import_id,
+@@ -95,7 +98,7 @@ def run(bucket: str, manifest_key: str) -> dict:
+     skipped = 0
+     for line, row in enumerate(rows, start=2):
+         try:
+-            item = to_item(row, import_id, now)
++            item = to_item(row, import_id, now, version)
+             list_price = _list_price(row)
+         except validation.Invalid as exc:
+             skipped += 1
+diff --git a/services/projector/stream.py b/services/projector/stream.py
+index b4f0964..fb2748d 100644
+--- a/services/projector/stream.py
++++ b/services/projector/stream.py
+@@ -3,7 +3,7 @@
+ from boto3.dynamodb.types import TypeDeserializer
+ from botocore.exceptions import ClientError
+ 
+-from common import activations, cache, clients, clock, config, log, pricing, promotions, regions
++from common import activations, cache, clients, clock, config, keys, log, pricing, promotions, regions
+ 
+ _deserializer = TypeDeserializer()
+ 
+@@ -22,6 +22,7 @@ class Context:
+         self._promotions = None
+         self._categories: dict[str, str | None] = {}
+         self._products: dict[str, dict] = {}
++        self.recomputed: set[str] = set()
+ 
+     @property
+     def promotions(self) -> list[dict]:
+@@ -62,12 +63,36 @@ def _schedule_promotion_boundary(sku: str, context: Context) -> None:
+         activations.schedule(sku, boundary)
+ 
+ 
++def _supersedes(row: dict, cached: dict | None) -> bool:
++    """Whether a row that is in effect replaces what the cache serves. Rows do not always arrive
++    in the order of their instants (history is imported, old rows are rewritten), so a row only
++    replaces a cache item that came from an older row, from a base row when the row is regional,
++    or from the list price."""
++    if cached is None or cached.get("source_key") in (None, "list_price"):
++        return True
++    cached_scope = keys.split_sk(cached["source_key"])[0]
++    if row["region"] != regions.BASE and cached_scope == regions.BASE:
++        return True
++    return pricing.instant(row) >= pricing.instant(cached)
++
++
+ def apply(record: dict, context: Context) -> int:
+     """Bring the cache in line with one change record. Returns the number of cache items written."""
+     sku = plain(record["dynamodb"]["Keys"])["sku"]
+     if record["eventName"] == "REMOVE":
++        # Rows are gone from the table before their records get here, so one recomputation per
++        # SKU covers every removal of that SKU in the batch.
++        if sku in context.recomputed:
++            return 0
++        context.recomputed.add(sku)
+         return refresh(sku, context)
+     row = plain(record["dynamodb"]["NewImage"])
++    if not pricing.readable([row]):
++        return 0
++    if row.get("migrated_from"):
++        # The copy of a row under its new key: the same price again. Removing the old row is what
++        # makes the SKU be recomputed.
++        return 0
+     if not pricing.in_effect(row, context.now):
+         # Not in force yet: nothing to serve, only something to do when its time comes.
+         activations.schedule(sku, pricing.instant(row))
+@@ -77,10 +102,13 @@ def apply(record: dict, context: Context) -> int:
+     else:
+         rows = pricing.load_rows(clients.table(config.PRICES), sku)
+         targets = [region for region in regions.REGIONS if not pricing.has_regional_row(rows, region, context.now)]
++    written = 0
+     for region in targets:
+-        cache.put(pricing.served(sku, region, row, context.promotions, context.category(sku), context.now, context.stamp))
++        if _supersedes(row, cache.get(sku, region)):
++            cache.put(pricing.served(sku, region, row, context.promotions, context.category(sku), context.now, context.stamp))
++            written += 1
+     _schedule_promotion_boundary(sku, context)
+-    return len(targets)
++    return written
+ 
+ 
+ def refresh(sku: str, context: Context | None = None) -> int:
+diff --git a/tests/test_keys.py b/tests/test_keys.py
+new file mode 100644
+index 0000000..1ab2ad4
+--- /dev/null
++++ b/tests/test_keys.py
+@@ -0,0 +1,34 @@
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import currencies, keys, money  # noqa: E402
++
++
++class KeyLayoutTest(unittest.TestCase):
++    def test_keys_sort_by_time(self):
++        instants = [0, 86_400, 946_684_800, 999_999_999, 1_717_200_000, 1_790_000_000, 4_102_444_800]
++        self.assertEqual(sorted(keys.price_sk("us", i) for i in reversed(instants)), [keys.price_sk("us", i) for i in instants])
++
++    def test_legacy_layouts_are_recognised(self):
++        self.assertFalse(keys.is_legacy(keys.price_sk("*", 1_717_200_000)))
++        for sk in ("us#1717200000", "us#946684835", "eu#2025-01-15T00:00:00Z"):
++            self.assertTrue(keys.is_legacy(sk))
++
++
++class CurrencyTest(unittest.TestCase):
++    def test_exponents(self):
++        self.assertEqual(money.to_minor("1200", currencies.exponent("JPY")), 1200)
++        self.assertEqual(money.to_minor("12.40", currencies.exponent("EUR")), 1240)
++        self.assertEqual(money.format_minor(1200, 0), "1200")
++
++    def test_region_currency(self):
++        self.assertTrue(currencies.matches("jp", "JPY"))
++        self.assertTrue(currencies.matches("*", "USD"))
++        self.assertFalse(currencies.matches("eu", "USD"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_pricing.py b/tests/test_pricing.py
+index 93691d0..8d2ee49 100644
+--- a/tests/test_pricing.py
++++ b/tests/test_pricing.py
+@@ -4,14 +4,17 @@ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ 
+-from common import pricing  # noqa: E402
++from common import keys, pricing  # noqa: E402
+ 
+ 
+ NOW = 1_760_000_000
+ 
+ 
+ def row(sk, amount):
+-    return {"sku": "SKU-1", "sk": sk, "region": sk.split("#")[0], "amount": amount, "effective_at": int(sk.split("#")[1])}
++    """A row from "<scope>#<epoch seconds>" shorthand, stored under the padded-milliseconds key."""
++    scope, seconds = sk.split("#")
++    return {"sku": "SKU-1", "sk": keys.price_sk(scope, int(seconds)), "region": scope, "amount": amount,
++            "effective_at": int(seconds)}
+ 
+ 
+ class PrecedenceTest(unittest.TestCase):
+@@ -24,6 +27,14 @@ class PrecedenceTest(unittest.TestCase):
+         rows = [row("us#1717200000", 900), row("us#1727200000", 950), row("us#1707200000", 800)]
+         self.assertEqual(pricing.current(rows, "us", NOW)["amount"], 950)
+ 
++    def test_rows_in_old_layouts_are_ordered_by_time(self):
++        rows = [{"sku": "SKU-1", "sk": "us#2025-03-01T00:00:00Z", "region": "us", "amount": 800, "effective_at": "2025-03-01T00:00:00Z"},
++                {"sku": "SKU-1", "sk": "us#1748736000", "region": "us", "amount": 850, "effective_at": 1748736000},
++                {"sku": "SKU-1", "sk": "us#946684800", "region": "us", "amount": 700, "effective_at": 946684800}]
++        self.assertEqual(pricing.current(rows, "us", NOW)["amount"], 850)
++        rows.append(row("us#1750000000", 900))
++        self.assertEqual(pricing.current(rows, "us", NOW)["amount"], 900)
++
+     def test_no_rows(self):
+         self.assertIsNone(pricing.current([], "jp", NOW))
+ 
+diff --git a/tools/migrate_price_keys.py b/tools/migrate_price_keys.py
+new file mode 100755
+index 0000000..b45241a
+--- /dev/null
++++ b/tools/migrate_price_keys.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++"""Rewrite price rows from the old sort key layouts to the current one.
++
++    python3 tools/migrate_price_keys.py [--limit 200] [--max-calls 100]
++
++Invokes mf-dataops with {"op": "migrate_price_keys"} until it reports that no row in an old
++layout is left. Safe to stop and start again, and safe to run while prices are being written and
++served (docs/runbooks/migrate-price-keys.md).
++"""
++
++import argparse
++import json
++import sys
++from pathlib import Path
++
++REPO = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(REPO))
++
++from common import clients, config  # noqa: E402
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--limit", type=int, default=200, help="rows per call")
++    parser.add_argument("--max-calls", type=int, default=100)
++    args = parser.parse_args()
++    total = 0
++    for call in range(1, args.max_calls + 1):
++        response = clients.client("lambda").invoke(
++            FunctionName=config.FN_DATAOPS, Payload=json.dumps({"op": "migrate_price_keys", "limit": args.limit}).encode())
++        body = response["Payload"].read().decode()
++        if response.get("FunctionError"):
++            print(f"mf-dataops failed: {body[:2000]}", file=sys.stderr)
++            return 1
++        result = json.loads(body)
++        total += result["migrated"]
++        print(f"call {call}: {result['migrated']} rewritten, {result['pending']} left for the next call; {total} in all")
++        if result["done"]:
++            print("done: no row in an old layout is left")
++            return 0
++    print(f"not done after {args.max_calls} calls", file=sys.stderr)
++    return 2
++
++
++if __name__ == "__main__":
++    sys.exit(main())
