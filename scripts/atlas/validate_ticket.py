@@ -18,6 +18,10 @@ nothing, the reference or a known-bad patch, then deploys like a person would), 
     reference with S         reward 1 (the grader needs nothing but references)
   every step                 no grader error, no tampering flag
 
+In a chain sequence (chain = true in sequence.toml) a ticket has one start state, the base plus
+the references of the tickets before it, so the conditions are nop, the reference and each
+known-bad from that state, and --subset-sample / --others are refused.
+
 Every step resets the platform first, so this also exercises the reset on every condition. Exit
 status 0 when every check passes. Raw Harbor output stays under --work; Docker leftovers of the
 trial (containers, networks, volumes, the controller image, Lambda containers) are removed.
@@ -191,17 +195,19 @@ def main() -> int:
     cmd = [args.harbor, "run", "-p", str(task), "-a", "oracle", "-n", "1", "-o", str(work / "jobs"),
            "--job-name", job_name, "-y"]
     print(f"[validate] {len(manifest['steps'])} conditions; {' '.join(cmd)}", flush=True)
-    start = time.time()
     env = dict(os.environ, PATH=f"{Path.home() / '.local' / 'bin'}:{os.environ.get('PATH', '')}")
-    rc = subprocess.run(cmd, env=env).returncode
-    elapsed = time.time() - start
-    trial = find_trial(work / "jobs" / job_name)
-    if trial is None:
-        print(f"[validate] no trial result (harbor exit {rc})")
-        return 2
-    if not args.keep_docker:
-        removed = cleanup_docker(trial.name)
-        print(f"[validate] docker leftovers removed: { {k: len(v) for k, v in removed.items()} }")
+    import harbor_slots
+    with harbor_slots.slot(job_name):
+        start = time.time()
+        rc = subprocess.run(cmd, env=env).returncode
+        elapsed = time.time() - start
+        trial = find_trial(work / "jobs" / job_name)
+        if trial is None:
+            print(f"[validate] no trial result (harbor exit {rc})")
+            return 2
+        if not args.keep_docker:
+            removed = cleanup_docker(trial.name)
+            print(f"[validate] docker leftovers removed: { {k: len(v) for k, v in removed.items()} }")
     rows, ok = evaluate(trial, manifest)
     print_rows(rows)
     report = {"ticket": args.ticket, "task": str(task), "trial": str(trial), "harbor_exit": rc,

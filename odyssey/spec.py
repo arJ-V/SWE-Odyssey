@@ -19,7 +19,7 @@ ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 _SEQUENCE_KEYS = {
     "id", "description", "workdir", "memory_dir", "repo_memory_files",
-    "agent_timeout_sec", "verifier_timeout_sec",
+    "agent_timeout_sec", "verifier_timeout_sec", "chain", "tool",
 }
 _ENVIRONMENT_KEYS = {
     "context", "docker_image", "base_tree", "base_manifest", "cpus", "memory_mb", "storage_mb",
@@ -118,6 +118,10 @@ class Sequence:
     tickets: tuple[Ticket, ...]
     notes_path: Path | None
     grading: GradingSpec = GradingSpec()
+    # Chain sequences (SPEC section 12): the tickets form a fixed chain in the order listed, and
+    # each gold patch is a diff against the base plus the gold patches before it.
+    chain: bool = False
+    tool: str = ""
 
     @property
     def ticket_ids(self) -> list[str]:
@@ -175,6 +179,13 @@ def load_sequence(path: Path | str, *, require_base_manifest: bool = True) -> Se
     grading = _grading(data.get("grading", {}), problems)
     tickets = _tickets(data.get("tickets"), root, problems)
 
+    chain = seq.get("chain", False)
+    if not isinstance(chain, bool):
+        problems.append("[sequence].chain must be true or false")
+    tool = seq.get("tool", "")
+    if not isinstance(tool, str):
+        problems.append("[sequence].tool must be a string")
+
     notes = root / "notes" / "ORACLE_NOTES.md"
     if problems:
         raise SpecError(problems, root)
@@ -191,6 +202,8 @@ def load_sequence(path: Path | str, *, require_base_manifest: bool = True) -> Se
         tickets=tickets,
         notes_path=notes if notes.is_file() else None,
         grading=grading,
+        chain=chain,
+        tool=tool,
     )
 
 

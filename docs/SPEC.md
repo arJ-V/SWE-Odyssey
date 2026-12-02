@@ -73,7 +73,8 @@ protected_paths = ["pytest.ini", "tests"]   # default []
 id = "LED-1"
 title = "Rounding drifts on split payments"
 cluster = "A"                    # relatedness label; tickets sharing a label are "related"
-role = "core"                    # core | trap | isolated  (free-form, carried to analysis)
+role = "core"                    # core | trap | isolated | setup (free-form, carried to analysis;
+                                 # a setup ticket runs in the chain but is never scored)
 ```
 
 Paths default to `tickets/<id>/ticket.md`, `tickets/<id>/gold.patch`, `tickets/<id>/tests`.
@@ -498,3 +499,119 @@ without `cap_drop: [NET_RAW]`, so a link-layer bypass of the sidecar's rules is 
   `gost.yaml` override must be re-derived if Harbor changes that file (the test fails).
   The image build itself has network access (it fetches the repository snapshot and the
   CLIs); only the running container is confined.
+
+## 12. Chain sequences
+
+Sections 1 to 11 describe sequences whose tickets are independent: any order is valid, every
+ticket passes from the base alone, and two gold patches never touch the same file. A **chain
+sequence** is the other kind: a fixed order in which each ticket builds on the ones before it
+(`docs/PRINCIPLES.md`, section 4). The chain sequences are LocalStack systems in the
+atlas-commerce task format (`sequences/atlas-commerce/AUTHORING.md`), compiled by
+`scripts/atlas/compile_atlas.py`; this section lists what differs for them. atlas-commerce is
+not a chain and compiles as before.
+
+### 12.1 The flag
+
+```toml
+[sequence]
+chain = true            # tickets form a fixed chain in the order listed below (default false)
+tool = "ledgerctl"      # the system's command-line tool; named in the framing header only
+```
+
+### 12.2 Stacked gold patches
+
+Ticket k's `gold.patch` is a `git diff` against the base tree with the gold patches of tickets
+1..k-1 applied, in `sequence.toml` order; patches may touch the same files. A known-bad patch of
+ticket k is a diff against that same start state, used instead of its gold. `compile_atlas.py
+check` applies the patches in order to a scratch copy of `environment/repo/` and reports the
+first that does not apply (and every known-bad that does not apply to its ticket's start state).
+
+The start state of ticket k is always the base plus gold 1..k-1, redeployed with
+`python3 deploy/deploy.py --all`: code state `forward-merge-live` with the order fixed. The
+compiler writes it as one patch from the base to that state (`state.patch`), so `setup.sh` and
+`test.sh` are the same scripts as for atlas-commerce.
+
+### 12.3 Orderings
+
+`compile` accepts only the chain from its first ticket (`T1`; `T1,T2`; ...; the whole chain) or
+one ticket alone, which starts from its prefix state. The rotation designs (`williams`,
+`latin`, `random`, `cold`) are refused.
+
+### 12.4 The paired design
+
+`compile <sequence> --design paired --out DIR` writes N + 1 task directories for a chain of N:
+
+- `<seq>__paired__exp`: the whole chain in one task. The **experienced arm**: run it with
+  `--resume-trajectory`, so one session carries across the tickets.
+- `<seq>__paired__fresh-<ID>`, one per ticket: a one-step task whose setup builds that ticket's
+  start state. The **fresh arm**: a new trial has new containers, so the agent's home, `/tmp`,
+  the memory directory and the repository memory files start empty.
+
+Ticket k has the same start state and the same instruction in both arms. The framing header
+names the system by `description` and `tool` and says "ticket k of N" in the fresh task too.
+The manifest (`odyssey.json`) has `arm = "paired"`, `ordering_id = "exp"` or `"fresh-<ID>"`,
+`design = "paired"`, and per step `chain_position` and `chain_length`; in a fresh task the step's
+`position` is 1, as for any one-step task.
+
+### 12.5 Validation
+
+- `validate_ticket.py <ID> --sequence <seq>`: from the ticket's start state, do-nothing scores 0
+  with every fail-to-pass test failing cleanly and every pass-to-pass test passing; the reference
+  scores 1; each known-bad scores 0 with its `must_fail` checks failing. `--subset-sample` and
+  `--others` are refused.
+- `validate_chain.py <seq> --work DIR [--offline] [--repeat-oracle N] [--paired]`: the whole
+  chain as one task, once with Harbor's `oracle` agent (every step 1) and once with `nop` (every
+  step 0, clean failures), one line per step; with `--paired`, the oracle over every fresh task.
+- Both take a host-wide slot (`harbor_slots.py`, `ATLAS_HARBOR_SLOTS`, default 2), so several can
+  be started side by side.
+- `devstack.py` keeps one trial's platform up without Harbor (LocalStack, proxy, deny-guard and
+  a workstation built from the sequence's `environment/`), and runs a ticket's start state,
+  reference, known-bads and grader against it. It is for building tickets; the two validators
+  above decide.
+
+### 12.6 Regression lists
+
+```toml
+[grading]
+fail_to_pass = [...]
+pass_to_pass = [...]
+regression = ["LL-01:test_refund_posts_balanced_legs", ...]   # <earlier ticket id>:<test name>
+```
+
+`regression` names key checks of earlier tickets that this ticket could break. The compiler
+ships those tickets' `tests/` to `/tests/regression/<ID>/`; after the ticket's own `run.sh`,
+`test.sh` runs exactly the named tests from there (`atlas_run.py regression`, with
+`ATLAS_TICKET_DIR` set to that directory) inside the same deadline. They are reported as
+`<ID>:<test name>`, count as pass-to-pass, and a failure fails the step. A regression test must
+hold after every later reference is merged; when a later ticket legitimately changes an earlier
+behaviour, its author updates the earlier test so that it holds both before and after.
+
+### 12.7 Grader additions
+
+`ATLAS_START_REPO` is the step's trusted start tree (the base plus the references before the
+ticket), so a grader can tell what the agent changed (`atlas_grader.changed_since_start`).
+`atlas_grader.run_tool` runs the repository's own tool (for example `<tool> verify`) as an
+unprivileged user on a private copy of the grading tree with no AWS credentials. Default
+`agent_timeout_sec` for a chain ticket is 1800.
+
+### 12.8 Hints
+
+A ticket may carry `hints.md`: its required facts in plain words, without the fix or file names.
+It is ticket QA, not part of the benchmark: it decides whether a ticket is accepted into a
+sequence (the hint test, `docs/PRINCIPLES.md`, section 7). It is never shown in a benchmark run
+and no normal compile ships it. `compile --hints` appends it to the instruction under "Notes from
+a teammate"; those tasks have the arm `paired-hints`, `run_paired.py` cannot run them, and the
+paired scorer ignores their rows.
+
+### 12.9 The paired scorer
+
+```
+python3 scripts/analysis/paired_speedup.py segments.csv [...] --exp-job NAME --fresh-jobs GLOB [--metric it_delta_net]
+```
+
+Joins experienced and fresh rows on sequence and ticket, keeps pairs both arms solved, and
+prints one line: the experience speedup `exp(mean over pairs at position >= 2 of
+log(fresh / experienced))`, its 95% bootstrap interval (over sequences when several are given,
+otherwise over pairs), the solve rate of each arm, fresh work per ticket, the position-1 placebo
+and the rows dropped as infrastructure errors (rate limit, non-zero agent exit, grader error,
+not run). `--metric`: `it_delta_net` (default), `n_llm_calls`, `agent_seconds`, `sdc_usd`.

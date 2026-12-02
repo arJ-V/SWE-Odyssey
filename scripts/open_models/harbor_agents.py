@@ -82,6 +82,29 @@ async def _require(agent, environment: BaseEnvironment, check: str, name: str) -
     agent.logger.debug(f"{name} is already available; skipping install")
 
 
+def background_subagent_events(logs_dir) -> dict[str, list]:
+    """kimi-cli subagents' wire events from <logs_dir>/kimi/share/sessions/*/*/subagents/<id>/wire.jsonl.
+
+    Each line is {"timestamp", "message": {"type", "payload"}}; the messages are the same
+    events the main wire log carries. Returns {agent id: [event, ...]}; {} without logs.
+    """
+    if not logs_dir:
+        return {}
+    found: dict[str, list] = {}
+    for wire in sorted(Path(logs_dir).glob("kimi/share/sessions/*/*/subagents/*/wire.jsonl")):
+        events = []
+        for line in wire.read_text(errors="replace").splitlines():
+            try:
+                message = json.loads(line).get("message")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(message, dict) and message.get("type"):
+                events.append(message)
+        if events:
+            found.setdefault(wire.parent.name, events)
+    return found
+
+
 class KimiCliPreinstalled(KimiCli):
     """Moonshot's kimi-cli (Harbor adapter `kimi-cli`), preinstalled, thinking on.
 
@@ -93,8 +116,12 @@ class KimiCliPreinstalled(KimiCli):
     Harbor's config.
     """
 
-    def __init__(self, *args, thinking: bool | str = True, **kwargs):
+    def __init__(self, *args, thinking: bool | str = True, max_retries_per_step: int | str = 40, **kwargs):
         self._thinking = str(thinking).lower() not in ("false", "0", "no", "off")
+        # kimi-cli gives up a step after 3 failed calls (backoff of at most 5 s), so a burst of
+        # HTTP 429 from Bedrock's tokens-per-minute quota ended whole tickets (measured
+        # 2026-11-27). With 40 tries a step waits out about three minutes of throttling.
+        self._max_retries = int(max_retries_per_step)
         super().__init__(*args, **kwargs)
 
     def _build_config_json(self, provider: str, model: str) -> str:
@@ -102,6 +129,7 @@ class KimiCliPreinstalled(KimiCli):
         if self._thinking:
             config["default_thinking"] = True
             config["models"]["model"]["capabilities"] = ["thinking"]
+        config.setdefault("loop_control", {})["max_retries_per_step"] = self._max_retries
         return json.dumps(config)
 
     def _convert_events_to_trajectory(self, events):
@@ -121,6 +149,13 @@ class KimiCliPreinstalled(KimiCli):
             payload = e.get("payload") or {}
             if isinstance(payload.get("event"), dict):
                 inner.setdefault(str(payload.get("agent_id") or "unknown"), []).append(payload["event"])
+        # A subagent started in the background never streams SubagentEvents into the main
+        # wire log; its calls are only in the session's subagents/<id>/wire.jsonl (measured
+        # 2026-11-27: up to half of a run's tokens). Add every such subagent the main log
+        # did not carry. In a resumed session the folders of earlier segments are still
+        # there; `odyssey account` charges a call to the first segment that holds it.
+        for agent_id, sub_events in background_subagent_events(getattr(self, "logs_dir", None)).items():
+            inner.setdefault(agent_id, sub_events)
         trajectory = super()._convert_events_to_trajectory(main)
         if trajectory is None or not inner:
             return trajectory

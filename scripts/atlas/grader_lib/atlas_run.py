@@ -5,6 +5,11 @@
     atlas_run.py check  --name NAME -- CMD ARG...  any command; exit 0 = pass -> junit-NAME.xml (one test)
     atlas_run.py details                           $ATLAS_OUT/details.json from every junit-*.xml and
                                                    the ticket's grading lists ($ATLAS_GRADING)
+    atlas_run.py regression --plan FILE --root DIR chain sequences, called by test.sh after run.sh: the
+                                                   named tests of earlier tickets (FILE: {ticket id:
+                                                   [test names]}; DIR/<ticket id>/ = that ticket's tests/)
+                                                   -> junit-regression-<ticket id>.xml with every test
+                                                   reported as "<ticket id>:<test name>", then details
 
 Each subcommand exits with the check's own status, so run.sh can chain them. test.sh decides the
 verdict from run.sh's exit code AND these reports (verdict.py); neither alone is trusted.
@@ -34,7 +39,7 @@ def out_dir() -> Path:
     return path
 
 
-def run_pytest(name: str, files: list[str]) -> int:
+def run_pytest(name: str, files: list[str], env: dict | None = None) -> int:
     out = out_dir()
     junit = out / f"junit-{name}.xml"
     junit.unlink(missing_ok=True)
@@ -46,7 +51,52 @@ def run_pytest(name: str, files: list[str]) -> int:
                "--rootdir", rootdir, f"--junitxml={junit}", "-o", "junit_family=xunit2",
                "-rA", "-v", *files]
         print(f"[atlas_run] {' '.join(cmd)}", flush=True)
-        return subprocess.call(cmd, cwd=rootdir)
+        return subprocess.call(cmd, cwd=rootdir, env=env)
+
+
+def run_regression(plan_file: str, root: str) -> int:
+    """Run the named tests of earlier tickets from their own tests/ directories.
+
+    Each ticket's tests run with ATLAS_TICKET_DIR pointing at that ticket's directory, and only
+    the named tests are selected (atlas_pytest.py, ATLAS_ONLY_TESTS). The report is rewritten so
+    that every test is called "<ticket id>:<test name>": a regression check can then never be
+    confused with a test of the same name in the current ticket. A named test that was not
+    collected is reported as an error.
+    """
+    plan = json.loads(Path(plan_file).read_text())
+    out = out_dir()
+    status = 0
+    for ticket, tests in plan.items():
+        directory = Path(root) / ticket
+        files = sorted(str(p) for p in directory.glob("test_*.py"))
+        name = f"regression-{ticket}"
+        junit = out / f"junit-{name}.xml"
+        outcomes: dict[str, str] = {}
+        if files:
+            env = dict(os.environ, ATLAS_TICKET_DIR=str(directory), ATLAS_ONLY_TESTS=json.dumps(tests))
+            run_pytest(name, files, env=env)
+            try:
+                outcomes = parse_junit(junit)
+            except (OSError, ET.ParseError) as exc:
+                print(f"[atlas_run] regression {ticket}: no readable report: {exc}", file=sys.stderr)
+        cases = []
+        for test in tests:
+            outcome = outcomes.get(test, "missing")
+            body = ""
+            if outcome == "failed":
+                body = '<failure message="regression check failed"/>'
+            elif outcome != "passed":
+                body = f'<error message="regression check {escape(outcome)}"/>'
+            if outcome != "passed":
+                status = 1
+            print(f"[atlas_run] regression {ticket}:{test}: {outcome}", flush=True)
+            cases.append(f'<testcase classname="atlas.regression" name="{escape(ticket)}:{escape(test)}">{body}'
+                         f'</testcase>')
+        junit.write_text(
+            f'<?xml version="1.0" encoding="utf-8"?>\n<testsuites><testsuite name="{escape(name)}" '
+            f'tests="{len(cases)}">{"".join(cases)}</testsuite></testsuites>\n')
+    details()
+    return status
 
 
 def run_check(name: str, command: list[str]) -> int:
@@ -122,6 +172,9 @@ def main() -> int:
     c.add_argument("--name", required=True)
     c.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("details")
+    r = sub.add_parser("regression")
+    r.add_argument("--plan", required=True)
+    r.add_argument("--root", required=True)
     args = parser.parse_args()
     if args.cmd == "pytest":
         return run_pytest(args.name, args.files)
@@ -130,6 +183,8 @@ def main() -> int:
         if not command:
             parser.error("check needs a command after --")
         return run_check(args.name, command)
+    if args.cmd == "regression":
+        return run_regression(args.plan, args.root)
     return details()
 
 

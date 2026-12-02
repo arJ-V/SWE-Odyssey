@@ -10,6 +10,8 @@
 #      state.patch), copies the agent's tree, saves segment.patch, makes the copy gradeable;
 #   3. gets a grader-only AWS key from the controller with this step's verify token;
 #   4. runs the ticket's run.sh with results going to a root-only directory, under a deadline;
+#      in a chain sequence, then runs the key checks of earlier tickets listed for this ticket
+#      (tests/regression.json, tests/regression/<ticket id>/) into the same results;
 #   5. sweeps again, revokes the grader key;
 #   6. takes the verdict from run.sh's exit code AND its JUnit reports (verdict.py); a
 #      disagreement, or any foreign file in /logs/verifier, is tampering: reward 0;
@@ -210,23 +212,51 @@ with open(step_path, "w", encoding="utf-8") as out:
     chmod 600 "$CREDS"
 }
 
-run_grader() {
-    mkdir -p "$RESULTS"
+# Run a grader command in the grading copy with the grader's environment, under a deadline.
+grader_exec() {
+    local limit="$1"
+    shift
     (
         cd "$GRADE" &&
             env -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
                 -u PYTHONPATH -u PYTHONHOME -u PYTHONSTARTUP \
                 AWS_SHARED_CREDENTIALS_FILE="$CREDS" AWS_CONFIG_FILE=/dev/null \
                 ATLAS_VERIFIER_PROFILE=verifier ATLAS_OUT="$RESULTS" ATLAS_LIB="$LIB_DIR" \
-                ATLAS_TICKET_DIR="$TICKET_DIR" ATLAS_REPO="$GRADE" ATLAS_PYTHON="$PY" \
+                ATLAS_TICKET_DIR="$TICKET_DIR" ATLAS_REPO="$GRADE" ATLAS_START_REPO="$TRUSTED" ATLAS_PYTHON="$PY" \
                 ATLAS_GRADING="$TESTS_DIR/grading.json" PYTHONDONTWRITEBYTECODE=1 \
-                timeout -k 10 "$ODYSSEY_RUN_TIMEOUT_SEC" bash "$TICKET_DIR/run.sh"
-    ) 2>&1 | tee "$WORK/run.log"
+                timeout -k 10 "$limit" "$@"
+    )
+}
+
+run_grader() {
+    local started=$SECONDS left code
+    mkdir -p "$RESULTS"
+    grader_exec "$ODYSSEY_RUN_TIMEOUT_SEC" bash "$TICKET_DIR/run.sh" 2>&1 | tee "$WORK/run.log"
     EXIT_CODE=${PIPESTATUS[0]}
     if [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
         TIMED_OUT=true
         ERROR="run.sh timed out after ${ODYSSEY_RUN_TIMEOUT_SEC}s"
+        return
     fi
+    # Chain sequences: the key checks of earlier tickets named in this ticket's regression list,
+    # as pass-to-pass, within what is left of the same deadline. A failure there fails the step.
+    [ -f "$TESTS_DIR/regression.json" ] || return 0
+    left=$(( ODYSSEY_RUN_TIMEOUT_SEC - (SECONDS - started) ))
+    [ "$left" -ge 30 ] || left=30
+    grader_exec "$left" "$PY" -I -B "$LIB_DIR/atlas_run.py" regression \
+        --plan "$TESTS_DIR/regression.json" --root "$TESTS_DIR/regression" 2>&1 | tee -a "$WORK/run.log"
+    code=${PIPESTATUS[0]}
+    if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+        TIMED_OUT=true
+        # Out of time in the regression checks. When the ticket's own checks already failed the
+        # verdict is 0 either way, so that is a failed step, not a grader error.
+        if [ "$EXIT_CODE" -eq 0 ]; then
+            ERROR="the regression checks timed out (run.sh and they share ${ODYSSEY_RUN_TIMEOUT_SEC}s)"
+        else
+            log "the regression checks ran out of time after the ticket's own checks had failed"
+        fi
+    fi
+    if [ "$EXIT_CODE" -eq 0 ] && [ "$code" -ne 0 ]; then EXIT_CODE=$code; fi
 }
 
 decide() {
