@@ -2,7 +2,7 @@
 """Cross-check `odyssey account` rows of atlas trials against the trials and the sequence.
 
     uv run python -m odyssey.cli account <jobs>... --out segments.csv
-    python3 scripts/atlas/check_account.py segments.csv <jobs>... [--sequence sequences/atlas-commerce]
+    python3 scripts/atlas/check_account.py segments.csv <jobs>... [--sequence archive/pilot/atlas-commerce]
 
 For every ordering trial step (validation tasks are skipped) there must be exactly one row, and
 its ordering_id, position, ticket, cluster, role and ordering_length must match the task's
@@ -35,7 +35,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("csv", type=Path)
     parser.add_argument("jobs", nargs="+")
-    parser.add_argument("--sequence", type=Path, default=ROOT / "sequences" / "atlas-commerce")
+    parser.add_argument("--sequence", type=Path, default=ROOT / "archive" / "pilot" / "atlas-commerce")
     args = parser.parse_args()
     from odyssey import spec
     labels = {t.id: (t.cluster, t.role) for t in spec.load_sequence(args.sequence).tickets}

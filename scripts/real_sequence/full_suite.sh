@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Interaction experiment (drafts/docs/REAL_SEQUENCE_GUIDE.md, step 5): run the WHOLE test
+# Interaction experiment (archive/drafts/docs/REAL_SEQUENCE_GUIDE.md, step 5): run the WHOLE test
 # suite on the base plus some gold patches, in one container of the upstream
 # image, and record one "<RESULT> <test>" line per test.
 #

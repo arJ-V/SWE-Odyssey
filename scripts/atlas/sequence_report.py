@@ -2,7 +2,7 @@
 """Check whole-sequence Harbor runs (oracle and nop) and pool every start state seen per ticket.
 
     python3 scripts/atlas/sequence_report.py --jobs <jobs dir>... [--reports <validate *.report.json>...] \\
-        [--sequence sequences/atlas-commerce] [--json out.json]
+        [--sequence archive/pilot/atlas-commerce] [--json out.json]
 
 For every ordering trial run with Harbor's `oracle` agent every step must score 1; with `nop`
 every step must score 0 with a clean failure (every fail_to_pass test failed, every pass_to_pass
@@ -38,7 +38,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", nargs="*", default=[])
     parser.add_argument("--reports", nargs="*", default=[])
-    parser.add_argument("--sequence", type=Path, default=ROOT / "sequences" / "atlas-commerce")
+    parser.add_argument("--sequence", type=Path, default=ROOT / "archive" / "pilot" / "atlas-commerce")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
     import compile_atlas

@@ -6,7 +6,7 @@ fixed order in which each ticket builds on the ones before it. This phase adds c
 the paired protocol to the existing scripts. Do it once. Skip it if
 `python3 scripts/atlas/compile_atlas.py compile --help` already lists `--design paired`.
 
-Read first: `sequences/atlas-commerce/AUTHORING.md`, `scripts/atlas/compile_atlas.py`,
+Read first: `archive/pilot/atlas-commerce/AUTHORING.md`, `scripts/atlas/compile_atlas.py`,
 `scripts/atlas/validate_ticket.py`, `scripts/atlas/templates/`, `docs/SPEC.md`.
 
 Do not change atlas-commerce's behavior. Every existing offline test in

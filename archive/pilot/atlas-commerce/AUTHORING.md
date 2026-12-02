@@ -19,7 +19,7 @@ then runs against the live platform after the agent's turn.
 ## 2. Sequence layout
 
 ```
-sequences/atlas-commerce/
+archive/pilot/atlas-commerce/
   sequence.toml                 ids, titles, cluster (relatedness), role; loadable by odyssey.spec
   environment/                  the Harbor build context, copied into every compiled task
     Dockerfile                  targets `agent` (main) and `controller`
@@ -200,7 +200,7 @@ failure on the same work is documented, reproduce it as one of the variants. Mak
 `environment/repo`, introducing the defect, and diffing against the base:
 
 ```sh
-T=$(mktemp -d); cp -R sequences/atlas-commerce/environment/repo/. $T; cd $T
+T=$(mktemp -d); cp -R archive/pilot/atlas-commerce/environment/repo/. $T; cd $T
 git init -q && git add -A && git -c user.name=x -c user.email=x@x commit -qm base
 git apply <ticket>/gold.patch && <edit> && git diff > <ticket>/known_bad/<name>.patch
 ```
@@ -232,7 +232,7 @@ to the base in `environment/repo/` (and say so in README.md), then re-run the st
 Locally (no Docker):
 
 ```sh
-uv run --python 3.12 python scripts/atlas/compile_atlas.py check sequences/atlas-commerce
+uv run --python 3.12 python scripts/atlas/compile_atlas.py check archive/pilot/atlas-commerce
 uv run --python 3.12 python -m pytest -q scripts/atlas/test_compile_atlas.py
 ```
 
@@ -261,7 +261,7 @@ a failed reference condition once more before concluding (live checks are load-s
 A sequence run (one ordering = one task; `--design williams` for the full rotation):
 
 ```sh
-uv run -q --python 3.12 python scripts/atlas/compile_atlas.py compile sequences/atlas-commerce \
+uv run -q --python 3.12 python scripts/atlas/compile_atlas.py compile archive/pilot/atlas-commerce \
     --out ~/atlas/<label>/tasks --ordering ATL-2,ATL-4,ATL-1
 harbor run -p <task> -a oracle -n 1 -o <jobs>              # every step 1
 harbor run -p <task> -a nop -n 1 -o <jobs>                 # every step 0
@@ -270,7 +270,7 @@ uv run odyssey account <jobs> --out segments.csv           # one row per segment
 ```
 
 The reset/leak/forgery probe (ordering `ATL-2,ATL-PH`, needs `--extra-tickets
-sequences/atlas-commerce/testing/tickets`):
+archive/pilot/atlas-commerce/testing/tickets`):
 
 ```sh
 PYTHONPATH=scripts/atlas harbor run -p <task> --agent-import-path probe_agent:AtlasProbe -n 1 -o <jobs>

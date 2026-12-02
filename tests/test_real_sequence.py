@@ -1,4 +1,4 @@
-"""Support for sequences whose base tree lives only in the image (drafts/docs/REAL_SEQUENCE_GUIDE.md).
+"""Support for sequences whose base tree lives only in the image (archive/drafts/docs/REAL_SEQUENCE_GUIDE.md).
 
 A real repo is built by the sequence's Dockerfile, so there is no host copy of
 the base tree. Such a sequence checks in `base_manifest` (written by

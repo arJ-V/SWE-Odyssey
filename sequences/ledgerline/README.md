@@ -8,8 +8,8 @@ repository plus the reference changes of tickets 1..k-1, redeployed from a reset
 currencies and settlement, removes a legacy write path, and ends with a reconciliation incident whose
 cause has been in the base since ticket 1.
 
-The design is `design/ledgerline/` (SEQUENCE.md and tickets/). The ticket contract and the grader rules
-are atlas-commerce's (`sequences/atlas-commerce/AUTHORING.md`); this sequence departs from them only as
+The design is `docs/design/ledgerline/` (SEQUENCE.md and tickets/). The ticket contract and the grader rules
+are atlas-commerce's (`archive/pilot/atlas-commerce/AUTHORING.md`); this sequence departs from them only as
 chain mode requires (gold patches stack, regression lists). The platform (`environment/platform/`,
 `environment/controller/`, image digests) is atlas's, byte for byte; only the service lists in
 `docker-compose.yaml`, `platform/builder-policy.json` and `repo/` differ.
@@ -160,7 +160,7 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | LL-07 | 3 | 35 | 41 | 40 | 29 / 42 |
 | LL-08 | 3 | 34 | 67 | 56 | 28 / 71 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
 ## Known limits
 

@@ -1,6 +1,6 @@
 # Pilot rollouts on atlas-commerce
 
-Every model run behind the figure in the top-level README: the eight systems shown there, two cold runs per ticket and five to nine warm sequences each.
+Every model run behind the pilot figure, [`../results-fcc9cbf0.svg`](../results-fcc9cbf0.svg): the eight systems shown there, two cold runs per ticket and five to nine warm sequences each.
 
 | File | What |
 |---|---|

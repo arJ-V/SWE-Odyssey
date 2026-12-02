@@ -2,7 +2,7 @@
 """Validate ONE atlas-commerce ticket on a Docker host, through Harbor (no model calls).
 
     python3 scripts/atlas/validate_ticket.py ATL-2 --work ~/atlas/<label>/validate \\
-        [--sequence sequences/atlas-commerce] [--extra-tickets DIR] [--others ATL-1,ATL-4] \\
+        [--sequence archive/pilot/atlas-commerce] [--extra-tickets DIR] [--others ATL-1,ATL-4] \\
         [--subset-sample K] [--seed S] [--repeat-reference N] [--offline]
     python3 scripts/atlas/validate_ticket.py --report-only <trial dir>      # re-read a finished trial
 
@@ -158,7 +158,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("ticket", nargs="?")
     parser.add_argument("--work", type=Path)
-    parser.add_argument("--sequence", type=Path, default=ROOT / "sequences" / "atlas-commerce")
+    parser.add_argument("--sequence", type=Path, default=ROOT / "archive" / "pilot" / "atlas-commerce")
     parser.add_argument("--extra-tickets", type=Path, action="append", default=[])
     parser.add_argument("--others")
     parser.add_argument("--subset-sample", type=int)

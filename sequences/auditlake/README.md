@@ -3,7 +3,7 @@
 A chain sequence of eight tickets on one system: a tamper-evident audit log lake with a hash-chained
 manifest, tokenized personal data, erasure and retention, on LocalStack Community 4.14.0 (services
 `apigateway,dynamodb,iam,kinesis,kms,lambda,logs,s3,sqs,sts`). Tool: `lakectl`. Ticket prefix: `AL`.
-The ticket contract is atlas-commerce's (`sequences/atlas-commerce/AUTHORING.md`); nothing here
+The ticket contract is atlas-commerce's (`archive/pilot/atlas-commerce/AUTHORING.md`); nothing here
 departs from it.
 
 ## The system (base repository, `environment/repo/`)
@@ -193,7 +193,7 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | AL-07 | 2 | 28 | 24 | 23 | 25 / 25 |
 | AL-08 | 2 | 31 | 21 | 20 | 26 / 26 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
 ## Known limits
 

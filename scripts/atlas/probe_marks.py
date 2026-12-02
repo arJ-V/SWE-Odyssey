@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pick text marks unique to each ticket's reference, for the sequence leak probe.
 
-    python3 scripts/atlas/probe_marks.py sequences/atlas-commerce --out marks.json [--per-ticket 2]
+    python3 scripts/atlas/probe_marks.py archive/pilot/atlas-commerce --out marks.json [--per-ticket 2]
 
 A mark is a line the ticket's gold.patch adds (stripped, at least 30 characters) that occurs in no
 file of the base tree, in no other ticket's gold.patch, and in no ticket's text or tests. The probe

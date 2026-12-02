@@ -3,9 +3,9 @@
 A chain sequence of eight tickets in one system: the control plane of a multi-tenant
 job-processing product, on LocalStack Community 4.14.0 (services `apigateway, dynamodb, events,
 iam, kms, lambda, logs, s3, secretsmanager, sqs, ssm, stepfunctions, sts`). Tool `tfctl`, ticket
-prefix `TF`. Design: `design/tenantforge/`. Ticket contract and grader rules:
-`sequences/atlas-commerce/AUTHORING.md` (this sequence does not depart from it; chain mode as in
-`design/TOOLING.md`).
+prefix `TF`. Design: `docs/design/tenantforge/`. Ticket contract and grader rules:
+`archive/pilot/atlas-commerce/AUTHORING.md` (this sequence does not depart from it; chain mode as in
+`docs/design/TOOLING.md`).
 
 ## The system (base repository, `environment/repo/`, 98 files)
 

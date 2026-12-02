@@ -1,8 +1,8 @@
 # Drafts
 
 Task sets and notes that are not part of the finalized benchmark. They were used to develop
-the method and some have pilot results, but none is presented as finished. The finalized
-benchmark is [`sequences/atlas-commerce`](../sequences/atlas-commerce/).
+the method and some have pilot results, but none is presented as finished. The benchmark is
+the ten chain sequences in [`sequences/`](../../sequences/).
 
 | Path | What it is | State |
 |---|---|---|
@@ -15,8 +15,8 @@ benchmark is [`sequences/atlas-commerce`](../sequences/atlas-commerce/).
 The code-repository drafts are run with the general tool rather than the atlas scripts:
 
 ```sh
-uv run python -m odyssey.cli validate drafts/sequences/toy-ledger --repeat 3
-uv run python -m odyssey.cli compile drafts/sequences/httrack-2026 --out build/tasks --design williams --egress allowlist
+uv run python -m odyssey.cli validate archive/drafts/sequences/toy-ledger --repeat 3
+uv run python -m odyssey.cli compile archive/drafts/sequences/httrack-2026 --out build/tasks --design williams --egress allowlist
 harbor run -p build/tasks/<task> -a claude-code -m anthropic/<model> --resume-trajectory
 uv run python -m odyssey.cli account jobs/ --out segments.csv
 uv run python -m odyssey.cli analyze segments.csv
@@ -24,7 +24,7 @@ uv run python -m odyssey.cli analyze segments.csv
 
 `--egress allowlist` limits the agent's container to the model API, so it cannot fetch the
 upstream fix. The upstream projects keep their own licences (HTTrack: GPL-3.0; DuckDB: MIT); see
-[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).
 
 Scripts that serve only these drafts live under `scripts/`: `real_sequence/` (building a
 sequence from a real repository), `egress/` (allowlist checks), `open_models/` (open-weight

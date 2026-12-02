@@ -9,7 +9,7 @@ blocked it. Do not weaken a check to get past a gate.
 Read before you write anything:
 
 1. `PRINCIPLES.md` in this package.
-2. `sequences/atlas-commerce/AUTHORING.md` and `sequences/atlas-commerce/README.md` in the
+2. `archive/pilot/atlas-commerce/AUTHORING.md` and `archive/pilot/atlas-commerce/README.md` in the
    repository. The atlas contract applies here except where this file says otherwise.
 3. `TOOLING.md` in this package.
 4. `SEQUENCE.md`, then every file in `tickets/`.
@@ -19,8 +19,8 @@ Read before you write anything:
 
 ## Ground rules
 
-- **Do not touch atlas-commerce** or `drafts/`.
-- **Reuse the atlas platform unchanged.** Copy `sequences/atlas-commerce/environment/` to
+- **Do not touch atlas-commerce** or `archive/drafts/`.
+- **Reuse the atlas platform unchanged.** Copy `archive/pilot/atlas-commerce/environment/` to
   `sequences/<SEQ>/environment/` and change only: the `SERVICES` lists in
   `docker-compose.yaml`, `platform/builder-policy.json`, the grader venv packages in the
   `Dockerfile` if a grader needs more, and `repo/`. Keep the credential proxy, deny-guard,

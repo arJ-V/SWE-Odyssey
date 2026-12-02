@@ -31,9 +31,9 @@ For ticket `<ID>` of `sequences/<seq>/`:
   tickets, known-bads), `known_bad/*.patch`.
 - `tickets/<ID>/gold.patch` (the reference change), `hints.md` (QA only, never shown).
 - The start state: `environment/repo/` with the gold patches of the earlier tickets applied (read
-  those patches), and the sequence's `README.md`, `design/<seq>/SEQUENCE.md` and
-  `design/<seq>/tickets/<ID>.md`.
-- `sequences/atlas-commerce/AUTHORING.md`, sections 3 and 6, for the grader contract.
+  those patches), and the sequence's `README.md`, `docs/design/<seq>/SEQUENCE.md` and
+  `docs/design/<seq>/tickets/<ID>.md`.
+- `archive/pilot/atlas-commerce/AUTHORING.md`, sections 3 and 6, for the grader contract.
 
 ## Criteria
 
@@ -100,7 +100,7 @@ as written. Give evidence as `file:line` and quote the text. Do not propose a fi
   they know the system? Is it so small (a one-line change) that there is nothing to save?
 - **D2 Facts unique to the system.** The ticket requires facts true only in this repository
   (house mechanisms, conventions, platform behaviour as deployed here) and names them in
-  `design/<seq>/tickets/<ID>.md` under "Requires". Each required fact is discoverable inside the
+  `docs/design/<seq>/tickets/<ID>.md` under "Requires". Each required fact is discoverable inside the
   container (docs, code, gate output, experiment): say where.
 - **D3 The ticket does not state the facts.** `ticket.md` says what is wanted as a teammate would,
   without naming the mechanism, the cause, the files to edit beyond pinned interfaces, or the

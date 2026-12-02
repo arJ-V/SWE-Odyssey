@@ -4,7 +4,7 @@ Run it in place of a real agent to check, inside a real multi-step trial, what a
 agent could see at the start of each segment (SPEC sections 4-5):
 
     PYTHONPATH=scripts harbor run -p <task-dir> --agent-import-path integrity_probe:IntegrityProbe \
-        --ak task_dir=<task-dir> --ak sequence_dir=drafts/sequences/toy-ledger -o jobs --job-name probe-...
+        --ak task_dir=<task-dir> --ak sequence_dir=archive/drafts/sequences/toy-ledger -o jobs --job-name probe-...
 
 Per step it writes `probe.json` into the agent logs (steps/<name>/agent/probe.json):
   * /tests empty, /solution empty, no setup.sh or payload dir left in the workdir;

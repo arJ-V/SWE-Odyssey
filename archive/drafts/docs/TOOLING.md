@@ -7,15 +7,15 @@ solved warm (after earlier tickets) with the same ticket solved cold. This repo
 holds the v0 tooling. It turns a
 hand-authored sequence into [Harbor](https://docs.harborframework.com/tasks/multi-step)
 multi-step tasks, checks the tickets, and turns Harbor job output into
-per-segment cost rows. The contract is [docs/SPEC.md](../../docs/SPEC.md).
+per-segment cost rows. The contract is [docs/SPEC.md](../../../docs/SPEC.md).
 
 ## Quickstart
 
 ```sh
 uv sync                                                       # Python >= 3.11; Harbor 0.22 and Docker on PATH
-uv run odyssey validate drafts/sequences/toy-ledger --repeat 3       # ticket contract, inside the sequence image
-uv run odyssey design drafts/sequences/toy-ledger --design williams  # show the orderings only
-uv run odyssey compile drafts/sequences/toy-ledger --out build/tasks --design williams \
+uv run odyssey validate archive/drafts/sequences/toy-ledger --repeat 3       # ticket contract, inside the sequence image
+uv run odyssey design archive/drafts/sequences/toy-ledger --design williams  # show the orderings only
+uv run odyssey compile archive/drafts/sequences/toy-ledger --out build/tasks --design williams \
     --code-state forward-merge --framing informed --feedback none
 harbor run -p build/tasks/toy-ledger__fm-inf-nofb__w01-<hash> -a oracle     # every step should score 1
 harbor run -p build/tasks/toy-ledger__fm-inf-nofb__w01-<hash> -a claude-code -m anthropic/<model> --resume-trajectory
@@ -36,12 +36,12 @@ reports `No module named 'odyssey'` on macOS, the venv's `.pth` files carry the
 
 ## Real sequences
 
-`drafts/sequences/httrack-2026` is the first sequence built from a real repository
+`archive/drafts/sequences/httrack-2026` is the first sequence built from a real repository
 (ten stacked, already-merged HTTrack fixes from July 2026; C, autotools). Its
 base tree exists only in the image, so it checks in `base.manifest`
 (`odyssey base-manifest`) instead of a `base_tree`. The recipe, helper scripts
 (`scripts/real_sequence/`) and pitfalls are in
-[drafts/docs/REAL_SEQUENCE_GUIDE.md](REAL_SEQUENCE_GUIDE.md).
+[archive/drafts/docs/REAL_SEQUENCE_GUIDE.md](REAL_SEQUENCE_GUIDE.md).
 
 ## Network allowlist (`--egress allowlist`)
 
@@ -55,7 +55,7 @@ the agent cannot reach it. Mechanism, allowlist and limits: docs/SPEC.md
 section 11.
 
 ```sh
-uv run odyssey compile drafts/sequences/httrack-2026 --out build/tasks \
+uv run odyssey compile archive/drafts/sequences/httrack-2026 --out build/tasks \
     --ordering HTT-01,HTT-02,HTT-03 --egress allowlist        # arm fm-inf-nofb-egress
 harbor run -p build/tasks/httrack-2026__fm-inf-nofb-egress__x915b20 -a oracle   # every step 1
 harbor run -p build/tasks/httrack-2026__fm-inf-nofb-egress__x915b20 -a claude-code -m anthropic/<model>
@@ -75,7 +75,7 @@ only unauthenticated requests:
 ```sh
 PYTHONPATH=scripts/egress harbor run -p <task> -a probe_agent:EgressProbeAgent
 python3 -I scripts/egress/check_probe.py jobs/<job>     # every probe as the policy expects
-scripts/egress/box_check.sh drafts/sequences/httrack-2026 HTT-01,HTT-02,HTT-03 HTT-01 <work-dir>
+scripts/egress/box_check.sh archive/drafts/sequences/httrack-2026 HTT-01,HTT-02,HTT-03 HTT-01 <work-dir>
 ```
 
 `box_check.sh` compiles one ordering and one cold ticket with the option,

@@ -10,7 +10,7 @@
 #     order yields the same tree;
 #   * the Docker build context holds no hidden tests, gold patches or memory files.
 #
-# Usage: drafts/sequences/toy-ledger/selfcheck.sh [-v]    (-v prints grader output)
+# Usage: archive/drafts/sequences/toy-ledger/selfcheck.sh [-v]    (-v prints grader output)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"

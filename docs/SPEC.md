@@ -506,7 +506,7 @@ Sections 1 to 11 describe sequences whose tickets are independent: any order is 
 ticket passes from the base alone, and two gold patches never touch the same file. A **chain
 sequence** is the other kind: a fixed order in which each ticket builds on the ones before it
 (`docs/PRINCIPLES.md`, section 4). The chain sequences are LocalStack systems in the
-atlas-commerce task format (`sequences/atlas-commerce/AUTHORING.md`), compiled by
+atlas-commerce task format (`archive/pilot/atlas-commerce/AUTHORING.md`), compiled by
 `scripts/atlas/compile_atlas.py`; this section lists what differs for them. atlas-commerce is
 not a chain and compiles as before.
 

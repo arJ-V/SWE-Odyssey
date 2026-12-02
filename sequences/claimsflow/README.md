@@ -3,8 +3,8 @@
 An insurance claims workflow with human review, payouts and recovery, on LocalStack Community
 4.14.0. Sequence id `claimsflow`, tickets `CF-01` .. `CF-08`, tool `claimctl`, 1800 s per ticket.
 It is a chain: the start state of ticket k is the base repository plus the reference changes of
-tickets 1..k-1, redeployed (`sequence.toml`, `chain = true`). Design: `design/claimsflow/`.
-The ticket and grader contract is atlas-commerce's (`sequences/atlas-commerce/AUTHORING.md`);
+tickets 1..k-1, redeployed (`sequence.toml`, `chain = true`). Design: `docs/design/claimsflow/`.
+The ticket and grader contract is atlas-commerce's (`archive/pilot/atlas-commerce/AUTHORING.md`);
 this sequence does not depart from it, so there is no AUTHORING.md here.
 
 ## The system
@@ -98,7 +98,7 @@ Platform facts were probed first: `testing/fact_probes/` (P1..P9, plus P7b and X
 
 ## Ticket review
 
-Every ticket was read against `design/QA_RUBRIC.md` by a reviewer who did not write it. What
+Every ticket was read against `docs/design/QA_RUBRIC.md` by a reviewer who did not write it. What
 the review changed, before the validation below:
 
 - `claimctl verify` is run by the graders with the start state's gate and `bin/claimctl`, so a
@@ -143,7 +143,7 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | CF-07 | 2 | 16 | 86 | 84 | 14 / 82 |
 | CF-08 | 2 | 17 | 295 | 265 | 14 / 291 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
 ## Decisions where the design was silent, and deviations from it
 

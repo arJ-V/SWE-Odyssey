@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Rebuild tickets/<id>/{gold.patch,tests/files,tests/run.sh} from a stack_reverts.py
-# output directory (drafts/docs/REAL_SEQUENCE_GUIDE.md, step 6). ticket.md is hand-written
+# output directory (archive/drafts/docs/REAL_SEQUENCE_GUIDE.md, step 6). ticket.md is hand-written
 # and left alone.
 #
-#   bash drafts/sequences/httrack-2026/source/assemble.sh <stack-out-dir>
+#   bash archive/drafts/sequences/httrack-2026/source/assemble.sh <stack-out-dir>
 set -euo pipefail
 stack="${1:?usage: assemble.sh <stack_reverts.py --out dir>}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

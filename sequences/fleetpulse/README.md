@@ -3,7 +3,7 @@
 A chain sequence of eight tickets on one system: telemetry for a fleet of field devices
 (ingest, a Kinesis stream, per-minute and hourly aggregates, CloudWatch alarms compiled from
 rule files, incidents, and an S3 archive behind Firehose) on LocalStack Community 4.14.0.
-Design: `design/fleetpulse/`. Ticket contract and grader rules: `sequences/atlas-commerce/AUTHORING.md`
+Design: `docs/design/fleetpulse/`. Ticket contract and grader rules: `archive/pilot/atlas-commerce/AUTHORING.md`
 (this sequence does not depart from it; there is no separate AUTHORING.md).
 
 | | |
@@ -186,7 +186,7 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | FP-07 | 2 | 28 | 56 | 99 | 26 / 50 |
 | FP-08 | 2 | 28 | 29 | 29 | 25 / 26 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
 ## Known limits
 

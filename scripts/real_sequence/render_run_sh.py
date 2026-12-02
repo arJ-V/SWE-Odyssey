@@ -3,7 +3,7 @@
 
     python3 -I render_run_sh.py --template templates/run_automake.sh --sequence httrack-2026 \
         --ticket HTT-1 --f2p 110_local-ftp-parallel.test --p2p 00_runnable.test,01_engine-mime.test \
-        --out drafts/sequences/httrack-2026/tickets/HTT-1/tests/run.sh
+        --out archive/drafts/sequences/httrack-2026/tickets/HTT-1/tests/run.sh
 
 Placeholders: @@SEQUENCE@@, @@TICKET@@, @@F2P@@, @@P2P@@ (bash array bodies, one
 test per line). Test names are restricted to a safe character set, so they

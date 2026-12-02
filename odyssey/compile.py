@@ -100,7 +100,7 @@ _CODE_STATE_SHORT = {"forward-merge": "fm", "all-defects": "ad", "single-defect"
 _FRAMING_SHORT = {"informed": "inf", "natural": "nat"}
 
 # Ignored on both sides of the base-snapshot manifest (templates/lib_manifest.sh);
-# image builds drop them too (see drafts/sequences/toy-ledger/environment/.dockerignore).
+# image builds drop them too (see archive/drafts/sequences/toy-ledger/environment/.dockerignore).
 _MANIFEST_IGNORED = (".git", "__pycache__", ".pytest_cache", ".DS_Store", "*.pyc")
 
 # run.sh gets this share of the verifier timeout; the rest covers the scratch

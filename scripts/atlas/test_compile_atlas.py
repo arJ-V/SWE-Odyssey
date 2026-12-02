@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 import compile_atlas as ca  # noqa: E402
 from odyssey import accounting, design, spec  # noqa: E402
 
-SEQ = ROOT / "sequences" / "atlas-commerce"
+SEQ = ROOT / "archive" / "pilot" / "atlas-commerce"
 EXTRA = SEQ / "testing" / "tickets"
 PLACEHOLDER_MARK = "REFONLY-c4d2e1"  # only in ATL-PH's gold.patch
 ATL2_MARK = "acknowledged without change"

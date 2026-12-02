@@ -7,8 +7,8 @@ tickets fix ingest, add a rendition kind, content dedupe, quotas and deletion, r
 links, remove a legacy rendition, and end with an incident that needs the whole picture.
 
 Command-line tool `mvctl`, ticket prefix `MV`, 1800 s per ticket. The design is in
-`design/mediavault/`; the ticket contract and the grader rules are atlas-commerce's
-(`sequences/atlas-commerce/AUTHORING.md`); this sequence does not depart from them, so it has
+`docs/design/mediavault/`; the ticket contract and the grader rules are atlas-commerce's
+(`archive/pilot/atlas-commerce/AUTHORING.md`); this sequence does not depart from them, so it has
 no AUTHORING.md of its own.
 
 ## The system at the base
@@ -212,7 +212,7 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | MV-07 | 2 | 25 | 16 | 17 | 21 / 16 |
 | MV-08 | 2 | 25 | 55 | 172 | 21 / 50 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
 ## Known limits
 

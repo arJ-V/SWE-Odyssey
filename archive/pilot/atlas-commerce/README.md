@@ -166,9 +166,9 @@ API key in the environment Harbor runs in (`set -a; . ./.env; set +a`; never pri
 
 ```sh
 # Compile once (online network, informed framing): 14 Williams rows of 7 steps, and 7 cold one-step tasks.
-uv run -q --python 3.12 python scripts/atlas/compile_atlas.py compile sequences/atlas-commerce \
+uv run -q --python 3.12 python scripts/atlas/compile_atlas.py compile archive/pilot/atlas-commerce \
     --out build/atlas/williams --design williams
-uv run -q --python 3.12 python scripts/atlas/compile_atlas.py compile sequences/atlas-commerce \
+uv run -q --python 3.12 python scripts/atlas/compile_atlas.py compile archive/pilot/atlas-commerce \
     --out build/atlas/cold --design cold
 # Rows are named atlas-commerce__fml-inf-nofb__w01-3fec01 ... w14-b7a248; cold tasks
 # atlas-commerce__fml-inf-nofb__c01-af8089 (ATL-1) ... c07-6d5034 (ATL-7).

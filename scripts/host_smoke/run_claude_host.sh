@@ -3,7 +3,7 @@
 # Usage: run_claude_host.sh <out-dir> <mode: fresh|resume>   (ANTHROPIC_API_KEY must be exported)
 set -euo pipefail
 OUT="$1"; MODE="$2"
-REPO="$(cd "$(dirname "$0")/../.." && pwd)/drafts/sequences/toy-ledger"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)/archive/drafts/sequences/toy-ledger"
 PY="${HARBOR_PYTHON:-$(dirname "$(readlink -f "$(command -v harbor)")")/python3}"
 now() { "$PY" -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).isoformat())'; }
 rm -rf "$OUT/$MODE"; mkdir -p "$OUT/$MODE/app" "$OUT/$MODE/live"

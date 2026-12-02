@@ -6,8 +6,8 @@ promotions, and are served from a cache table that a stream consumer derives fro
 rows. The sequence is a chain of eight tickets on that one system. The start state of ticket k
 is the base repository plus the reference changes of tickets 1..k-1, redeployed from scratch.
 
-Design: `design/marketfeed/` (SEQUENCE.md and tickets/MF-0N.md). Contract for tickets and
-graders: `sequences/atlas-commerce/AUTHORING.md` (nothing here departs from it; the additions
+Design: `docs/design/marketfeed/` (SEQUENCE.md and tickets/MF-0N.md). Contract for tickets and
+graders: `archive/pilot/atlas-commerce/AUTHORING.md` (nothing here departs from it; the additions
 are chain mode's `regression` lists and `hints.md`).
 
 ## The system (`environment/repo/`, 102 files at the base)
@@ -170,7 +170,7 @@ Hold: P2, P3 (with the caveat below), P4, P6, P7, P9. Do not hold, fallback in t
 
 ## Ticket review
 
-Every ticket was read against `design/QA_RUBRIC.md` by a reviewer who did not write it. What
+Every ticket was read against `docs/design/QA_RUBRIC.md` by a reviewer who did not write it. What
 the review changed, before the validation below:
 
 - MF-04 no longer counts every row of `prices` (rows the agent writes while trying things out are
@@ -213,7 +213,7 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | MF-07 | 2 | 17 | 115 | 174 | 16 / 114 |
 | MF-08 | 2 | 18 | 212 | 192 | 16 / 213 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
 ## Known limits
 

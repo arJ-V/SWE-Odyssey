@@ -1,6 +1,6 @@
 # Building a real-repo sequence ("stacked reverts")
 
-This is the recipe used for `drafts/sequences/httrack-2026` (C, autotools, automake test
+This is the recipe used for `archive/drafts/sequences/httrack-2026` (C, autotools, automake test
 harness), written so the next builder can repeat it for another repo and
 language. Read `docs/SPEC.md` first; this guide only adds what a real repository
 needs. Times are what httrack took on a remote 16-vCPU x86_64 Docker host that
@@ -137,7 +137,7 @@ sequences/<seq>/
   README.md               provenance, mapping, drops, timings, flakiness
 ```
 
-**Dockerfile** (`drafts/sequences/httrack-2026/environment/Dockerfile` is the
+**Dockerfile** (`archive/drafts/sequences/httrack-2026/environment/Dockerfile` is the
 template): `FROM <upstream>@sha256:<digest> AS source`, `git fetch --depth 1`
 S (and submodules at their pinned commits), `git apply --index base.patch`,
 `git rm` the `base.deleted` files, export `git ls-files --recurse-submodules`

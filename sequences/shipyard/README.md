@@ -9,8 +9,8 @@ dependency ordering (SY-06); the legacy push path is removed (SY-07); and drift 
 the end has to understand all of it (SY-08).
 
 The ticket contract and the grader rules are atlas-commerce's
-(`sequences/atlas-commerce/AUTHORING.md`); this file records what is specific to shipyard.
-Design: `design/shipyard/`. Sequence id `shipyard`, ticket prefix `SY`, tool `shipctl`.
+(`archive/pilot/atlas-commerce/AUTHORING.md`); this file records what is specific to shipyard.
+Design: `docs/design/shipyard/`. Sequence id `shipyard`, ticket prefix `SY`, tool `shipctl`.
 
 ## The system (base repository, `environment/repo/`, 89 files)
 
@@ -133,7 +133,7 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | SY-07 | 2 | 17 | 16 | 16 | 12 / 16 |
 | SY-08 | 2 | 16 | 18 | 12 | 12 / 18 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
 ## Decisions where the design was silent
 

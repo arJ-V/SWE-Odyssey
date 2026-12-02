@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Rebuild tickets/<id>/{gold.patch,tests/files,tests/run.sh} from a stack_reverts.py
-# output directory (drafts/docs/REAL_SEQUENCE_GUIDE.md, step 6). ticket.md is hand-written
+# output directory (archive/drafts/docs/REAL_SEQUENCE_GUIDE.md, step 6). ticket.md is hand-written
 # and left alone.
 #
-#   bash drafts/sequences/duckdb-2026/source/assemble.sh <stack-out-dir>
+#   bash archive/drafts/sequences/duckdb-2026/source/assemble.sh <stack-out-dir>
 #
 # The stack was made with (on the Docker host, from a clone at dce07451):
 #   python3 -I stack_reverts.py --repo repo --instances instances \
 #     --ids 24318,24290,24211,24181,24105,24100,24074,24011,23637,23618,23604 \
-#     --fixup drafts/sequences/duckdb-2026/source/fixups/01-bloom-filters-visible-test.patch --out stack11
+#     --fixup archive/drafts/sequences/duckdb-2026/source/fixups/01-bloom-filters-visible-test.patch --out stack11
 set -euo pipefail
 stack="${1:?usage: assemble.sh <stack_reverts.py --out dir>}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

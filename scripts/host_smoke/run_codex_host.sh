@@ -5,7 +5,7 @@
 set -euo pipefail
 OUT="$1"; MODE="$2"; MODEL="$3"
 CODEX="${CODEX_BIN:-codex}"   # e.g. npm install --prefix /tmp/codex-cli @openai/codex
-REPO="$(cd "$(dirname "$0")/../.." && pwd)/drafts/sequences/toy-ledger"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)/archive/drafts/sequences/toy-ledger"
 PY="${HARBOR_PYTHON:-$(dirname "$(readlink -f "$(command -v harbor)")")/python3}"
 now() { "$PY" -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).isoformat())'; }
 R="$OUT/codex-$MODE"; rm -rf "$R"; mkdir -p "$R/app" "$R/live"

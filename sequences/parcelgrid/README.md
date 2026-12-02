@@ -1,9 +1,9 @@
 # parcelgrid
 
 A chain sequence for SWE-Odyssey: one small AWS system on LocalStack Community 4.14.0 and eight
-tickets that build on each other. The design is `design/parcelgrid/` (`SEQUENCE.md` and
+tickets that build on each other. The design is `docs/design/parcelgrid/` (`SEQUENCE.md` and
 `tickets/PRC-0N.md`); the ticket contract and grader rules are atlas-commerce's
-(`sequences/atlas-commerce/AUTHORING.md`), with the chain tooling in `scripts/atlas/`.
+(`archive/pilot/atlas-commerce/AUTHORING.md`), with the chain tooling in `scripts/atlas/`.
 
 | | |
 |---|---|
@@ -210,7 +210,7 @@ other shard as well on this image, so the stall of PRC-03 affects the whole stre
 
 ## Ticket review
 
-Every ticket was read against `design/QA_RUBRIC.md` by a reviewer who did not write it. What
+Every ticket was read against `docs/design/QA_RUBRIC.md` by a reviewer who did not write it. What
 the review changed, before the validation below:
 
 - The code check (`deployed code matches the repository`) covers every live `pg-*` function, not
@@ -250,7 +250,7 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | PRC-07 | 2 | 32 | 48 | 153 | 32 / 45 |
 | PRC-08 | 2 | 34 | 105 | 306 | 30 / 100 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
 ## Known limits
 

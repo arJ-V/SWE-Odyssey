@@ -29,7 +29,7 @@ from odyssey.compile import CODE_STATES, RESET_POLICIES, ArmOptions
 from odyssey.design import explicit
 from odyssey.spec import load_sequence
 
-SEQ_DIR = Path(__file__).resolve().parents[1] / "drafts" / "sequences" / "toy-ledger"
+SEQ_DIR = Path(__file__).resolve().parents[1] / "archive" / "drafts" / "sequences" / "toy-ledger"
 BASE = SEQ_DIR / "environment" / "repo"
 ORDER = ("LED-1", "LED-3", "LED-4")
 ONE = ("LED-1",)

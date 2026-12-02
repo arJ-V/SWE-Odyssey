@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Harbor oracle/nop smoke for a sequence (drafts/docs/REAL_SEQUENCE_GUIDE.md, step 10).
+# Harbor oracle/nop smoke for a sequence (archive/drafts/docs/REAL_SEQUENCE_GUIDE.md, step 10).
 # Runs on the Docker box from a pushed copy of the repo; no API keys involved.
 #
 #   harbor_smoke.sh <sequence-dir> <T1,T2,T3> <jobs-dir> [cold-subset]

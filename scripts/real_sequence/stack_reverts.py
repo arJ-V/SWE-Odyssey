@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a "stacked reverts" base snapshot from already-merged fixes (drafts/docs/REAL_SEQUENCE_GUIDE.md).
+"""Build a "stacked reverts" base snapshot from already-merged fixes (archive/drafts/docs/REAL_SEQUENCE_GUIDE.md).
 
 Given a clean git checkout of the repo at snapshot S and the per-instance
 directories written by extract_instances.py, this reverse-applies the fixes of

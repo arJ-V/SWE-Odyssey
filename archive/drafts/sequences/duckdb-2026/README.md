@@ -180,7 +180,7 @@ rebuilt incrementally:
 
 ### Validation
 
-`odyssey validate drafts/sequences/duckdb-2026 --image duckdb-2026:base --no-network
+`odyssey validate archive/drafts/sequences/duckdb-2026 --image duckdb-2026:base --no-network
 --jobs 4 --repeat 3 --subsets --subset-sample 5 --seed 0` on the Docker host: **76/76
 checks passed** in 6791 s.
 Every check ran with `--network none`, so no build or test needs the network.

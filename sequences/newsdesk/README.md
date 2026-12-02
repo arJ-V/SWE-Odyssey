@@ -7,8 +7,8 @@ The sequence is a chain of eight tickets on that one system: it fixes stale page
 publishing, a new content field, slug rules and section fronts, repairs alerting, removes an old
 page format, and ends with a takedown that has to reach everything added before it.
 
-Design: `design/newsdesk/` (SEQUENCE.md and tickets/ND-0N.md). Ticket contract: the atlas one,
-`sequences/atlas-commerce/AUTHORING.md`; this sequence does not depart from it, so there is no
+Design: `docs/design/newsdesk/` (SEQUENCE.md and tickets/ND-0N.md). Ticket contract: the atlas one,
+`archive/pilot/atlas-commerce/AUTHORING.md`; this sequence does not depart from it, so there is no
 AUTHORING.md here. Platform-fact probes:
 `testing/fact_probes/` (results in `RESULTS.md`).
 
@@ -188,5 +188,5 @@ Harbor 0.22 (`validate_chain.py --paired`): oracle 1 and no-op 0 on every step o
 | ND-07 | 3 | 27 | 50 | 77 | 25 / 55 |
 | ND-08 | 2 | 28 | 218 | 211 | 25 / 221 |
 
-The hint test, the knowledge probe and fresh model runs (`design/BUILD.md`, phase 5) have not been done.
+The hint test and the knowledge probe (`docs/design/BUILD.md`, phase 5) have not been done.
 
