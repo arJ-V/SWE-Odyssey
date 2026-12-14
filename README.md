@@ -9,13 +9,12 @@ environment than it can keep in its context window. The question is whether it t
 experience into knowledge it can use on the next ticket, the way an engineer who has been on a
 team for a month works differently from one on their first day.
 
-[Sequences](sequences/) · [Specification](docs/SPEC.md) · [Principles](docs/PRINCIPLES.md)
+[Sequences](sequences/)
 
 ## News
 
 - **2026-12**: The release dataset: 11 sequences, 88 tickets across data, infrastructure,
-  security, ML and product systems. Reference runs for GPT-6.2 Sol (Codex) are done; Claude Opus 5.5
-  (Claude Code) runs are under way.
+  security, ML and product systems.
 
 ## How it works
 
@@ -70,6 +69,8 @@ sequences/<sequence>/
     ├── tests/             # hidden grader, run against the live environment
     └── known_bad/         # wrong changes the grader must reject
 ```
+
+For benchmark rollout data, contact Arjun Verma (arjunverma06@icloud.com).
 
 ## Getting Started
 
