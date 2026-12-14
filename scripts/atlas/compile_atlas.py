@@ -2,16 +2,16 @@
 """Compile atlas-commerce orderings, and single-ticket validation plans, into Harbor 0.22 multi-step tasks.
 
     # an ordering (or a design) x one arm -> one task dir per ordering, like `odyssey compile`
-    python3 scripts/atlas/compile_atlas.py compile archive/pilot/atlas-commerce --out build/atlas \\
+    python3 scripts/atlas/compile_atlas.py compile tests/fixtures/atlas-commerce --out build/atlas \\
         --ordering ATL-2,ATL-4 [--framing informed|natural] [--offline] [--extra-tickets DIR]
-    python3 scripts/atlas/compile_atlas.py compile archive/pilot/atlas-commerce --out build/atlas --design williams
+    python3 scripts/atlas/compile_atlas.py compile tests/fixtures/atlas-commerce --out build/atlas --design williams
 
     # one ticket's validation plan as ONE task whose steps are the conditions (run with -a oracle)
-    python3 scripts/atlas/compile_atlas.py validate-plan archive/pilot/atlas-commerce ATL-2 --out build/atlas \\
+    python3 scripts/atlas/compile_atlas.py validate-plan tests/fixtures/atlas-commerce ATL-2 --out build/atlas \\
         [--subset-sample K] [--seed S] [--repeat-reference N] [--offline] [--extra-tickets DIR]
 
     # static checks of every ticket directory (no Docker)
-    python3 scripts/atlas/compile_atlas.py check archive/pilot/atlas-commerce [--extra-tickets DIR]
+    python3 scripts/atlas/compile_atlas.py check tests/fixtures/atlas-commerce [--extra-tickets DIR]
 
 Why a generator and not `odyssey compile`: an atlas step's setup asks a trusted controller to
 reset LocalStack, rebuilds /app and redeploys the platform from it, and its verifier needs a
@@ -34,7 +34,7 @@ stacked gold patches (ticket k's patch is a diff against the base plus patches 1
 
 The platform ([platform] in sequence.toml: atlas, the default, or compose) decides the step
 scripts, the grader library and the platform files of the task's environment (platforms.py,
-docs/design/PLATFORMS.md); everything else here is the same for every platform.
+docs/PLATFORMS.md); everything else here is the same for every platform.
 """
 
 from __future__ import annotations

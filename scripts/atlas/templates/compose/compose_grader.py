@@ -42,7 +42,7 @@ ATLAS_RUN_HOMES (see run_home()), ATLAS_REPO (grading copy), ATLAS_START_REPO (t
 tree). The same ATLAS_OUT, ATLAS_LIB, ATLAS_TICKET_DIR,
 ATLAS_PYTHON and ATLAS_GRADING as atlas graders (atlas_run.py, verdict.py).
 
-Privileges (docs/design/PLATFORMS.md, "What the grader trusts"). The grader runs as root; nothing
+Privileges (docs/PLATFORMS.md, "What the grader trusts"). The grader runs as root; nothing
 it runs does. run(), run_repo(), spawn(), seed_cache(), browser() and scratch_database() start
 every command through odyssey_drop.py (beside this file, uploaded by Harbor after the agent's
 turn) with the grader's own interpreter: numeric ids fixed by the platform (`nobody` is 65534;

@@ -1,5 +1,5 @@
 # The grader's reset of the services and the clean-start check, included into test.sh of both
-# platforms (docs/design/PLATFORMS.md, "Grading a release" and "Clean start"). Uses ERROR, WORK,
+# platforms (docs/PLATFORMS.md, "Grading a release" and "Clean start"). Uses ERROR, WORK,
 # TICKET_DIR, CREDS_ISSUED, ATLAS_VERIFY_TOKEN, grader_exec and ctl_request of the including script.
 
 : "${ODYSSEY_GRADE_RESET:=0}"

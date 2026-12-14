@@ -1,5 +1,5 @@
 #!/bin/sh
-# featurely's online store under the compose platform (docs/design/PLATFORMS.md): the command of the
+# featurely's online store under the compose platform (docs/PLATFORMS.md): the command of the
 # `redis` service (Redis 7.2, the last BSD-3 line), mounted read-only.
 #
 # At every start, so a restart is a reset:

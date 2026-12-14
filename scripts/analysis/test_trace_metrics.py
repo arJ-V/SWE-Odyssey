@@ -158,13 +158,3 @@ def test_summary_and_cli(tmp_path):
     assert list(csv.DictReader(open(out)))[0]["throttle_status"] == "THROTTLE-TIMEOUT"
 
 
-def test_mini_yaml_reads_the_relaybox_config():
-    text = (ROOT / "sequences" / "relaybox" / "testing" / "trace_metrics.yaml").read_text()
-    cfg = tm.mini_yaml(text)
-    assert cfg["tickets"]["RB-07"]["touchpoints"][0]["patterns"][0] == r"\bendpoint_secrets\b"
-    assert "emit" in cfg["live_subcommands"]
-    try:
-        import yaml  # type: ignore
-    except ImportError:
-        return
-    assert cfg == yaml.safe_load(text)

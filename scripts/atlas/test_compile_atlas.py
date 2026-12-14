@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 import compile_atlas as ca  # noqa: E402
 from odyssey import accounting, design, spec  # noqa: E402
 
-SEQ = ROOT / "archive" / "pilot" / "atlas-commerce"
+SEQ = ROOT / "tests" / "fixtures" / "atlas-commerce"
 EXTRA = SEQ / "testing" / "tickets"
 PLACEHOLDER_MARK = "REFONLY-c4d2e1"  # only in ATL-PH's gold.patch
 ATL2_MARK = "acknowledged without change"
@@ -434,9 +434,9 @@ def test_chain_validation_plan(toy):
         ca.validation_plan(toy, "TOY-2", subset_k=3, seed=0, repeat_reference=1)
 
 
-def test_paired_speedup_scorer(tmp_path):
+def test_experience_gain_scorer(tmp_path):
     sys.path.insert(0, str(ROOT / "scripts" / "analysis"))
-    import paired_speedup as ps
+    import experience_gain as ps
 
     def row(job, ticket, position, reward, work, exception=""):
         return {"job": job, "sequence": "s", "ticket": ticket, "position": str(position), "reward": str(reward),
@@ -448,17 +448,17 @@ def test_paired_speedup_scorer(tmp_path):
              row("f4", "T-4", 1, 1, 100), row("f5", "T-5", 1, 1, 100)]
     summary = ps.summarize(exp, fresh, "it_delta_net")
     assert summary["pairs"] == 2 and summary["placebo_pairs"] == 1
-    assert summary["speedup"] == pytest.approx((2 * 4) ** 0.5)       # geometric mean of 2x and 4x
+    assert summary["gain"] == pytest.approx((2 * 4) ** 0.5)       # geometric mean of 2x and 4x
     assert summary["placebo"] == pytest.approx(1.0)
     assert summary["solved_experienced"] == [3, 4] and summary["solved_fresh"] == [5, 5]
     assert summary["dropped"] == {"exp: ApiRateLimitError": 1}
-    assert "experience speedup 2.83x" in ps.line(summary)
+    assert "experience gain 2.83x" in ps.line(summary)
 
 
 def test_hint_test_rows_never_reach_the_score():
     """Hint runs are ticket QA: even when a job name matches the pattern, their rows are not read."""
     sys.path.insert(0, str(ROOT / "scripts" / "analysis"))
-    import paired_speedup as ps
+    import experience_gain as ps
     rows = [{"job": "m-seq-p1-fresh-t-1", "arm": "paired"}, {"job": "m-hints-seq-p1-fresh-t-1", "arm": "paired-hints"},
             {"job": "m-hints-seq-p1-fresh-t-1", "arm": "paired-hints-offline"},
             {"job": "m-seq-p1-fresh-t-2", "arm": "paired-offline"}]
@@ -467,7 +467,7 @@ def test_hint_test_rows_never_reach_the_score():
     assert "hints" not in (HERE / "run_paired.py").read_text()
 
 
-# --- the compose platform (docs/design/PLATFORMS.md) ---------------------------------------------
+# --- the compose platform (docs/PLATFORMS.md) ---------------------------------------------
 
 TOYC = HERE / "testdata" / "toy-compose"
 COMPOSE_PLATFORM = HERE / "templates" / "compose" / "odyssey-platform"

@@ -281,7 +281,7 @@ def test_missing_base_tree(seq_dir):
     assert "base_tree directory not found" in problems(seq_dir)
 
 
-# --- [platform] (chain tooling; docs/design/PLATFORMS.md) ----------------------------------
+# --- [platform] (chain tooling; docs/PLATFORMS.md) ----------------------------------
 
 
 def test_platform_defaults_to_atlas(seq_dir):

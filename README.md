@@ -1,52 +1,64 @@
 # SWE-Odyssey
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![Harbor 0.22](https://img.shields.io/badge/harbor-0.22-blue.svg)](https://docs.harborframework.com/tasks/multi-step)
+**Do coding agents learn to work in an environment?**
 
-**How much does a coding agent learn from working in your system?**
+SWE-Odyssey is a benchmark of long-horizon software work in a single environment. Each sequence is
+one deployed system (a repository, the services it runs on, and one team's conventions) and a
+chain of eight tickets that build on each other. Over the chain an agent meets far more of the
+environment than it can keep in its context window. The question is whether it turns that
+experience into knowledge it can use on the next ticket, the way an engineer who has been on a
+team for a month works differently from one on their first day.
 
-[Principles](docs/PRINCIPLES.md) · [Specification](docs/SPEC.md) · [Sequences](sequences/) · [Review rubric](docs/design/QA_RUBRIC.md)
+[Sequences](sequences/) · [Specification](docs/SPEC.md) · [Principles](docs/PRINCIPLES.md)
 
-## Overview
+## News
 
-We want coding agents with a senior engineer's judgment about design and engineering in general.
-But a senior engineer on a team is valuable for a second reason too: they know *this* system. They
-know its conventions, its tooling, its quirks, and why it was built the way it was, and that
-knowledge makes every next ticket cheaper and safer. Benchmarks measure general skill everywhere.
-They almost never measure this second kind, because every task starts cold: each ticket is the
-agent's first day.
+- **2026-12**: The release dataset: 11 sequences, 88 tickets across data, infrastructure,
+  security, ML and product systems. Reference runs for GPT-6.2 Sol (Codex) are done; Claude Opus 5.5
+  (Claude Code) runs are under way.
 
-SWE-Odyssey measures how experienced an agent becomes in one environment. The agent works through
-a **chain of tickets in one system**: one repository, one deployed environment, one team's
-conventions. Each ticket is solved twice from the same start state:
+## How it works
 
-- **fresh**: an agent new to the system solves the ticket alone;
-- **experienced**: one agent solves every ticket in order, its session resumed between tickets.
+Every ticket is solved twice from the same starting state of the environment:
 
-The start state of every ticket is the repository with the reference changes of the earlier
-tickets applied and redeployed, never what an agent left behind. The two arms differ only in the
-agent's history, so the difference between them is what experience bought.
+- **fresh**: an agent that has never seen the environment solves the ticket on its own;
+- **experienced**: one agent works through the whole chain in order, its session carried from
+  each ticket to the next.
 
-The score is the **experience gain**: how much less work the experienced agent needs for the same
-ticket. For each ticket both arms solved it is fresh work divided by experienced work; tickets are
-combined as a geometric mean over tickets 2 onward. `1.00x` means experience bought nothing. The
-first ticket of each chain has no history in either arm and is reported as a noise check. Solve
-rates are reported beside the gain, never folded into it.
+A ticket's starting state is the environment with the reference changes of the earlier tickets
+applied and deployed, never whatever an agent left behind. The two arms differ only in what the
+agent has already seen of the environment.
 
-| Measure | What it counts |
-|---|---|
-| new work (default) | tokens the model writes plus context entering its prompt for the first time |
-| steps | model calls |
-| time | wall-clock time the agent spent |
-| dollars | every token of the ticket's model calls at list price |
+The score is the **experience gain**: the work a fresh agent spends on a ticket divided by the work
+the experienced agent spends on it, taken over tickets both arms solved and combined as a
+geometric mean (tickets 2 to 8, with a bootstrap interval). Work is counted as new tokens: what
+the model writes, plus context entering its prompt for the first time. A gain of `1.00x` means
+the agent carried nothing useful forward. Solve rates are reported beside the gain, not folded
+into it, and the first ticket of each chain, where neither arm has history, is a noise check.
+
+A gain above one is not about speed. It measures how much of what the agent needs for a ticket it
+already knows, and how much it has to rediscover from the environment.
 
 ## Dataset
 
-Ten chain sequences of eight tickets, 79 of them scored, in [`sequences/`](sequences/). Each is a
-small AWS system on LocalStack with its own house mechanisms (registries, contracts, a `verify`
-gate) that later tickets extend. Every ticket has a reference change, a grader that runs against
-the live system, and known-wrong variants the grader must reject.
+| Sequence | Environment |
+|---|---|
+| [`nanolm`](sequences/nanolm) | Data and training pipeline for a small in-house language model |
+| [`mediavault`](sequences/mediavault) | Multi-tenant media library on a simulated AWS stack |
+| [`streamyard`](sequences/streamyard) | Kafka-style streaming pipelines for a grocery marketplace |
+| [`terraplane`](sequences/terraplane) | Terraform-style platform repository on a simulated AWS account |
+| [`cdcbridge`](sequences/cdcbridge) | Postgres-to-DuckDB change-data-capture bridge |
+| [`ledgerline`](sequences/ledgerline) | Double-entry payments ledger for a marketplace |
+| [`featurely`](sequences/featurely) | In-house ML feature store |
+| [`workdock`](sequences/workdock) | Multi-tenant team workspace with a command palette and extensions |
+| [`duckhouse`](sequences/duckhouse) | dbt analytics warehouse with a finance close |
+| [`relaybox`](sequences/relaybox) | Multi-tenant webhook relay |
+| [`gatekeep`](sequences/gatekeep) | Rust API gateway with layered access policies |
+
+Each sequence runs locally in Docker, with AWS services emulated on LocalStack where a system uses
+them. Ten of the eleven repositories hold 1.0 to 1.5 million characters (nanolm's about 0.3
+million, beside its data and model artifacts), and each environment also has deployed state the
+repository does not show: databases, queues, logs, live configuration.
 
 ```
 sequences/<sequence>/
@@ -55,16 +67,14 @@ sequences/<sequence>/
 └── tickets/<ID>/
     ├── ticket.md          # what the agent is given
     ├── gold.patch         # reference change
-    ├── tests/             # hidden grader
-    └── known_bad/         # wrong changes the grader must fail
+    ├── tests/             # hidden grader, run against the live environment
+    └── known_bad/         # wrong changes the grader must reject
 ```
 
-A ticket with `role = "setup"` runs in its chain, because later tickets start from its change, but
-is not scored.
+## Getting Started
 
-## Getting started
-
-Requires Docker, [uv](https://docs.astral.sh/uv/) and [Harbor](https://docs.harborframework.com/tasks/multi-step) 0.22.
+Install [Harbor](https://docs.harborframework.com) and [uv](https://docs.astral.sh/uv/). Docker
+must be running.
 
 ```sh
 git clone https://github.com/arJ-V/SWE-Odyssey.git && cd SWE-Odyssey
@@ -72,47 +82,41 @@ uv tool install harbor==0.22.0
 uv sync
 ```
 
-Check a sequence without a model: the reference must score 1 and doing nothing 0 on every ticket.
+Check a sequence without a model (the reference change must pass every ticket and an empty
+change must fail it):
 
 ```sh
 uv run python scripts/atlas/validate_chain.py sequences/ledgerline --work build/validate --paired
 ```
 
-## Usage
-
-Run both arms on a sequence. Model API keys go in the environment Harbor runs in.
+Run both arms with an agent. Model API keys go in the environment Harbor runs in.
 
 ```sh
 uv run python scripts/atlas/run_paired.py sequences/ledgerline \
-    -a claude-code -m anthropic/<model> --label <system> --out jobs/paired
+    -a claude-code -m anthropic/claude-opus-5-5 --label opus55 --out jobs/ledgerline
 ```
 
-This writes one row per ticket attempt to `jobs/paired/segments.csv` and prints the experience gain. To
-score in another unit, or over several sequences:
+This writes one row per ticket attempt to `jobs/ledgerline/segments.csv` and prints the
+experience gain. To score in another unit, or over several sequences:
 
 ```sh
-uv run python scripts/analysis/paired_speedup.py jobs/paired/segments.csv \
-    --exp-job '<system>-*-exp' --fresh-jobs '<system>-*-fresh-*' --metric sdc_usd
+uv run python scripts/analysis/experience_gain.py jobs/*/segments.csv \
+    --exp-job 'opus55-*-exp' --fresh-jobs 'opus55-*-fresh-*' --metric n_llm_calls
 ```
 
-`--metric` is one of `it_delta_net` (new work), `n_llm_calls`, `agent_seconds`, `sdc_usd`.
+`--metric` is one of `it_delta_net` (new tokens, the default), `n_llm_calls`, `agent_seconds` or
+`sdc_usd`.
 
-## Repository layout
+## Citation
 
-| Path | Contents |
-|---|---|
-| [`sequences/`](sequences/) | The benchmark: ten chain sequences |
-| [`odyssey/`](odyssey/) | Compiler, accounting and analysis (`odyssey` CLI) |
-| [`scripts/`](scripts/) | Chain tooling: compile, validate, run both arms, score |
-| [`docs/`](docs/) | [Principles](docs/PRINCIPLES.md), [specification](docs/SPEC.md), [sequence designs](docs/design/) |
-| [`tests/`](tests/) | Unit tests (`uv run pytest`) |
-| [`archive/`](archive/) | The pilot sequence and its results, and earlier drafts; not scored |
-
-## Adding a sequence
-
-Design, build and acceptance steps are in [docs/design/BUILD.md](docs/design/BUILD.md); the
-ticket and grader contract is [AUTHORING.md](archive/pilot/atlas-commerce/AUTHORING.md); every
-ticket is reviewed against the [rubric](docs/design/QA_RUBRIC.md) before it is scored.
+```bibtex
+@misc{sweodyssey2026,
+  title  = {SWE-Odyssey: Do Coding Agents Learn to Work in an Environment?},
+  author = {{SWE-Odyssey authors}},
+  year   = {2026},
+  url    = {https://github.com/arJ-V/SWE-Odyssey}
+}
+```
 
 ## License
 

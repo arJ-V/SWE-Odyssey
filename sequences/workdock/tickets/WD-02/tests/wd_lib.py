@@ -22,7 +22,7 @@ Graders run nothing the agent can modify except the system under test (SEQUENCE.
 - **Floor verify** (`floor_verify(tree)`): the checkout's `dockctl verify --root <allowlisted copy>
   --tables <checkout>` as `wdbuild`.
 
-The database (docs/design/PLATFORMS.md, "The verifier never runs the builder's code inside the
+The database (docs/PLATFORMS.md, "The verifier never runs the builder's code inside the
 database"): graders write the app's tables with the builder identity (`write()`), and read with
 the verifier only base tables by schema-qualified name, with a fixed search path (`read()`).
 """

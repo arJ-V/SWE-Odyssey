@@ -2,7 +2,7 @@
 """Reset controller of the compose platform: the trusted half of each step's setup and verification.
 
 Copied into every compiled task as environment/odyssey-platform/ (scripts/atlas/platforms.py;
-docs/design/PLATFORMS.md). It is the compose counterpart of the atlas controller and speaks the
+docs/PLATFORMS.md). It is the compose counterpart of the atlas controller and speaks the
 same protocol (scripts/atlas/templates/lib_ctl.sh).
 
 It runs in its own container with NO network (compose `network_mode: none`), so neither the
@@ -91,7 +91,7 @@ HOOK_TIMEOUT_SEC = 120
 MAX_IDENTITY_BYTES = 65536
 IDENTITIES = ("builder", "verifier")
 AGENT_RESET_DIR = "agent-reset"      # under /shared: the agent's reset token (read-only in main)
-# What one restore of the reset services may take (docs/design/PLATFORMS.md, "Agent reset"); a
+# What one restore of the reset services may take (docs/PLATFORMS.md, "Agent reset"); a
 # slower one still completes, and the step's record says it was over.
 RESET_BUDGET_SEC = 60
 

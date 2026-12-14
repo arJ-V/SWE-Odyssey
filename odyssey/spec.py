@@ -31,7 +31,7 @@ _TICKET_KEYS = {"id", "title", "cluster", "role", "ticket", "gold_patch", "tests
 _TOP_KEYS = {"schema", "sequence", "environment", "grading", "platform", "tickets"}
 
 # [platform].kind: what the chain tooling (scripts/atlas) builds a step's environment and step
-# scripts for; docs/design/PLATFORMS.md. "atlas" is LocalStack and the default.
+# scripts for; docs/PLATFORMS.md. "atlas" is LocalStack and the default.
 PLATFORM_KINDS = ("atlas", "compose")
 _SERVICE_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 # Compose services that a compose platform's reset may not restart: the agent's container and the
@@ -116,7 +116,7 @@ class GradingSpec:
         after the grade-reset and before run.sh, asserting the services came back to production.
         On failure test.sh asks for a second grade-reset and runs it again; a second failure voids
         the step (error: 1, "clean start failed"). Needs `[grading] reset_services = true` in
-        every ticket (docs/design/PLATFORMS.md, "Clean start").
+        every ticket (docs/PLATFORMS.md, "Clean start").
     """
 
     protected_paths: tuple[str, ...] = ()
@@ -126,7 +126,7 @@ class GradingSpec:
 
 @dataclass(frozen=True)
 class PlatformSpec:
-    """[platform]: the system's platform, for the chain tooling (docs/design/PLATFORMS.md).
+    """[platform]: the system's platform, for the chain tooling (docs/PLATFORMS.md).
 
     kind: "atlas" (LocalStack behind a credential proxy; the default) or "compose" (service
         containers declared in the sequence's docker-compose.yaml).
@@ -148,7 +148,7 @@ class PlatformSpec:
         deploy (at setup-report; setup fails when it fails) and after an agent reset's redeploy
         of the start tree: production state that must be written after the deploy (terraplane's
         account history). It runs in the controller image, with LocalStack's container in
-        $ATLAS_LOCALSTACK (docs/design/PLATFORMS.md, "Post-setup hook").
+        $ATLAS_LOCALSTACK (docs/PLATFORMS.md, "Post-setup hook").
     """
 
     kind: str = "atlas"

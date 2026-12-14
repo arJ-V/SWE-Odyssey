@@ -2,7 +2,7 @@
 """Reset controller of the atlas platform: the trusted half of each step's setup and verification.
 
 Copied into every compiled task of an atlas sequence as environment/controller/controller.py
-(scripts/atlas/platforms.py; docs/design/PLATFORMS.md), in place of the sequence's own copy. It
+(scripts/atlas/platforms.py; docs/PLATFORMS.md), in place of the sequence's own copy. It
 is the atlas counterpart of the compose controller and speaks the same protocol
 (scripts/atlas/templates/lib_ctl.sh).
 
@@ -90,7 +90,7 @@ MAX_START_STATE_BYTES = 64 << 20
 POST_SETUP_TIMEOUT_SEC = 600
 START_DEPLOY_TIMEOUT_SEC = 1200
 AGENT_RESET_DIR = "agent-reset"          # under /shared: the agent's reset token (read-only in main)
-# What one restore may take (docs/design/PLATFORMS.md, "Agent reset"), the start tree's redeploy
+# What one restore may take (docs/PLATFORMS.md, "Agent reset"), the start tree's redeploy
 # excluded (it is the repository's own deploy, which compose leaves to the agent); a slower one
 # still completes, and the step's record says it was over.
 RESET_BUDGET_SEC = 60

@@ -25,7 +25,7 @@ Helpers for chain sequences (SPEC section 12), all optional:
     ag.function_code_matches("ll-poster", zip_bytes)             # deployed CodeSha256 == the package
     ag.api_url("LedgerAPI", "prod", "/captures")                 # the stage URL of a REST API, by name
 
-Privileges (docs/design/PLATFORMS.md, "Privileges: what the grader trusts"). The grader runs as
+Privileges (docs/PLATFORMS.md, "Privileges: what the grader trusts"). The grader runs as
 root; the repository's code never does. run_tool(), run_repo(), run_as_nobody() and
 start_as_nobody() start every command through odyssey_drop.py (beside this file, uploaded by
 Harbor after the agent's turn), run by the grader's own interpreter (`python -I -S -B`). It drops

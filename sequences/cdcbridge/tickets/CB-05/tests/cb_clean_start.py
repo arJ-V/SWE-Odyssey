@@ -1,4 +1,4 @@
-"""cdcbridge clean start ([grading] clean_start, docs/design/PLATFORMS.md "Clean start"): after the
+"""cdcbridge clean start ([grading] clean_start, docs/PLATFORMS.md "Clean start"): after the
 grade-reset, as the verifier and from the catalog only, production must be back exactly:
 production's three slots at the positions recorded in platform.production_meta (part of the
 snapshot), no rehearsal database, and the production warehouse paired with the running cluster.

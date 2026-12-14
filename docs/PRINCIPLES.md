@@ -1,22 +1,27 @@
 # SWE-Odyssey: principles
 
 This file is the theory of the benchmark. It says what is measured, how a run is collected, and
-what makes a sequence of tickets worth running. Build directions live in `BUILD.md`; each
-sequence's design lives in its own `SEQUENCE.md`.
+what makes a sequence of tickets worth running.
 
 ## 1. The question
 
-An engineer who has worked in a system for a while does the next ticket with less effort than a
-newcomer would. They already know where things are, how to ship a change, which conventions the
-team enforces, and what broke last time. That advantage levels off, and that is fine: the
-benchmark measures how large it is, not whether it grows forever.
+Real software work happens inside an environment: a repository, the services it is deployed on,
+the tools that check it, and the conventions of the team that owns it. An engineer who has worked
+in an environment for a while approaches the next ticket differently from a newcomer. They know
+where things are, how a change is shipped, which rules the team enforces and what broke last
+time, so they spend their effort on the ticket rather than on rediscovering the environment.
+That knowledge levels off, and that is fine: the benchmark measures how much of it there is, not
+whether it grows forever.
 
-SWE-Odyssey asks the same of a coding agent: after working earlier tickets in one system, how much
-less work does the next ticket take, compared with the same agent meeting that ticket cold?
+An environment of realistic size does not fit in an agent's context window. Whatever an agent
+learns about it must be found, kept and reused selectively: which facts matter, where they live,
+which procedures the environment demands. SWE-Odyssey asks whether coding agents do this. After
+working the earlier tickets of a chain in one environment, does an agent bring what it learned to
+the next ticket, or does it rediscover the environment from the start?
 
 The benchmark is not a collection of hard tasks. Tickets are meant to be solvable. What it
-measures is whether solving them gets cheaper with experience, and, as a secondary result,
-whether experience lets an agent solve a ticket that it fails cold.
+measures is how much of the work on a ticket experience in the environment removes, and, as a
+secondary result, whether experience lets an agent solve a ticket that it fails cold.
 
 ## 2. The score
 
@@ -30,7 +35,8 @@ experienced agent needs. The score is the geometric mean over tickets that both 
   columns beside it.
 - **Solve rate** for each arm is the second column. It carries rescue (experienced solves, fresh
   fails) and harm (the reverse). It is never folded into the gain: a penalty for failures
-  makes the number stop meaning "faster".
+  would mix two questions (can the agent solve it, and how much of the environment did it have
+  to rediscover) into one number.
 - **Placebo.** The first ticket of a sequence has no history in either arm, so its pair must score
   about `1.00x`. It is printed with every result as a noise check.
 
@@ -60,12 +66,12 @@ One command runs both arms and prints one line.
   is the same tickets run separately and can run in parallel.
 - **A chain, not a bag.** Tickets have a fixed order and build on each other. A service added in
   ticket 2 is used in ticket 5; a rule introduced in ticket 3 binds every later ticket. This is
-  how real codebases behave: each new feature or service adds procedure that later work must
+  how real environments behave: each new feature or service adds procedure that later work must
   follow.
-- **One system per sequence.** One repository, one deployed environment, one team's conventions.
+- **One environment per sequence.** One repository, one deployment, one team's conventions.
 - **Mixed kinds of work.** Features, changes to existing behavior, removals, debugging and
   incidents, in one sequence.
-- **Ten sequences.** With 8 to 10 tickets each, one pass gives 80 to 100 pairs per system. The
+- **Ten or more sequences.** With 8 to 10 tickets each, one pass gives 80 to 100 pairs per agent. The
   pilot's pair-level spread implies about 100 solved pairs for a 10% interval and about 350
   for 5%, so two or three passes give a usable number.
 
@@ -90,7 +96,7 @@ solvable**, where the expense is finding things out.
 
 For well-known public software a model has paid much of the discovery cost in training. A
 sequence must therefore rest on facts the model cannot have: things true only in this
-repository. Three kinds are used.
+environment. Three kinds are used.
 
 | Kind | Example | How a fresh agent finds it |
 |---|---|---|
@@ -126,7 +132,8 @@ as pass-to-pass tests, so a change that breaks something elsewhere fails.
 | Rejected | none | under 60% even when the facts are handed over | Reasoning-hard; noise for this benchmark |
 
 A fresh agent should need a substantial share of the 30-minute budget on a core ticket. A ticket
-a fresh agent closes in two or three minutes has no room to speed up.
+a fresh agent closes in two or three minutes asks too little of the environment for experience
+to matter.
 
 ## 6. Fairness rules
 
@@ -140,7 +147,7 @@ a fresh agent closes in two or three minutes has no room to speed up.
   grader may not hold the agent to a specification it can't see. Each check carries a source
   tag in the design's ticket file (R request, I pinned interface, H house rule at `file:line`,
   E earlier contract at `file:line`, A assumed, L empirical). A check with no tag goes back into
-  the request (decided 2026-12-05; see docs/design/HARDENING.md, L3). The invocation may be the
+  the request. The invocation may be the
   generic "our documented rules still hold"; requests do not cite rule numbers.
 - **Empirical checks (L) are fair when the running system shows the cause.** An L check follows
   from the requested outcome (a senior engineer would agree the outcome requires it), and its

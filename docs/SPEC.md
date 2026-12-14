@@ -6,7 +6,7 @@ pilot buys); those are parameters here, not constants.
 
 ## 1. Vocabulary
 
-- **Sequence**: one codebase snapshot plus a pool of tickets that all apply to it.
+- **Sequence**: one environment (a repository and its deployment) plus a chain of tickets that all apply to it.
 - **Ticket**: one unit of engineering work (issue text, hidden tests, gold patch).
 - **Ordering**: a permutation (or sub-list) of ticket ids. A cold run is an ordering of length 1.
 - **Segment**: one ticket at one position inside one ordering. The unit of observation.
@@ -506,8 +506,7 @@ Sections 1 to 11 describe sequences whose tickets are independent: any order is 
 ticket passes from the base alone, and two gold patches never touch the same file. A **chain
 sequence** is the other kind: a fixed order in which each ticket builds on the ones before it
 (`docs/PRINCIPLES.md`, section 4). The chain sequences use the atlas-commerce task format
-(`archive/pilot/atlas-commerce/AUTHORING.md`) on a platform (12.10): LocalStack (atlas) for the
-ten built ones. They are compiled by `scripts/atlas/compile_atlas.py`; this section lists what
+(`tests/fixtures/atlas-commerce/AUTHORING.md`) on a platform (12.10): LocalStack (atlas) for the release sequences. They are compiled by `scripts/atlas/compile_atlas.py`; this section lists what
 differs for them. atlas-commerce is not a chain and compiles as before.
 
 ### 12.1 The flag
@@ -606,11 +605,11 @@ paired scorer ignores their rows.
 ### 12.9 The paired scorer
 
 ```
-python3 scripts/analysis/paired_speedup.py segments.csv [...] --exp-job NAME --fresh-jobs GLOB [--metric it_delta_net]
+python3 scripts/analysis/experience_gain.py segments.csv [...] --exp-job NAME --fresh-jobs GLOB [--metric it_delta_net]
 ```
 
 Joins experienced and fresh rows on sequence and ticket, keeps pairs both arms solved, and
-prints one line: the experience speedup `exp(mean over pairs at position >= 2 of
+prints one line: the experience gain `exp(mean over pairs at position >= 2 of
 log(fresh / experienced))`, its 95% bootstrap interval (over sequences when several are given,
 otherwise over pairs), the solve rate of each arm, fresh work per ticket, the position-1 placebo
 and the rows dropped as infrastructure errors (rate limit, non-zero agent exit, grader error,
@@ -635,4 +634,4 @@ grading (`$ATLAS_IDENTITIES/verifier/`), and graders use `compose_grader.py` ins
 `atlas_grader.py`. A compose ticket may set `[grading] reset_services = true`: `test.sh` then has the
 controller reset the services again before `run.sh` (op `grade-reset`, with the verify token), and
 the grader deploys what it checks itself. `devstack.py` runs either platform. Details, and what a
-new stack must provide: `docs/design/PLATFORMS.md`.
+new stack must provide: `docs/PLATFORMS.md`.

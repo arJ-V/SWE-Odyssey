@@ -43,7 +43,7 @@ agent-reset does: the reset, then, for a sequence with a post-setup hook, the st
 last `state` redeployed (a throwaway container of the agent image) and the hook. LocalStack's init
 hooks (a localstack-backend built from a Dockerfile target) are waited for, as by the controller.
 
-A sequence on the compose platform ([platform] kind = "compose"; docs/design/PLATFORMS.md) gets the
+A sequence on the compose platform ([platform] kind = "compose"; docs/PLATFORMS.md) gets the
 same commands from ComposeStack, which runs the platform exactly as a trial does: the compiled
 task's services, reset controller and PID-1 guard under docker compose, and the compiled step
 scripts (setup.sh, solve.sh, test.sh) with fresh step tokens for every operation, so nothing is
@@ -120,7 +120,7 @@ class Stack:
         self.atlas = compile_atlas.load(sequence)
         if self.atlas.platform.kind != "atlas":
             raise SystemExit(f"devstack.py runs the atlas platform only; {self.atlas.seq.id} is on the "
-                             f"{self.atlas.platform.kind} platform (docs/design/PLATFORMS.md, 'Working on a ticket')")
+                             f"{self.atlas.platform.kind} platform (docs/PLATFORMS.md, 'Working on a ticket')")
         self.seq_dir = Path(sequence).resolve()
         self.env_dir = self.atlas.seq.environment.context
         self.base = self.atlas.seq.environment.base_tree
@@ -515,7 +515,7 @@ cat $W/run.log
 
 # Work directories of compose stacks stay out of folders iCloud syncs (~/Documents, ~/Desktop): Docker
 # Desktop passes iCloud's attribute changes on the bind-mounted /logs/verifier into the VM, and the
-# PID-1 guard takes each one for the start of grading (docs/design/PLATFORMS.md).
+# PID-1 guard takes each one for the start of grading (docs/PLATFORMS.md).
 COMPOSE_WORK = (Path("/private/tmp") if Path("/private/tmp").is_dir() else Path("/tmp")) / "odyssey-devstack"
 LIB_CTL = HERE / "templates" / "lib_ctl.sh"
 DEVSTACK_OVERRIDE = """\
@@ -549,7 +549,7 @@ def compose_work_dir(work: Path | None) -> Path:
         for synced in (home / "Documents", home / "Desktop"):
             if root == synced or synced in root.parents:
                 raise SystemExit(f"--work {root} is in {synced}, which iCloud may sync; the platform's guard would kill "
-                                 f"the step scripts (docs/design/PLATFORMS.md). Use a directory under /private/tmp "
+                                 f"the step scripts (docs/PLATFORMS.md). Use a directory under /private/tmp "
                                  f"(the default is {COMPOSE_WORK}).")
     return root
 

@@ -11,7 +11,7 @@ For every sequence it compiles `--design paired` (docs/SPEC.md, section 12.4) an
   the fresh arm         one trial per ticket: a new agent from the same start state
 
 then removes each trial's Docker leftovers, writes one row per ticket attempt with
-`odyssey account` and prints the experience speedup line of scripts/analysis/paired_speedup.py.
+`odyssey account` and prints the experience gain line of scripts/analysis/experience_gain.py.
 Job names are <label>-<sequence>-p<pass>-exp and <label>-<sequence>-p<pass>-fresh-<ticket>, so
 a later pass or another sequence adds rows to the same --out and the score is recomputed over
 everything with that label. A job that already has a result is not run again.
@@ -126,9 +126,9 @@ def main() -> int:
     python = [sys.executable]
     subprocess.run(python + ["-m", "odyssey.cli", "account", str(jobs), "--out", str(segments), "--prices", str(args.prices)],
                    cwd=ROOT, check=False)
-    rc = subprocess.run(python + [str(ROOT / "scripts" / "analysis" / "paired_speedup.py"), str(segments),
+    rc = subprocess.run(python + [str(ROOT / "scripts" / "analysis" / "experience_gain.py"), str(segments),
                                   "--exp-job", f"{label}-*-exp", "--fresh-jobs", f"{label}-*-fresh-*",
-                                  "--metric", args.metric, "--json", str(jobs / f"{label}.speedup.json")],
+                                  "--metric", args.metric, "--json", str(jobs / f"{label}.gain.json")],
                         cwd=ROOT).returncode
     return 0 if ok and rc == 0 else 1
 

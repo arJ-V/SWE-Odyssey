@@ -19,7 +19,7 @@ tenants, keys and endpoints. Graders never run main's tools as root: psql and th
 as `relaygrader`. Before a frozen tool runs, its sha256 is checked against frozen.sha256, shipped
 beside this file (the image's /opt/relay-grader/MANIFEST.sha256 lines for bin/; the binaries are
 reproducible). The warm cache in /opt/relay-grader/gocache is not checked: like the Go toolchain,
-it is trusted as docs/design/PLATFORMS.md ("What is still trusted") describes.
+it is trusted as docs/PLATFORMS.md ("What is still trusted") describes.
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ ALL_SCOPES = ("subscriptions:read", "subscriptions:write", "endpoints:read", "en
 
 # --- SQL and the platform clock ----------------------------------------------------------------------
 #
-# docs/design/PLATFORMS.md, "The verifier never runs the builder's code inside the database".
+# docs/PLATFORMS.md, "The verifier never runs the builder's code inside the database".
 # Relaybox's verifier is not a superuser: it is the non-superuser reader that rule asks for
 # (pg_read_all_data and BYPASSRLS; its other rights, executing the clock function and CREATEDB,
 # are the builder's too or cannot be used from inside a query). It only reads, in read-only

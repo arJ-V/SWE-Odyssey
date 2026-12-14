@@ -1,4 +1,4 @@
-"""The platform a chain sequence's system runs on (docs/design/PLATFORMS.md).
+"""The platform a chain sequence's system runs on (docs/PLATFORMS.md).
 
 compile_atlas.py builds every task the same way: one Harbor task per ordering, the same step
 layout, per-step tokens, the same manifest and the same grader API (tests/run.sh, the ATLAS_*
