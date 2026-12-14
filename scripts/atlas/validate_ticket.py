@@ -3,7 +3,7 @@
 
     python3 scripts/atlas/validate_ticket.py ATL-2 --work ~/atlas/<label>/validate \\
         [--sequence archive/pilot/atlas-commerce] [--extra-tickets DIR] [--others ATL-1,ATL-4] \\
-        [--subset-sample K] [--seed S] [--repeat-reference N] [--offline]
+        [--subset-sample K] [--seed S] [--repeat-reference N] [--offline] [--agent-reset]
     python3 scripts/atlas/validate_ticket.py --report-only <trial dir>      # re-read a finished trial
 
 It compiles the ticket's validation plan (compile_atlas.py validate-plan) into ONE Harbor task
@@ -21,6 +21,10 @@ nothing, the reference or a known-bad patch, then deploys like a person would), 
 In a chain sequence (chain = true in sequence.toml) a ticket has one start state, the base plus
 the references of the tickets before it, so the conditions are nop, the reference and each
 known-bad from that state, and --subset-sample / --others are refused.
+
+With --agent-reset, every step's oracle first does what an agent would mid-turn: `odyssey-reset` (the
+platform's agent reset), then the deploy entry point with --all, then its change; each step must
+then score as expected AND record one successful agent reset (its time is reported).
 
 Every step resets the platform first, so this also exercises the reset on every condition. Exit
 status 0 when every check passes. Raw Harbor output stays under --work; Docker leftovers of the
@@ -100,6 +104,11 @@ def evaluate(trial: Path, manifest: dict) -> tuple[list[dict], bool]:
             if outcomes.get(test) != "failed":
                 problems.append(f"must_fail {test} = {outcomes.get(test)}")
         reset = (timing.get("reset") or {}).get("total")
+        agent_resets = timing.get("agent_resets") or []
+        if manifest["validation"].get("agent_reset") and not any(r.get("ok") for r in agent_resets):
+            problems.append("no successful agent reset recorded (--agent-reset)")
+        if any(r.get("over_budget") for r in agent_resets):
+            problems.append("an agent reset took longer than the platform's budget")
         setup = timing.get("setup") or {}
         verifier_t = sr.get("verifier") or {}
         rows.append({
@@ -108,9 +117,13 @@ def evaluate(trial: Path, manifest: dict) -> tuple[list[dict], bool]:
             "ok": not problems, "problems": problems,
             "failed_tests": sorted(t for t, o in outcomes.items() if o != "passed"),
             "reset_sec": reset, "setup_sec": setup.get("setup_sec"), "deploy_sec": setup.get("deploy_sec"),
+            "agent_reset_sec": [(r.get("timings") or {}).get("total") for r in agent_resets],
             "deployed": setup.get("deployed"),
             "lambda_containers_removed": len(timing.get("lambda_containers_removed") or []),
             "verifier_window": [verifier_t.get("started_at"), verifier_t.get("finished_at")],
+            # New in main's /tmp, /var/tmp, /dev/shm after grading and its scrub (test.sh,
+            # lib_scrub.sh). Reported here; validate_chain.py fails on it.
+            "scratch_left": grade.get("scratch_left"),
         })
         all_ok = all_ok and not problems
     return rows, all_ok
@@ -152,6 +165,10 @@ def print_rows(rows: list[dict]) -> None:
               f"{str(r['reset_sec']):>6} {str(r['setup_sec']):>6}  {status}")
         if r["failed_tests"]:
             print(f"{'':10} failed: {', '.join(r['failed_tests'])}")
+        if r.get("scratch_left"):
+            print(f"{'':10} grader scratch left in main: {', '.join(r['scratch_left'])}")
+        if r.get("agent_reset_sec"):
+            print(f"{'':10} agent reset: {', '.join(f'{s}s' for s in r['agent_reset_sec'])}")
 
 
 def main() -> int:
@@ -165,6 +182,8 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--repeat-reference", type=int, default=1)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--agent-reset", action="store_true",
+                        help="each step's oracle calls odyssey-reset and redeploys before its change")
     parser.add_argument("--harbor", default=str(Path.home() / ".local" / "bin" / "harbor"))
     parser.add_argument("--keep-docker", action="store_true")
     parser.add_argument("--report-only", type=Path, help="trial dir of a finished validation run")
@@ -189,7 +208,7 @@ def main() -> int:
     others = [t for t in args.others.split(",") if t] if args.others else None
     task = compile_atlas.compile_validation(atlas, args.ticket, work / "tasks", subset_k=args.subset_sample,
                                             seed=args.seed, repeat_reference=args.repeat_reference,
-                                            offline=args.offline, others=others)
+                                            offline=args.offline, others=others, agent_reset=args.agent_reset)
     manifest = json.loads((task / "odyssey.json").read_text())
     job_name = f"atlasval-{args.ticket.lower()}-{time.strftime('%m%d-%H%M%S')}"
     cmd = [args.harbor, "run", "-p", str(task), "-a", "oracle", "-n", "1", "-o", str(work / "jobs"),

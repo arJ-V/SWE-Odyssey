@@ -1,0 +1,307 @@
+diff --git a/ckpt/schema.yaml b/ckpt/schema.yaml
+index 91ee384..c7076e8 100644
+--- a/ckpt/schema.yaml
++++ b/ckpt/schema.yaml
+@@ -1,6 +1,6 @@
+ # What a checkpoint holds (ADR 0006). nanolm.train.checkpoint writes every field listed here; resume
+ # restores them in restore_order. A change to the list is a new schema version.
+-schema: 3
++schema: 4
+ fields:
+   - name: model
+     what: model parameters (state dict)
+@@ -18,4 +18,10 @@ fields:
+     what: the run's seed
+   - name: run
+     what: the run's name
+-restore_order: [config, model, optimizer, step]
++  - name: schedule
++    what: learning-rate schedule state ({t} = schedule steps taken); schema 3 checkpoints resume it at their step
++  - name: spec
++    what: pretraining runs, the mixture weights the run was reading (as last loaded or reloaded); SFT runs, null
++  - name: positions
++    what: the readers' positions, {set name -> documents taken}; schema 3 checkpoints replay them (nanolm.train.resume)
++restore_order: [config, model, optimizer, step, schedule, spec, positions]
+diff --git a/docs/adr/0006-checkpoints-and-resume.md b/docs/adr/0006-checkpoints-and-resume.md
+index db11a1a..83bc2fd 100644
+--- a/docs/adr/0006-checkpoints-and-resume.md
++++ b/docs/adr/0006-checkpoints-and-resume.md
+@@ -14,4 +14,10 @@ Status: accepted (2025-10)
+   state, with the run's recorded recipe, and must train exactly as if the run had never stopped:
+   the same documents in the same order and the same weights. `lmctl train check-resume` checks it
+   for a recipe: N steps straight against M steps, save, resume, N-M steps.
++* Everything a step depends on is restored, not recomputed from today's registry: the learning-rate
++  schedule's position, the mixture weights the run was reading and the readers' positions are
++  checkpoint fields (schema 4). For a schema 3 checkpoint the schedule resumes at the checkpoint's
++  step and the positions are replayed with the weights the run actually read at each step (its log,
++  its provenance and the mixture's audit trail), never with the mixture's current weights alone
++  (`nanolm.train.resume`).
+ * Loading uses `torch.load(weights_only=True)`.
+diff --git a/nanolm/cli/main.py b/nanolm/cli/main.py
+index f3954fe..0546470 100644
+--- a/nanolm/cli/main.py
++++ b/nanolm/cli/main.py
+@@ -324,19 +324,17 @@ def cmd_train(args) -> int:
+ 
+ 
+ def _resume_dry_run(args) -> int:
+-    import yaml
+     from nanolm.data import sampler
+     from nanolm.registry import records
+     from nanolm.train import resume
+-    from nanolm.train.recipes import DEFAULTS
+-    run = records.run(args.run)
+-    recipe = {**DEFAULTS, **yaml.safe_load(run["recipe"])}
+-    row = resume.resumable_checkpoint(args.run)
+-    spec = dict(records.mixture(recipe["mixture"])["spec"]) if recipe["kind"] == "pretrain" else None
+-    positions = resume.replay_positions(recipe, int(row["step"]), spec)
+-    out(f"resume {args.run} from {row['name']} (step {row['step']})")
++    row, recipe, state, positions, spec = resume.resume_point(args.run)
++    step = int(state["step"])
++    out(f"resume {args.run} from {row['name']} (step {step})")
+     out("positions: " + ", ".join(f"{k} {v}" for k, v in positions.to_dict().items()))
+-    for s in range(int(row["step"]), int(row["step"]) + (args.steps or 3)):
++    every = int(recipe.get("reload_mixture_every") or 0)
++    for s in range(step, step + (args.steps or 3)):
++        if spec is not None and every and s and s % every == 0:
++            spec = dict(records.mixture(recipe["mixture"])["spec"])
+         names = sampler.choose(int(recipe["seed"]), s, spec, int(recipe["batch"])) if spec else \
+             [recipe["data"]] * int(recipe["batch"])
+         out(f"step {s}: sources {' '.join(names)}")
+diff --git a/nanolm/train/checkpoint.py b/nanolm/train/checkpoint.py
+index 9e50c46..362a972 100644
+--- a/nanolm/train/checkpoint.py
++++ b/nanolm/train/checkpoint.py
+@@ -39,6 +39,9 @@ def state_of(trainer, with_optimizer: bool) -> dict:
+         "mixture": trainer.data_name,
+         "seed": trainer.seed,
+         "run": trainer.run_name,
++        "schedule": trainer.schedule.state_dict(),
++        "spec": dict(trainer.spec) if trainer.kind == "pretrain" else None,
++        "positions": trainer.positions.to_dict(),
+     }
+     missing = [f for f in fields() if f not in state]
+     if missing:
+diff --git a/nanolm/train/resume.py b/nanolm/train/resume.py
+index 14e697f..969249c 100644
+--- a/nanolm/train/resume.py
++++ b/nanolm/train/resume.py
+@@ -1,12 +1,22 @@
+ """Resuming a run from a checkpoint (ADR 0006; docs/runbooks/resume-a-run.md).
+ 
+ ``resume(run)`` picks the run's latest checkpoint that kept optimizer state, restores the fields
+-of ckpt/schema.yaml in their restore order, rebuilds the readers' positions and continues from the
+-checkpoint's step with the run's recorded recipe.
++of ckpt/schema.yaml in their restore order and continues from the checkpoint's step with the run's
++recorded recipe, exactly as if the run had never stopped:
++
++* the learning-rate schedule continues at the checkpoint's step (it does not warm up again);
++* the readers' positions and the mixture weights in effect are the checkpoint's own (schema 4).
++  A checkpoint written before schema 4 does not hold them: they are rebuilt by replaying the
++  sampler with the weights the run actually read at each step. A mixture whose weights changed
++  under a running run (``lmctl mixture history``) was read with its old weights until the run's
++  next reload, so today's weights alone replay the wrong sets. Which weights the run read comes
++  from the run's log (its mixture reloads), its provenance (``lm.run_steps``) and the mixture's
++  audit trail.
+ """
+ 
+ from __future__ import annotations
+ 
++import re
+ from pathlib import Path
+ 
+ import yaml
+@@ -18,6 +28,9 @@ from nanolm.train.cursor import Positions
+ from nanolm.train.recipes import DEFAULTS
+ from nanolm.train.trainer import Trainer
+ 
++# The trainer's log line for a mixture reload that changed the weights (Trainer.reload_mixture).
++RELOAD_LINE = re.compile(r"^step (\d+): mixture \S+ changed \(sha ([0-9a-f]*)\.\.→([0-9a-f]*)\.\.\), reloaded$")
++
+ 
+ class ResumeError(RuntimeError):
+     pass
+@@ -30,37 +43,172 @@ def resumable_checkpoint(run_name: str) -> dict:
+     return max(rows, key=lambda r: (r["step"] or 0, r["created_at"]))
+ 
+ 
+-def replay_positions(recipe: dict, step: int, spec: dict | None) -> Positions:
+-    """The readers' positions after ``step`` steps, by replaying the sampler."""
++def spec_at(timeline: list[tuple[int, dict]], step: int) -> dict:
++    """The weights read at ``step``: those of the last stretch of ``timeline`` starting at or before it."""
++    current = timeline[0][1]
++    for start, spec in timeline:
++        if start > step:
++            break
++        current = spec
++    return current
++
++
++def replay_positions(recipe: dict, step: int, spec: dict | None,
++                     timeline: list[tuple[int, dict]] | None = None) -> Positions:
++    """The readers' positions after ``step`` steps, by replaying the sampler. ``timeline`` gives the
++    weights the run read, as ``(first step, spec)`` stretches; without it every step uses ``spec``."""
+     positions = Positions()
+     batch = int(recipe["batch"])
+     if recipe["kind"] == "sft":
+         positions[recipe["data"]] = step * batch
+         return positions
++    timeline = sorted(timeline, key=lambda t: t[0]) if timeline else [(0, spec)]
+     for s in range(step):
+-        for name in sampler.choose(int(recipe["seed"]), s, spec, batch):
++        for name in sampler.choose(int(recipe["seed"]), s, spec_at(timeline, s), batch):
+             positions.take(name)
+     return positions
+ 
+ 
+-def restore(state: dict, recipe: dict, run_name: str, *, register: bool = False, log=None) -> Trainer:
+-    """A trainer in the state a checkpoint recorded."""
++def stored_positions(state: dict) -> Positions | None:
++    """The readers' positions a checkpoint holds (schema 4), or None."""
++    if state.get("positions") is None:
++        return None
++    return Positions({str(k): int(v) for k, v in state["positions"].items()})
++
++
++def _weightings(mixture: str) -> list[tuple[dict, object]]:
++    """Every weighting ``mixture`` has had, oldest first, each with the time it stopped being current
++    (None for the current one). Consecutive equal weightings count as one."""
++    specs = [(dict(a["old"]["spec"]), a["at"]) for a in records.mixture_history(mixture)
++             if a.get("old") and a["old"].get("spec") is not None]
++    specs.append((dict(records.mixture(mixture)["spec"]), None))
++    out: list[tuple[dict, object]] = []
++    for spec, until in specs:
++        if out and records.spec_sha(out[-1][0]) == records.spec_sha(spec):
++            out[-1] = (out[-1][0], until)
++        else:
++            out.append((spec, until))
++    return out
++
++
++def _log_hints(run: dict) -> dict[int, str]:
++    """From the run's log: step -> sha prefix of the weights the run read from that step on."""
++    hints: dict[int, str] = {}
++    if not run.get("log"):
++        return hints
++    try:
++        text = artifacts.get(run["log"]).decode()
++    except Exception:  # noqa: BLE001 - the log is a hint; provenance and the audit trail remain
++        return hints
++    for line in text.splitlines():
++        m = RELOAD_LINE.match(line)
++        if m is None:
++            continue
++        if not hints:
++            hints[0] = m.group(2)
++        hints.setdefault(int(m.group(1)), m.group(3))
++    return hints
++
++
++def _agreement(spec: dict, seed: int, batch: int, steps: range, recorded: dict[int, list[str]]) -> int:
++    """How many recorded rows of ``steps`` came from the source the sampler draws for them with ``spec``."""
++    score = 0
++    for s in steps:
++        keys = recorded.get(s)
++        if not keys:
++            continue
++        names = sampler.choose(seed, s, spec, batch)
++        score += sum(1 for name, key in zip(names, keys) if name.split("@", 1)[0] == key.split(":", 1)[0])
++    return score
++
++
++def mixture_timeline(run_name: str, recipe: dict, step: int) -> list[tuple[int, dict]]:
++    """The weights run ``run_name`` read in its first ``step`` steps, as ``(first step, spec)`` stretches.
++
++    A run reads the weights its mixture had when it started and takes the mixture's weights as they
++    are at every reload (``reload_mixture_every``). A mixture that never changed gives one stretch.
++    Otherwise each stretch between reloads takes the weighting the run's log names for it, among those
++    the one the run's provenance agrees with, and failing both the one current when it began."""
++    specs = _weightings(recipe["mixture"])
++    if len(specs) == 1 or step <= 0:
++        return [(0, specs[-1][0])]
++    run = records.run(run_name)
++    seed, batch = int(recipe["seed"]), int(recipe["batch"])
++    every = int(recipe.get("reload_mixture_every") or 0)
++    starts = list(range(0, step, every)) if every else [0]
++    recorded = {int(r["step"]): list(r["doc_keys"]) for r in records.run_steps(run_name, 0, step - 1)}
++    hints = _log_hints(run)
++    current = len(specs) - 1
++    if run.get("started_at") is not None:
++        current = next((i for i, (_, until) in enumerate(specs) if until is not None and until > run["started_at"]),
++                       len(specs) - 1)
++    timeline: list[tuple[int, dict]] = []
++    last = None
++    for n, start in enumerate(starts):
++        end = starts[n + 1] if n + 1 < len(starts) else step
++        choices = list(range(0 if n == 0 else current, len(specs)))
++        prefix = hints.get(start)
++        if prefix:
++            named = [i for i in choices if records.spec_sha(specs[i][0]).startswith(prefix)]
++            choices = named or choices
++        scores = {i: _agreement(specs[i][0], seed, batch, range(start, end), recorded) for i in choices}
++        stay = current
++        current = max(choices, key=lambda i: (scores[i], i == stay, -i))
++        if current != last:
++            timeline.append((start, specs[current][0]))
++            last = current
++    return timeline
++
++
++def resume_point(run_name: str) -> tuple[dict, dict, dict, Positions, dict | None]:
++    """Where resuming ``run_name`` starts: (checkpoint row, recorded recipe, checkpoint state, the
++    readers' positions, the mixture weights in effect; None for SFT runs)."""
++    run = records.run(run_name)
++    recipe = {**DEFAULTS, **yaml.safe_load(run["recipe"])}
++    row = resumable_checkpoint(run_name)
++    state = checkpoint.from_bytes(artifacts.get(row["artifact"]))
++    step = int(state["step"])
++    positions = stored_positions(state)
++    spec = None
++    timeline = None
++    if recipe["kind"] == "pretrain":
++        spec = state.get("spec")
++        if spec is None or positions is None:
++            timeline = mixture_timeline(run_name, recipe, step)
++            spec = timeline[-1][1]
++        spec = dict(spec)
++    if positions is None:
++        positions = replay_positions(recipe, step, spec, timeline)
++    return row, recipe, state, positions, spec
++
++
++def restore(state: dict, recipe: dict, run_name: str, *, positions: Positions | None = None,
++            spec: dict | None = None, register: bool = False, log=None) -> Trainer:
++    """A trainer in the state a checkpoint recorded: weights, optimizer, step, learning-rate schedule,
++    the mixture weights in effect and the readers' positions."""
+     if state.get("optimizer") is None:
+         raise ResumeError("the checkpoint has no optimizer state: it cannot be resumed")
+     trainer = Trainer(recipe, run_name, register=register, log=log)
+     trainer.model.load_state_dict(state["model"])
+     trainer.optimizer.load_state_dict(state["optimizer"])
+     trainer.step = int(state["step"])
+-    trainer.positions = replay_positions(recipe, trainer.step, trainer.spec)
++    # The schedule takes one step per training step: a schema 3 checkpoint resumes it at its step.
++    trainer.schedule.load_state_dict(state.get("schedule") or {"t": trainer.step})
++    if trainer.kind == "pretrain":
++        if spec is None:
++            spec = state.get("spec")
++        if spec is not None:
++            trainer.spec = dict(spec)
++            trainer.spec_sha = records.spec_sha(trainer.spec)
++    if positions is None:
++        positions = stored_positions(state)
++    trainer.positions = positions if positions is not None else replay_positions(recipe, trainer.step, trainer.spec)
+     return trainer
+ 
+ 
+ def resume(run_name: str, *, steps: int | None = None, register: bool = True, log=None) -> Trainer:
+-    run = records.run(run_name)
+-    recipe = {**DEFAULTS, **yaml.safe_load(run["recipe"])}
+-    row = resumable_checkpoint(run_name)
+-    state = checkpoint.from_bytes(artifacts.get(row["artifact"]))
+-    trainer = restore(state, recipe, run_name, register=False, log=log)
++    _, recipe, state, positions, spec = resume_point(run_name)
++    trainer = restore(state, recipe, run_name, positions=positions, spec=spec, register=False, log=log)
+     trainer.register = register
+     if register:
+         db.execute("UPDATE lm.runs SET status = 'running' WHERE name = %s", (run_name,))

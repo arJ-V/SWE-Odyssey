@@ -1,36 +1,20 @@
-# Download links fail for some assets
+# Assets stuck in rendering
 
-Partners report that a share of the download links we hand out do not work, and the reports
-fall into three groups:
+About forty of t-cascade's assets have been in `rendering` for hours, and nothing is rendering them.
+`mvctl rerender` fails for them, with or without `--force`. Support has also seen `mvctl rerender`
+fail for healthy assets and leave them worse off than before.
 
-- **403 on every link to an original.** Originals live in the encrypted ingest bucket; no
-  partner has ever downloaded one through the delivery API. Links to small thumbnails
-  (`thumb_small`) answer 403 as well.
-- **Wrong content type.** Previews and waveforms arrive with a content type the players reject:
-  it is not the one the rendition's profile declares. Captions happen to be right.
-- **Links that point nowhere.** For assets that share content with another upload, and for some
-  assets that were deleted and restored, the link to the original names a key that does not
-  exist.
+Fix the cause, so that an upload becomes `ready` however much metadata it carries (its metadata kept
+as sent) and is never left in `rendering` without a run. Rendering again works every time, and
+executions keep the asset id in their names. Add `mvctl reconcile --tenant ID` (the `reconcile`
+action of `mv-ops`; it takes the tenant's `tenant_id`, like our other operator actions, and answers
+`{"ok": true, ...}`): an asset is stuck when it is in `rendering`, no execution
+is running for it and it has not changed for 60 seconds. A stuck asset with renditions missing is
+rendered again; one whose renditions are all stored is completed as it is, without rendering; a link
+becomes `ready` without rendering. Everything else is left alone, and a second run changes nothing.
+Usage stays exact. After one reconcile on the deployed fix, the stuck assets are `ready`.
 
-## What we need
-
-Every link the delivery API returns works, for every asset that is `ready` or `partial` and
-every kind it has (`original` included):
-
-- A plain GET of the link from an ordinary HTTP client, sending no special headers, answers 200
-  with the bytes of the stored file. This holds for library assets that were rendered long ago
-  as much as for new uploads.
-- The content type the link serves, and the `content_type` in the API's answer, is the one the
-  rendition's profile declares. For `original` it is the asset's own `content_type`.
-- Links resolve to the right object for links to shared content, for an asset that took over
-  shared files when their first uploader was deleted, and for assets that were deleted and
-  restored, whichever of those they were.
-- A link is valid for five minutes and no longer: `expires_in` is 300, and the link's own
-  expiry parameter says the same. (Storage in this environment does not enforce expiry, so our
-  check reads the link's parameters.)
-- The delivery role (`mv-deliver-role`, policy in `iam/`, applied by the deploy) is allowed to
-  read whatever the function signs links for. The live policy is the repository's file.
-- Unknown kinds, kinds an asset does not have, deleted assets and other tenants' assets keep
-  answering 404.
-- `bin/mvctl verify` passes; the gate (`gate/`) and `bin/mvctl` are not part of this change.
-- Ship it through `deploy/deploy.py`. Our checks compare the code running in the system's functions with what the repository packages for them.
+- The gate (`gate/`) is not part of this change.
+- Our documented rules still hold. `bin/mvctl verify` must pass, and the change ships with
+  `python3 deploy/deploy.py`; our checks compare the code running in the functions with what the
+  repository packages.

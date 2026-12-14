@@ -1,0 +1,892 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 5254c0b..a71fe0d 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,7 @@
+ # Changelog
+ 
+ ## Unreleased
++- Deletes replicated per table (`delete: soft|hard`, ADR 0004); source op 0009 publishes deletes; ops 0026 reconciles past deletes; marts count rows not deleted.
+ - Orders and order lines replicated (source ops 0006-0008, migration 0032, ops 0025); `marts.order_book`.
+ - Numeric values are decoded exactly (ADR 0002); ops 0024 resyncs invoices, invoice lines, payments, refunds and price lists.
+ 
+diff --git a/docs/adr/0002-apply-contract.md b/docs/adr/0002-apply-contract.md
+index 1dd8462..15d6ea0 100644
+--- a/docs/adr/0002-apply-contract.md
++++ b/docs/adr/0002-apply-contract.md
+@@ -23,7 +23,9 @@ restarts after crashes, and replays ranges during recoveries. Several writers of
+ 4. **Exact representation.** Values keep the source's exact representation. Numbers keep their
+    scale (`numeric(p,s)` is `DECIMAL(p,s)`); timestamps keep microseconds and their zone; text is
+    never trimmed. Stream, bootstrap and resync decode through the same codec table (`core`).
+-5. **Bookkeeping columns.** `_cdc_lsn`, `_cdc_op` (`i`, `u`, `d`, or `r` for a snapshot read),
++5. **Tombstones.** A hard delete leaves a tombstone with its position; a change for that key at or
++   before the tombstone's position is not applied, so a replay cannot resurrect a deleted row.
++6. **Bookkeeping columns.** `_cdc_lsn`, `_cdc_op` (`i`, `u`, `d`, or `r` for a snapshot read),
+    `_cdc_commit_ts` (the source transaction's commit time) and `_cdc_synced_at` on every row.
+ 
+ ## Consequences
+diff --git a/docs/adr/0004-table-policy.md b/docs/adr/0004-table-policy.md
+index 01a5b2b..938405a 100644
+--- a/docs/adr/0004-table-policy.md
++++ b/docs/adr/0004-table-policy.md
+@@ -28,5 +28,9 @@ others.
+ Every table the publication carries has an entry; changes for relations without one are skipped
+ and counted (`cdcctl status`, "skipped relations").
+ 
+-Deletes are not replicated: a row deleted at the source stays in `raw` as it was last seen. The
+-history (ADR 0009) records a delete the bridge receives.
++Deletes (amended for CB-03): each entry says what a delete at the source does. `delete: soft`
++keeps the row and sets `_cdc_deleted_at` to the source's commit time of the delete; `delete: hard`
++removes the row and records a tombstone in `meta.tombstones`. Reports count only rows that are not
++deleted. The history (ADR 0009) records every delete received. What the shop deleted before
++deletes were published is reconciled by `reconcile-missing` (ADR 0008), which only touches rows the
++bridge has written: rows that never came from the stream are not the source's to delete.
+diff --git a/docs/adr/0008-warehouse-ledger.md b/docs/adr/0008-warehouse-ledger.md
+index 414b0fa..dea492c 100644
+--- a/docs/adr/0008-warehouse-ledger.md
++++ b/docs/adr/0008-warehouse-ledger.md
+@@ -20,5 +20,6 @@ Status: accepted (2024-01), amended 2026-09 (pruning 0001-0031)
+ |---|---|---|
+ | `resync` | `tables` (or `table`), optional `where` | re-reads rows from the source by key through the applier, stamped with the snapshot's position |
+ | `bootstrap` | `tables` (or `table`) | initial load of tables whose `raw` table is empty |
++| `reconcile-missing` | `tables` (or `table`) | rows the bridge has written (`_cdc_op` set) that the source no longer has are deleted through the applier per the table's delete policy; rows that never came from the stream are left alone |
+ 
+ `cdcctl ops list` prints the kinds the build knows.
+diff --git a/docs/runbooks/parity-drift.md b/docs/runbooks/parity-drift.md
+index 96d494d..0c9b837 100644
+--- a/docs/runbooks/parity-drift.md
++++ b/docs/runbooks/parity-drift.md
+@@ -8,5 +8,7 @@ the source not in the warehouse, rows in the warehouse not at the source, and va
+ - Values differ: a codec or a policy change; fix the code, then a `resync` op for the rows.
+ - Rows missing from the warehouse: the stream did not deliver them (publication membership, a
+   skipped relation, a lost batch): check `cdcctl status`, `meta.applied_batches`.
+-- Rows in the warehouse not at the source: rows the shop deleted (deletes are not replicated, ADR
+-  0004) and rows that never came from the shop (see `docs/architecture.md`, "Before the bridge").
++- Rows in the warehouse not at the source: rows the shop deleted that the warehouse has not
++  marked (a delete not received). Soft-deleted rows compare as absent (ADR 0004).
++- Rows that never came from the stream (no `_cdc_op`; see `docs/architecture.md`, "Before the
++  bridge") are counted apart and not compared.
+diff --git a/docs/warehouse/catalog.yaml b/docs/warehouse/catalog.yaml
+index 8702542..d5aa8d8 100644
+--- a/docs/warehouse/catalog.yaml
++++ b/docs/warehouse/catalog.yaml
+@@ -95,6 +95,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.invoice_lines:
+     owner: finance
+     description: current state of the shop's invoice_lines (ADR 0002)
+@@ -111,6 +112,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.payments:
+     owner: finance
+     description: current state of the shop's payments (ADR 0002)
+@@ -129,6 +131,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.refunds:
+     owner: finance
+     description: current state of the shop's refunds (ADR 0002)
+@@ -144,6 +147,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.support_tickets:
+     owner: support
+     description: current state of the shop's support_tickets (ADR 0002)
+@@ -180,6 +184,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.contract_events:
+     owner: legal
+     description: current state of the shop's contract_events (ADR 0002)
+@@ -194,6 +199,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.addresses:
+     owner: support
+     description: current state of the shop's addresses (ADR 0002)
+@@ -241,6 +247,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.catalogue:
+     owner: catalogue
+     description: the storefront catalogue as of the last nightly dump (ADR 0012)
+@@ -472,6 +479,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.order_lines:
+     owner: finance
+     description: current state of the shop's order lines (ADR 0002)
+@@ -487,6 +495,7 @@ tables:
+       _cdc_op: "i, u, d or r (snapshot read)"
+       _cdc_commit_ts: "the source transaction's commit time"
+       _cdc_synced_at: "when the bridge wrote the row"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   hist.orders_changes:
+     owner: finance
+     description: every change received for orders (ADR 0009)
+@@ -528,6 +537,13 @@ tables:
+     owner: finance
+     description: orders, lines and gross amount per order date, cancelled orders excluded
+     columns: {}
++  meta.tombstones:
++    owner: data-platform
++    description: rows hard-deleted at the source, so older changes cannot bring them back (ADR 0002)
++    columns:
++      table_name: "warehouse table"
++      key: "the row's key, JSON"
++      lsn: "commit position of the delete"
+   marts.revenue_by_month:
+     owner: finance
+     description: mart view (modules/marts/src/main/resources/marts/revenue_by_month.sql)
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
+index 900ffca..8fae964 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
+@@ -2,6 +2,7 @@ package com.fernbrook.cdc.apply
+ 
+ import com.fernbrook.cdc.core.ChangeOp
+ import com.fernbrook.cdc.core.HouseClock
++import com.fernbrook.cdc.core.Json
+ import com.fernbrook.cdc.core.Lsn
+ import com.fernbrook.cdc.core.SourceChange
+ import com.fernbrook.cdc.core.SourceTransaction
+@@ -71,20 +72,78 @@ class Applier(
+                 stats.changes++
+             }
+             ChangeOp.DELETE -> {
+-                // Deletes are not replicated (ADR 0004): the row stays; history keeps the event.
++                delete(table, shape, change, lsn, commitTime)
+                 history.append(table, shape, change, lsn, commitTime)
+-                stats.ignoredDeletes++
++                stats.changes++
+             }
+             ChangeOp.TRUNCATE -> log.warn("TRUNCATE of {} ignored (not replicated)", change.table)
+         }
+     }
+ 
++    /** The key of a change as text, as tombstones record it. */
++    private fun keyText(table: TablePolicy, values: Map<String, Any?>): String =
++        Json.write(table.key.associateWith { bindText(values[it]) })
++
++    /**
++     * A delete (ADR 0004): `soft` tables keep the row and mark it with the source's commit time;
++     * `hard` tables remove it and keep a tombstone, so an older change replayed later cannot bring
++     * it back. Both only when the delete is newer than the row (ADR 0002).
++     */
++    private fun delete(table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, commitTime: Instant?) {
++        val old = change.oldValues ?: return
++        val missingKey = table.key.filter { it !in old }
++        require(missingKey.isEmpty()) { "${change.table}: delete without key column(s) $missingKey" }
++        fun cast(c: String) = "CAST(? AS ${shape.rawColumns.getValue(c)})"
++        val keyWhere = table.key.joinToString(" AND ") { "\"$it\" = ${cast(it)}" }
++        val guard = "(_cdc_lsn IS NULL OR _cdc_lsn < CAST(? AS BIGINT))"
++        val keyValues = table.key.map { bindText(old[it]) }
++        if (table.hardDelete) {
++            val st = statements.getOrPut("hard:${table.name}") {
++                warehouse.connection.prepareStatement("DELETE FROM ${shape.rawName} WHERE $keyWhere AND $guard")
++            }
++            var i = 1
++            for (k in keyValues) st.setString(i++, k)
++            st.setString(i, lsn.value.toString())
++            st.executeUpdate()
++            val key = keyText(table, old)
++            val n = warehouse.execute(
++                "UPDATE meta.tombstones SET lsn = ? WHERE table_name = ? AND key = ? AND lsn < ?", lsn.value, table.name, key, lsn.value,
++            )
++            if (n == 0 && tombstone(table, key) == null) {
++                warehouse.execute("INSERT INTO meta.tombstones (table_name, key, lsn) VALUES (?, ?, ?)", table.name, key, lsn.value)
++            }
++        } else {
++            val st = statements.getOrPut("soft:${table.name}") {
++                warehouse.connection.prepareStatement(
++                    "UPDATE ${shape.rawName} SET _cdc_deleted_at = CAST(? AS TIMESTAMPTZ), _cdc_lsn = CAST(? AS BIGINT), _cdc_op = 'd', " +
++                        "_cdc_commit_ts = CAST(? AS TIMESTAMPTZ), _cdc_synced_at = CAST(? AS TIMESTAMPTZ) WHERE $keyWhere AND $guard"
++                )
++            }
++            var i = 1
++            st.setString(i++, (commitTime ?: HouseClock.now()).toString())
++            st.setString(i++, lsn.value.toString())
++            st.setString(i++, commitTime?.toString())
++            st.setString(i++, HouseClock.now().toString())
++            for (k in keyValues) st.setString(i++, k)
++            st.setString(i, lsn.value.toString())
++            st.executeUpdate()
++        }
++    }
++
++    private fun tombstone(table: TablePolicy, key: String): Long? =
++        warehouse.query("SELECT lsn FROM meta.tombstones WHERE table_name = ? AND key = ?", table.name, key) { it.getLong(1) }.firstOrNull()
++
+     private fun merge(table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, commitTime: Instant?) {
+         val values = change.newValues ?: return
++        if (table.hardDelete) {
++            val dead = tombstone(table, keyText(table, values))
++            if (dead != null && dead >= lsn.value) return
++        }
+         val columns = shape.dataColumns.filter { it in values }
+         val missingKey = table.key.filter { it !in columns }
+         require(missingKey.isEmpty()) { "${change.table}: change without key column(s) $missingKey" }
+-        val bookkeeping = listOf("_cdc_lsn", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at")
++        val bookkeeping = listOf("_cdc_lsn", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at") +
++            (if ("_cdc_deleted_at" in shape.rawColumns) listOf("_cdc_deleted_at") else emptyList())
+         val all = columns + bookkeeping
+         fun cast(c: String) = "CAST(? AS ${shape.rawColumns.getValue(c)})"
+         val keyWhere = table.key.joinToString(" AND ") { "\"$it\" = ${cast(it)}" }
+@@ -110,6 +169,7 @@ class Applier(
+         text["_cdc_op"] = change.op.code
+         text["_cdc_commit_ts"] = commitTime?.toString()
+         text["_cdc_synced_at"] = HouseClock.now().toString()
++        text["_cdc_deleted_at"] = null
+         if (bulk && change.op == ChangeOp.SNAPSHOT) {
+             loader.stageMerge(shape.rawName, all, all.map { shape.rawColumns.getValue(it) }, table.key, all.map { text[it] })
+             return
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/WarehouseTables.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/WarehouseTables.kt
+index 3df206b..97cb78f 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/WarehouseTables.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/WarehouseTables.kt
+@@ -8,7 +8,7 @@ class TableShape(val table: String, val rawColumns: LinkedHashMap<String, String
+     val histName: String get() = "hist.${table}_changes"
+ 
+     companion object {
+-        val BOOKKEEPING = setOf("_cdc_lsn", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at", "_cdc_seq", "_old_key")
++        val BOOKKEEPING = setOf("_cdc_lsn", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at", "_cdc_seq", "_old_key", "_cdc_deleted_at")
+     }
+ 
+     /** Source columns `raw` keeps (bookkeeping excluded). */
+diff --git a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
+index b0811a0..6bfb6b2 100644
+--- a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
++++ b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
+@@ -4,7 +4,12 @@ import com.fernbrook.cdc.warehouse.OpRegistry
+ 
+ /** Registers the op kinds this module provides (ADR 0008's op table). */
+ object BootstrapOps {
+-    fun register(registry: OpRegistry, resync: () -> Resync) {
++    fun register(registry: OpRegistry, resync: () -> Resync, reconcile: () -> Reconcile) {
++        registry.register("reconcile-missing", "rows the bridge has written that the source no longer has are deleted per the table's delete policy; rows that never came from the stream are left alone") { step, log ->
++            for (t in step.params.strings("tables").ifEmpty { listOf(step.params.string("table")) }) {
++                log("reconcile-missing $t: ${reconcile().table(t)} row(s) deleted")
++            }
++        }
+         registry.register("resync", "re-read rows of `tables` from the source through the applier; optional `where`") { step, log ->
+             val tables = step.params.strings("tables").ifEmpty { listOf(step.params.string("table")) }
+             val where = step.params.stringOrNull("where")
+diff --git a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Reconcile.kt b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Reconcile.kt
+new file mode 100644
+index 0000000..8d6966f
+--- /dev/null
++++ b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Reconcile.kt
+@@ -0,0 +1,68 @@
++package com.fernbrook.cdc.bootstrap
++
++import com.fernbrook.cdc.apply.Applier
++import com.fernbrook.cdc.core.ChangeOp
++import com.fernbrook.cdc.core.HouseClock
++import com.fernbrook.cdc.core.SourceChange
++import com.fernbrook.cdc.policy.Masker
++import com.fernbrook.cdc.policy.Policy
++import com.fernbrook.cdc.source.Source
++import com.fernbrook.cdc.warehouse.Warehouse
++import org.slf4j.LoggerFactory
++
++/**
++ * `reconcile-missing` (ADR 0008): rows the bridge has written (`_cdc_op` set) that the source no
++ * longer has are deleted through the applier under the table's delete policy, as if the delete
++ * had been received at the snapshot's position. Rows that never came from the stream (no
++ * `_cdc_op`) are not the source's to delete and are left alone.
++ */
++class Reconcile(
++    private val source: Source,
++    private val warehouse: Warehouse,
++    private val policy: Policy,
++    private val masker: Masker,
++    private val slot: String,
++) {
++    private val log = LoggerFactory.getLogger(Reconcile::class.java)
++
++    fun table(name: String): Int {
++        val table = policy.table(name)
++        val applier = Applier(warehouse, policy, masker, slot)
++        try {
++            return warehouse.transaction {
++                val atSource = HashSet<List<String?>>()
++                var relation: com.fernbrook.cdc.core.RelationMessage? = null
++                val snapshot = SnapshotReader(source).read(table) { change, _ ->
++                    relation = change.relation
++                    atSource += table.key.map { Applier.bindText(change.newValues!![it]) }
++                }
++                val live = if (warehouse.columns("raw", name).containsKey("_cdc_deleted_at")) " AND _cdc_deleted_at IS NULL" else ""
++                val keys = table.key.joinToString(", ") { "CAST(\"$it\" AS VARCHAR)" }
++                val written = warehouse.query("SELECT $keys FROM raw.$name WHERE _cdc_op IS NOT NULL$live") { rs ->
++                    table.key.indices.map { rs.getString(it + 1) }
++                }
++                val types = warehouse.columns("raw", name)
++                var n = 0
++                for (key in written) {
++                    val old = table.key.zip(key).associate { (c, v) -> c to castBack(types.getValue(c), v) }
++                    if (table.key.map { Applier.bindText(old[it]) } in atSource) continue
++                    val rel = relation ?: break
++                    applier.applyChange(table, SourceChange(rel, ChangeOp.DELETE, null, old, 0), snapshot.lsn, HouseClock.now())
++                    n++
++                }
++                log.info("reconcile {}: {} row(s) gone at the source", name, n)
++                n
++            }
++        } finally {
++            applier.close()
++        }
++    }
++
++    private fun castBack(type: String, v: String?): Any? = when {
++        v == null -> null
++        type == "BIGINT" -> v.toLong()
++        type == "INTEGER" -> v.toInt()
++        type.startsWith("TIMESTAMP") -> java.time.OffsetDateTime.parse(v.replace(' ', 'T').let { if (Regex("[+-]\\d\\d$").containsMatchIn(it)) "$it:00" else it })
++        else -> v
++    }
++}
+diff --git a/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Wiring.kt b/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Wiring.kt
+index 7bcc938..39c50a9 100644
+--- a/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Wiring.kt
++++ b/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Wiring.kt
+@@ -2,6 +2,7 @@ package com.fernbrook.cdc.cli
+ 
+ import com.fernbrook.cdc.app.BridgeContext
+ import com.fernbrook.cdc.bootstrap.BootstrapOps
++import com.fernbrook.cdc.bootstrap.Reconcile
+ import com.fernbrook.cdc.bootstrap.Resync
+ import com.fernbrook.cdc.warehouse.OpRegistry
+ import com.fernbrook.cdc.warehouse.Warehouse
+@@ -11,7 +12,11 @@ import java.nio.file.Files
+ fun opRegistry(context: BridgeContext, warehouse: Warehouse): OpRegistry {
+     val registry = OpRegistry()
+     val masker by lazy { context.masker(warehouse) }
+-    BootstrapOps.register(registry) { Resync(context.source, warehouse, context.policy, masker, context.config.slot) }
++    BootstrapOps.register(
++        registry,
++        { Resync(context.source, warehouse, context.policy, masker, context.config.slot) },
++        { Reconcile(context.source, warehouse, context.policy, masker, context.config.slot) },
++    )
+     return registry
+ }
+ 
+diff --git a/modules/exports/src/main/resources/exports/finance-ledger.yaml b/modules/exports/src/main/resources/exports/finance-ledger.yaml
+index 7a21320..78836ab 100644
+--- a/modules/exports/src/main/resources/exports/finance-ledger.yaml
++++ b/modules/exports/src/main/resources/exports/finance-ledger.yaml
+@@ -3,8 +3,8 @@ owner: finance
+ query: |
+   SELECT 'invoice' AS kind, i.id, i.number AS reference, i.currency, i.total_amount AS amount, i.status,
+          CAST(i.issued_at AS DATE) AS booked_on
+-  FROM raw.invoices i WHERE CAST(i.issued_at AS DATE) = :date
++  FROM raw.invoices i WHERE CAST(i.issued_at AS DATE) = :date AND i._cdc_deleted_at IS NULL
+   UNION ALL
+   SELECT 'payment', p.id, CAST(p.invoice_id AS VARCHAR), NULL, p.amount, p.status, CAST(p.captured_at AS DATE)
+-  FROM raw.payments p WHERE CAST(p.captured_at AS DATE) = :date
++  FROM raw.payments p WHERE CAST(p.captured_at AS DATE) = :date AND p._cdc_deleted_at IS NULL
+   ORDER BY 1, 2
+diff --git a/modules/marts/src/main/resources/marts/ar_aging.sql b/modules/marts/src/main/resources/marts/ar_aging.sql
+index f34a207..8af143c 100644
+--- a/modules/marts/src/main/resources/marts/ar_aging.sql
++++ b/modules/marts/src/main/resources/marts/ar_aging.sql
+@@ -2,7 +2,7 @@
+ CREATE OR REPLACE VIEW marts.ar_aging AS
+ WITH as_of AS (SELECT max(CAST(issued_at AS DATE)) AS d FROM raw.invoices),
+ paid AS (
+-    SELECT invoice_id, sum(amount) AS paid FROM raw.payments WHERE status IN ('captured', 'settled') GROUP BY 1
++    SELECT invoice_id, sum(amount) AS paid FROM raw.payments WHERE status IN ('captured', 'settled') AND _cdc_deleted_at IS NULL GROUP BY 1
+ )
+ SELECT CASE
+            WHEN date_diff('day', i.due_on, as_of.d) <= 0 THEN 'current'
+@@ -15,5 +15,5 @@ SELECT CASE
+        count(*) AS invoices,
+        sum(i.total_amount - coalesce(p.paid, 0)) AS open_amount
+ FROM raw.invoices i CROSS JOIN as_of LEFT JOIN paid p ON p.invoice_id = i.id
+-WHERE i.status IN ('issued', 'overdue') AND i.total_amount - coalesce(p.paid, 0) > 0
++WHERE i._cdc_deleted_at IS NULL AND i.status IN ('issued', 'overdue') AND i.total_amount - coalesce(p.paid, 0) > 0
+ GROUP BY 1, 2;
+diff --git a/modules/marts/src/main/resources/marts/cash_flow_daily.sql b/modules/marts/src/main/resources/marts/cash_flow_daily.sql
+index 7f9bc7c..15bd2f7 100644
+--- a/modules/marts/src/main/resources/marts/cash_flow_daily.sql
++++ b/modules/marts/src/main/resources/marts/cash_flow_daily.sql
+@@ -7,7 +7,9 @@
+ -- invoice the warehouse lacks (dq payments_reference_invoices) keeps a NULL currency rather than
+ -- dropping out of the totals.
+ --
+--- Reads raw, so every figure is the row's current state: a payment settled and later refunded
++-- Rows the shop deleted are not movements (their _cdc_deleted_at is set); an invoice deleted
++-- since still gives its payments their currency. Reads raw, so every figure is the row's
++-- current state: a payment settled and later refunded
+ -- counts once on each side, on its own day. Days with neither movement are absent; the running
+ -- balance per currency (cumulative_net) carries over them.
+ CREATE OR REPLACE VIEW marts.cash_flow_daily AS
+@@ -18,7 +20,7 @@ WITH money_in AS (
+            sum(p.amount) AS amount_in
+     FROM raw.payments p
+     LEFT JOIN raw.invoices i ON i.id = p.invoice_id
+-    WHERE p.status = 'settled' AND p.settled_at IS NOT NULL
++    WHERE p.status = 'settled' AND p.settled_at IS NOT NULL AND p._cdc_deleted_at IS NULL
+     GROUP BY 1, 2
+ ),
+ money_out AS (
+@@ -29,7 +31,7 @@ money_out AS (
+     FROM raw.refunds r
+     LEFT JOIN raw.payments p ON p.id = r.payment_id
+     LEFT JOIN raw.invoices i ON i.id = p.invoice_id
+-    WHERE r.status = 'completed' AND r.created_at IS NOT NULL
++    WHERE r.status = 'completed' AND r.created_at IS NOT NULL AND r._cdc_deleted_at IS NULL
+     GROUP BY 1, 2
+ ),
+ days AS (
+diff --git a/modules/marts/src/main/resources/marts/contract_events_daily.sql b/modules/marts/src/main/resources/marts/contract_events_daily.sql
+index 6ec5e66..efc8453 100644
+--- a/modules/marts/src/main/resources/marts/contract_events_daily.sql
++++ b/modules/marts/src/main/resources/marts/contract_events_daily.sql
+@@ -9,7 +9,7 @@ CREATE OR REPLACE VIEW marts.contract_events_daily AS
+ WITH firsts AS (
+     SELECT contract_id, CAST(min(at) AS DATE) AS first_day
+     FROM raw.contract_events
+-    WHERE at IS NOT NULL
++    WHERE at IS NOT NULL AND _cdc_deleted_at IS NULL
+     GROUP BY 1
+ )
+ SELECT CAST(e.at AS DATE) AS day,
+@@ -18,5 +18,5 @@ SELECT CAST(e.at AS DATE) AS day,
+        count(DISTINCT e.contract_id) FILTER (WHERE f.first_day = CAST(e.at AS DATE)) AS new_contracts
+ FROM raw.contract_events e
+ LEFT JOIN firsts f ON f.contract_id = e.contract_id
+-WHERE e.at IS NOT NULL
++WHERE e.at IS NOT NULL AND e._cdc_deleted_at IS NULL
+ GROUP BY 1;
+diff --git a/modules/marts/src/main/resources/marts/contract_register.sql b/modules/marts/src/main/resources/marts/contract_register.sql
+index 71706c8..8fcb44e 100644
+--- a/modules/marts/src/main/resources/marts/contract_register.sql
++++ b/modules/marts/src/main/resources/marts/contract_register.sql
+@@ -4,4 +4,5 @@ SELECT c.id AS contract_id, c.customer_id, c.title, c.status, c.value, c.starts_
+        c.terms IS NOT NULL AS terms_on_file,
+        length(c.terms) AS terms_length,
+        (SELECT max(e.at) FROM raw.contract_events e WHERE e.contract_id = c.id) AS last_event_at
+-FROM raw.contracts c;
++FROM raw.contracts c
++WHERE c._cdc_deleted_at IS NULL;
+diff --git a/modules/marts/src/main/resources/marts/contract_renewals.sql b/modules/marts/src/main/resources/marts/contract_renewals.sql
+index 8e32c36..8a3bde5 100644
+--- a/modules/marts/src/main/resources/marts/contract_renewals.sql
++++ b/modules/marts/src/main/resources/marts/contract_renewals.sql
+@@ -13,6 +13,7 @@ WITH as_of AS (SELECT max(CAST(updated_at AS DATE)) AS d FROM raw.contracts),
+ events AS (
+     SELECT contract_id, count(*) AS events, max(at) AS last_event_at
+     FROM raw.contract_events
++    WHERE _cdc_deleted_at IS NULL
+     GROUP BY 1
+ )
+ SELECT c.id AS contract_id,
+@@ -38,4 +39,4 @@ SELECT c.id AS contract_id,
+ FROM raw.contracts c
+ CROSS JOIN as_of
+ LEFT JOIN events e ON e.contract_id = c.id
+-WHERE c.ends_on >= as_of.d;
++WHERE c._cdc_deleted_at IS NULL AND c.ends_on >= as_of.d;
+diff --git a/modules/marts/src/main/resources/marts/customer_lifetime.sql b/modules/marts/src/main/resources/marts/customer_lifetime.sql
+index 128540f..6242a98 100644
+--- a/modules/marts/src/main/resources/marts/customer_lifetime.sql
++++ b/modules/marts/src/main/resources/marts/customer_lifetime.sql
+@@ -10,19 +10,19 @@ CREATE OR REPLACE VIEW marts.customer_lifetime AS
+ WITH inv AS (
+     SELECT id, customer_id, currency, total_amount, issued_at
+     FROM raw.invoices
+-    WHERE status NOT IN ('draft', 'void') AND customer_id IS NOT NULL
++    WHERE status NOT IN ('draft', 'void') AND customer_id IS NOT NULL AND _cdc_deleted_at IS NULL
+ ),
+ pay AS (
+     SELECT p.invoice_id, sum(p.amount) AS paid
+     FROM raw.payments p
+-    WHERE p.status IN ('captured', 'settled')
++    WHERE p.status IN ('captured', 'settled') AND p._cdc_deleted_at IS NULL
+     GROUP BY 1
+ ),
+ ref AS (
+     SELECT p.invoice_id, sum(r.amount) AS refunded
+     FROM raw.refunds r
+     JOIN raw.payments p ON p.id = r.payment_id
+-    WHERE r.status = 'completed'
++    WHERE r.status = 'completed' AND r._cdc_deleted_at IS NULL
+     GROUP BY 1
+ )
+ SELECT inv.customer_id,
+diff --git a/modules/marts/src/main/resources/marts/invoice_aging_detail.sql b/modules/marts/src/main/resources/marts/invoice_aging_detail.sql
+index 2bd0737..8326d0e 100644
+--- a/modules/marts/src/main/resources/marts/invoice_aging_detail.sql
++++ b/modules/marts/src/main/resources/marts/invoice_aging_detail.sql
+@@ -14,7 +14,7 @@ paid AS (
+            count(*) AS payments,
+            max(coalesce(settled_at, captured_at)) AS last_paid_at
+     FROM raw.payments
+-    WHERE status IN ('captured', 'settled')
++    WHERE status IN ('captured', 'settled') AND _cdc_deleted_at IS NULL
+     GROUP BY 1
+ )
+ SELECT i.id AS invoice_id,
+@@ -41,4 +41,4 @@ SELECT i.id AS invoice_id,
+ FROM raw.invoices i
+ CROSS JOIN as_of
+ LEFT JOIN paid p ON p.invoice_id = i.id
+-WHERE i.status IN ('issued', 'overdue') AND i.total_amount - coalesce(p.paid, 0) > 0;
++WHERE i._cdc_deleted_at IS NULL AND i.status IN ('issued', 'overdue') AND i.total_amount - coalesce(p.paid, 0) > 0;
+diff --git a/modules/marts/src/main/resources/marts/invoice_status_daily.sql b/modules/marts/src/main/resources/marts/invoice_status_daily.sql
+index e8d88e6..08cdbf1 100644
+--- a/modules/marts/src/main/resources/marts/invoice_status_daily.sql
++++ b/modules/marts/src/main/resources/marts/invoice_status_daily.sql
+@@ -2,4 +2,5 @@
+ CREATE OR REPLACE VIEW marts.invoice_status_daily AS
+ SELECT CAST(issued_at AS DATE) AS issued_on, status, count(*) AS invoices, sum(total_amount) AS amount
+ FROM raw.invoices
++WHERE _cdc_deleted_at IS NULL
+ GROUP BY 1, 2;
+diff --git a/modules/marts/src/main/resources/marts/order_book.sql b/modules/marts/src/main/resources/marts/order_book.sql
+index 39b5e0d..ef9202e 100644
+--- a/modules/marts/src/main/resources/marts/order_book.sql
++++ b/modules/marts/src/main/resources/marts/order_book.sql
+@@ -10,6 +10,6 @@ SELECT CAST(o.placed_at AS DATE) AS order_date,
+        count(l.line_no) AS lines,
+        coalesce(sum(l.line_total), 0) AS gross_amount
+ FROM raw.orders o
+-LEFT JOIN raw.order_lines l ON l.order_id = o.id
+-WHERE o.status <> 'cancelled' AND (o.cancelled_at IS NULL OR o.reinstated_at > o.cancelled_at)
++LEFT JOIN raw.order_lines l ON l.order_id = o.id AND l._cdc_deleted_at IS NULL
++WHERE o.status <> 'cancelled' AND (o.cancelled_at IS NULL OR o.reinstated_at > o.cancelled_at) AND o._cdc_deleted_at IS NULL
+ GROUP BY 1;
+diff --git a/modules/marts/src/main/resources/marts/payment_failures.sql b/modules/marts/src/main/resources/marts/payment_failures.sql
+index ac53fcc..9b68a9b 100644
+--- a/modules/marts/src/main/resources/marts/payment_failures.sql
++++ b/modules/marts/src/main/resources/marts/payment_failures.sql
+@@ -13,7 +13,7 @@ CREATE OR REPLACE VIEW marts.payment_failures AS
+ WITH attempts AS (
+     SELECT id, invoice_id, method, amount, status, authorized_at, CAST(authorized_at AS DATE) AS authorized_on
+     FROM raw.payments
+-    WHERE authorized_at IS NOT NULL
++    WHERE authorized_at IS NOT NULL AND _cdc_deleted_at IS NULL
+ ),
+ recovered AS (
+     SELECT DISTINCT f.id
+@@ -23,6 +23,7 @@ recovered AS (
+      AND r.id <> f.id
+      AND r.status IN ('captured', 'settled')
+      AND r.authorized_at >= f.authorized_at
++     AND r._cdc_deleted_at IS NULL
+     WHERE f.status = 'failed'
+ )
+ SELECT a.authorized_on,
+diff --git a/modules/marts/src/main/resources/marts/payment_methods.sql b/modules/marts/src/main/resources/marts/payment_methods.sql
+index ccb9d46..d8c6954 100644
+--- a/modules/marts/src/main/resources/marts/payment_methods.sql
++++ b/modules/marts/src/main/resources/marts/payment_methods.sql
+@@ -2,5 +2,5 @@
+ CREATE OR REPLACE VIEW marts.payment_methods AS
+ SELECT date_trunc('month', settled_at)::DATE AS month, method, count(*) AS payments, sum(amount) AS amount
+ FROM raw.payments
+-WHERE status = 'settled'
++WHERE status = 'settled' AND _cdc_deleted_at IS NULL
+ GROUP BY 1, 2;
+diff --git a/modules/marts/src/main/resources/marts/refund_rates.sql b/modules/marts/src/main/resources/marts/refund_rates.sql
+index 3f05e0d..21d254f 100644
+--- a/modules/marts/src/main/resources/marts/refund_rates.sql
++++ b/modules/marts/src/main/resources/marts/refund_rates.sql
+@@ -3,10 +3,10 @@
+ CREATE OR REPLACE VIEW marts.refund_rates AS
+ WITH r AS (
+     SELECT date_trunc('month', created_at)::DATE AS month, count(*) AS refunds, sum(amount) AS refunded
+-    FROM raw.refunds WHERE status = 'completed' GROUP BY 1
++    FROM raw.refunds WHERE status = 'completed' AND _cdc_deleted_at IS NULL GROUP BY 1
+ ), p AS (
+     SELECT date_trunc('month', settled_at)::DATE AS month, sum(amount) AS settled
+-    FROM raw.payments WHERE status = 'settled' GROUP BY 1
++    FROM raw.payments WHERE status = 'settled' AND _cdc_deleted_at IS NULL GROUP BY 1
+ )
+ SELECT p.month, coalesce(r.refunds, 0) AS refunds, coalesce(r.refunded, 0) AS refunded, p.settled,
+        round(coalesce(r.refunded, 0) / nullif(p.settled, 0), 4) AS refund_rate
+diff --git a/modules/marts/src/main/resources/marts/revenue_by_month.sql b/modules/marts/src/main/resources/marts/revenue_by_month.sql
+index 1acbf74..834e990 100644
+--- a/modules/marts/src/main/resources/marts/revenue_by_month.sql
++++ b/modules/marts/src/main/resources/marts/revenue_by_month.sql
+@@ -1,4 +1,4 @@
+--- Finance: invoiced revenue per calendar month and currency. Void invoices are not revenue.
++-- Finance: invoiced revenue per calendar month and currency. Void and deleted invoices are not revenue.
+ -- 2023 and earlier come only from the legacy import (docs/warehouse/catalog.yaml, raw.invoices).
+ CREATE OR REPLACE VIEW marts.revenue_by_month AS
+ SELECT date_trunc('month', issued_at)::DATE AS month,
+@@ -7,5 +7,5 @@ SELECT date_trunc('month', issued_at)::DATE AS month,
+        sum(total_amount) AS revenue,
+        sum(tax_amount) AS tax
+ FROM raw.invoices
+-WHERE status <> 'void'
++WHERE status <> 'void' AND _cdc_deleted_at IS NULL
+ GROUP BY 1, 2;
+diff --git a/modules/marts/src/main/resources/marts/vat_return.sql b/modules/marts/src/main/resources/marts/vat_return.sql
+index ec523b6..54ad303 100644
+--- a/modules/marts/src/main/resources/marts/vat_return.sql
++++ b/modules/marts/src/main/resources/marts/vat_return.sql
+@@ -19,7 +19,7 @@ WITH sales AS (
+            count(*) FILTER (WHERE status = 'credit') AS credit_notes,
+            coalesce(sum(abs(tax_amount)) FILTER (WHERE status = 'credit'), 0) AS credit_vat
+     FROM raw.invoices
+-    WHERE status NOT IN ('draft', 'void') AND issued_at IS NOT NULL
++    WHERE status NOT IN ('draft', 'void') AND issued_at IS NOT NULL AND _cdc_deleted_at IS NULL
+     GROUP BY 1, 2
+ ),
+ refund_vat AS (
+@@ -30,7 +30,7 @@ refund_vat AS (
+     FROM raw.refunds r
+     JOIN raw.payments p ON p.id = r.payment_id
+     JOIN raw.invoices i ON i.id = p.invoice_id
+-    WHERE r.status = 'completed' AND i.total_amount <> 0
++    WHERE r.status = 'completed' AND i.total_amount <> 0 AND r._cdc_deleted_at IS NULL
+     GROUP BY 1, 2
+ )
+ SELECT coalesce(s.quarter, f.quarter) AS quarter,
+diff --git a/modules/parity/src/main/kotlin/com/fernbrook/cdc/parity/Parity.kt b/modules/parity/src/main/kotlin/com/fernbrook/cdc/parity/Parity.kt
+index 5f362ef..049383a 100644
+--- a/modules/parity/src/main/kotlin/com/fernbrook/cdc/parity/Parity.kt
++++ b/modules/parity/src/main/kotlin/com/fernbrook/cdc/parity/Parity.kt
+@@ -20,6 +20,8 @@ data class TableParity(
+     val missingInWarehouse: List<String>,
+     val notAtSource: List<String>,
+     val mismatches: List<Mismatch>,
++    /** Rows that never came from the stream (no `_cdc_op`): reported, not drift. */
++    val notFromStream: List<String> = emptyList(),
+ ) {
+     val clean: Boolean get() = missingInWarehouse.isEmpty() && notAtSource.isEmpty() && mismatches.isEmpty()
+ }
+@@ -41,9 +43,14 @@ class Parity(
+         val wcols = warehouse.columns("raw", name).keys
+         val compared = keep.filter { it in wcols }
+         val warehouseRows = HashMap<String, Map<String, String?>>()
+-        warehouse.query("SELECT ${compared.joinToString(", ") { "\"$it\"" }} FROM raw.$name") { rs ->
++        val notFromStream = ArrayList<String>()
++        // Soft-deleted rows compare as absent (ADR 0004); rows that never came from the stream are
++        // listed apart: they are not the source's.
++        val live = if ("_cdc_deleted_at" in wcols) " WHERE _cdc_deleted_at IS NULL" else ""
++        warehouse.query("SELECT ${compared.joinToString(", ") { "\"$it\"" }}, _cdc_op FROM raw.$name$live") { rs ->
+             val row = compared.withIndex().associate { (i, c) -> c to canonical(rs.getObject(i + 1)) }
+-            warehouseRows[keyOf(table, row)] = row
++            if (rs.getString(compared.size + 1) == null) notFromStream += keyOf(table, row)
++            else warehouseRows[keyOf(table, row)] = row
+         }
+         val missing = ArrayList<String>()
+         val mismatches = ArrayList<Mismatch>()
+@@ -63,7 +70,8 @@ class Parity(
+             }
+         }
+         val notAtSource = warehouseRows.keys.filter { it !in seen }.sortedWith(KeyOrder)
+-        return TableParity(name, sourceRows, warehouseRows.size, missing.sortedWith(KeyOrder), notAtSource, mismatches)
++        return TableParity(name, sourceRows, warehouseRows.size, missing.sortedWith(KeyOrder), notAtSource, mismatches,
++            notFromStream.sortedWith(KeyOrder))
+     }
+ 
+     companion object {
+@@ -103,6 +111,9 @@ object ParityReport {
+             }
+             list("row(s) at the source not in the warehouse", r.missingInWarehouse)
+             list("row(s) in the warehouse not at the source", r.notAtSource)
++            if (r.notFromStream.isNotEmpty()) {
++                append("  ${r.notFromStream.size} row(s) in the warehouse never came from the stream (not compared)\n")
++            }
+             if (r.mismatches.isNotEmpty()) {
+                 append("  ${r.mismatches.size} value(s) differ:\n")
+                 for (m in r.mismatches.take(limit)) append("    ${r.table}[${m.key}].${m.column}: source ${m.source}, warehouse ${m.warehouse}\n")
+diff --git a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/Policy.kt b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/Policy.kt
+index 1359695..182f2ce 100644
+--- a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/Policy.kt
++++ b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/Policy.kt
+@@ -13,6 +13,8 @@ class TablePolicy(val name: String, val entry: TableEntry) {
+     val source: String get() = entry.source
+     val key: List<String> get() = entry.key
+ 
++    val hardDelete: Boolean get() = entry.delete == "hard"
++
+     fun decide(column: String): Decision = when {
+         column in entry.columns.allow -> Decision.Allow
+         column in entry.columns.hash -> Decision.Hash(entry.columns.hash.getValue(column))
+@@ -52,6 +54,7 @@ class Policy(val file: TablesFile) {
+             for (k in t.key) {
+                 if (t.decide(k) != Decision.Allow) throw PolicyException("tables.yaml#$name: key column $k must be allowed")
+             }
++            if (t.entry.delete !in setOf("soft", "hard")) throw PolicyException("tables.yaml#$name: delete must be soft or hard")
+             for (kind in c.hash.values) {
+                 if (kind !in MaskKinds.ALL) throw PolicyException("tables.yaml#$name: unknown mask kind '$kind'")
+             }
+diff --git a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/TablesFile.kt b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/TablesFile.kt
+index 2f7a1ee..21a271c 100644
+--- a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/TablesFile.kt
++++ b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/TablesFile.kt
+@@ -24,6 +24,11 @@ data class TableEntry(
+     /** The merge key: the source's primary key, or the unique index the table is identified by. */
+     val key: List<String>,
+     val columns: ColumnDecisions = ColumnDecisions(),
++    /**
++     * What a delete at the source does (ADR 0004): `soft` keeps the row and sets
++     * `_cdc_deleted_at`; `hard` removes it and records a tombstone.
++     */
++    val delete: String = "soft",
+     /** Who answers questions about the table's data (docs/warehouse/catalog.yaml repeats it). */
+     val owner: String? = null,
+ )
+diff --git a/source/ops/0009_publish_deletes.yaml b/source/ops/0009_publish_deletes.yaml
+new file mode 100644
+index 0000000..e4ee4af
+--- /dev/null
++++ b/source/ops/0009_publish_deletes.yaml
+@@ -0,0 +1,2 @@
++kind: sql
++sql: ALTER PUBLICATION cdc_main SET (publish = 'insert, update, delete')
+diff --git a/tables.yaml b/tables.yaml
+index 41d0eb7..6cbee75 100644
+--- a/tables.yaml
++++ b/tables.yaml
+@@ -4,6 +4,8 @@
+ #   hash    the house keyed hash (ADR 0005); the value is the mask kind: email, phone, name, text
+ #   redact  kept as a column, always NULL
+ #   exclude not kept at all
++# and what a delete at the source does: `delete: soft` keeps the row with `_cdc_deleted_at` set to
++# the delete's commit time; `delete: hard` removes it and keeps a tombstone (ADR 0004).
+ # A source column an entry does not decide is redacted (default-deny). Personal data is never
+ # allowed (docs/warehouse/catalog.yaml tags it; the gate checks).
+ version: 3
+@@ -12,6 +14,7 @@ tables:
+   invoices:
+     source: app.invoices
+     key: [id]
++    delete: soft
+     owner: finance
+     columns:
+       allow: [id, customer_id, order_id, number, currency, total_amount, tax_amount, fx_rate, status, issued_at, due_on, updated_at]
+@@ -19,12 +22,14 @@ tables:
+   invoice_lines:
+     source: app.invoice_lines
+     key: [id]
++    delete: soft
+     owner: finance
+     columns:
+       allow: [id, invoice_id, line_no, sku, description, qty, unit_amount, amount]
+   payments:
+     source: app.payments
+     key: [id]
++    delete: soft
+     owner: finance
+     columns:
+       allow: [id, invoice_id, method, amount, status, authorized_at, captured_at, settled_at, updated_at]
+@@ -32,6 +37,7 @@ tables:
+   refunds:
+     source: app.refunds
+     key: [id]
++    delete: soft
+     owner: finance
+     columns:
+       allow: [id, payment_id, amount, status, created_at, updated_at]
+@@ -39,6 +45,7 @@ tables:
+   support_tickets:
+     source: app.support_tickets
+     key: [id]
++    delete: hard
+     owner: support
+     columns:
+       allow: [id, channel, status, priority, opened_at, closed_at, updated_at]
+@@ -50,12 +57,14 @@ tables:
+   contracts:
+     source: app.contracts
+     key: [id]
++    delete: soft
+     owner: legal
+     columns:
+       allow: [id, customer_id, title, status, terms, value, starts_on, ends_on, updated_at]
+   contract_events:
+     source: app.contract_events
+     key: [id]
++    delete: soft
+     owner: legal
+     columns:
+       allow: [id, contract_id, kind, actor, at]
+@@ -63,6 +72,7 @@ tables:
+   addresses:
+     source: app.addresses
+     key: [id]
++    delete: hard
+     owner: support
+     columns:
+       allow: [id, customer_id, kind, city, country, updated_at]
+@@ -70,6 +80,7 @@ tables:
+   orders:
+     source: app.orders
+     key: [id, placed_at]
++    delete: soft
+     owner: finance
+     columns:
+       allow: [id, placed_at, customer_id, status, currency, total_amount, updated_at, cancelled_at, reinstated_at]
+@@ -77,18 +88,21 @@ tables:
+   order_lines:
+     source: app.order_lines
+     key: [order_id, line_no]
++    delete: soft
+     owner: finance
+     columns:
+       allow: [order_id, line_no, product_id, qty, unit_price, line_total, updated_at]
+   price_lists:
+     source: app.price_lists
+     key: [id]
++    delete: hard
+     owner: catalogue
+     columns:
+       allow: [id, product_id, region, price, updated_at]
+   products:
+     source: app.products
+     key: [id]
++    delete: soft
+     owner: catalogue
+     columns:
+       allow: [id, sku, name, category, list_price, discontinued, stock_on_order, updated_at]
+diff --git a/warehouse/migrations/0033_deletes.sql b/warehouse/migrations/0033_deletes.sql
+new file mode 100644
+index 0000000..40d63c7
+--- /dev/null
++++ b/warehouse/migrations/0033_deletes.sql
+@@ -0,0 +1,12 @@
++-- Delete policy (CB-03, ADR 0004): soft tables keep deleted rows, marked with the source's commit
++-- time of the delete; hard tables remove them and keep a tombstone (ADR 0002).
++ALTER TABLE raw.invoices ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++ALTER TABLE raw.invoice_lines ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++ALTER TABLE raw.payments ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++ALTER TABLE raw.refunds ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++ALTER TABLE raw.orders ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++ALTER TABLE raw.order_lines ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++ALTER TABLE raw.contracts ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++ALTER TABLE raw.contract_events ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++ALTER TABLE raw.products ADD COLUMN _cdc_deleted_at TIMESTAMPTZ;
++CREATE TABLE meta.tombstones (table_name VARCHAR NOT NULL, key VARCHAR NOT NULL, lsn BIGINT NOT NULL, PRIMARY KEY (table_name, key));
+diff --git a/warehouse/ops/0026_reconcile_deletes.yaml b/warehouse/ops/0026_reconcile_deletes.yaml
+new file mode 100644
+index 0000000..7c74d2b
+--- /dev/null
++++ b/warehouse/ops/0026_reconcile_deletes.yaml
+@@ -0,0 +1,4 @@
++# What the shop deleted while deletes were not published: rows the bridge wrote that the source no
++# longer has. Rows that did not come from the stream are not touched.
++kind: reconcile-missing
++tables: [invoices, invoice_lines, payments, refunds, orders, order_lines, contracts, addresses, support_tickets]

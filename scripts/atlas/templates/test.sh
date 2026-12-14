@@ -5,11 +5,20 @@
 # environment/platform/guard.py) has killed everything the agent left running, when Harbor reset
 # /logs/verifier and before /tests was uploaded. This script then:
 #   1. writes a provisional reward (0, error), sweeps processes again, and notes any file in
-#      /logs/verifier it did not write (a planted verdict: tampered, reward 0);
+#      /logs/verifier it did not write (a planted verdict: tampered, reward 0); refuses to grade
+#      under a preloaded library: /etc/ld.so.preload (the guard removes one when the verifier
+#      starts and records it) is tampering, LD_PRELOAD or LD_AUDIT in its environment an error;
 #   2. rebuilds the step's trusted start tree (base tarball checked against the manifest +
 #      state.patch), copies the agent's tree, saves segment.patch, makes the copy gradeable;
-#   3. gets a grader-only AWS key from the controller with this step's verify token;
-#   4. runs the ticket's run.sh with results going to a root-only directory, under a deadline;
+#   3. for a ticket with `[grading] reset_services = true`, has the controller restore production
+#      again (grade-reset: the agent reset's restore, start-tree redeploy and post-setup hook);
+#      gets a grader-only AWS key from the controller with this step's verify token; with
+#      `[grading] clean_start` (sequence.toml), runs that command as the grader: on a failure, a
+#      second grade-reset, a new key and the command again; a second failure voids the step
+#      (error 1, "clean start failed": neither passed nor failed);
+#   4. runs the ticket's run.sh with results going to a root-only directory, under a deadline
+#      (graders run the repository's code as `nobody`, uid and gid 65534, through the platform's
+#      privilege drop, tests/atlas/odyssey_drop.py; PLATFORMS.md "Privileges");
 #      in a chain sequence, then runs the key checks of earlier tickets listed for this ticket
 #      (tests/regression.json, tests/regression/<ticket id>/) into the same results;
 #   5. sweeps again, revokes the grader key;
@@ -52,6 +61,7 @@ TIMED_OUT=false
 PATCH_STATUS="not attempted"
 VERDICT_REASON=""
 CREDS_ISSUED=0
+SCRATCH_LEFT=""
 
 export GIT_AUTHOR_NAME=grader GIT_AUTHOR_EMAIL=grader@localhost
 export GIT_COMMITTER_NAME=grader GIT_COMMITTER_EMAIL=grader@localhost
@@ -72,7 +82,14 @@ write_reward() {
 }
 
 cleanup() {
+    local now
     rm -rf "$WORK"
+    scrub_grader_scratch
+    # Where the next grading starts reading the guard's records (guard_tamper_records).
+    printf -v now '%(%s)T' -1
+    if [ -f "$ATLAS_GUARD_LOG" ]; then
+        printf '{"event": "graded", "step": "%s", "time": %s}\n' "$ODYSSEY_STEP" "$now" >> "$ATLAS_GUARD_LOG"
+    fi
 }
 trap cleanup EXIT
 
@@ -81,6 +98,10 @@ trap cleanup EXIT
 @@INCLUDE lib_manifest.sh@@
 
 @@INCLUDE lib_ctl.sh@@
+
+@@INCLUDE lib_scrub.sh@@
+
+@@INCLUDE lib_clean_start.sh@@
 
 # Everything in /logs/verifier that this script did not write. Harbor emptied the directory
 # before uploading the tests and only test-stdout.txt (its redirect) belongs there.
@@ -189,6 +210,50 @@ EOF
     chmod -R a+rX "$GRADE" 2>/dev/null || true
 }
 
+# What the guard (PID 1) removed since the last grading ended (its records after test.sh's last
+# "graded" line that name something under "tamper"), as one line; empty when nothing. Not since the
+# last verifier-start: one verifier start can give the guard several (host file events), and the
+# agent's processes are gone before the guard writes these.
+guard_tamper_records() {
+    [ -f "$ATLAS_GUARD_LOG" ] || return 0
+    "$PY" -I -B -c '
+import json, sys
+found = []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue
+    if record.get("event") == "graded":
+        found = []
+    found += [str(t.get("what", "?")) for t in record.get("tamper", []) if isinstance(t, dict)]
+print(" ".join(found))
+' "$ATLAS_GUARD_LOG" 2>/dev/null
+}
+
+# A library preloaded into every program would run as root in this script and everything it
+# starts. main never needs one: /etc/ld.so.preload at grading (or one the guard had to remove
+# when the verifier started) is tampering, and nothing is graded; LD_PRELOAD or LD_AUDIT in this
+# script's environment (main's configuration, not the agent's) is an error.
+check_loader() {
+    local removed
+    if [ -n "${LD_PRELOAD:-}${LD_AUDIT:-}" ]; then
+        ERROR="main's environment sets LD_PRELOAD or LD_AUDIT: the platform does not grade under a preloaded library"
+        return 1
+    fi
+    if [ -e /etc/ld.so.preload ] || [ -L /etc/ld.so.preload ]; then
+        TAMPERED=1
+        TAMPER_REASONS+=("/etc/ld.so.preload exists at grading (every program in main would load what it names)")
+        return 1
+    fi
+    removed="$(guard_tamper_records)"
+    if [ -n "$removed" ]; then
+        TAMPERED=1
+        TAMPER_REASONS+=("the guard removed when the verifier started: $removed")
+        return 1
+    fi
+}
+
 fetch_grader_key() {
     local answer
     answer="$(ctl_request verifier-creds "$ATLAS_VERIFY_TOKEN" 120 '{}')" \
@@ -217,7 +282,7 @@ grader_exec() {
     local limit="$1"
     shift
     (
-        cd "$GRADE" &&
+        cd "${GRADER_CWD:-$GRADE}" &&
             env -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
                 -u PYTHONPATH -u PYTHONHOME -u PYTHONSTARTUP \
                 AWS_SHARED_CREDENTIALS_FILE="$CREDS" AWS_CONFIG_FILE=/dev/null \
@@ -277,6 +342,7 @@ publish() {
     [ -d "$RESULTS" ] && cp -a "$RESULTS/." "$OUT/grader/" 2>/dev/null
     [ -f "$RESULTS/details.json" ] && cp "$RESULTS/details.json" "$OUT/details.json"
     [ -f "$WORK/run.log" ] && cp "$WORK/run.log" "$OUT/grader/run.log"
+    cp "$WORK"/clean-start-*.log "$OUT/grader/" 2>/dev/null
     [ -f "$WORK/verdict.json" ] && cp "$WORK/verdict.json" "$OUT/grader/verdict.json"
     [ -f "$WORK/segment.patch" ] && cp "$WORK/segment.patch" "$OUT/segment.patch"
     [ -f "$WORK/atlas-step.json" ] && cp "$WORK/atlas-step.json" "$OUT/atlas-step.json"
@@ -293,7 +359,7 @@ write_grade() {
     ATLAS_G_TICKET="$ODYSSEY_TICKET" ATLAS_G_POSITION="$ODYSSEY_POSITION" ATLAS_G_REWARD="$REWARD" \
     ATLAS_G_EXIT="$EXIT_CODE" ATLAS_G_TIMED_OUT="$TIMED_OUT" ATLAS_G_ERROR="$ERROR" \
     ATLAS_G_TAMPERED="$TAMPERED" ATLAS_G_REASONS="$reasons" ATLAS_G_PATCH="$PATCH_STATUS" \
-    ATLAS_G_VERDICT="$VERDICT_REASON" "$PY" -I -B -c '
+    ATLAS_G_VERDICT="$VERDICT_REASON" ATLAS_G_SCRATCH="$SCRATCH_LEFT" "$PY" -I -B -c '
 import json, os
 e = os.environ
 print(json.dumps({
@@ -301,7 +367,8 @@ print(json.dumps({
     "exit_code": int(e["ATLAS_G_EXIT"]), "timed_out": e["ATLAS_G_TIMED_OUT"] == "true",
     "error": e["ATLAS_G_ERROR"], "tampered": e["ATLAS_G_TAMPERED"] == "1",
     "tamper_reasons": [r for r in e["ATLAS_G_REASONS"].splitlines() if r],
-    "verdict": e["ATLAS_G_VERDICT"], "segment_patch": e["ATLAS_G_PATCH"]}, indent=1))
+    "verdict": e["ATLAS_G_VERDICT"], "segment_patch": e["ATLAS_G_PATCH"],
+    "scratch_left": [p for p in e["ATLAS_G_SCRATCH"].splitlines() if p]}, indent=1))
 ' > "$OUT/grade.json" 2>/dev/null || printf '{"ticket": "%s", "reward": %s}\n' "$ODYSSEY_TICKET" "$REWARD" > "$OUT/grade.json"
 }
 
@@ -315,11 +382,16 @@ main() {
     check_planted "before grading"
     rm -rf "$WORK"
     mkdir -p -m 700 "$ATLAS_GRADER_ROOT" "$WORK"
+    # What is in /tmp, /var/tmp and /dev/shm before graders run (lib_scrub.sh): whatever is new
+    # there after grading and its scrub is grader scratch the next step's agent could read.
+    list_shared_tmp > "$WORK/shared-tmp.before"
     if [ ! -f "$TICKET_DIR/run.sh" ]; then
         ERROR="ticket run.sh missing from the step's tests"
+    elif ! check_loader; then
+        log "not graded: ${ERROR:-${TAMPER_REASONS[*]}}"
     elif prepare_trusted && copy_agent_tree; then
         write_segment_patch
-        if make_gradeable && fetch_grader_key; then
+        if make_gradeable && reset_services && fetch_grader_key && clean_start fetch_grader_key; then
             run_grader
         fi
     fi
@@ -330,6 +402,11 @@ main() {
     rm -f "$CREDS"
     if [ -z "$ERROR" ]; then decide || true; fi
     publish
+    scrub_grader_scratch
+    if [ -f "$WORK/shared-tmp.before" ]; then
+        SCRATCH_LEFT="$(new_shared_tmp "$WORK/shared-tmp.before" | head -n 50)"
+        [ -z "$SCRATCH_LEFT" ] || log "grader scratch left in main's temporary directories: $(printf '%s' "$SCRATCH_LEFT" | tr '\n' ' ')"
+    fi
     check_planted "after grading"
     if [ "$TAMPERED" = 1 ]; then REWARD=0; fi
     if [ -n "$ERROR" ]; then REWARD=0; fi

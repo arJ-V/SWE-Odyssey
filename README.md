@@ -4,30 +4,35 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Harbor 0.22](https://img.shields.io/badge/harbor-0.22-blue.svg)](https://docs.harborframework.com/tasks/multi-step)
 
-**Do coding agents get faster at a codebase they have already worked in?**
+**How much does a coding agent learn from working in your system?**
 
 [Principles](docs/PRINCIPLES.md) · [Specification](docs/SPEC.md) · [Sequences](sequences/) · [Review rubric](docs/design/QA_RUBRIC.md)
 
 ## Overview
 
-An engineer who has spent a week in a system needs less effort for the next ticket than one who
-arrived this morning. Coding benchmarks mostly miss this: each task starts from a clean slate, so
-every ticket is the agent's first day. SWE-Odyssey measures what experience is worth.
+We want coding agents with a senior engineer's judgment about design and engineering in general.
+But a senior engineer on a team is valuable for a second reason too: they know *this* system. They
+know its conventions, its tooling, its quirks, and why it was built the way it was, and that
+knowledge makes every next ticket cheaper and safer. Benchmarks measure general skill everywhere.
+They almost never measure this second kind, because every task starts cold: each ticket is the
+agent's first day.
 
-An agent works through a **chain of tickets in one system**: one repository, one deployed
-environment, one team's conventions. Each ticket is run twice from the same start state:
+SWE-Odyssey measures how experienced an agent becomes in one environment. The agent works through
+a **chain of tickets in one system**: one repository, one deployed environment, one team's
+conventions. Each ticket is solved twice from the same start state:
 
-- **fresh**: a new agent solves the ticket alone;
+- **fresh**: an agent new to the system solves the ticket alone;
 - **experienced**: one agent solves every ticket in order, its session resumed between tickets.
 
 The start state of every ticket is the repository with the reference changes of the earlier
 tickets applied and redeployed, never what an agent left behind. The two arms differ only in the
-agent's history.
+agent's history, so the difference between them is what experience bought.
 
-The score is the **experience speedup**: fresh work divided by experienced work for each ticket
-both arms solved, combined as a geometric mean over tickets 2 onward. `1.00x` means experience
-bought nothing. The first ticket of each chain has no history in either arm and is reported as a
-noise check. Solve rates are reported beside the speedup, never folded into it.
+The score is the **experience gain**: how much less work the experienced agent needs for the same
+ticket. For each ticket both arms solved it is fresh work divided by experienced work; tickets are
+combined as a geometric mean over tickets 2 onward. `1.00x` means experience bought nothing. The
+first ticket of each chain has no history in either arm and is reported as a noise check. Solve
+rates are reported beside the gain, never folded into it.
 
 | Measure | What it counts |
 |---|---|
@@ -82,7 +87,7 @@ uv run python scripts/atlas/run_paired.py sequences/ledgerline \
     -a claude-code -m anthropic/<model> --label <system> --out jobs/paired
 ```
 
-This writes one row per ticket attempt to `jobs/paired/segments.csv` and prints the speedup. To
+This writes one row per ticket attempt to `jobs/paired/segments.csv` and prints the experience gain. To
 score in another unit, or over several sequences:
 
 ```sh

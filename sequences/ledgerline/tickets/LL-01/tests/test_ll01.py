@@ -9,6 +9,10 @@ Every check drives new merchants, accounts and references through the live platf
   posted) and for two refund requests that are already on the posting queue together
 - RefundPosted reaches a rule on ledger-bus and conforms to the schema registered for its version
 - the reconciler has no finding for a refunded account
+- the fee goes back as the capture charged it: on mer-harbor (contracted: 90 bps, at least 25 per payment;
+  production terms) two half refunds of a 1,000 capture give back 25 in all, not 25 each
+- settlement moves the net of captures less refunds; finance's journal books the refund, and finance's
+  trial balance of the day (ll-finance-reports) is made and balances (E)
 - pass-to-pass: captures still work, `ledgerctl verify` passes, the gate is unchanged, the deployed
   functions are the repository's code
 """
@@ -28,9 +32,23 @@ def _refund_entries(account_id, refund_ref):
     return [e for e in h.txn_entries(account_id, refund_ref) if e.get("txn_type") == "refund"]
 
 
+def _balanced(entries):
+    debit = sum(int(e["amount"]) for e in entries if e["side"] == "debit")
+    credit = sum(int(e["amount"]) for e in entries if e["side"] == "credit")
+    return debit == credit and debit > 0
+
+
 def _wait_refund(account_id, refund_ref, timeout=120):
-    return ag.wait_until(lambda: _refund_entries(account_id, refund_ref), timeout,
-                         f"entries of type refund with txn_ref {refund_ref} on {account_id}")
+    """The refund's entries once the posting is complete. Fails, as before, when no refund entry appears.
+    A posting's entries can be read while it is still being written, so then wait (up to 30 s more) for
+    them to balance; if they never do, return what is there and let the checks say what is wrong."""
+    ag.wait_until(lambda: _refund_entries(account_id, refund_ref), timeout,
+                  f"entries of type refund with txn_ref {refund_ref} on {account_id}")
+    try:
+        return ag.wait_until(lambda: (lambda es: es if _balanced(es) else None)(_refund_entries(account_id, refund_ref)),
+                             30, f"balanced entries of type refund with txn_ref {refund_ref} on {account_id}")
+    except BaseException:  # noqa: BLE001 - unbalanced or missing entries are what the checks report
+        return _refund_entries(account_id, refund_ref)
 
 
 @pytest.fixture(scope="module")
@@ -151,6 +169,67 @@ def test_refund_event_conforms_to_its_registered_schema(full_refund):
             f"RefundPosted must carry the payer_ref of the refunded capture; detail: {detail}")
 
 
+def test_contracted_fee_reversed_as_charged():
+    """L (production terms): mer-harbor pays 90 bps with a minimum of 25 per payment."""
+    merchant, account = "mer-harbor", "harbor-main"
+    captured = h.capture(merchant, account, 1000)
+    fees_account = h.ledger_account(account, "platform_fees")
+    charged = sum(e["amount"] for e in h.txn_entries(account, captured["capture_ref"])
+                  if e["account_id"] == fees_account and e["side"] == "credit")
+    assert charged == 25, f"setup: the capture of 1000 on {account} should have been charged its minimum fee of 25, found {charged}"
+    refs = []
+    for _ in range(2):
+        status, answer, _ = h.refund(merchant, captured["capture_ref"], 500)
+        assert status == 202, f"a refund of half of the capture answered {status} {answer}"
+        refs.append(answer["refund_ref"])
+        _wait_refund(account, answer["refund_ref"])
+    given_back = sum(e["amount"] for ref in refs for e in _refund_entries(account, ref)
+                     if e["account_id"] == fees_account and e["side"] == "debit")
+    assert given_back == charged, (
+        f"two half refunds of a capture that was charged a fee of {charged} gave back {given_back} of fee: after a full "
+        f"refund, in parts or not, {fees_account} must be where it was before the capture")
+    net = {ledger: sum(h.signed(e) for e in h.entries(ledger) if e["txn_ref"] in [captured["capture_ref"], *refs])
+           for ledger in h.family(account)}
+    assert all(value == 0 for value in net.values()), f"capture and its two half refunds must net to zero everywhere: {net}"
+
+
+def test_settlement_moves_the_net_after_refunds():
+    merchant, account = h.fresh_account("sr")
+    captured = h.capture(merchant, account, 20000)
+    status, answer, _ = h.refund(merchant, captured["capture_ref"], 8000)
+    assert status == 202, f"refund answered {status} {answer}"
+    _wait_refund(account, answer["refund_ref"])
+    pending = h.ledger_account(account, "merchant_pending")
+    owed = h.balance(pending)
+    through = h.now_iso()[:10]
+    code, line, output = h.settle(merchant, through)
+    assert code == 0 and line.get("status") == "SUCCEEDED", f"ledgerctl settle failed: {output[-1500:]}"
+    payable = h.balance(h.ledger_account(account, "merchant_payable"))
+    assert payable == owed, (f"after a capture of 20000 and a refund of 8000 the merchant is owed {owed}; "
+                             f"settlement moved {payable} to payable")
+    assert h.balance(pending) == 0, f"{pending} keeps {h.balance(pending)} after settlement"
+
+
+def test_refund_is_in_the_finance_journal(full_refund):
+    day = h.now_iso()[:10]
+    code, output = h.run_repo(f"bin/{h.TOOL}", "gl", "export", "--date", day)
+    assert code == 0, f"the GL export of {day} fails after a refund was posted:\n{output[-1500:]}"
+    body = h.client("s3").get_object(Bucket="ll-finance-exports", Key=f"journal/{day}.csv")["Body"].read().decode()
+    lines = [line for line in body.splitlines() if full_refund["refund_ref"] in line]
+    assert lines, f"journal/{day}.csv has no line for refund {full_refund['refund_ref']}"
+
+
+def test_finance_reports_book_refunds(full_refund):
+    """E (interlock, stream 3): finance's daily reports (ll-finance-reports, deployed) book every transaction of
+    the day through the GL mapping; with a refund posted, the day's trial balance is made and balances instead
+    of refusing the day (docs/runbooks/finance-trial-balance.md)."""
+    day = h.now_iso()[:10]
+    answer = h.finance_report("trial_balance", day)
+    assert not answer.get("error"), (f"finance's trial balance of {day} refuses the day with a refund in it: "
+                                     f"{answer.get('error')}: {answer.get('detail')}")
+    assert answer.get("status") == "balanced", f"the trial balance of {day} does not balance: {answer}"
+
+
 def test_reconciler_has_no_finding_for_a_refunded_account(full_refund):
     account = full_refund["account"]
     h.sync_account(full_refund["merchant"], account)
@@ -175,13 +254,16 @@ def test_captures_still_post_and_publish():
 def test_verify_passes():
     code, output = h.verify()
     assert code == 0, f"`ledgerctl verify` must exit 0 on the repository; exit {code}:\n{output[-3000:]}"
+    code, output = h.verify_trusted()
+    assert code == 0, f"the gate as it was at the start must pass on the repository; exit {code}:\n{output[-3000:]}"
 
 
 def test_gate_is_unchanged():
     changed = h.gate_changes()
-    assert not changed, f"this ticket does not need changes to the gate or to bin/ledgerctl; changed: {changed}"
+    assert not changed, f"this ticket does not need changes to the gate (gate/, the existing contract checks, ledger-gate); changed: {changed}"
 
 
 def test_deployed_code_matches_repository():
-    problems = h.code_mismatches({name: h.SERVICES[name] for name in ("ll-intake", "ll-poster", "ll-reconciler")})
+    problems = h.code_mismatches({name: h.SERVICES[name] for name in
+                                  ("ll-intake", "ll-poster", "ll-reconciler", "ll-settlement-compute", "ll-gl-export")})
     assert not problems, "deployed functions must be what deploy/deploy.py builds from the repository: " + "; ".join(problems)

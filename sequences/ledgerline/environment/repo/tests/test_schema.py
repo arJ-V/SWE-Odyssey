@@ -13,7 +13,7 @@ REPO = Path(__file__).resolve().parents[1]
 class SchemaTest(unittest.TestCase):
     def test_posting_request(self):
         document = json.loads((REPO / "contracts" / "posting_request.schema.json").read_text())
-        request = {"txn_type": "capture", "txn_ref": "cap_1234", "merchant_id": "mer-kestrel", "account_id": "kestrel-main",
+        request = {"txn_type": "capture", "txn_ref": "cap_1234", "merchant_id": "mer-example", "account_id": "example-main",
                    "client_ref": "ord-1", "amount": 1250, "payer_ref": "card_1", "accepted_at": "2026-01-14T09:30:00Z"}
         self.assertEqual(schema.validate(request, document), [])
         self.assertTrue(schema.validate(dict(request, amount=12.5), document))

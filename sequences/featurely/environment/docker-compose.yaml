@@ -1,0 +1,136 @@
+# featurely: one Harbor multi-step trial = these services for the whole chain
+# (compose platform; docs/design/PLATFORMS.md; design: docs/design/featurely/SEQUENCE.md).
+#
+#   main                the agent's workstation (Harbor execs setup.sh, the agent and test.sh here);
+#                       PID 1 is the platform's guard. The feature store's code runs here: the
+#                       offline store (DuckDB) and the landing area live under FEATURELY_HOME and
+#                       are replaced by production's copy by `bin/featctl deploy --all`. Redis as the builder
+#                       identity through FEATURELY_REDIS_URL_FILE (in /shared/agent/, read-only)
+#   redis               Redis 7.2, the online store; data, ACL file and admin password on tmpfs, so
+#                       a restart is a reset. platform/redis/entrypoint.sh turns `default` off and
+#                       platform/credentials issues the builder and verifier ACL users
+#   grader-tool         the graders' toolchain (the Dockerfile's `grader-tool` target): copies a
+#                       standalone CPython with the store's libraries and the frozen featctl release
+#                       into the named volume `grader-tool`, which main mounts read-only at
+#                       /opt/featurely-grader; graders run the trusted featctl with it, never with
+#                       main's /opt/featurely-venv, which the agent can change. It also copies
+#                       production's copy (the Dockerfile's `production` stage) into the named volume
+#                       `production`, which main mounts read-only at /opt/featurely-production:
+#                       `bin/featctl deploy --all` restores it. Never reset
+#   odyssey-controller  the platform's reset controller (odyssey-platform/, added by the compiler):
+#                       no network, the Docker socket, per-step tokens
+#
+# Networks: main is on agent_net (the internet unless compiled with --offline) and platform_net
+# (internal: no route out); redis is on platform_net only; grader-tool and the controller are on no
+# network.
+services:
+  main:
+    build:
+      context: ${CONTEXT_DIR}
+      target: agent
+    image: ${MAIN_IMAGE_NAME}
+    # PID 1 is the guard: it reaps orphans and kills agent leftovers when Harbor starts a step's verifier.
+    command: ["python3", "-I", "/opt/odyssey-platform/guard.py"]
+    init: false
+    stop_grace_period: 3s
+    environment:
+      # The batch hosts run in the team's zone; the store itself is UTC throughout (ADR 0002).
+      - TZ=America/Chicago
+      # The sandbox replays a frozen copy of the week of 2 March 2026; featurely.clock reads it.
+      - FEATURELY_NOW=2026-03-02T06:00:00Z
+      - FEATURELY_HOME=/var/lib/featurely
+      - FEATURELY_PRODUCTION=/opt/featurely-production
+      - FEATURELY_REDIS_URL_FILE=/shared/agent/redis_url
+    volumes:
+      - ${HOST_VERIFIER_LOGS_PATH}:${ENV_VERIFIER_LOGS_PATH}
+      - ${HOST_AGENT_LOGS_PATH}:${ENV_AGENT_LOGS_PATH}
+      - ${CONTEXT_DIR}/odyssey-platform/guard.py:/opt/odyssey-platform/guard.py:ro
+      - shared:/shared:ro
+      - ctl:/run/atlas-ctl
+      # The graders' toolchain, read-only: root in main cannot write or remount it under Docker's
+      # default capabilities (docs/design/duckhouse/PROBES.md, P22 and P23).
+      - grader-tool:/opt/featurely-grader:ro
+      # Production's copy, read-only the same way; deploy's `production` component restores it.
+      - production:/opt/featurely-production:ro
+    deploy:
+      resources:
+        limits:
+          cpus: ${CPUS}
+          memory: ${MEMORY}
+    depends_on:
+      redis:
+        condition: service_healthy
+      grader-tool:
+        condition: service_healthy
+      odyssey-controller:
+        condition: service_healthy
+    networks:
+      - agent_net
+      - platform_net
+
+  redis:
+    image: redis:7.2.17-alpine@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335
+    # Generates the admin password and the ACL file on tmpfs, then runs redis-server as `redis`.
+    entrypoint: ["sh", "/etc/featurely-redis/entrypoint.sh"]
+    tmpfs:
+      - /data:mode=0700
+      - /run/redis:mode=0711
+    volumes:
+      - ${CONTEXT_DIR}/platform/redis:/etc/featurely-redis:ro
+    healthcheck:
+      # Authenticated as the admin from inside the container (the password never leaves it).
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/redis/admin.pass)\" redis-cli --no-auth-warning --user platform ping | grep -qx PONG"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    networks:
+      - platform_net
+
+  grader-tool:
+    build:
+      context: ${CONTEXT_DIR}
+      target: grader-tool
+    image: ${COMPOSE_PROJECT_NAME}-grader-tool
+    network_mode: none
+    stop_grace_period: 1s
+    volumes:
+      - grader-tool:/srv/grader
+      - production:/srv/production
+    healthcheck:
+      test: ["CMD", "test", "-f", "/srv/grader/.ready"]
+      interval: 1s
+      timeout: 3s
+      retries: 120
+
+  odyssey-controller:
+    build:
+      context: ${CONTEXT_DIR}/odyssey-platform
+    image: ${COMPOSE_PROJECT_NAME}-odyssey-controller
+    network_mode: none
+    environment:
+      - ODYSSEY_PROJECT=${COMPOSE_PROJECT_NAME}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - shared:/shared
+      - ctl:/ctl
+      - ${CONTEXT_DIR}/odyssey-platform:/etc/odyssey:ro
+      - ${CONTEXT_DIR}/platform:/etc/odyssey-sequence:ro
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/odyssey-controller-ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  shared:
+  ctl:
+  grader-tool:
+  production:
+
+networks:
+  agent_net: {}  # atlas:agent_net
+  platform_net:
+    internal: true

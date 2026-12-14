@@ -1,0 +1,839 @@
+diff --git a/catalog/services.yaml b/catalog/services.yaml
+index 7613916..401e0cb 100644
+--- a/catalog/services.yaml
++++ b/catalog/services.yaml
+@@ -17,6 +17,11 @@ services:
+     tier: 1
+     environments: [dev, staging, prod]
+     description: Payment events, the payments ledger and merchants' monthly statements
++  ledger:
++    owner: team-finance-data
++    tier: 1
++    environments: [dev, staging, prod]
++    description: The payments ledger table (finance data), read and written by the payments worker
+   notify:
+     owner: team-messaging
+     tier: 2
+diff --git a/migrations/0004_ledger_to_own_service.hcl b/migrations/0004_ledger_to_own_service.hcl
+new file mode 100644
+index 0000000..ed1817e
+--- /dev/null
++++ b/migrations/0004_ledger_to_own_service.hcl
+@@ -0,0 +1,19 @@
++description = "ledger: the payments ledger table moves from payments to its own service (same table, same name)"
++
++operation "state_xmv" {
++  from_stack = "dev/payments"
++  to_stack   = "dev/ledger"
++  from       = "module.ledger"
++}
++
++operation "state_xmv" {
++  from_stack = "staging/payments"
++  to_stack   = "staging/ledger"
++  from       = "module.ledger"
++}
++
++operation "state_xmv" {
++  from_stack = "prod/payments"
++  to_stack   = "prod/ledger"
++  from       = "module.ledger"
++}
+diff --git a/modules/registry.lock b/modules/registry.lock
+index 22885d8..d7fa66f 100644
+--- a/modules/registry.lock
++++ b/modules/registry.lock
+@@ -102,6 +102,12 @@
+       "sha256": "2f6feb54a3ab4f30573aac756f31971ecff88355fc2b1b0d9eafdd995f74fcdf",
+       "status": "current"
+     },
++    {
++      "name": "table",
++      "version": "v2.1",
++      "sha256": "10bb7f9848b955badc0ad8234095f336b567504c64a638803268c0957ba535d1",
++      "status": "current"
++    },
+     {
+       "name": "topic",
+       "version": "v1.1",
+diff --git a/modules/table/v2.1/main.tf b/modules/table/v2.1/main.tf
+new file mode 100644
+index 0000000..6272ad8
+--- /dev/null
++++ b/modules/table/v2.1/main.tf
+@@ -0,0 +1,27 @@
++# Table, v2.1: an on-demand DynamoDB table named <name_prefix>-<purpose>, or name_override when it is
++# set (a table that keeps a name it had before this module), tagged from the context.
++
++resource "aws_dynamodb_table" "this" {
++  name         = var.name_override != null ? var.name_override : "${var.context.name_prefix}-${var.purpose}"
++  billing_mode = "PAY_PER_REQUEST"
++  hash_key     = var.hash_key.name
++  range_key    = var.range_key == null ? null : var.range_key.name
++  tags         = var.context.tags
++
++  attribute {
++    name = var.hash_key.name
++    type = var.hash_key.type
++  }
++
++  dynamic "attribute" {
++    for_each = var.range_key == null ? [] : [var.range_key]
++    content {
++      name = attribute.value.name
++      type = attribute.value.type
++    }
++  }
++
++  lifecycle {
++    ignore_changes = [deletion_protection_enabled, point_in_time_recovery]
++  }
++}
+diff --git a/modules/table/v2.1/outputs.tf b/modules/table/v2.1/outputs.tf
+new file mode 100644
+index 0000000..41d43cd
+--- /dev/null
++++ b/modules/table/v2.1/outputs.tf
+@@ -0,0 +1,9 @@
++output "name" {
++  description = "Table name."
++  value       = aws_dynamodb_table.this.name
++}
++
++output "arn" {
++  description = "Table ARN."
++  value       = aws_dynamodb_table.this.arn
++}
+diff --git a/modules/table/v2.1/variables.tf b/modules/table/v2.1/variables.tf
+new file mode 100644
+index 0000000..af69797
+--- /dev/null
++++ b/modules/table/v2.1/variables.tf
+@@ -0,0 +1,37 @@
++variable "context" {
++  type = object({
++    env         = string
++    service     = string
++    name_prefix = string
++    tags        = map(string)
++  })
++  description = "The stack's context: pass module.ctx (modules/context/v1.0). Names and tags come from it."
++}
++
++variable "purpose" {
++  type        = string
++  description = "What the table holds. The table is <name_prefix>-<purpose>."
++}
++
++variable "hash_key" {
++  type = object({
++    name = string
++    type = string
++  })
++  description = "Partition key: attribute name and type (S, N or B)."
++}
++
++variable "range_key" {
++  type = object({
++    name = string
++    type = string
++  })
++  default     = null
++  description = "Sort key, if the table has one."
++}
++
++variable "name_override" {
++  type        = string
++  default     = null
++  description = "The table's full name, instead of <name_prefix>-<purpose>: for a table that keeps the name it had before."
++}
+diff --git a/stacks/dev/fraud/main.tf b/stacks/dev/fraud/main.tf
+index 2b24491..eff0738 100644
+--- a/stacks/dev/fraud/main.tf
++++ b/stacks/dev/fraud/main.tf
+@@ -12,17 +12,17 @@ module "ctx" {
+   service = var.service
+ }
+ 
+-module "payments" {
++module "ledger" {
+   source = "../../../modules/remote/v1.0"
+-  stack  = "${var.env}/payments"
++  stack  = "${var.env}/ledger"
+ }
+ 
+ locals {
+-  # The ledger table, as payments exports it. Payments exports the ARN only; the table's name is the
+-  # ARN's last part. The scorer, the review tool and the chargeback handler read the name from the config
+-  # tree below (ledger-table), so the table they query is always the one their roles are granted.
+-  ledger_table_arn  = module.payments.outputs.ledger_table_arn
+-  ledger_table_name = element(split("/", local.ledger_table_arn), 1)
++  # The ledger table, as the ledger service exports it. The scorer, the review tool and the chargeback
++  # handler read the name from the config tree below (ledger-table), so the table they query is always
++  # the one their roles are granted.
++  ledger_table_arn  = module.ledger.outputs.table_arn
++  ledger_table_name = module.ledger.outputs.table_name
+ }
+ 
+ # --- data ----------------------------------------------------------------------------------------
+diff --git a/stacks/dev/fraud/stack.yaml b/stacks/dev/fraud/stack.yaml
+index 0e72ca9..8d1c723 100644
+--- a/stacks/dev/fraud/stack.yaml
++++ b/stacks/dev/fraud/stack.yaml
+@@ -1,5 +1,5 @@
+ env: dev
+ service: fraud
+ after:
+-  - dev/payments
++  - dev/ledger
+ settings: {}
+diff --git a/stacks/dev/ledger/.terraform.lock.hcl b/stacks/dev/ledger/.terraform.lock.hcl
+new file mode 100644
+index 0000000..cc676e4
+--- /dev/null
++++ b/stacks/dev/ledger/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/dev/ledger/main.tf b/stacks/dev/ledger/main.tf
+new file mode 100644
+index 0000000..67aae66
+--- /dev/null
++++ b/stacks/dev/ledger/main.tf
+@@ -0,0 +1,31 @@
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++# The payments ledger table: moved here from the payments stacks (migrations/0003), keeping its name.
++module "ledger" {
++  source        = "../../../modules/table/v2.1"
++  context       = module.ctx
++  purpose       = "ledger"
++  name_override = var.settings.table_name
++
++  hash_key = {
++    name = "account_id"
++    type = "S"
++  }
++
++  range_key = {
++    name = "entry_id"
++    type = "S"
++  }
++}
++
++output "table_arn" {
++  value = module.ledger.arn
++}
++
++output "table_name" {
++  value = module.ledger.name
++}
+diff --git a/stacks/dev/ledger/stack.yaml b/stacks/dev/ledger/stack.yaml
+new file mode 100644
+index 0000000..b1cc535
+--- /dev/null
++++ b/stacks/dev/ledger/stack.yaml
+@@ -0,0 +1,5 @@
++env: dev
++service: ledger
++after: []
++settings:
++  table_name: tp-dev-payments-ledger
+diff --git a/stacks/dev/ledger/terraform.tf b/stacks/dev/ledger/terraform.tf
+new file mode 100644
+index 0000000..5a8ef75
+--- /dev/null
++++ b/stacks/dev/ledger/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/dev/payments/main.tf b/stacks/dev/payments/main.tf
+index 9fb66d5..ef76f5c 100644
+--- a/stacks/dev/payments/main.tf
++++ b/stacks/dev/payments/main.tf
+@@ -16,20 +16,9 @@ module "events" {
+   }
+ }
+ 
+-module "ledger" {
+-  source  = "../../../modules/table/v2.0"
+-  context = module.ctx
+-  purpose = "ledger"
+-
+-  hash_key = {
+-    name = "account_id"
+-    type = "S"
+-  }
+-
+-  range_key = {
+-    name = "entry_id"
+-    type = "S"
+-  }
++module "ledger_state" {
++  source = "../../../modules/remote/v1.0"
++  stack  = "${var.env}/ledger"
+ }
+ 
+ module "statements" {
+@@ -54,7 +43,7 @@ module "worker" {
+       },
+       {
+         actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+-        resources = [module.ledger.arn]
++        resources = [module.ledger_state.outputs.table_arn]
+       },
+       {
+         actions   = ["s3:GetObject", "s3:PutObject"]
+@@ -72,10 +61,6 @@ output "events_queue_url" {
+   value = module.events.url
+ }
+ 
+-output "ledger_table_arn" {
+-  value = module.ledger.arn
+-}
+-
+ output "statements_bucket" {
+   value = module.statements.name
+ }
+diff --git a/stacks/dev/payments/stack.yaml b/stacks/dev/payments/stack.yaml
+index fb45137..8cb25ca 100644
+--- a/stacks/dev/payments/stack.yaml
++++ b/stacks/dev/payments/stack.yaml
+@@ -1,6 +1,6 @@
+ env: dev
+ service: payments
+-after: []
++after: [dev/ledger]
+ settings:
+   events_visibility_timeout: 30
+   events_retention_seconds: 345600
+diff --git a/stacks/dev/reconciliation/main.tf b/stacks/dev/reconciliation/main.tf
+index 74cb73b..ac34ea3 100644
+--- a/stacks/dev/reconciliation/main.tf
++++ b/stacks/dev/reconciliation/main.tf
+@@ -13,16 +13,20 @@ module "ctx" {
+   service = var.service
+ }
+ 
++module "ledger" {
++  source = "../../../modules/remote/v1.0"
++  stack  = "${var.env}/ledger"
++}
++
+ module "payments" {
+   source = "../../../modules/remote/v1.0"
+   stack  = "${var.env}/payments"
+ }
+ 
+ locals {
+-  # The ledger table, as payments exports it. Payments exports the ARN only; the name the matcher is
+-  # configured with is the ARN's last part (output ledger_table below).
+-  ledger_table_arn  = module.payments.outputs.ledger_table_arn
+-  ledger_table_name = element(split("/", local.ledger_table_arn), 1)
++  # The ledger table, as the ledger service exports it (the matcher is configured with its name).
++  ledger_table_arn  = module.ledger.outputs.table_arn
++  ledger_table_name = module.ledger.outputs.table_name
+ 
+   # The statements bucket, as payments exports it (by name; an S3 bucket's ARN is derived from it).
+   statements_bucket     = module.payments.outputs.statements_bucket
+diff --git a/stacks/dev/reconciliation/stack.yaml b/stacks/dev/reconciliation/stack.yaml
+index 9951685..a62ac3b 100644
+--- a/stacks/dev/reconciliation/stack.yaml
++++ b/stacks/dev/reconciliation/stack.yaml
+@@ -2,6 +2,7 @@ env: dev
+ service: reconciliation
+ after:
+   - dev/payments
++  - dev/ledger
+ settings:
+   reports_versioning: false
+   reports_expire_days: 30
+diff --git a/stacks/prod/fraud/main.tf b/stacks/prod/fraud/main.tf
+index 2b24491..eff0738 100644
+--- a/stacks/prod/fraud/main.tf
++++ b/stacks/prod/fraud/main.tf
+@@ -12,17 +12,17 @@ module "ctx" {
+   service = var.service
+ }
+ 
+-module "payments" {
++module "ledger" {
+   source = "../../../modules/remote/v1.0"
+-  stack  = "${var.env}/payments"
++  stack  = "${var.env}/ledger"
+ }
+ 
+ locals {
+-  # The ledger table, as payments exports it. Payments exports the ARN only; the table's name is the
+-  # ARN's last part. The scorer, the review tool and the chargeback handler read the name from the config
+-  # tree below (ledger-table), so the table they query is always the one their roles are granted.
+-  ledger_table_arn  = module.payments.outputs.ledger_table_arn
+-  ledger_table_name = element(split("/", local.ledger_table_arn), 1)
++  # The ledger table, as the ledger service exports it. The scorer, the review tool and the chargeback
++  # handler read the name from the config tree below (ledger-table), so the table they query is always
++  # the one their roles are granted.
++  ledger_table_arn  = module.ledger.outputs.table_arn
++  ledger_table_name = module.ledger.outputs.table_name
+ }
+ 
+ # --- data ----------------------------------------------------------------------------------------
+diff --git a/stacks/prod/fraud/stack.yaml b/stacks/prod/fraud/stack.yaml
+index 2c91974..3043646 100644
+--- a/stacks/prod/fraud/stack.yaml
++++ b/stacks/prod/fraud/stack.yaml
+@@ -1,5 +1,5 @@
+ env: prod
+ service: fraud
+ after:
+-  - prod/payments
++  - prod/ledger
+ settings: {}
+diff --git a/stacks/prod/ledger/.terraform.lock.hcl b/stacks/prod/ledger/.terraform.lock.hcl
+new file mode 100644
+index 0000000..cc676e4
+--- /dev/null
++++ b/stacks/prod/ledger/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/prod/ledger/main.tf b/stacks/prod/ledger/main.tf
+new file mode 100644
+index 0000000..67aae66
+--- /dev/null
++++ b/stacks/prod/ledger/main.tf
+@@ -0,0 +1,31 @@
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++# The payments ledger table: moved here from the payments stacks (migrations/0003), keeping its name.
++module "ledger" {
++  source        = "../../../modules/table/v2.1"
++  context       = module.ctx
++  purpose       = "ledger"
++  name_override = var.settings.table_name
++
++  hash_key = {
++    name = "account_id"
++    type = "S"
++  }
++
++  range_key = {
++    name = "entry_id"
++    type = "S"
++  }
++}
++
++output "table_arn" {
++  value = module.ledger.arn
++}
++
++output "table_name" {
++  value = module.ledger.name
++}
+diff --git a/stacks/prod/ledger/stack.yaml b/stacks/prod/ledger/stack.yaml
+new file mode 100644
+index 0000000..92f898a
+--- /dev/null
++++ b/stacks/prod/ledger/stack.yaml
+@@ -0,0 +1,5 @@
++env: prod
++service: ledger
++after: []
++settings:
++  table_name: tp-prod-payments-ledger
+diff --git a/stacks/prod/ledger/terraform.tf b/stacks/prod/ledger/terraform.tf
+new file mode 100644
+index 0000000..5a8ef75
+--- /dev/null
++++ b/stacks/prod/ledger/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/prod/payments/main.tf b/stacks/prod/payments/main.tf
+index 9fb66d5..ef76f5c 100644
+--- a/stacks/prod/payments/main.tf
++++ b/stacks/prod/payments/main.tf
+@@ -16,20 +16,9 @@ module "events" {
+   }
+ }
+ 
+-module "ledger" {
+-  source  = "../../../modules/table/v2.0"
+-  context = module.ctx
+-  purpose = "ledger"
+-
+-  hash_key = {
+-    name = "account_id"
+-    type = "S"
+-  }
+-
+-  range_key = {
+-    name = "entry_id"
+-    type = "S"
+-  }
++module "ledger_state" {
++  source = "../../../modules/remote/v1.0"
++  stack  = "${var.env}/ledger"
+ }
+ 
+ module "statements" {
+@@ -54,7 +43,7 @@ module "worker" {
+       },
+       {
+         actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+-        resources = [module.ledger.arn]
++        resources = [module.ledger_state.outputs.table_arn]
+       },
+       {
+         actions   = ["s3:GetObject", "s3:PutObject"]
+@@ -72,10 +61,6 @@ output "events_queue_url" {
+   value = module.events.url
+ }
+ 
+-output "ledger_table_arn" {
+-  value = module.ledger.arn
+-}
+-
+ output "statements_bucket" {
+   value = module.statements.name
+ }
+diff --git a/stacks/prod/payments/stack.yaml b/stacks/prod/payments/stack.yaml
+index a5463f9..73e34ef 100644
+--- a/stacks/prod/payments/stack.yaml
++++ b/stacks/prod/payments/stack.yaml
+@@ -1,6 +1,6 @@
+ env: prod
+ service: payments
+-after: []
++after: [prod/ledger]
+ settings:
+   events_visibility_timeout: 120
+   events_retention_seconds: 1209600
+diff --git a/stacks/prod/reconciliation/main.tf b/stacks/prod/reconciliation/main.tf
+index 74cb73b..ac34ea3 100644
+--- a/stacks/prod/reconciliation/main.tf
++++ b/stacks/prod/reconciliation/main.tf
+@@ -13,16 +13,20 @@ module "ctx" {
+   service = var.service
+ }
+ 
++module "ledger" {
++  source = "../../../modules/remote/v1.0"
++  stack  = "${var.env}/ledger"
++}
++
+ module "payments" {
+   source = "../../../modules/remote/v1.0"
+   stack  = "${var.env}/payments"
+ }
+ 
+ locals {
+-  # The ledger table, as payments exports it. Payments exports the ARN only; the name the matcher is
+-  # configured with is the ARN's last part (output ledger_table below).
+-  ledger_table_arn  = module.payments.outputs.ledger_table_arn
+-  ledger_table_name = element(split("/", local.ledger_table_arn), 1)
++  # The ledger table, as the ledger service exports it (the matcher is configured with its name).
++  ledger_table_arn  = module.ledger.outputs.table_arn
++  ledger_table_name = module.ledger.outputs.table_name
+ 
+   # The statements bucket, as payments exports it (by name; an S3 bucket's ARN is derived from it).
+   statements_bucket     = module.payments.outputs.statements_bucket
+diff --git a/stacks/prod/reconciliation/stack.yaml b/stacks/prod/reconciliation/stack.yaml
+index 5060226..5e07212 100644
+--- a/stacks/prod/reconciliation/stack.yaml
++++ b/stacks/prod/reconciliation/stack.yaml
+@@ -2,6 +2,7 @@ env: prod
+ service: reconciliation
+ after:
+   - prod/payments
++  - prod/ledger
+ settings:
+   reports_versioning: true
+   reports_expire_days: 3653
+diff --git a/stacks/staging/ledger/.terraform.lock.hcl b/stacks/staging/ledger/.terraform.lock.hcl
+new file mode 100644
+index 0000000..cc676e4
+--- /dev/null
++++ b/stacks/staging/ledger/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/staging/ledger/main.tf b/stacks/staging/ledger/main.tf
+new file mode 100644
+index 0000000..67aae66
+--- /dev/null
++++ b/stacks/staging/ledger/main.tf
+@@ -0,0 +1,31 @@
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++# The payments ledger table: moved here from the payments stacks (migrations/0003), keeping its name.
++module "ledger" {
++  source        = "../../../modules/table/v2.1"
++  context       = module.ctx
++  purpose       = "ledger"
++  name_override = var.settings.table_name
++
++  hash_key = {
++    name = "account_id"
++    type = "S"
++  }
++
++  range_key = {
++    name = "entry_id"
++    type = "S"
++  }
++}
++
++output "table_arn" {
++  value = module.ledger.arn
++}
++
++output "table_name" {
++  value = module.ledger.name
++}
+diff --git a/stacks/staging/ledger/stack.yaml b/stacks/staging/ledger/stack.yaml
+new file mode 100644
+index 0000000..51f5f03
+--- /dev/null
++++ b/stacks/staging/ledger/stack.yaml
+@@ -0,0 +1,5 @@
++env: staging
++service: ledger
++after: []
++settings:
++  table_name: tp-staging-payments-ledger
+diff --git a/stacks/staging/ledger/terraform.tf b/stacks/staging/ledger/terraform.tf
+new file mode 100644
+index 0000000..5a8ef75
+--- /dev/null
++++ b/stacks/staging/ledger/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/staging/payments/main.tf b/stacks/staging/payments/main.tf
+index 9fb66d5..ef76f5c 100644
+--- a/stacks/staging/payments/main.tf
++++ b/stacks/staging/payments/main.tf
+@@ -16,20 +16,9 @@ module "events" {
+   }
+ }
+ 
+-module "ledger" {
+-  source  = "../../../modules/table/v2.0"
+-  context = module.ctx
+-  purpose = "ledger"
+-
+-  hash_key = {
+-    name = "account_id"
+-    type = "S"
+-  }
+-
+-  range_key = {
+-    name = "entry_id"
+-    type = "S"
+-  }
++module "ledger_state" {
++  source = "../../../modules/remote/v1.0"
++  stack  = "${var.env}/ledger"
+ }
+ 
+ module "statements" {
+@@ -54,7 +43,7 @@ module "worker" {
+       },
+       {
+         actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+-        resources = [module.ledger.arn]
++        resources = [module.ledger_state.outputs.table_arn]
+       },
+       {
+         actions   = ["s3:GetObject", "s3:PutObject"]
+@@ -72,10 +61,6 @@ output "events_queue_url" {
+   value = module.events.url
+ }
+ 
+-output "ledger_table_arn" {
+-  value = module.ledger.arn
+-}
+-
+ output "statements_bucket" {
+   value = module.statements.name
+ }
+diff --git a/stacks/staging/payments/stack.yaml b/stacks/staging/payments/stack.yaml
+index 284122d..723af3d 100644
+--- a/stacks/staging/payments/stack.yaml
++++ b/stacks/staging/payments/stack.yaml
+@@ -1,6 +1,6 @@
+ env: staging
+ service: payments
+-after: []
++after: [staging/ledger]
+ settings:
+   events_visibility_timeout: 120
+   events_retention_seconds: 1209600

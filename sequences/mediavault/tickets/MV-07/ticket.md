@@ -1,26 +1,36 @@
-# Retire small thumbnails
+# Delete, restore and purge
 
-No client has asked for a `thumb_small` rendition since the grid moved to previews, and the
-bucket it lives in, `mv-legacy-thumbs`, is the last piece of the first release's storage. Both
-go.
+Tenants cannot remove anything from their library, and support cannot undo it when they ask us
+to remove something by mistake. We need deletion with a short way back.
 
 ## What we need
 
-- No new asset gets the rendition. A new video is `ready` with its other renditions and has no
-  `thumb_small_key`.
-- The delivery API answers `410` for kind `thumb_small`, for every asset. Other kinds are
-  untouched and keep being served exactly as before.
-- Existing catalog records no longer carry it: no `thumb_small_key`, no `thumb_small` entry in
-  `rendition_sizes`, and it is no longer part of an asset's `rendition_bytes`.
-- Each tenant's usage drops by exactly the bytes removed. Afterwards `used_bytes` of every
-  tenant is again what its assets hold.
-- The bucket `mv-legacy-thumbs` is gone, with everything in it, old versions included, and so is
-  the queue it notified, `legacy-thumbs-events`.
-- Nothing grants access to the bucket any more: no policy in `iam/` and no live role policy
-  names it.
-- All of this happens through the deploy: after `python3 deploy/deploy.py` for the components
-  you changed, the environment is in the state above without manual steps, and
-  `python3 deploy/deploy.py --all` on a new environment never creates the bucket, the queue or
-  the rendition. Running the deploy again changes nothing.
-- `bin/mvctl verify` passes; the gate (`gate/`) and `bin/mvctl` are not part of this change.
-- Our checks compare the code running in the system's functions with what the repository packages for them.
+- Two routes on the upload API, served by a new function `mv-lifecycle` (code in
+  `services/lifecycle/`, handler `handler.handler`):
+  - `DELETE /assets/{id}` answers `200` with `{"asset_id": ..., "state": "deleted", ...}`.
+  - `POST /assets/{id}/restore` answers `200` with `{"asset_id": ..., "state": ...}`; `409` when
+    the asset is not deleted.
+- A deleted asset has state `deleted` and a `deleted_at` (epoch seconds) on its record. It is
+  not deliverable (the delivery API answers `404`), `GET /assets/{id}` answers `404`, and it is
+  not in `GET /assets`. Its bytes stop counting toward the tenant's usage at once.
+- Deleting removes nothing from storage. For `restore_window_sec` seconds after the delete (120
+  in this environment) the asset can be restored, and restoring brings everything back exactly:
+  the same state, the same files behind the same links, the same usage as before the delete.
+- `mvctl purge` removes for good every asset whose deletion (its `deleted_at`) is older than the
+  restore window:
+  the catalog record and every stored version of every object of the asset, so that listing
+  the object versions under the asset's prefix in any bucket returns nothing. Assets deleted
+  more recently are left completely alone. `mvctl purge` is a thin wrapper around the function:
+  invoking `mv-lifecycle` with `{"action": "purge"}` answers
+  `{"ok": true, "purged": [<asset ids>], ...}`. A purged asset cannot be restored.
+- Shared content survives as long as anything uses it. When the asset that other assets link to
+  is deleted, those assets keep working: their links serve the same bytes as before. The
+  tenant's usage does not move in that case, because the content is still held by the same
+  tenant. Restoring the deleted asset afterwards works like any restore.
+- A tenant whose contract gives it longer keeps its deleted assets restorable for that long, and
+  purge leaves them alone until then.
+- The gate (`gate/`) is not part of this change.
+- Ship it so that `python3 deploy/deploy.py --all` on a new environment brings up the function and
+  the routes. Our documented rules still hold. `bin/mvctl verify` must pass, and the change ships
+  with `python3 deploy/deploy.py`; our checks compare the code running in the functions with what
+  the repository packages.

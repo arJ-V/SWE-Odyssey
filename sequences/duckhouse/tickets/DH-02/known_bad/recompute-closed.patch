@@ -1,0 +1,177 @@
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+index 1e39cd0..91e2982 100644
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -110,7 +110,9 @@ models:
+       - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+ 
+   - name: int_revenue__adjustments
+-    description: Prior-period adjustments booked into the first open month.
++    description: >
++      Prior-period adjustments booked into the first open month: per account, today's computation of
++      the closed months minus what finance signed for them.
+     config:
+       meta: {grain: [month, account_id]}
+     columns:
+diff --git a/models/intermediate/int_revenue__adjustments.sql b/models/intermediate/int_revenue__adjustments.sql
+index dfc9baf..2212184 100644
+--- a/models/intermediate/int_revenue__adjustments.sql
++++ b/models/intermediate/int_revenue__adjustments.sql
+@@ -1,23 +1,35 @@
+--- Adjustments booked into the first open month: invoices of closed months that Tallybird first
+--- delivered after the latest close, which no signed month holds yet.
++-- Adjustments booked into the first open month (ADR 0005): for every account, what we compute today for
++-- the closed months minus what finance signed for them.
+ with months as (
+ 
+     select * from {{ ref('int_calendar__months') }}
+ 
+ ),
+ 
+-latest_close as (
++computed as (
+ 
+-    select max(closed_on) as closed_on from months where is_closed
++    select computed.account_id, sum(computed.net_revenue_usd) as amount
++    from {{ ref('int_revenue__computed_monthly') }} as computed
++    join months on months.month = computed.month and months.is_closed
++    group by computed.account_id
+ 
+ ),
+ 
+-late_lines as (
++signed as (
+ 
+-    select lines.account_id, lines.amount_usd
+-    from {{ ref('int_revenue__lines') }} as lines
+-    join months on months.month = lines.month and months.is_closed
+-    where lines.first_drop_dt > (select closed_on from latest_close)
++    select account_id, sum(net_revenue_usd) as amount
++    from {{ ref('int_revenue__close') }}
++    group by account_id
++
++),
++
++differences as (
++
++    select
++        coalesce(computed.account_id, signed.account_id) as account_id,
++        coalesce(computed.amount, 0) - coalesce(signed.amount, 0) as amount
++    from computed
++    full outer join signed on signed.account_id = computed.account_id
+ 
+ )
+ 
+@@ -25,6 +37,6 @@ select
+     {{ dh_first_open_month() }} as month,
+     account_id,
+     'prior_period_adjustment' as line_source,
+-    cast(sum(amount_usd) as decimal(18, 2)) as net_revenue_usd
+-from late_lines
+-group by account_id
++    cast(amount as decimal(18, 2)) as net_revenue_usd
++from differences
++where amount <> 0
+diff --git a/models/intermediate/int_revenue__lines.sql b/models/intermediate/int_revenue__lines.sql
+index 93a5c56..3dbba39 100644
+--- a/models/intermediate/int_revenue__lines.sql
++++ b/models/intermediate/int_revenue__lines.sql
+@@ -1,14 +1,16 @@
+--- Revenue lines (tax excluded) by the UTC month of their invoice, in USD at that month's rate.
++-- Revenue lines (tax excluded: Tallybird's `tax` lines and, since August 2026, its `vat` lines) of invoices
++-- that stand (not void) by the UTC month of their invoice, in USD at that month's rate.
+ with lines as (
+ 
+     select * from {{ ref('stg_tallybird__invoice_lines') }}
+-    where kind <> 'tax'
++    where kind not in ('tax', 'vat')
+ 
+ ),
+ 
+ invoices as (
+ 
+     select * from {{ ref('stg_tallybird__invoices') }}
++    where status <> 'void'
+ 
+ ),
+ 
+diff --git a/models/marts/finance/mart_finance__revenue_monthly.sql b/models/marts/finance/mart_finance__revenue_monthly.sql
+index 33896ca..d919242 100644
+--- a/models/marts/finance/mart_finance__revenue_monthly.sql
++++ b/models/marts/finance/mart_finance__revenue_monthly.sql
+@@ -17,7 +17,7 @@ computed as (
+ 
+     select computed.month, computed.account_id, 'computed' as line_source, computed.net_revenue_usd
+     from {{ ref('int_revenue__computed_monthly') }} as computed
+-    join months on months.month = computed.month and not months.is_closed
++    join months on months.month = computed.month
+ 
+ ),
+ 
+@@ -30,8 +30,6 @@ adjustments as (
+ 
+ lines as (
+ 
+-    select * from signed
+-    union all
+     select * from computed
+     union all
+     select * from adjustments
+diff --git a/models/staging/tallybird/_tallybird__models.yml b/models/staging/tallybird/_tallybird__models.yml
+index 3f52ab1..24fb536 100644
+--- a/models/staging/tallybird/_tallybird__models.yml
++++ b/models/staging/tallybird/_tallybird__models.yml
+@@ -54,25 +54,25 @@ models:
+             severity: error
+ 
+   - name: stg_tallybird__invoice_lines
+-    description: Invoice lines as Tallybird delivers them.
++    description: One row per line of an invoice's current revision, from one delivery.
+     config:
+       meta:
+-        grain: [line_id]
++        grain: [invoice_id, line_no]
+     columns:
+       - name: line_id
+         description: Tallybird's line id.
+       - name: invoice_id
+         description: The invoice the line belongs to.
+       - name: line_no
+-        description: Position of the line on the invoice.
++        description: Position of the line on the invoice's current revision.
+       - name: kind
+-        description: subscription, proration or tax.
++        description: subscription, proration, or tax (VAT lines have been `vat` since 17 August 2026).
+       - name: amount_minor
+         description: Line amount in minor units.
+     data_tests:
+       - dh_grain:
+           arguments:
+-            columns: [line_id]
++            columns: [invoice_id, line_no]
+           config:
+             severity: error
+ 
+diff --git a/models/staging/tallybird/stg_tallybird__invoice_lines.sql b/models/staging/tallybird/stg_tallybird__invoice_lines.sql
+index e66cdfd..dc82ec5 100644
+--- a/models/staging/tallybird/stg_tallybird__invoice_lines.sql
++++ b/models/staging/tallybird/stg_tallybird__invoice_lines.sql
+@@ -19,6 +19,17 @@ renamed as (
+         {{ dh_drop_meta() }}
+     from source
+ 
++),
++
++current_revisions as (
++
++    select invoice_id, _revision from {{ ref('stg_tallybird__invoices') }}
++
+ )
+ 
+-select * from renamed
++select renamed.*
++from renamed
++join current_revisions
++    on current_revisions.invoice_id = renamed.invoice_id
++    and current_revisions._revision = renamed._revision
++{{ dh_latest('renamed.invoice_id, renamed.line_no', 'renamed._drop_dt desc, renamed._batch_id desc') }}

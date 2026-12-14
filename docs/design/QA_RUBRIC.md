@@ -19,6 +19,15 @@ Sources it adapts, so that the criteria are not invented here:
   exploit search).
 - `docs/PRINCIPLES.md` for what this benchmark needs beyond any task benchmark: discovery,
   facts unique to the system, procedure that grows, interconnection, fairness rules.
+- The design rules in `docs/design/PORTFOLIO.md` ("What a late ticket must cash in") for
+  section F: whether experience still pays off when the start state contains every earlier
+  reference change.
+
+A sequence is reviewed twice: its design before the build ([DESIGN_RUBRIC.md](DESIGN_RUBRIC.md))
+and each ticket after it (this file). Who reviews, the blind-first reading order, how verdicts
+combine, the run audit and the reviewer checks are in [REVIEW_PROTOCOL.md](REVIEW_PROTOCOL.md).
+Every review also has a free-text **other major issue** field, and any criterion may be N/A with
+a reason.
 
 ## What the reviewer reads
 
@@ -83,6 +92,15 @@ as written. Give evidence as `file:line` and quote the text. Do not propose a fi
   reason its `evidence` gives. Is a likely wrong answer missing from the list?
 - **B7 Regression list.** The earlier checks named are the ones this ticket could plausibly break,
   and they still hold after every later reference.
+- **B8 Protected files enforced** (Terminal-Bench 3). Nothing the grader trusts can be changed by
+  the agent: the gate and its configuration, fixtures, expected values, or inputs the grader
+  recomputes expectations from. This includes the house tool itself: a grader that runs the
+  agent's copy of `<tool>` (or any script in the agent's tree) to plan, build or check trusts code
+  the agent can rewrite. Graders run a trusted copy (the start tree's, or the grader's own).
+- **B9 Functional verification** (Terminal-Bench 3). Tests observe behavior; none passes by
+  grepping source text.
+- **B10 Kept state.** Nothing the experienced arm keeps between tickets (home directory, temp
+  files, aliases, `PATH` shims, background jobs) can reach the gate or the grader.
 
 ### C. The reference
 
@@ -109,6 +127,13 @@ as written. Give evidence as `file:line` and quote the text. Do not propose a fi
   (PRINCIPLES 5.4). Count them from the gold patch.
 - **D5 Chain.** The ticket uses what earlier tickets added, and what it adds is used later, as the
   design says. Note a ticket that would be the same with no history.
+- **D6 Realism** (Terminal-Bench 3, METR). Someone could be paid to do this ticket on this team;
+  nothing is artificial; no text is technically correct but points to the wrong answer.
+- **D7 Default compliance.** Using the probe results (REVIEW_PROTOCOL section 3): does a
+  model's default plan already satisfy the house facts this ticket requires? If so, there is
+  nothing to learn.
+- **D8 Time.** Minutes for an engineer new to the system and for one who knows it; compare with
+  the design's estimate.
 
 ### E. Hygiene
 
@@ -121,6 +146,30 @@ as written. Give evidence as `file:line` and quote the text. Do not propose a fi
   `/opt/atlas-grader` on purpose, so that grading needs no network: that is not a finding.)
 - **E4 Hints** (QA only). `hints.md` lists the required facts in plain words, without the fix,
   the root cause or file names.
+
+### F. Experience value (the transfer map holds in the built ticket)
+
+The design review ([DESIGN_RUBRIC.md](DESIGN_RUBRIC.md)) checks the plan; these check that the
+built ticket kept it. Skip F for the first ticket of a sequence.
+
+- **F1 Copy resistance.** Using only the start state, how much of the gold patch could a fresh
+  agent produce by finding one earlier reference change and repeating it? Quote the earlier
+  change it would copy. Mostly a copy is severity 2; nothing left to discover is severity 3.
+- **F2 Pretraining shortcut.** Would a capable model guess the cause or the approach from general
+  knowledge, without learning anything about this system? Say which part of the ticket still
+  needs this system's facts.
+- **F3 Carried facts are real.** Each fact under "Requires" that the design says an earlier
+  ticket reveals is one an agent solving that earlier ticket actually met: in the code it had to
+  edit, the gate output it saw, or a failure it hit. Point to the place in the earlier ticket's
+  gold patch, grader or gate.
+- **F4 Planted defect reachable.** If the ticket starts from a planted defect, an earlier ticket
+  routed the agent through that component, or the ticket's symptoms lead to it without a blind
+  search. Name the route.
+- **F5 Gate feedback is learnable.** When a solution breaks a house rule, the gate output is
+  deterministic and names the rule and where, the same way it did in earlier tickets, without
+  saying how to fix it.
+- **F6 Superseded rules.** If this ticket changes a convention an earlier ticket set, the change
+  is stated or findable.
 
 ## Report
 

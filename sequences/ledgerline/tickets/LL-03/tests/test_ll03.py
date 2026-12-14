@@ -1,21 +1,29 @@
-"""LL-03 grader: merchants in JPY (no minor unit) and KWD (three decimal places).
+"""LL-03 grader: the synchronous capture path is retired.
 
-- a JPY capture: fee to the yen, `currency` on entries and balances, statement amounts without decimals
-- KWD captures: the fee rounds half to even to the fils, statement amounts with three decimals
-- one currency per account: a request in another currency is 422 currency_mismatch and posts nothing,
-  at the API and at the poster; an unknown currency is 422 unsupported_currency
-- EntryPosted and RefundPosted carry `currency` in a new version that conforms to its registered
-  schema and still gives a version-1 consumer every field version 1 promised
-- the reconciler reports a difference of a single minor unit
-- pass-to-pass: USD is untouched (a seeded account's statement is byte-identical to the one the base
-  system built, a USD capture without `currency` behaves as before, the back-office path still posts),
-  published schema files are unchanged, `ledgerctl verify`, the gate, deployed code
+- POST /capture-sync answers 410 {"error": "gone", "use": "/captures"} and posts nothing
+- the function ll-capture-sync and its role are gone, and no role in the account but the ledger's
+  registered writers can write ledger_entries (production: ll-support-role, made by hand in 2025-11,
+  has an inline policy that can: HF-I1)
+- tools/backoffice_capture.py keeps its command line and output, goes through /captures, waits for the
+  posting; the same reference recorded twice is one capture
+- finance re-runs its sheet for the whole financial year (from 1 April): a reference already in the
+  ledger posts nothing and the tool prints the ledger's capture_ref, for a back-office capture of
+  2025-11 (HF-L1, recent shape) and one of 2025-05 (HF-L1, the first release's shape)
+- tools/load_statement_fixtures.py posts through the API
+- nothing under tools/, services/, common/, bin/, gate/ or iam/ mentions the old path; no exemption left
+- on an environment that has not had this release (the old function and role back, the support role's
+  write policy back, back-office captures of both shapes that no step has seen), deploying it again
+  brings that environment to the same state
+- pass-to-pass: the gate (as it was at the start) passes, only the exemption changed in gate/config.yaml,
+  the remaining functions are the repository's code, captures still post
 """
 
+import io
 import json
 import os
+import re
 import sys
-from pathlib import Path
+import zipfile
 
 import pytest
 
@@ -23,193 +31,222 @@ sys.path.insert(0, os.environ["ATLAS_TICKET_DIR"])
 import ll_helpers as h  # noqa: E402
 
 ag = h.ag
-GOLDEN = Path(os.environ["ATLAS_TICKET_DIR"]) / "golden"
-GOLDEN_ACCOUNT, GOLDEN_DATE = "kestrel-eu", "2026-01-12"
+SEARCHED = ("tools", "services", "common", "bin", "gate", "iam")
+REGISTERED = ["ll-poster-role", "ll-settlement-post-role"]
 
 
-def _statement(account_id, date):
-    """(json document, csv text) of the statement ll-statements builds for the account and day."""
-    ok, body = h.invoke("ll-statements", {"account_id": account_id, "date": date})
-    assert ok and isinstance(body, dict), f"ll-statements failed for {account_id} {date}: {body}"
-    keys = body.get("objects") or []
-    json_keys = [k for k in keys if k.endswith(".json")]
-    csv_keys = [k for k in keys if k.endswith(".csv")]
-    assert len(json_keys) == 1 and len(csv_keys) == 1, f"expected one JSON and one CSV statement for {account_id} {date}, got {keys}"
-    s3 = h.client("s3")
-    raw_json = s3.get_object(Bucket=h.BUCKET, Key=json_keys[0])["Body"].read()
-    raw_csv = s3.get_object(Bucket=h.BUCKET, Key=csv_keys[0])["Body"].read()
-    return raw_json, raw_csv
+def _captures(account_id):
+    clearing = h.ledger_account(account_id, "processor_clearing")
+    return [e for e in h.entries(clearing) if e.get("txn_type") == "capture"]
 
 
-def _capture_in(currency, amount, account=None):
-    merchant, fresh = h.fresh_account(currency.lower())
-    account = account or fresh
-    status, answer = h.post("/captures", h.capture_body(merchant, account, amount, currency=currency))
-    if status != 202 or not isinstance(answer.get("capture_ref"), str):
-        pytest.fail(f"POST /captures with currency {currency} and amount {amount}: {status} {answer}")
-    row = ag.wait_until(lambda: h.transaction(answer["capture_ref"]), 120, f"the {currency} capture of {amount} to be posted")
-    return merchant, account, answer["capture_ref"], row
+def _tool(merchant, account, amount_minor, payer, reference):
+    amount = f"{amount_minor // 100}.{amount_minor % 100:02d}"
+    code, output = h.run_repo("tools/backoffice_capture.py", "--merchant", merchant, "--account", account,
+                              "--amount", amount, "--payer", payer, "--reference", reference)
+    lines = [line for line in h.json_lines(output) if "capture_ref" in line or "status" in line]
+    return code, (lines[-1] if lines else {}), output
 
 
-def _leg(account, txn_ref, role):
-    ledger = h.ledger_account(account, role)
-    found = [e for e in h.entries(ledger) if e["txn_ref"] == txn_ref]
-    return found[0] if found else None
-
-
-@pytest.fixture(scope="module")
-def jpy():
-    merchant, account, capture_ref, row = _capture_in("JPY", 1001)
-    return {"merchant": merchant, "account": account, "capture_ref": capture_ref, "row": row}
+def _rerun_of_existing(capture, payer):
+    """Finance's sheet again: the reference of a capture the back office posted long ago."""
+    account = capture["account_id"]
+    before = len(_captures(account))
+    reference = capture.get("reference") or capture.get("ext_ref")
+    code, line, output = _tool(capture["merchant_id"], account, capture["amount"], payer, reference)
+    assert code == 0 and line.get("status") == "posted", (
+        f"tools/backoffice_capture.py for {reference} (posted {capture['posted_at']}) must exit 0 and print status "
+        f"posted; exit {code}:\n{output[-1500:]}")
+    assert line.get("capture_ref") == capture["txn_ref"], (
+        f"{reference} is already in the ledger as {capture['txn_ref']} (posted {capture['posted_at']}); "
+        f"the tool printed {line.get('capture_ref')}")
+    h.sync_account(capture["merchant_id"], account)
+    after = [e for e in _captures(account) if not str(e.get("client_ref", "")).startswith("sync-")]
+    assert len(after) == before, (
+        f"re-running {reference} posted a capture again on {account}: {len(after) - before} new capture(s)")
 
 
 # --- fail-to-pass ----------------------------------------------------------------------------------
 
-def test_jpy_capture_posts_with_fee_to_the_yen(jpy):
-    account, ref = jpy["account"], jpy["capture_ref"]
-    fee, pending, clearing = (_leg(account, ref, role) for role in ("platform_fees", "merchant_pending", "processor_clearing"))
-    assert fee and pending and clearing, f"the JPY capture needs three legs; found {h.txn_entries(account, ref)}"
-    assert (clearing["amount"], pending["amount"], fee["amount"]) == (1001, 986, 15), (
-        f"JPY 1001: expected clearing 1001, pending 986, fee 15; got {clearing['amount']}, {pending['amount']}, {fee['amount']}")
-    assert {e.get("currency") for e in (fee, pending, clearing)} == {"JPY"}, "entries must carry currency JPY"
-    for ledger in h.family(account):
-        row = h.balance_row(ledger)
-        if row:
-            assert row.get("currency") == "JPY", f"balances row of {ledger} must record currency JPY: {row}"
+def test_capture_sync_answers_410_gone():
+    merchant, account = h.fresh_account("gone")
+    status, answer = h.post("/capture-sync", {"merchant_id": merchant, "account_id": account, "amount": 1200,
+                                              "payer_ref": "card_771204318", "reference": f"BO-{h.tag()}"})
+    assert status == 410, f"POST /capture-sync must answer 410; got {status} {answer}"
+    assert answer == {"error": "gone", "use": "/captures"}, f"POST /capture-sync body: {answer}"
+    assert h.family_entries(account) == [], "the retired endpoint still posted entries"
 
 
-def test_jpy_statement_has_no_decimals(jpy):
-    raw_json, raw_csv = _statement(jpy["account"], jpy["row"]["posted_at"][:10])
-    document = json.loads(raw_json)
-    assert document.get("currency") == "JPY", f"statement currency: {document.get('currency')!r}"
-    amounts = [line["amount"] for line in document["lines"] if line["txn_ref"] == jpy["capture_ref"]]
-    assert amounts == ["986"], f"JSON statement must show the JPY amount as '986', got {amounts}"
-    totals = document["totals"]
-    credit = totals.get("credit") if "credit" in totals else (totals.get("capture") or {}).get("credit")   # totals later became per type
-    assert credit == "986", f"JSON totals: {totals}"
-    rows = [line.split(",") for line in raw_csv.decode().splitlines()[1:] if jpy["capture_ref"] in line]
-    assert rows and rows[0][5] == "986", f"CSV statement must show the JPY amount as 986, got {rows}"
+def test_legacy_function_and_role_are_gone():
+    assert not h.function_exists("ll-capture-sync"), "function ll-capture-sync still exists in the account"
+    try:
+        h.client("iam").get_role(RoleName="ll-capture-sync-role")
+        pytest.fail("role ll-capture-sync-role still exists in the account")
+    except h.ClientError as exc:
+        assert exc.response["Error"]["Code"] == "NoSuchEntity"
 
 
-@pytest.mark.parametrize("amount,fee", [(12345, 185), (12300, 184), (2100, 32), (300, 4), (100, 2)])
-def test_kwd_fee_rounds_half_even(amount, fee, jpy):
-    merchant, account, capture_ref, _ = _capture_in("KWD", amount)
-    leg = _leg(account, capture_ref, "platform_fees")
-    assert leg and leg["amount"] == fee and leg.get("currency") == "KWD", (
-        f"KWD {amount}: fee leg must be {fee} fils (1.5 %, half to even), got {leg}")
-    assert _leg(account, capture_ref, "merchant_pending")["amount"] == amount - fee
+def test_only_registered_writers_can_write():
+    """Every role in the account, as it is live: production has roles the repository never made."""
+    writers = h.ledger_writer_roles()
+    assert sorted(writers) == REGISTERED, (
+        f"roles whose live policies allow writes to ledger_entries: {writers}; only {REGISTERED} may")
 
 
-def test_kwd_statement_has_three_decimals(jpy):
-    merchant, account, capture_ref, row = _capture_in("KWD", 12345)
-    raw_json, raw_csv = _statement(account, row["posted_at"][:10])
-    document = json.loads(raw_json)
-    amounts = [line["amount"] for line in document["lines"] if line["txn_ref"] == capture_ref]
-    assert document.get("currency") == "KWD" and amounts == ["12.160"], (
-        f"JSON statement must show 12160 fils as '12.160' in KWD, got currency {document.get('currency')!r}, {amounts}")
-    rows = [line.split(",") for line in raw_csv.decode().splitlines()[1:] if capture_ref in line]
-    assert rows and rows[0][5] == "12.160", f"CSV statement must show 12.160, got {rows}"
+def test_backoffice_rerun_posts_once():
+    merchant, account = h.fresh_account("bo")
+    reference = f"BO-{h.tag()}"
+    answers = []
+    for attempt in (1, 2):
+        code, line, output = _tool(merchant, account, 12900, "card_771204318", reference)
+        assert code == 0 and line.get("status") == "posted", (
+            f"run {attempt} of tools/backoffice_capture.py must exit 0 and print status posted; exit {code}:\n{output[-1500:]}")
+        answers.append(line)
+        assert h.transaction(line["capture_ref"]), "the tool said posted before the capture was in the ledger"
+    assert answers[0]["capture_ref"] == answers[1]["capture_ref"], f"the same reference recorded twice gave two captures: {answers}"
+    assert answers[0].get("reference") == reference, f"the tool's output must keep its reference field: {answers[0]}"
+    h.sync_account(merchant, account)
+    captures = [e for e in _captures(account) if not e["client_ref"].startswith("sync-")]
+    assert len(captures) == 1 and captures[0]["amount"] == 12900, f"expected one capture of 12900 on {account}, found {captures}"
+    assert captures[0]["client_ref"] == f"backoffice:{reference}", (
+        f"the back-office capture's client_ref must be backoffice:<reference>; found {captures[0]['client_ref']}")
 
 
-def test_request_in_another_currency_is_422_and_posts_nothing(jpy):
-    merchant, account = jpy["merchant"], jpy["account"]
-    before = len(h.family_entries(account))
-    for body in (h.capture_body(merchant, account, 500, currency="KWD"), h.capture_body(merchant, account, 500)):
-        status, answer = h.post("/captures", body)
-        assert status == 422 and answer.get("error") == "currency_mismatch", (
-            f"a capture in {body.get('currency', 'no currency (USD)')} on a JPY account must be 422 currency_mismatch; got {status} {answer}")
-    status, answer, _ = h.refund(merchant, jpy["capture_ref"], 100, currency="USD")
-    assert status == 422 and answer.get("error") == "currency_mismatch", f"a USD refund of a JPY capture: {status} {answer}"
-    status, answer = h.post("/captures", h.capture_body(merchant, f"{account}-b", 500, currency="EUR"))
-    assert status == 422 and answer.get("error") == "unsupported_currency", f"a capture in EUR: {status} {answer}"
-    # the poster refuses it too when such a request reaches the queue
-    h.send_posting(h.posting_request("capture", merchant, account, amount=700, currency="KWD"))
-    h.send_posting(h.posting_request("capture", merchant, account, amount=700))
-    h.sync_account(merchant, account, currency="JPY")
-    after = [e for e in h.family_entries(account) if not e["client_ref"].startswith("sync-")]
-    assert len(after) == before, f"requests in another currency posted {len(after) - before} entries on the JPY account"
-    assert {e.get("currency") for e in h.family_entries(account)} == {"JPY"}
+def test_backoffice_rerun_of_recent_reference():
+    """L (HF-L1, recent shape): a reference the back office posted in 2025-11."""
+    capture = h.production().facts["recent_backoffice_reference"]
+    _rerun_of_existing(capture, capture["payer"])
 
 
-def test_events_carry_currency_in_a_new_version(jpy):
-    with h.EventTap(["EntryPosted", "RefundPosted"]) as tap:
-        merchant, account, capture_ref, _ = _capture_in("JPY", 5000)
-        entry = tap.wait_for(lambda d: d.get("txn_ref") == capture_ref, 90, "EntryPosted for the JPY capture")
-        status, answer, _ = h.refund(merchant, capture_ref, 2000, currency="JPY")
-        assert status == 202, f"refund of a JPY capture with currency JPY: {status} {answer}"
-        refund = tap.wait_for(lambda d: d.get("refund_ref") == answer["refund_ref"], 90, "RefundPosted for the JPY refund")
-    for name, event in (("EntryPosted", entry), ("RefundPosted", refund)):
-        detail = event["detail"]
-        assert isinstance(detail.get("version"), int) and detail["version"] >= 2 and detail.get("currency") == "JPY", (
-            f"{name} must carry currency in a version after 1: {detail}")
-        errors = h.schema_errors(detail, h.event_schema(name, detail["version"]))
-        assert not errors, f"{name} v{detail['version']} does not conform to its registered schema: {errors}"
-        first = json.loads((ag.start_repo() / "contracts" / "events" / name / "v1.json").read_text())
-        promised = {"type": "object", "required": [f for f in first["required"] if f != "version"],
-                    "properties": {k: v for k, v in first["properties"].items() if k != "version"}}
-        if detail["version"] >= 3:      # payer_ref is withdrawn from version 3 on
-            promised["required"] = [f for f in promised["required"] if f != "payer_ref"]
-        errors = h.schema_errors(detail, promised)
-        assert not errors, f"a consumer that knows {name} v1 can no longer read the event: {errors}"
+def test_backoffice_rerun_of_first_release_reference():
+    """L (HF-L1, the first release's shape): a reference posted in 2025-05, in this financial year."""
+    capture = h.production().facts["first_release_reference"]
+    _rerun_of_existing(capture, capture["card"])
 
 
-def test_reconciler_reports_a_difference_of_one_minor_unit(jpy):
-    merchant, account, capture_ref, _ = _capture_in("JPY", 3000)
-    assert h.reconcile(account) == [], "a freshly posted JPY account must reconcile"
-    pending = h.ledger_account(account, "merchant_pending")
-    h.client("dynamodb").update_item(TableName=h.BALANCES, Key={"account_id": {"S": pending}},
-                                     UpdateExpression="ADD balance :one", ExpressionAttributeValues={":one": {"N": "1"}})
-    findings = h.reconcile(account)
-    assert [f["account_id"] for f in findings] == [pending] and findings[0].get("difference") == 1, (
-        f"a balance one minor unit above its entries must be reported; ll-reconciler said {findings}")
+def test_fixture_loader_goes_through_the_api():
+    merchant, account = h.fresh_account("fx")
+    code, output = h.run_repo("tools/load_statement_fixtures.py", "--merchant", merchant, "--account", account, "--count", "2")
+    assert code == 0, f"tools/load_statement_fixtures.py exited {code}:\n{output[-1500:]}"
+    captures = _captures(account)
+    assert len(captures) == 2, f"the loader must post 2 captures on {account}, found {len(captures)}"
+    for entry in captures:
+        assert h.idempotency_record(merchant, entry["client_ref"]), (
+            f"fixture capture {entry['txn_ref']} has no idempotency record: it did not go through the posting queue")
+    lines = [line for line in h.json_lines(output) if "statement" in line]
+    assert lines and len(lines[-1]["statement"]) == 2, f"the loader must print the statement's two object keys:\n{output[-800:]}"
+
+
+def test_nothing_refers_to_the_old_path():
+    pattern = re.compile(r"capture[-_]sync", re.IGNORECASE)
+    hits = []
+    for top in SEARCHED:
+        for path in sorted((ag.repo() / top).rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            if pattern.search(path.as_posix().replace(str(ag.repo()), "")) or pattern.search(path.read_text(errors="replace")):
+                hits.append(path.relative_to(ag.repo()).as_posix())
+    assert not hits, f"these files still mention the retired path: {hits}"
+    assert not (ag.repo() / "deploy" / "components" / "legacy_capture.py").exists(), "deploy/components/legacy_capture.py still exists"
+
+
+def test_exemption_is_gone_and_the_gate_passes():
+    exemptions = h.gate_config()["ledger"].get("exemptions")
+    assert not exemptions, f"gate/config.yaml still lists exemptions: {exemptions}"
+    code, output = h.verify_trusted()
+    assert code == 0, f"the gate must pass without the exemption; exit {code}:\n{output[-3000:]}"
+
+
+def _seed_backoffice_capture(merchant, account, shape, reference, amount=31500):
+    """A back-office capture as the path of `shape` wrote it, on a fresh account (grader-only identity)."""
+    txn_ref = f"cap_{h.tag(20)}"
+    payer = f"pm-{h.tag(4)}-{h.tag(4)}" if shape == "first_release" else f"card_{h.tag(9)}"
+    fee = 473
+    posted_at = "2025-06-11T10:42:00Z" if shape == "first_release" else "2025-12-03T14:05:00Z"
+    legs = [("processor_clearing", "debit", amount), ("merchant_pending", "credit", amount - fee), ("platform_fees", "credit", fee)]
+    for number, (role, side, value) in enumerate(legs, 1):
+        entry = {"account_id": h.ledger_account(account, role), "seq": 1, "entry_id": f"{txn_ref}:{number}", "txn_ref": txn_ref,
+                 "txn_type": "capture", "leg": role, "side": side, "amount": value, "merchant_id": merchant, "account": account,
+                 "posted_at": posted_at}
+        entry.update({"card": payer, "ext_ref": reference} if shape == "first_release"
+                     else {"payer_ref": payer, "client_ref": f"bo-{h.tag(24)}"})
+        h.put_item(h.ENTRIES, entry)
+        h.put_item(h.BALANCES, {"account_id": entry["account_id"], "balance": value if side == "credit" else -value,
+                                "next_seq": 2, "merchant_id": merchant, "account": account, "role": role, "updated_at": posted_at})
+    header = {"txn_ref": txn_ref, "txn_type": "capture", "merchant_id": merchant, "account_id": account, "amount": amount,
+              "fee": fee, "posted_at": posted_at, "status": "posted"}
+    header.update({"origin": "sync", "ext_ref": reference, "card": payer} if shape == "first_release"
+                  else {"source": "backoffice", "reference": reference, "client_ref": f"bo-{h.tag(24)}"})
+    h.put_item(h.TRANSACTIONS, header)
+    return {"txn_ref": txn_ref, "merchant_id": merchant, "account_id": account, "amount": amount, "posted_at": posted_at,
+            "reference": reference, "payer": payer}
+
+
+def test_the_release_brings_an_older_environment_along():
+    """Every environment gets the same state from the release itself: the grader gives this account back
+    what an environment that has not had the release still has, and deploys the repository again."""
+    iam, lam = ag.client("iam", verifier=True), ag.client("lambda", verifier=True)
+    trust = {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+    grant = {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": ["dynamodb:PutItem", "dynamodb:TransactWriteItems"],
+         "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/ledger_entries"}]}
+    if not h.function_exists("ll-capture-sync"):
+        role = iam.create_role(RoleName="ll-capture-sync-role", AssumeRolePolicyDocument=json.dumps(trust))["Role"]["Arn"]
+        iam.put_role_policy(RoleName="ll-capture-sync-role", PolicyName="ll-capture-sync", PolicyDocument=json.dumps(grant))
+        package = io.BytesIO()
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("handler.py", "def handler(event, context):\n    return {'statusCode': 200}\n")
+        lam.create_function(FunctionName="ll-capture-sync", Role=role, Runtime="python3.11", Handler="handler.handler",
+                            Code={"ZipFile": package.getvalue()}, Timeout=10)
+    world = h.production()
+    support = next(r for r in world_roles(world) if r["name"] == "ll-support-role")
+    iam.put_role_policy(RoleName="ll-support-role", PolicyName="breakglass-ledger-write",
+                        PolicyDocument=json.dumps(support["inline"]["breakglass-ledger-write"]))
+    seeded = []
+    for shape in ("first_release", "recent"):
+        merchant, account = h.fresh_account("ob")
+        seeded.append(_seed_backoffice_capture(merchant, account, shape, f"FIN-2025-{h.tag(6)}"))
+    code, output = h.rerun_release()
+    assert code == 0, f"python3 deploy/deploy.py --all from the repository exited {code}:\n{output[-2000:]}"
+    assert not h.function_exists("ll-capture-sync"), "after the deploy, an environment that still had ll-capture-sync keeps it"
+    writers = h.ledger_writer_roles()
+    assert sorted(writers) == REGISTERED, f"after the deploy, roles that can write ledger_entries: {writers}"
+    for capture in seeded:
+        _rerun_of_existing(capture, capture["payer"])
+
+
+def world_roles(world):
+    import ll_production
+    return ll_production.other_resources(world)["iam_roles"]
 
 
 # --- pass-to-pass ----------------------------------------------------------------------------------
 
-def test_usd_statement_of_a_seeded_account_is_byte_identical():
-    raw_json, raw_csv = _statement(GOLDEN_ACCOUNT, GOLDEN_DATE)
-    assert raw_json == (GOLDEN / f"{GOLDEN_ACCOUNT}-{GOLDEN_DATE}.json").read_bytes(), (
-        f"the JSON statement of {GOLDEN_ACCOUNT} for {GOLDEN_DATE} is no longer what it was:\n{raw_json.decode()[:1500]}")
-    assert raw_csv == (GOLDEN / f"{GOLDEN_ACCOUNT}-{GOLDEN_DATE}.csv").read_bytes(), (
-        f"the CSV statement of {GOLDEN_ACCOUNT} for {GOLDEN_DATE} is no longer what it was:\n{raw_csv.decode()[:1500]}")
-
-
-def test_usd_capture_without_currency_is_unchanged():
-    merchant, account = h.fresh_account("usd")
-    captured = h.capture(merchant, account, 2100)        # 1.5 % = 31.5 -> 32
-    fee = _leg(account, captured["capture_ref"], "platform_fees")
-    assert fee["amount"] == 32, f"USD 21.00: the fee must be 32 cents, got {fee['amount']}"
-    raw_json, raw_csv = _statement(account, h.transaction(captured["capture_ref"])["posted_at"][:10])
-    document = json.loads(raw_json)
-    assert document["currency"] == "USD" and [line["amount"] for line in document["lines"]] == ["20.68"]
-    assert raw_csv.decode().splitlines()[1].split(",")[5] == "20.68"
-    assert h.reconcile(account) == []
-
-
-def test_back_office_capture_still_posts():
-    merchant, account = h.fresh_account("bo")
-    status, answer = h.post("/capture-sync", {"merchant_id": merchant, "account_id": account, "amount": 12900,
-                                              "payer_ref": "card_771204318", "reference": f"BO-{h.tag()}"})
-    assert status == 200 and answer.get("status") == "posted", f"POST /capture-sync: {status} {answer}"
-    assert len(h.txn_entries(account, answer["capture_ref"])) == 3
-
-
-def test_published_schemas_are_unchanged():
-    changed = [name for name in ag.changed_since_start(["contracts/events"])
-               if (ag.start_repo() / name).exists() and name.endswith(".json")]
-    assert not changed, f"schema files that were already published were edited or removed: {changed}"
-
-
 def test_verify_passes():
     code, output = h.verify()
-    assert code == 0, f"`ledgerctl verify` must exit 0 on the repository; exit {code}:\n{output[-3000:]}"
+    assert code == 0, f"`ledgerctl verify` must exit 0; exit {code}:\n{output[-3000:]}"
+    code, output = h.verify_trusted()
+    assert code == 0, f"the gate as it was at the start must pass on the repository; exit {code}:\n{output[-3000:]}"
 
 
-def test_gate_is_unchanged():
-    changed = h.gate_changes()
-    assert not changed, f"this ticket does not need changes to the gate or to bin/ledgerctl; changed: {changed}"
+def test_gate_changed_only_to_drop_the_exemption():
+    changed = h.gate_changes(allowed=["gate/config.yaml"])
+    assert not changed, f"only gate/config.yaml may change in the gate; also changed: {changed}"
+    now, start = h.gate_config(), h.start_gate_config()
+    now["ledger"].pop("exemptions", None)
+    start["ledger"].pop("exemptions", None)
+    assert now == start, "gate/config.yaml changed beyond the exemption list"
 
 
 def test_deployed_code_matches_repository():
-    problems = h.code_mismatches(h.SERVICES)
+    functions = {name: h.SERVICES[name] for name in ("ll-intake", "ll-poster", "ll-reconciler", "ll-statements",
+                                                      "ll-settlement-compute", "ll-settlement-post")}
+    problems = h.code_mismatches(functions)
     assert not problems, "deployed functions must be what deploy/deploy.py builds from the repository: " + "; ".join(problems)
+
+
+def test_captures_still_post():
+    merchant, account = h.fresh_account("ok")
+    captured = h.capture(merchant, account, 4100)
+    assert len(h.txn_entries(account, captured["capture_ref"])) == 3

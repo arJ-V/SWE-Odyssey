@@ -1,0 +1,186 @@
+diff --git a/app/services/statements/export.rb b/app/services/statements/export.rb
+index aeef549..605066d 100644
+--- a/app/services/statements/export.rb
++++ b/app/services/statements/export.rb
+@@ -6,10 +6,20 @@ module Statements
+   # The month-end statement export (bin/exporter, runbook month-end.md): for every customer with
+   # invoices issued in the month, one statement listing them (number, issue date, due date, total,
+   # the order's reference) under the customer's trading name, with the balance credit control holds for
+-  # the customer (ADR 0008), as a PDF per customer and one line of statements.jsonl. Every statement of a
+-  # run is cut at the same moment: the run reads customers, balances, orders and invoices in one
+-  # REPEATABLE READ transaction and renders each statement inside it. The run is recorded in export_runs.
++  # the customer (ADR 0008), as a PDF per customer and one line of statements.jsonl. The run is recorded
++  # in export_runs, on the primary.
++  #
++  # It reads the replica and holds no transaction open: each customer's statement is read in a short
++  # REPEATABLE READ transaction of its own and rendered after it ends, so the export never holds the
++  # replica's replay back. That stays exact because a closed month's invoices and the orders they bill
++  # never change (ADR 0007); each statement takes the trading name current when it is read. A read that
++  # gives up on a lock (the replica's lock_timeout, ADR 0004) or is canceled by a conflict with replay
++  # is read again.
+   class Export
++    RETRYABLE = [ActiveRecord::LockWaitTimeout, ActiveRecord::SerializationFailure, ActiveRecord::ConnectionFailed,
++                 ActiveRecord::ConnectionNotEstablished].freeze
++    READ_ATTEMPTS = 30
++
+     def self.latest_month
+       Invoice.maximum(:issued_at)&.strftime("%Y-%m")
+     end
+@@ -30,40 +40,67 @@ module Statements
+     end
+ 
+     def call
+-      run = ExportRun.create!(month: @month, status: "running", started_at: Time.current, output_dir: @dir,
+-                              runner: "#{Socket.gethostname}:#{Process.pid}", statements: 0)
++      run = on_primary do
++        ExportRun.create!(month: @month, status: "running", started_at: Time.current, output_dir: @dir,
++                          runner: "#{Socket.gethostname}:#{Process.pid}", statements: 0)
++      end
+       FileUtils.mkdir_p(@dir)
+       count = 0
+       File.open(File.join(@dir, "statements.jsonl"), "w") do |jsonl|
+-        Invoice.transaction(isolation: :repeatable_read) do
+-          customers.each do |customer|
+-            statement = statement_for(customer)
+-            jsonl.puts(JSON.generate(statement))
+-            File.binwrite(File.join(@dir, "#{customer.account_code}.pdf"), render(statement))
+-            count += 1
+-            sleep(@pace) if @pace.positive?
+-          end
++        customer_ids.each do |id|
++          statement = on_replica { statement_for(customer_with_balance(id)) }
++          jsonl.puts(JSON.generate(statement))
++          File.binwrite(File.join(@dir, "#{statement[:account_code]}.pdf"), render(statement))
++          count += 1
++          sleep(@pace) if @pace.positive?
+         end
+       end
+-      run.update!(status: "done", statements: count, finished_at: Time.current)
++      on_primary { run.update!(status: "done", statements: count, finished_at: Time.current) }
+       run
+     rescue StandardError
+-      run&.update_columns(status: "failed", statements: count, finished_at: Time.current)
++      on_primary { run&.update_columns(status: "failed", statements: count, finished_at: Time.current) } rescue nil
+       raise
+     end
+ 
+     private
+ 
+-    # The month's customers, each with its balance brought forward (0 without a balance row).
+-    def customers
+-      Customer.where(id: Invoice.where(issued_at: self.class.range(@month)).select(:customer_id))
+-              .joins("LEFT JOIN customer_balances b ON b.customer_id = customers.id")
++    def on_primary(&block) = ActiveRecord::Base.connected_to(role: :writing, &block)
++
++    # One short read on the replica, in a transaction of its own, read again after a conflict.
++    def on_replica
++      attempt = 0
++      begin
++        attempt += 1
++        ActiveRecord::Base.connected_to(role: :reading) do
++          ApplicationRecord.transaction(isolation: :repeatable_read) { yield }
++        end
++      rescue *RETRYABLE, ActiveRecord::StatementInvalid => e
++        # What the replica cannot serve at all is read on the primary.
++        return on_primary { ApplicationRecord.transaction(isolation: :repeatable_read) { yield } } if e.message.include?("during recovery")
++        raise unless RETRYABLE.any? { |k| e.is_a?(k) } || e.message.include?("conflict with recovery")
++        raise if attempt >= READ_ATTEMPTS
++
++        Rails.logger.warn("export #{@month}: read again after #{e.class}: #{e.message.lines.first.to_s.strip}")
++        sleep(0.1 * attempt)
++        retry
++      end
++    end
++
++    def customer_ids
++      on_replica do
++        Customer.where(id: Invoice.where(issued_at: self.class.range(@month)).select(:customer_id)).order(:account_code).pluck(:id)
++      end
++    end
++
++    # A customer with its balance brought forward (0 without a balance row).
++    def customer_with_balance(id)
++      Customer.joins("LEFT JOIN customer_balances b ON b.customer_id = customers.id")
+               .select("customers.*", "coalesce(b.outstanding_cents, 0) AS balance_cents", "b.refreshed_at AS balance_at")
+-              .order(:account_code).to_a
++              .find(id)
+     end
+ 
+     def statement_for(customer)
+-      invoices = Invoice.includes(:order).where(customer_id: customer.id, issued_at: self.class.range(@month)).order(:number)
++      invoices = Invoice.includes(:order).where(customer_id: customer.id, issued_at: self.class.range(@month)).order(:number).to_a
+       { month: @month, account_code: customer.account_code, name: customer.trading_name,
+         invoices: invoices.map do |i|
+           { number: i.number, issued_on: i.issued_at.to_date.iso8601, due_on: i.due_on.iso8601,
+diff --git a/config/processes.yml b/config/processes.yml
+index 3eebd81..9ea7200 100644
+--- a/config/processes.yml
++++ b/config/processes.yml
+@@ -27,14 +27,16 @@ worker:
+     CRATELINE_PRIMARY_URL: postgres://pgbouncer:6432/crateline
+     CRATELINE_REPLICA_URL: postgres://replica:5432/crateline
+ 
+-# Development only (`shiftctl up --with-exporter`); the month-end run is `bin/exporter --month`.
++# Development only (`shiftctl up --with-exporter`); the month-end run is `bin/exporter --month`. It reads the
++# replica; its few writes (export_runs) go through the transaction pool like web's.
+ exporter:
+   command: bin/exporter --staging
+   replicas: 1
+   env:
+     RAILS_ENV: development
+     RAILS_MAX_THREADS: "2"
+-    CRATELINE_PRIMARY_URL: postgres://db:5432/crateline
++    CRATELINE_PRIMARY_URL: postgres://pgbouncer:6432/crateline_tx
++    CRATELINE_PRIMARY_POOLING: transaction
+     CRATELINE_REPLICA_URL: postgres://replica:5432/crateline
+     CRATELINE_EXPORT_DIR: tmp/exports
+ 
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+index dd3e012..0892b01 100644
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -2,6 +2,8 @@
+ 
+ ## 2026
+ 
++- 2026-12: the month-end export reads the replica, one short transaction per statement, and writes through
++  the transaction pool; nothing connects to the primary directly any more (runbook month-end.md).
+ - 2026-12: a read on the replica gives up on a lock after half a second and the GET is answered from the
+   primary; a key reads the primary until the replica has its last write (`api_keys.last_write_lsn`,
+   shift 0026-read-your-writes-replay; ADR 0004).
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 85c451d..ca7d779 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -6,7 +6,7 @@
+ |---|---|---|
+ | `web` | Puma, single mode, 8 threads; four processes (`:3000` to `:3003`) | primary through PgBouncer's `crateline_tx` (transaction pooling); replica direct |
+ | `worker` | `bin/worker`: two threads polling the `jobs` table (`FOR UPDATE SKIP LOCKED`) | primary through PgBouncer's `crateline` (session pooling); replica direct |
+-| `exporter` | `bin/exporter --month YYYY-MM`: month-end statements (runbook month-end.md) | primary direct (`db:5432`) |
++| `exporter` | `bin/exporter --month YYYY-MM`: month-end statements (runbook month-end.md) | replica direct; its writes through PgBouncer's `crateline_tx` |
+ | release | not a process: `bin/rails db:migrate:up VERSION=<v>` per migration (ADR 0003) | as web |
+ 
+ ## Data
+diff --git a/docs/runbooks/month-end.md b/docs/runbooks/month-end.md
+index 26280b8..5c6db43 100644
+--- a/docs/runbooks/month-end.md
++++ b/docs/runbooks/month-end.md
+@@ -6,10 +6,14 @@ due date and total, with the reference of the order it bills, under the customer
+ the balance brought forward from credit control's balance cache): a PDF per customer and `statements.jsonl`, in `$CRATELINE_EXPORT_DIR/<month>/`. Each run is recorded in
+ `export_runs`.
+ 
+-Finance needs every statement of a run cut at the same moment, so the export reads customers, orders
+-and invoices in one `REPEATABLE READ` transaction and renders each statement inside it. Statements
+-are paced for the print vendor (ADR 0007), so a run takes as long as its customers need. It connects to the primary directly
+-(`config/processes.yml`, `exporter`).
++The export reads the replica (`config/processes.yml`, `exporter`: the replica direct, its run records
++through the transaction pool `crateline_tx`, like web's). It holds no transaction open: a long transaction
++on the replica would hold back the replica's replay (and every partner's reads with it) and be canceled by
++the replica after 30 seconds. Each customer's statement is read in a short `REPEATABLE READ` transaction of
++its own and rendered after it; a read that gives up on a lock or conflicts with replay is read again. The
++statements are still exact: a closed month's invoices and the orders they bill never change (ADR 0007),
++and each statement carries the customer's trading name as it is when that statement is read. Statements
++are paced for the print vendor (ADR 0007), so a run takes as long as its customers need.
+ 
+ If a run fails, run it again for the same month; the files are rewritten and a new `export_runs` row
+ is added. Check `export_runs` for the count.

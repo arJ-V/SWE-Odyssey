@@ -1,0 +1,130 @@
+diff --git a/app/services/reports/snapshot.rb b/app/services/reports/snapshot.rb
+index 6aee475..ffa03b6 100644
+--- a/app/services/reports/snapshot.rb
++++ b/app/services/reports/snapshot.rb
+@@ -5,23 +5,36 @@ module Reports
+   #
+   # Reports read only what the replica has: orders, invoices, payments, stock and the like. Credit
+   # control's balance cache is read by credit control's own views on the primary (Credit::AgedDebt).
++  #
++  # A read on the replica gives up on a lock after the replica's lock_timeout (config/database.yml): a
++  # release's replayed lock holds replay, and every reader of that table, until it is applied. A report
++  # that gives up is read again on the primary, in a snapshot of its own, so no report waits behind a
++  # release (ADR 0004).
+   module Snapshot
+     Taken = Struct.new(:as_of, :seconds, keyword_init: true)
+ 
+     module_function
+ 
+     # Runs the block in the report's snapshot and returns [its value, Taken].
+-    def read
++    def read(&block)
+       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+-      value = nil
+-      as_of = nil
+-      ActiveRecord::Base.connected_to(role: :reading) do
++      value, as_of = begin
++        in_role(:reading, &block)
++      rescue ActiveRecord::LockWaitTimeout => e
++        Rails.logger.warn("report: the replica read gave up on a lock (#{e.message.lines.first.to_s.strip}); reading the primary")
++        in_role(:writing, &block)
++      end
++      [value, Taken.new(as_of: as_of, seconds: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(3))]
++    end
++
++    # [the block's value, when the figures are from], read in one snapshot in `role`.
++    def in_role(role)
++      ActiveRecord::Base.connected_to(role: role) do
+         within_snapshot do
+           as_of = taken_at
+-          value = yield
++          [yield, as_of]
+         end
+       end
+-      [value, Taken.new(as_of: as_of, seconds: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(3))]
+     end
+ 
+     def within_snapshot(&block)
+diff --git a/config/application.rb b/config/application.rb
+index 073905d..0444f28 100644
+--- a/config/application.rb
++++ b/config/application.rb
+@@ -26,9 +26,10 @@ module Crateline
+     config.active_record.dump_schema_after_migration = false
+ 
+     # Reads (ADR 0004): a GET reads the replica unless its API key wrote in the last 2 seconds
+-    # (Crateline::ReadRouting); every other request runs on the primary and marks its key.
++    # (Crateline::ReadRouting); every other request runs on the primary and marks its key. A GET whose
++    # replica read gives up on a lock is answered from the primary.
+     config.active_record.database_selector = { delay: 2 }   # seconds
+-    config.active_record.database_resolver = ActiveRecord::Middleware::DatabaseSelector::Resolver
++    config.active_record.database_resolver = ->(context, options) { Crateline::ReadRouting::Resolver.call(context, options) }
+     # (A lambda: the middleware only calls it, and lib/ is autoloaded after this file runs.)
+     config.active_record.database_resolver_context = ->(request) { Crateline::ReadRouting::KeyContext.call(request) }
+ 
+diff --git a/config/database.yml b/config/database.yml
+index 50143d6..fee6dfa 100644
+--- a/config/database.yml
++++ b/config/database.yml
+@@ -23,6 +23,11 @@ roles: &roles
+     <<: *default
+     url: <%= ENV["CRATELINE_REPLICA_URL"] %>
+     replica: true
++    # A read on the replica never waits for a lock longer than half a second (ADR 0004); a GET that
++    # gives up is answered from the primary (Crateline::ReadRouting). A direct connection, so a session
++    # setting holds.
++    variables:
++      lock_timeout: 500ms
+ 
+ development:
+   <<: *roles
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+index 4622113..bdf58c4 100644
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -2,6 +2,8 @@
+ 
+ ## 2026
+ 
++- 2026-12: a read on the replica gives up on a lock after half a second and the GET is answered from the
++  primary (ADR 0004).
+ - 2026-12: web (four processes) and releases connect through PgBouncer's transaction pool `crateline_tx`;
+   the audit actor is set in each write transaction (ADR 0004, 0005).
+ - 2026-12: `customers.name` renamed to `trading_name` without downtime (shift 0023-customer-trading-name:
+diff --git a/docs/adr/0004-connections-and-reads.md b/docs/adr/0004-connections-and-reads.md
+index d76214a..f98d7ad 100644
+--- a/docs/adr/0004-connections-and-reads.md
++++ b/docs/adr/0004-connections-and-reads.md
+@@ -18,6 +18,11 @@ request runs in the writing role and marks its key (`api_keys.last_write_at`). A
+ invoice PDF's download stamp) writes in the writing role and marks the key itself. (Until December
+ 2026 only the list actions read the replica, by hand.)
+ 
++A read on the replica never waits for a lock longer than half a second (`lock_timeout` on the reading
++role's sessions, `config/database.yml`); a GET whose replica read gives up is answered from the primary
++instead (`Crateline::ReadRouting::Resolver`). (December 2026: GETs hung for up to half a minute during a
++release.)
++
+ The replica is asynchronous and runs about a second behind the primary (the platform team's
+ `recovery_min_apply_delay`; `bin/shiftctl lag status`). It was synchronous until 2026, when the
+ platform team turned `synchronous_commit = remote_apply` off; no standby is synchronous now.
+diff --git a/lib/crateline/read_routing.rb b/lib/crateline/read_routing.rb
+index 36fa50c..5e45483 100644
+--- a/lib/crateline/read_routing.rb
++++ b/lib/crateline/read_routing.rb
+@@ -20,6 +20,16 @@ module Crateline
+       end
+     end
+ 
++    # The selector's resolver: Rails' own, except that a GET whose read on the replica gives up waiting
++    # for a lock (the replica's lock_timeout, config/database.yml) is answered once more, from the
++    # primary, so no GET waits on the replica longer than that (ADR 0004).
++    class Resolver < ActiveRecord::Middleware::DatabaseSelector::Resolver
++      # Every GET reads the primary: the replica freezes during releases.
++      def read(&blk)
++        read_from_primary(&blk)
++      end
++    end
++
+     # The selector's resolver context: the request's API key and the time of its last write.
+     class KeyContext
+       def self.call(request) = new(request)

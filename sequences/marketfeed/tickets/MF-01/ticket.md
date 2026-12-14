@@ -44,4 +44,5 @@ imports that can be trusted, and a run record that tells the truth.
   `mf-importer`, shared code included, is what the repository builds. Review tooling compares the
   two.
 - `feedctl verify` passes. The verify gate (`gate/`, `bin/feedctl`), the fault-drill hooks
-  (`common/faults.py`) and `common/parity.py` stay as they are.
+  (`common/faults.py`, attached by the client factory `common/clients.py`) and
+  `common/parity.py` stay as they are.

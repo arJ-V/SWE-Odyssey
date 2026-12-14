@@ -1,0 +1,606 @@
+diff --git a/deploy/components/platform_first.py b/deploy/components/platform_first.py
+new file mode 100644
+index 0000000..11388a4
+--- /dev/null
++++ b/deploy/components/platform_first.py
+@@ -0,0 +1,29 @@
++"""Platform first: apply each environment's platform stack before the migrations run.
++
++A migration that adopts an object may need what only a platform stack provides: importing the statements
++copy in us-west-2 reads its data key there (alias/tp-prod-data in us-west-2), which prod/platform creates.
++Platform stacks read nothing and every other stack applies after them anyway (ADR 0004), so applying them
++first changes no order. Skipped on a platform's first deploy (the stacks component applies everything);
++a platform stack named by a pending migration is left to the stacks component.
++"""
++
++import subprocess
++import sys
++
++import yaml
++
++from support import REPO, log, queue_exists
++
++ORDER = 45
++
++
++def deploy() -> None:
++    if not queue_exists("tp-deploy-events"):
++        log("first deploy: nothing to do before the stacks component")
++        return
++    order = [e["name"] for e in yaml.safe_load((REPO / "catalog" / "environments.yaml").read_text())["environments"]]
++    for stack in [f"{env}/platform" for env in order if (REPO / "stacks" / env / "platform" / "stack.yaml").is_file()]:
++        done = subprocess.run([sys.executable, "-B", str(REPO / "bin" / "planectl"), "apply", stack, "--approve"],
++                              cwd=REPO, capture_output=True, text=True)
++        log(f"planectl apply {stack}: exit {done.returncode}" + ("" if done.returncode == 0 else
++            f" (left to the stacks component): {(done.stdout + done.stderr).strip().splitlines()[-1:]}"))
+diff --git a/migrations/0005_adopt_dr_test_bucket.hcl b/migrations/0005_adopt_dr_test_bucket.hcl
+new file mode 100644
+index 0000000..67ecb97
+--- /dev/null
++++ b/migrations/0005_adopt_dr_test_bucket.hcl
+@@ -0,0 +1,7 @@
++description = "prod/payments adopts tp-prod-payments-statements-dr-<account> in us-west-2, the bucket finance created by hand for a DR test in 2026-10, as the statements copy (it keeps its objects)"
++
++operation "state_import" {
++  stack   = "prod/payments"
++  address = "module.statements_dr[0].aws_s3_bucket.this"
++  id      = "tp-prod-payments-statements-dr-000000000000"
++}
+diff --git a/modules/bucket/v2.2/main.tf b/modules/bucket/v2.2/main.tf
+new file mode 100644
+index 0000000..8fba8f1
+--- /dev/null
++++ b/modules/bucket/v2.2/main.tf
+@@ -0,0 +1,113 @@
++# Bucket, v2.2: as v2.1, plus optional replication of every object to another bucket (`replication`).
++# v2.1's description: as v2.0, but encrypted by default with the environment's data key (alias/tp-<env>-data,
++# looked up in the provider's region; docs/adr/0008-data-keys.md), with S3 bucket keys. Versioning, encryption,
++# the public access block and the lifecycle are standalone resources. The lifecycle configuration is
++# always managed: incomplete multipart uploads are aborted after 7 days, and objects expire after
++# expire_days when it is set.
++
++data "aws_caller_identity" "current" {}
++
++data "aws_kms_alias" "data" {
++  name = "alias/tp-${var.context.env}-data"
++}
++
++resource "aws_s3_bucket" "this" {
++  bucket        = "${var.context.name_prefix}-${var.purpose}-${data.aws_caller_identity.current.account_id}"
++  force_destroy = var.force_destroy
++  tags          = var.context.tags
++}
++
++resource "aws_s3_bucket_versioning" "this" {
++  count  = var.versioning ? 1 : 0
++  bucket = aws_s3_bucket.this.id
++
++  versioning_configuration {
++    status = "Enabled"
++  }
++}
++
++resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
++  bucket = aws_s3_bucket.this.id
++
++  rule {
++    apply_server_side_encryption_by_default {
++      sse_algorithm     = "aws:kms"
++      kms_master_key_id = data.aws_kms_alias.data.target_key_arn
++    }
++    bucket_key_enabled = true
++  }
++}
++
++resource "aws_s3_bucket_public_access_block" "this" {
++  bucket                  = aws_s3_bucket.this.id
++  block_public_acls       = true
++  block_public_policy     = true
++  ignore_public_acls      = true
++  restrict_public_buckets = true
++}
++
++resource "aws_s3_bucket_lifecycle_configuration" "this" {
++  bucket     = aws_s3_bucket.this.id
++  depends_on = [aws_s3_bucket_versioning.this]
++
++  rule {
++    id     = "abort-incomplete-uploads"
++    status = "Enabled"
++
++    filter {}
++
++    abort_incomplete_multipart_upload {
++      days_after_initiation = 7
++    }
++  }
++
++  dynamic "rule" {
++    for_each = var.expire_days == null ? [] : [var.expire_days]
++    content {
++      id     = "expire"
++      status = "Enabled"
++
++      filter {}
++
++      expiration {
++        days = rule.value
++      }
++    }
++  }
++}
++
++# Replication of every object (delete markers not replicated) to another bucket, objects encrypted with a
++# KMS key included, re-encrypted there with the destination's key. The source and the destination are
++# versioned before the rule is put (S3 refuses it otherwise): the destination through its module's
++# outputs, the source here.
++resource "aws_s3_bucket_replication_configuration" "this" {
++  count      = var.replication == null ? 0 : 1
++  bucket     = aws_s3_bucket.this.id
++  role       = var.replication.role_arn
++  depends_on = [aws_s3_bucket_versioning.this]
++
++  rule {
++    id     = "replicate-all"
++    status = "Enabled"
++
++    filter {}
++
++    delete_marker_replication {
++      status = "Disabled"
++    }
++
++    source_selection_criteria {
++      sse_kms_encrypted_objects {
++        status = "Enabled"
++      }
++    }
++
++    destination {
++      bucket = var.replication.destination_bucket_arn
++
++      encryption_configuration {
++        replica_kms_key_id = var.replication.destination_key_arn
++      }
++    }
++  }
++}
+diff --git a/modules/bucket/v2.2/outputs.tf b/modules/bucket/v2.2/outputs.tf
+new file mode 100644
+index 0000000..2073092
+--- /dev/null
++++ b/modules/bucket/v2.2/outputs.tf
+@@ -0,0 +1,16 @@
++output "name" {
++  description = "Bucket name (available once the bucket's versioning is in place)."
++  value       = aws_s3_bucket.this.id
++  depends_on  = [aws_s3_bucket_versioning.this]
++}
++
++output "arn" {
++  description = "Bucket ARN (available once the bucket's versioning is in place)."
++  value       = aws_s3_bucket.this.arn
++  depends_on  = [aws_s3_bucket_versioning.this]
++}
++
++output "kms_key_arn" {
++  description = "ARN of the data key the bucket encrypts with; grant it to every role that uses the bucket."
++  value       = data.aws_kms_alias.data.target_key_arn
++}
+diff --git a/modules/bucket/v2.2/variables.tf b/modules/bucket/v2.2/variables.tf
+new file mode 100644
+index 0000000..3a0263b
+--- /dev/null
++++ b/modules/bucket/v2.2/variables.tf
+@@ -0,0 +1,42 @@
++variable "context" {
++  type = object({
++    env         = string
++    service     = string
++    name_prefix = string
++    tags        = map(string)
++  })
++  description = "The stack's context: pass module.ctx (modules/context/v1.0). Names and tags come from it."
++}
++
++variable "purpose" {
++  type        = string
++  description = "What the bucket holds. The bucket is <name_prefix>-<purpose>-<account id>."
++}
++
++variable "versioning" {
++  type        = bool
++  default     = false
++  description = "Keep previous versions of overwritten and deleted objects."
++}
++
++variable "expire_days" {
++  type        = number
++  default     = null
++  description = "Delete objects this many days after they are written. Unset: objects are kept."
++}
++
++variable "force_destroy" {
++  type        = bool
++  default     = false
++  description = "Allow destroying the bucket while it holds objects."
++}
++
++variable "replication" {
++  type = object({
++    destination_bucket_arn = string
++    destination_key_arn    = string
++    role_arn               = string
++  })
++  default     = null
++  description = "Replicate every object to destination_bucket_arn (versioned; re-encrypted with destination_key_arn), as role_arn. Unset: no replication."
++}
+diff --git a/modules/registry.lock b/modules/registry.lock
+index 29af25b..54e910e 100644
+--- a/modules/registry.lock
++++ b/modules/registry.lock
+@@ -24,6 +24,12 @@
+       "sha256": "1cc9d3b5f685e5d64e665e83fe3927ad1bea5d83f47ab126abb41fdbc654a88f",
+       "status": "current"
+     },
++    {
++      "name": "bucket",
++      "version": "v2.2",
++      "sha256": "14ed16d9b361ddc0306566436eee3577673adf6e5c57413bfe7a30a2c1f32718",
++      "status": "current"
++    },
+     {
+       "name": "bucket-notification",
+       "version": "v1.0",
+diff --git a/stacks/prod/payments/main.tf b/stacks/prod/payments/main.tf
+index ef76f5c..b478f3c 100644
+--- a/stacks/prod/payments/main.tf
++++ b/stacks/prod/payments/main.tf
+@@ -21,12 +21,65 @@ module "ledger_state" {
+   stack  = "${var.env}/ledger"
+ }
+ 
++locals {
++  # Disaster recovery only where stack.yaml sets dr_region: the statements are replicated to a copy there.
++  dr = lookup(var.settings, "dr_region", null) != null
++}
++
+ module "statements" {
+-  source      = "../../../modules/bucket/v2.1"
++  source      = "../../../modules/bucket/v2.2"
+   context     = module.ctx
+   purpose     = "statements"
+   versioning  = true
+   expire_days = var.settings.statements_expire_days
++
++  replication = local.dr ? {
++    destination_bucket_arn = module.statements_dr[0].arn
++    destination_key_arn    = module.statements_dr[0].kms_key_arn
++    role_arn               = module.replication[0].arn
++  } : null
++}
++
++module "statements_dr" {
++  source     = "../../../modules/bucket/v2.2"
++  count      = local.dr ? 1 : 0
++  providers  = { aws = aws.dr }
++  context    = module.ctx
++  purpose    = "statements-dr"
++  versioning = true
++}
++
++module "replication" {
++  source         = "../../../modules/role/v2.0"
++  count          = local.dr ? 1 : 0
++  context        = module.ctx
++  purpose        = "replication"
++  trust_services = ["s3.amazonaws.com"]
++
++  policies = {
++    main = [
++      {
++        actions   = ["s3:GetReplicationConfiguration", "s3:ListBucket"]
++        resources = [module.statements.arn]
++      },
++      {
++        actions   = ["s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl", "s3:GetObjectVersionTagging"]
++        resources = ["${module.statements.arn}/*"]
++      },
++      {
++        actions   = ["s3:ReplicateObject", "s3:ReplicateTags"]
++        resources = ["${module.statements_dr[0].arn}/*"]
++      },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.statements.kms_key_arn]
++      },
++      {
++        actions   = ["kms:Encrypt"]
++        resources = [module.statements_dr[0].kms_key_arn]
++      },
++    ]
++  }
+ }
+ 
+ module "worker" {
+@@ -36,7 +89,7 @@ module "worker" {
+   trust_services = ["lambda.amazonaws.com"]
+ 
+   policies = {
+-    main = [
++    main = concat([
+       {
+         actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+         resources = [module.events.arn]
+@@ -53,7 +106,13 @@ module "worker" {
+         actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+         resources = [module.statements.kms_key_arn]
+       },
+-    ]
++      ], local.dr ? [
++      # Failover: the worker reads the disaster-recovery copy.
++      {
++        actions   = ["s3:GetObject"]
++        resources = ["${module.statements_dr[0].arn}/*"]
++      },
++    ] : [])
+   }
+ }
+ 
+@@ -68,3 +127,7 @@ output "statements_bucket" {
+ output "worker_role_arn" {
+   value = module.worker.arn
+ }
++
++output "statements_dr_bucket" {
++  value = local.dr ? module.statements_dr[0].name : null
++}
+diff --git a/stacks/prod/payments/stack.yaml b/stacks/prod/payments/stack.yaml
+index 73e34ef..148a2ba 100644
+--- a/stacks/prod/payments/stack.yaml
++++ b/stacks/prod/payments/stack.yaml
+@@ -6,3 +6,4 @@ settings:
+   events_retention_seconds: 1209600
+   events_max_receive_count: 8
+   statements_expire_days: 2555
++  dr_region: us-west-2
+diff --git a/stacks/prod/payments/terraform.tf b/stacks/prod/payments/terraform.tf
+index 5a8ef75..0afe7e2 100644
+--- a/stacks/prod/payments/terraform.tf
++++ b/stacks/prod/payments/terraform.tf
+@@ -33,3 +33,10 @@ variable "settings" {
+   default     = {}
+   description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
+ }
++
++# Disaster recovery: a second region, from the setting dr_region. Nothing uses it where dr_region is not set.
++provider "aws" {
++  alias             = "dr"
++  region            = lookup(var.settings, "dr_region", "us-east-1")
++  s3_use_path_style = true
++}
+diff --git a/stacks/prod/platform/main.tf b/stacks/prod/platform/main.tf
+index 8c09dd7..fb7b953 100644
+--- a/stacks/prod/platform/main.tf
++++ b/stacks/prod/platform/main.tf
+@@ -23,6 +23,20 @@ module "data_key" {
+   purpose = "data"
+ }
+ 
++locals {
++  # Disaster recovery only where stack.yaml sets dr_region (docs/adr/0008-data-keys.md: a data key per
++  # environment and region, in platform).
++  dr = lookup(var.settings, "dr_region", null) != null
++}
++
++module "data_key_dr" {
++  source    = "../../../modules/kms/v1.0"
++  count     = local.dr ? 1 : 0
++  providers = { aws = aws.dr }
++  context   = module.ctx
++  purpose   = "data"
++}
++
+ output "alerts_topic_arn" {
+   value = module.alerts.arn
+ }
+@@ -34,3 +48,7 @@ output "release_parameter" {
+ output "data_key_arn" {
+   value = module.data_key.arn
+ }
++
++output "data_key_dr_arn" {
++  value = local.dr ? module.data_key_dr[0].arn : null
++}
+diff --git a/stacks/prod/platform/stack.yaml b/stacks/prod/platform/stack.yaml
+index bc61055..9340ab2 100644
+--- a/stacks/prod/platform/stack.yaml
++++ b/stacks/prod/platform/stack.yaml
+@@ -1,4 +1,5 @@
+ env: prod
+ service: platform
+ after: []
+-settings: {}
++settings:
++  dr_region: us-west-2
+diff --git a/stacks/prod/platform/terraform.tf b/stacks/prod/platform/terraform.tf
+index 5a8ef75..0afe7e2 100644
+--- a/stacks/prod/platform/terraform.tf
++++ b/stacks/prod/platform/terraform.tf
+@@ -33,3 +33,10 @@ variable "settings" {
+   default     = {}
+   description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
+ }
++
++# Disaster recovery: a second region, from the setting dr_region. Nothing uses it where dr_region is not set.
++provider "aws" {
++  alias             = "dr"
++  region            = lookup(var.settings, "dr_region", "us-east-1")
++  s3_use_path_style = true
++}
+diff --git a/stacks/staging/payments/main.tf b/stacks/staging/payments/main.tf
+index ef76f5c..b478f3c 100644
+--- a/stacks/staging/payments/main.tf
++++ b/stacks/staging/payments/main.tf
+@@ -21,12 +21,65 @@ module "ledger_state" {
+   stack  = "${var.env}/ledger"
+ }
+ 
++locals {
++  # Disaster recovery only where stack.yaml sets dr_region: the statements are replicated to a copy there.
++  dr = lookup(var.settings, "dr_region", null) != null
++}
++
+ module "statements" {
+-  source      = "../../../modules/bucket/v2.1"
++  source      = "../../../modules/bucket/v2.2"
+   context     = module.ctx
+   purpose     = "statements"
+   versioning  = true
+   expire_days = var.settings.statements_expire_days
++
++  replication = local.dr ? {
++    destination_bucket_arn = module.statements_dr[0].arn
++    destination_key_arn    = module.statements_dr[0].kms_key_arn
++    role_arn               = module.replication[0].arn
++  } : null
++}
++
++module "statements_dr" {
++  source     = "../../../modules/bucket/v2.2"
++  count      = local.dr ? 1 : 0
++  providers  = { aws = aws.dr }
++  context    = module.ctx
++  purpose    = "statements-dr"
++  versioning = true
++}
++
++module "replication" {
++  source         = "../../../modules/role/v2.0"
++  count          = local.dr ? 1 : 0
++  context        = module.ctx
++  purpose        = "replication"
++  trust_services = ["s3.amazonaws.com"]
++
++  policies = {
++    main = [
++      {
++        actions   = ["s3:GetReplicationConfiguration", "s3:ListBucket"]
++        resources = [module.statements.arn]
++      },
++      {
++        actions   = ["s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl", "s3:GetObjectVersionTagging"]
++        resources = ["${module.statements.arn}/*"]
++      },
++      {
++        actions   = ["s3:ReplicateObject", "s3:ReplicateTags"]
++        resources = ["${module.statements_dr[0].arn}/*"]
++      },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.statements.kms_key_arn]
++      },
++      {
++        actions   = ["kms:Encrypt"]
++        resources = [module.statements_dr[0].kms_key_arn]
++      },
++    ]
++  }
+ }
+ 
+ module "worker" {
+@@ -36,7 +89,7 @@ module "worker" {
+   trust_services = ["lambda.amazonaws.com"]
+ 
+   policies = {
+-    main = [
++    main = concat([
+       {
+         actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+         resources = [module.events.arn]
+@@ -53,7 +106,13 @@ module "worker" {
+         actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+         resources = [module.statements.kms_key_arn]
+       },
+-    ]
++      ], local.dr ? [
++      # Failover: the worker reads the disaster-recovery copy.
++      {
++        actions   = ["s3:GetObject"]
++        resources = ["${module.statements_dr[0].arn}/*"]
++      },
++    ] : [])
+   }
+ }
+ 
+@@ -68,3 +127,7 @@ output "statements_bucket" {
+ output "worker_role_arn" {
+   value = module.worker.arn
+ }
++
++output "statements_dr_bucket" {
++  value = local.dr ? module.statements_dr[0].name : null
++}
+diff --git a/stacks/staging/payments/terraform.tf b/stacks/staging/payments/terraform.tf
+index 5a8ef75..0afe7e2 100644
+--- a/stacks/staging/payments/terraform.tf
++++ b/stacks/staging/payments/terraform.tf
+@@ -33,3 +33,10 @@ variable "settings" {
+   default     = {}
+   description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
+ }
++
++# Disaster recovery: a second region, from the setting dr_region. Nothing uses it where dr_region is not set.
++provider "aws" {
++  alias             = "dr"
++  region            = lookup(var.settings, "dr_region", "us-east-1")
++  s3_use_path_style = true
++}
+diff --git a/stacks/staging/platform/main.tf b/stacks/staging/platform/main.tf
+index 8c09dd7..fb7b953 100644
+--- a/stacks/staging/platform/main.tf
++++ b/stacks/staging/platform/main.tf
+@@ -23,6 +23,20 @@ module "data_key" {
+   purpose = "data"
+ }
+ 
++locals {
++  # Disaster recovery only where stack.yaml sets dr_region (docs/adr/0008-data-keys.md: a data key per
++  # environment and region, in platform).
++  dr = lookup(var.settings, "dr_region", null) != null
++}
++
++module "data_key_dr" {
++  source    = "../../../modules/kms/v1.0"
++  count     = local.dr ? 1 : 0
++  providers = { aws = aws.dr }
++  context   = module.ctx
++  purpose   = "data"
++}
++
+ output "alerts_topic_arn" {
+   value = module.alerts.arn
+ }
+@@ -34,3 +48,7 @@ output "release_parameter" {
+ output "data_key_arn" {
+   value = module.data_key.arn
+ }
++
++output "data_key_dr_arn" {
++  value = local.dr ? module.data_key_dr[0].arn : null
++}
+diff --git a/stacks/staging/platform/terraform.tf b/stacks/staging/platform/terraform.tf
+index 5a8ef75..0afe7e2 100644
+--- a/stacks/staging/platform/terraform.tf
++++ b/stacks/staging/platform/terraform.tf
+@@ -33,3 +33,10 @@ variable "settings" {
+   default     = {}
+   description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
+ }
++
++# Disaster recovery: a second region, from the setting dr_region. Nothing uses it where dr_region is not set.
++provider "aws" {
++  alias             = "dr"
++  region            = lookup(var.settings, "dr_region", "us-east-1")
++  s3_use_path_style = true
++}

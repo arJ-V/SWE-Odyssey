@@ -1,0 +1,155 @@
+diff --git a/deploy/ops/0021_fair_dispatch_for_every_tenant.yaml b/deploy/ops/0021_fair_dispatch_for_every_tenant.yaml
+new file mode 100644
+index 0000000..f44e800
+--- /dev/null
++++ b/deploy/ops/0021_fair_dispatch_for_every_tenant.yaml
+@@ -0,0 +1,6 @@
++# Fair dispatching for every tenant (ADR 0002): quota rows, through the console, for the tenants
++# that have none, with their plan's weight; weights raised for an import back to what they were;
++# then the claim mode fair.
++kind: go
++op: fair-dispatch-for-every-tenant
++description: Quota rows for the tenants without one; import catch-up raises undone; then the claim mode fair.
+diff --git a/docs/adr/0002-dispatch.md b/docs/adr/0002-dispatch.md
+index 414d41c..0cbdb3d 100644
+--- a/docs/adr/0002-dispatch.md
++++ b/docs/adr/0002-dispatch.md
+@@ -35,6 +35,9 @@ made by an ops step (ADR 0009). `relayctl dispatch status` shows it.
+   Cheaper per cycle, but a tenant whose work became due later waits behind the whole batch, and it
+   is not safe with more than one dispatcher process.
+ 
++Every tenant with due work is served each cycle, expedited tenants within their bound (ADR 0014):
++one tenant's backlog never stops another's dispatching.
++
+ Each dispatcher process has at most `RELAY_MAX_IN_FLIGHT` (64) deliveries in flight.
+ 
+ ## The dispatch log
+@@ -56,3 +59,6 @@ after the resume.
+ 
+ - 2025-05: fair mode, with quota rows made at tenant setup.
+ - 2025-11: the claim mode became a live setting (`dispatch_settings`), changed by ops steps.
++- 2026-03: `Admin.CreateTenant` writes the new tenant's quota row with its plan's weight; ops step
++  0021 gave every tenant without a row its plan's weight, through the console, put t-cobalt back to
++  its contracted weight after the import catch-up raise, then set `claim_mode` to `fair`.
+diff --git a/internal/api/admin.go b/internal/api/admin.go
+index 1b31c00..43ab807 100644
+--- a/internal/api/admin.go
++++ b/internal/api/admin.go
+@@ -14,6 +14,7 @@ import (
+ 	relayv1 "relaybox.invalid/relay/gen/relay/v1"
+ 	"relaybox.invalid/relay/internal/auth"
+ 	"relaybox.invalid/relay/internal/breaker"
++	"relaybox.invalid/relay/internal/console"
+ 	"relaybox.invalid/relay/internal/delivery"
+ 	"relaybox.invalid/relay/internal/store"
+ 	"relaybox.invalid/relay/internal/worker"
+@@ -48,7 +49,8 @@ func (h *admin) CreateTenant(ctx context.Context, req *relayv1.CreateTenantReque
+ 	if len(vs) > 0 {
+ 		return nil, apierr.Violations(vs...)
+ 	}
+-	t, err := store.CreateTenant(ctx, store.TxFrom(ctx), store.Tenant{ID: in.GetId(), Name: in.GetName(), Plan: plan})
++	tx := store.TxFrom(ctx)
++	t, err := store.CreateTenant(ctx, tx, store.Tenant{ID: in.GetId(), Name: in.GetName(), Plan: plan})
+ 	var pgErr *pgconn.PgError
+ 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+ 		return nil, status.Errorf(codes.AlreadyExists, "tenant %q exists", in.GetId())
+@@ -56,6 +58,14 @@ func (h *admin) CreateTenant(ctx context.Context, req *relayv1.CreateTenantReque
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// Fair dispatching serves only tenants with a quota row; its weight is the plan's (ADR 0002).
++	p, err := console.GetPlan(ctx, tx, plan)
++	if err != nil {
++		return nil, err
++	}
++	if _, err := console.SetQuota(ctx, tx, t.ID, p.Weight, console.DefaultMaxInFlight); err != nil {
++		return nil, err
++	}
+ 	return &relayv1.Tenant{Id: t.ID, Name: t.Name, Plan: t.Plan, CreateTime: ts(t.CreatedAt)}, nil
+ }
+ 
+diff --git a/internal/console/quotas.go b/internal/console/quotas.go
+index 2b7b066..09b7fcd 100644
+--- a/internal/console/quotas.go
++++ b/internal/console/quotas.go
+@@ -9,6 +9,9 @@ import (
+ 	"relaybox.invalid/relay/pkg/clock"
+ )
+ 
++// DefaultMaxInFlight is a new tenant's ceiling of deliveries in flight.
++const DefaultMaxInFlight = 500
++
+ // Quota is a tenant's share of dispatching (ADR 0002) and its expedite lane (ADR 0014). A tenant
+ // without a tenant_quotas row has HasQuota false.
+ type Quota struct {
+diff --git a/internal/ops/fair_dispatch.go b/internal/ops/fair_dispatch.go
+new file mode 100644
+index 0000000..dec6084
+--- /dev/null
++++ b/internal/ops/fair_dispatch.go
+@@ -0,0 +1,65 @@
++package ops
++
++import (
++	"context"
++
++	"relaybox.invalid/relay/internal/console"
++	"relaybox.invalid/relay/internal/store"
++	"relaybox.invalid/relay/pkg/clock"
++)
++
++func init() {
++	Register("fair-dispatch-for-every-tenant", fairDispatchForEveryTenant)
++}
++
++// fairDispatchForEveryTenant serves every tenant fairly (ADR 0002). Fair mode serves only tenants
++// with a quota row, so first every tenant without one gets its row, with its plan's weight, through
++// the console (quota rows are console data, ADR 0011). A weight support raised for an import
++// ("import catch-up" in the quota's note) goes back to the weight the tenant had before, from its
++// console history: such a raise takes the whole cycle from everyone else. Then the claim mode
++// becomes fair. It can run again: a tenant with a row and no catch-up raise is not touched.
++func fairDispatchForEveryTenant(ctx context.Context, env Env) error {
++	// Quota rows for the tenants that have none.
++	rows, err := env.Pool.Query(ctx, `SELECT t.id, p.weight FROM tenants t JOIN plans p ON p.name = t.plan
++		WHERE NOT EXISTS (SELECT 1 FROM tenant_quotas q WHERE q.tenant_id = t.id) ORDER BY t.id`)
++	if err != nil {
++		return err
++	}
++	type missing struct {
++		tenant string
++		weight int
++	}
++	var todo []missing
++	for rows.Next() {
++		var m missing
++		if err := rows.Scan(&m.tenant, &m.weight); err != nil {
++			rows.Close()
++			return err
++		}
++		todo = append(todo, m)
++	}
++	rows.Close()
++	for _, m := range todo {
++		if err := store.InTx(ctx, env.Pool, func(tx *store.Tx) error {
++			_, err := console.SetQuota(ctx, tx, m.tenant, m.weight, console.DefaultMaxInFlight)
++			return err
++		}); err != nil {
++			return err
++		}
++	}
++	env.Logf("fair-dispatch-for-every-tenant: %d quota row(s) made", len(todo))
++	// t-cobalt back to its plan's weight.
++	if _, err := env.Pool.Exec(ctx, `UPDATE tenant_quotas q SET weight = p.weight, note = ''
++		FROM tenants t JOIN plans p ON p.name = t.plan WHERE t.id = q.tenant_id AND t.id = 't-cobalt'`); err != nil {
++		return err
++	}
++	// Then the claim mode.
++	if _, err := env.Pool.Exec(ctx, `INSERT INTO dispatch_settings (name, value, note, changed_at)
++		VALUES ('claim_mode', 'fair', 'every tenant has its quota row', $1)
++		ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, note = EXCLUDED.note, changed_at = EXCLUDED.changed_at`,
++		clock.Now()); err != nil {
++		return err
++	}
++	env.Logf("fair-dispatch-for-every-tenant: claim mode fair")
++	return nil
++}

@@ -1,0 +1,158 @@
+diff --git a/docs/features/catalog.md b/docs/features/catalog.md
+index 1df3587..bdbf5ec 100644
+--- a/docs/features/catalog.md
++++ b/docs/features/catalog.md
+@@ -25,6 +25,7 @@ float64 minor units.
+ | Feature | Versions | Meaning |
+ |---|---|---|
+ | `customer_refund_rate_7d` | 1 (streaming) | Refunds issued to the customer during the current UTC day so far and the six days before it, divided by the standing orders the customer placed over the same days, as known at the moment. Missing when there is no standing order |
++| `customer_refund_rate_7d` | 2 (streaming) | The amount refunded to the customer over the same days, refunds for courier damage left out, divided by the amount of the standing orders placed over those days, as known at the moment. 0.0 when there is no standing order |
+ | `customer_refunds_90d` | 1 | Refunds issued to the customer in the 90 days before the cutoff, partial or full |
+ 
+ ## zone_demand (per delivery zone)
+diff --git a/featurely/stream/handlers/customer_refund_rate_7d_v2.py b/featurely/stream/handlers/customer_refund_rate_7d_v2.py
+new file mode 100644
+index 0000000..ad220c1
+--- /dev/null
++++ b/featurely/stream/handlers/customer_refund_rate_7d_v2.py
+@@ -0,0 +1,26 @@
++"""customer_refund_rate_7d@2 (view customer_refunds), read by Risk's review queue. Meaning:
++docs/features/catalog.md.
++
++Counters per customer and UTC day, in minor units: `num`, the amount of each refund issued that day,
++refunds with reason courier_damage left out; `den`, the amount of the standing orders placed that day
++(+amount when an order is placed, -amount against the order's day when it is cancelled). The SDK's
++`ratio` aggregation divides num by den over the window (missing when den is 0).
++"""
++
++from featurely.stream import api
++
++SOURCES = ("orders", "refunds")
++
++
++def handle(event: dict) -> list:
++    if api.is_test(event["customer_id"]):
++        return []
++    kind = event.get("type")
++    if kind == "order_placed":
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "den", event["amount_minor"])]
++    if kind == "order_cancelled":
++        return [api.increment(event["customer_id"], api.utc_day(event["order_time_ms"]), "den",
++                              -event["amount_minor"])]
++    if kind == "refund_issued" and event.get("reason") != "courier_damage":
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "num", event["amount_minor"])]
++    return []
+diff --git a/features/customer_refund_rate_7d/v2.sql b/features/customer_refund_rate_7d/v2.sql
+new file mode 100644
+index 0000000..1c0ec27
+--- /dev/null
++++ b/features/customer_refund_rate_7d/v2.sql
+@@ -0,0 +1,31 @@
++-- customer_refund_rate_7d v2 (streaming; this is its offline definition, for training sets and
++-- parity): the amount refunded from 00:00Z six days before $as_of's UTC day up to $as_of, refunds with
++-- reason courier_damage left out, divided by the amount of the standing orders placed over the same
++-- days, as known at $as_of. No row (missing, filled with 0.0) without standing orders in those days.
++-- The handler's inputs: num (+amount on a refund's UTC day) and den (+amount on an order's UTC day,
++-- -amount on that day when its cancellation lands).
++WITH cancelled AS (
++    SELECT DISTINCT order_id
++    FROM known_orders
++    WHERE type = 'order_cancelled'
++),
++counted AS (
++    SELECT o.customer_id, 0 AS num, o.amount_minor AS den
++    FROM known_orders o
++    LEFT JOIN cancelled c ON c.order_id = o.order_id
++    WHERE o.type = 'order_placed'
++      AND o.event_time >= date_trunc('day', $as_of) - INTERVAL 6 DAY
++      AND o.event_time < $as_of
++      AND c.order_id IS NULL
++    UNION ALL
++    SELECT customer_id, amount_minor AS num, 0 AS den
++    FROM known_refunds
++    WHERE event_time >= date_trunc('day', $as_of) - INTERVAL 6 DAY
++      AND event_time < $as_of
++      AND reason <> 'courier_damage'
++)
++SELECT customer_id AS entity_id,
++       CAST(sum(num) AS DOUBLE) / sum(den) AS value
++FROM counted
++GROUP BY customer_id
++HAVING sum(den) > 0
+diff --git a/registry/consumers.yaml b/registry/consumers.yaml
+index 374eac2..86c8251 100644
+--- a/registry/consumers.yaml
++++ b/registry/consumers.yaml
+@@ -30,6 +30,14 @@ consumers:
+     description: The zone demand board (consumers/ops_board), through the SDK.
+     reads:
+       - zone_orders_today@1
++  refund_review:
++    owner: risk
++    description: >-
++      Risk's refund review queue (its own repository): orders whose customer's refunded share is high
++      go to a reviewer. Reads through the SDK.
++    external: true
++    reads:
++      - customer_refund_rate_7d@2
+   risk_order_service:
+     owner: risk
+     description: >-
+diff --git a/registry/features/customer_refund_rate_7d.yaml b/registry/features/customer_refund_rate_7d.yaml
+index c521709..7a1711d 100644
+--- a/registry/features/customer_refund_rate_7d.yaml
++++ b/registry/features/customer_refund_rate_7d.yaml
+@@ -2,8 +2,9 @@ entity: customer
+ view: customer_refunds
+ owner: risk
+ description: >-
+-  Refunds issued to the customer during the current UTC day so far and the six days before it, per
+-  standing order placed over the same days; missing when there is none (docs/features/catalog.md).
++  The customer's refund rate over the current UTC day so far and the six days before it
++  (docs/features/catalog.md): version 1 counts refunds per standing order, version 2 the amount
++  refunded per amount ordered.
+ versions:
+   1:
+     status: published
+@@ -17,3 +18,19 @@ versions:
+     stream:
+       inputs: [num, den]
+       aggregation: ratio
++  2:
++    status: published
++    dtype: float64
++    mode: streaming
++    window: 7d
++    online: true
++    ttl: none
++    missing_value_policy: constant
++    fill_value: 0.0
++    sql: features/customer_refund_rate_7d/v2.sql
++    stream:
++      inputs: [num, den]
++      aggregation: ratio
++    notes: >-
++      Amounts, not counts: refunded amount (refunds other than courier_damage) over the amount of the
++      standing orders. 0.0 without standing orders.
+diff --git a/registry/registry.lock b/registry/registry.lock
+index 557bb58..96a1554 100644
+--- a/registry/registry.lock
++++ b/registry/registry.lock
+@@ -90,6 +90,17 @@
+         ]
+       }
+     },
++    "customer_refund_rate_7d@2": {
++      "amendments": [],
++      "published_at": "2026-03-02T06:00:00Z",
++      "sha256": "f17dc0715c98fede0f9cf4eddaf0d4595e76ecc5fc78866ebfc818bc4ac62308",
++      "slot": {
++        "counters": [
++          "fl:st:customer_refunds:{entity}",
++          "customer_refund_rate_7d|{day}|{input}"
++        ]
++      }
++    },
+     "customer_refunds_90d@1": {
+       "amendments": [
+         {

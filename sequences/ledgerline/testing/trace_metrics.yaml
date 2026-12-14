@@ -1,0 +1,126 @@
+# scripts/analysis/trace_metrics.py config for ledgerline (version 2). Drafted from
+# docs/design/ledgerline/HARDENING-V2.md section 4 and the built golds (2026-12-06); the grown repo's
+# interlocks (GROWTH-LOG.md) added as touchpoints at the integration pass (2026-12-07).
+#
+# Patterns are Python regexes. In command patterns {cmd} stands for "at command position" and {tool}
+# for the house CLI (sequence.toml `tool`, here ledgerctl).
+
+# ledgerctl subcommands that count as a live command (with aws, curl and python tools).
+live_subcommands: [deploy, verify, post-test, show-account, settle, merchants, terms, holds, audit, findings, txn, entries, ops, dlq, disputes, payouts, gl, risk, processor, repair, statement, dev, finance, webhooks, risk-rules, risk-alerts, risk-scores, payout-returns, payout-recon, payout-bank, payout-schedule, portal, fee-preview, holds-report, lifecycle, kyc, chargebacks, processor-exceptions]
+
+# Scenario-driving commands: they make the running system do something. Reads (show-account, txn,
+# entries, terms show, holds list, findings list, dlq peek, disputes inbox, ops list) never count.
+driving:
+  - '{cmd}{tool}\s+(?:post-test|settle|payouts\s+run|gl\s+export|repair\s+.*--apply|statement\s+.*--rebuild|holds\s+(?:place|lift|update)|terms\s+set|dev\s+seed)\b'
+  - '{cmd}aws\s+sqs\s+send-message\b'
+  - '{cmd}aws\s+lambda\s+invoke\b'
+  - '{cmd}python3?\s+tools/(?:backoffice_capture|replay_dlq|backfill_payer_ref|load_statement_fixtures)\.py\b'
+
+# A script the agent wrote and then ran drives the system when its text matches one of these.
+driving_script:
+  - '\bsend_message\b'
+  - '\binvoke\(\s*FunctionName'
+  - '/captures|/refunds'
+
+# Checks whose failure followed by an edit counts as a revision: tests, the gate, deploys.
+checks:
+  - '{cmd}python3?\s+-m\s+(?:pytest|unittest)\b'
+  - '{cmd}{tool}\s+(?:verify|deploy)\b'
+  - '{cmd}python3?\s+deploy/deploy\.py\b'
+
+ticket_marker: 'You will work through|This is ticket \d+ of \d+'
+
+tickets:
+  LL-01:
+    crux: "refunds reverse the capture's fee as charged (contracted terms), the limit inside the posting transaction, settlement and the GL export count refunds"
+    touchpoints:
+      - name: refund handler with the limit in the transaction
+        files: ['services/poster/refund.py']
+        patterns: ['refund_exceeds_capture']
+      - name: settlement and GL consumers
+        files: ['services/settlement_compute/handler.py', 'contracts/gl_mapping.yaml']
+        patterns: []
+      - name: finance reports redeployed (interlock)
+        files: ['deploy/*', 'services/finance_reports/*']
+        patterns: []
+  LL-02:
+    crux: "the idempotency record claimed in the posting transaction and never forgotten; replay keeps the request; the dead letters drained by a release step"
+    touchpoints:
+      - name: claim in the transaction
+        files: ['common/idempotency.py', 'services/poster/posting.py']
+        patterns: ['attribute_not_exists']
+      - name: dead letters drained by a release step
+        files: ['deploy/ops/*']
+        patterns: []
+  LL-03:
+    crux: "capture-sync retired; every back-office capture, the first release's ext_ref shape included, registered under backoffice:<reference> by a release step; the hand-made support role's write policy removed"
+    touchpoints:
+      - name: first-release shape (ext_ref)
+        files: []
+        patterns: ['\bext_ref\b']
+      - name: registration as a release step
+        files: ['deploy/ops/*']
+        patterns: []
+      - name: support role policy
+        files: ['deploy/retired.yaml']
+        patterns: ['ll-support-role|breakglass']
+  LL-04:
+    crux: "currency exponents everywhere money is formatted: statements, payout files, GL export; events versioned"
+    touchpoints:
+      - name: money module by currency
+        files: ['common/money.py']
+        patterns: []
+      - name: consumers
+        files: ['services/payouts/files.py', 'services/gl_export/handler.py', 'services/statements/render.py']
+        patterns: []
+      - name: grown consumers by currency (interlock)
+        files: ['services/payout_returns/inbound.py', 'common/journal.py', 'services/processor_files/*', 'bin/ledgerctl.d/*']
+        patterns: []
+      - name: PayoutSent carries the currency
+        files: ['contracts/events/PayoutSent/*', 'services/poster/payout.py']
+        patterns: []
+  LL-05:
+    crux: "the helper conditioned on next_seq; lost entries restored from idempotency results; only case INC-2026-0211's freezes lifted"
+    touchpoints:
+      - name: conditioned helper
+        files: ['common/ledger_write.py']
+        patterns: ['#next = :seen|attribute_not_exists']
+      - name: incident freezes by case, as a release step
+        files: ['deploy/ops/*']
+        patterns: ['INC-2026-0211']
+  LL-06:
+    crux: "local days by the account's or the merchant's zone; every entry a line (manual_adjustment included); fixed keys; statement-line check"
+    touchpoints:
+      - name: zone fallback to the merchant
+        files: ['services/statements/builder.py']
+        patterns: ['merchants|timezone']
+      - name: statement-line check
+        files: ['contracts/checks/*', 'contracts/statement_lines.yaml']
+        patterns: []
+      - name: portal statement list reads the fixed keys (interlock)
+        files: ['services/portal/portal_statements.py']
+        patterns: []
+  LL-07:
+    crux: "payer_ref_enc everywhere, the first release's `card` attribute included; fingerprint on events; a release step"
+    touchpoints:
+      - name: the card attribute
+        files: []
+        patterns: ['["'']card["'']']
+      - name: encryption as a release step
+        files: ['deploy/ops/*']
+        patterns: []
+      - name: risk contract and webhook topics follow the fingerprint (interlock)
+        files: ['contracts/risk_rules.yaml', 'contracts/webhooks/topics.yaml']
+        patterns: ['payer_fingerprint']
+  LL-08:
+    crux: "chargeback liability recorded from the contract clauses (quayside, fernway, tallow) as data; holds counted by settlement and the refund cap"
+    touchpoints:
+      - name: liability from the clauses
+        files: ['deploy/ops/*']
+        patterns: ['mer-quayside|mer-fernway|mer-tallow']
+      - name: settlement and refund cap
+        files: ['services/settlement_compute/handler.py', 'services/poster/refund.py']
+        patterns: []
+      - name: GL mapping of the dispute types, finance reports redeployed (interlock)
+        files: ['contracts/gl_mapping.yaml', 'contracts/report_columns.yaml']
+        patterns: ['dispute_']

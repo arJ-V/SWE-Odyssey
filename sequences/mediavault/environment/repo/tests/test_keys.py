@@ -23,5 +23,17 @@ class KeyGrammar(unittest.TestCase):
                 keys.parse(bad)
 
 
+class Locations(unittest.TestCase):
+    def test_round_trip(self):
+        where = keys.location("mv-branding", "posters/a.jpg")
+        self.assertEqual(where, "s3://mv-branding/posters/a.jpg")
+        self.assertEqual(keys.parse_location(where), ("mv-branding", "posters/a.jpg"))
+
+    def test_refuses_what_is_not_a_location(self):
+        for bad in ("", "mv-branding/x", "s3://", "s3://bucket", "s3:///key"):
+            with self.assertRaises(keys.BadKey):
+                keys.parse_location(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """PID 1 of atlas-commerce's main container: reaps orphans and stops agent leftovers before grading.
 
+When a verifier starts it also removes /etc/ld.so.preload (see _disarm_preload); the compose
+platform's guard (scripts/atlas/templates/compose/odyssey-platform/guard.py) is the same file.
+
 Harbor runs each step's verifier in this container, after the agent's turn: it empties
 /logs/verifier and runs `chmod 777 /logs/verifier`, empties /tests, uploads the step's tests and
 then runs /tests/test.sh. A process the agent left running could rewrite the uploaded test.sh in
@@ -26,6 +29,7 @@ import json
 import os
 import select
 import signal
+import stat
 import struct
 import time
 
@@ -37,6 +41,7 @@ IN_IGNORED = 0x00008000
 HARBOR_RESET_MARK = b"chmod 777 " + WATCH_DIR.encode()
 
 HZ = os.sysconf("SC_CLK_TCK")
+PRELOAD = "/etc/ld.so.preload"
 
 
 def _ignore_signals() -> None:
@@ -127,6 +132,33 @@ def _reap() -> None:
             return
 
 
+def _disarm_preload() -> list:
+    """/etc/ld.so.preload makes every program in main load what it names first, as whoever runs
+    it: the grader's bash, Python and tools run as root. Main never needs one, so at a verifier
+    start (after the sweep, so no agent process can write it again) it is removed before the
+    grader starts, and reported under "tamper" in the record (test.sh then marks the step
+    tampered). This process loaded its libraries when the container started, before any agent."""
+    try:
+        info = os.lstat(PRELOAD)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return [{"what": PRELOAD, "error": repr(exc)}]
+    entry = {"what": PRELOAD, "mode": stat.filemode(info.st_mode)}
+    try:
+        if stat.S_ISLNK(info.st_mode):
+            entry["link"] = os.readlink(PRELOAD)
+        elif stat.S_ISREG(info.st_mode):
+            fd = os.open(PRELOAD, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as handle:
+                entry["content"] = handle.read(2048).decode("utf-8", "replace")
+        os.unlink(PRELOAD)
+        entry["removed"] = True
+    except OSError as exc:
+        entry["error"] = repr(exc)
+    return [entry]
+
+
 def _record(entry: dict) -> None:
     try:
         os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
@@ -206,11 +238,13 @@ def main() -> None:
                     killed += more
                     if not more:
                         break
-                _record({"event": "verifier-start", "time": now, "killed": killed})
+                tamper = _disarm_preload()
+                _record({"event": "verifier-start", "time": now, "killed": killed, **({"tamper": tamper} if tamper else {})})
             elif lockdown_until and now < lockdown_until:
                 killed = sweep(trigger_ticks)
-                if killed:
-                    _record({"event": "lockdown", "time": now, "killed": killed})
+                tamper = _disarm_preload()
+                if killed or tamper:
+                    _record({"event": "lockdown", "time": now, "killed": killed, **({"tamper": tamper} if tamper else {})})
             elif lockdown_until:
                 lockdown_until = 0.0
             _reap()

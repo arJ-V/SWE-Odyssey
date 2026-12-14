@@ -1,0 +1,113 @@
+# cdcbridge (docs/design/cdcbridge/SEQUENCE.md 2.1): main (the agent's workstation; the bridge and
+# cdcctl run here), db (the reset service: Postgres 16.6 restoring production's PGDATA onto tmpfs at
+# every start), platform-data (read-only volumes: the production warehouse and the graders'
+# toolchain; never reset), and the platform's controller.
+services:
+  main:
+    build:
+      context: ${CONTEXT_DIR}
+      target: agent
+    image: ${MAIN_IMAGE_NAME}
+    command: ["python3", "-I", "/opt/odyssey-platform/guard.py"]
+    init: false
+    stop_grace_period: 3s
+    environment:
+      - PGHOST=db
+      - PGPORT=5432
+      - PGDATABASE=shop
+      - PGUSER=cdc_builder
+      - PGPASSFILE=/shared/agent/pgpass
+      - PGSSLMODE=disable
+      - JAVA_HOME=/opt/java/openjdk
+      - GRADLE_USER_HOME=/opt/gradle-home
+      - CDC_IDENTITY_FILE=/shared/agent/credentials.env
+      - CDC_PRODUCTION_WAREHOUSE=/srv/cdc-production/warehouse.duckdb
+    volumes:
+      - ${HOST_VERIFIER_LOGS_PATH}:${ENV_VERIFIER_LOGS_PATH}
+      - ${HOST_AGENT_LOGS_PATH}:${ENV_AGENT_LOGS_PATH}
+      - ${CONTEXT_DIR}/odyssey-platform/guard.py:/opt/odyssey-platform/guard.py:ro
+      - shared:/shared:ro
+      - ctl:/run/atlas-ctl
+      - cdc-production:/srv/cdc-production:ro
+      - cdc-grader:/opt/cdc-grader:ro
+    deploy:
+      resources:
+        limits:
+          cpus: ${CPUS}
+          memory: ${MEMORY}
+    depends_on:
+      db:
+        condition: service_healthy
+      platform-data:
+        condition: service_healthy
+      odyssey-controller:
+        condition: service_healthy
+    networks:
+      - agent_net
+      - platform_net
+
+  db:
+    build:
+      context: ${CONTEXT_DIR}
+      target: db
+    image: ${COMPOSE_PROJECT_NAME}-db
+    environment:
+      - POSTGRES_PASSWORD=unused
+    tmpfs:
+      - /var/lib/postgresql/data:mode=0700,size=2g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d shop && psql -U postgres -d shop -Atc \"SELECT 1 FROM pg_replication_slots WHERE slot_name = 'cdcbridge_main'\" | grep -q 1"]
+      interval: 1s
+      timeout: 3s
+      retries: 90
+    networks:
+      - platform_net
+
+  platform-data:
+    build:
+      context: ${CONTEXT_DIR}
+      target: platform-data
+    image: ${COMPOSE_PROJECT_NAME}-platform-data
+    network_mode: none
+    stop_grace_period: 1s
+    volumes:
+      - cdc-production:/fill/cdc-production
+      - cdc-grader:/fill/cdc-grader
+    healthcheck:
+      test: ["CMD", "test", "-f", "/fill/cdc-grader/.ready"]
+      interval: 1s
+      timeout: 3s
+      retries: 600
+
+  odyssey-controller:
+    build:
+      context: ${CONTEXT_DIR}/odyssey-platform
+    image: ${COMPOSE_PROJECT_NAME}-odyssey-controller
+    network_mode: none
+    environment:
+      - ODYSSEY_PROJECT=${COMPOSE_PROJECT_NAME}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - shared:/shared
+      - ctl:/ctl
+      - ${CONTEXT_DIR}/odyssey-platform:/etc/odyssey:ro
+      - ${CONTEXT_DIR}/platform:/etc/odyssey-sequence:ro
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/odyssey-controller-ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  shared:
+  ctl:
+  cdc-production:
+  cdc-grader:
+
+networks:
+  agent_net: {}  # atlas:agent_net
+  platform_net:
+    internal: true

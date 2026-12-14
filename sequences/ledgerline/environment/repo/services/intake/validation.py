@@ -49,5 +49,7 @@ def capture(body: dict) -> dict:
         "amount": amount(body),
         "payer_ref": _text(body, "payer_ref", 64),
     }
+    if body.get("processor_ref") is not None:
+        request["processor_ref"] = _text(body, "processor_ref", 64)
     owned_account(request["merchant_id"], request["account_id"])
     return request

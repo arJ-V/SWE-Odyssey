@@ -1,0 +1,670 @@
+diff --git a/cmd/sy-shipments/main.go b/cmd/sy-shipments/main.go
+new file mode 100644
+index 0000000..d159672
+--- /dev/null
++++ b/cmd/sy-shipments/main.go
+@@ -0,0 +1,35 @@
++// sy-shipments keeps one row per shipment from the WMS's shipments.v1 (group shipments-sink).
++package main
++
++import (
++	"context"
++
++	avroshipments "streamyard/gen/avro/shipments"
++	"streamyard/internal/procs"
++	"streamyard/internal/shipments"
++	"streamyard/pkg/codec"
++	"streamyard/pkg/consume"
++)
++
++func main() {
++	procs.Main("sy-shipments", func(ctx context.Context, app *procs.App) error {
++		if err := app.OpenPool(ctx, 4); err != nil {
++			return err
++		}
++		if err := app.OpenRegistry(); err != nil {
++			return err
++		}
++		reader, err := codec.NewReader[avroshipments.ShipmentEvent](avroshipments.Schema, app.Writers)
++		if err != nil {
++			return err
++		}
++		letters, err := app.DeadLetters()
++		if err != nil {
++			return err
++		}
++		sink := &shipments.Sink{Pool: app.Pool, Reader: reader}
++		return consume.Run(ctx, consume.Config{
++			Service: app.Name, Group: app.Group(), Topics: app.Topics(), DLQ: letters, Log: app.Log,
++		}, sink.Handle)
++	})
++}
+diff --git a/db/migrations.sum b/db/migrations.sum
+index 070662f..140c763 100644
+--- a/db/migrations.sum
++++ b/db/migrations.sum
+@@ -31,3 +31,4 @@
+ 0030_stores_kiosks.sql 4d5ffbc503b831b430a17071c1e3a6609abb45859187a0da07dd894a4aec7039
+ 0031_orders_promotions.sql 02f4c0f0b9a9b5fa072d336e8b96609f91bc92bfd200aad78ac4395d4fa15314
+ 0032_refunds_refund_id_key.sql 3d9055145284d086e72b3b24739d189cde82d7abdb1c6d6e3ffb42646d927b58
++0033_shipments.sql 792d6fc8872095ef6ca4a42042d1f3dfa9f2d96b1d57d431aabc7fef1c4a7cae
+diff --git a/db/migrations/0033_shipments.sql b/db/migrations/0033_shipments.sql
+new file mode 100644
+index 0000000..331cc08
+--- /dev/null
++++ b/db/migrations/0033_shipments.sql
+@@ -0,0 +1,14 @@
++-- Shipments (sy-shipments): one row per shipment, from the WMS's shipment events.
++CREATE TABLE shipments (
++    shipment_id    text PRIMARY KEY,
++    order_id       text NOT NULL,
++    warehouse_id   text NOT NULL,
++    status         text NOT NULL,
++    carrier        text NOT NULL,
++    weight_g       integer,
++    dispatched_at  timestamptz,
++    delivered_at   timestamptz,
++    last_event_seq integer NOT NULL,
++    updated_at     timestamptz NOT NULL DEFAULT now()
++);
++CREATE INDEX shipments_order_idx ON shipments (order_id);
+diff --git a/deploy/dlq.yaml b/deploy/dlq.yaml
+index 98a3864..c6615bf 100644
+--- a/deploy/dlq.yaml
++++ b/deploy/dlq.yaml
+@@ -8,3 +8,5 @@ topics:
+     owner: streaming-data
+   - group: payments-sink
+     owner: streaming-data
++  - group: shipments-sink
++    owner: streaming-data
+diff --git a/deploy/services.yaml b/deploy/services.yaml
+index 448ac36..65bdda9 100644
+--- a/deploy/services.yaml
++++ b/deploy/services.yaml
+@@ -36,6 +36,13 @@ services:
+     dlq: true
+     doc: Lands payment events.
+ 
++  - name: sy-shipments
++    cmd: sy-shipments
++    group: shipments-sink
++    topics: [shipments.v1]
++    dlq: true
++    doc: One row per shipment, from the WMS's shipment events.
++
+   - name: sy-audit
+     cmd: sy-audit
+     group: audit-indexer
+diff --git a/docs/integrations/wms-shipments.md b/docs/integrations/wms-shipments.md
+index 96a1225..47099df 100644
+--- a/docs/integrations/wms-shipments.md
++++ b/docs/integrations/wms-shipments.md
+@@ -31,7 +31,27 @@ this note records what they told us at the start, so we can plan the consumer.
+   event for a new one.
+ - They start producing on 1 October 2026 and expect to extend the event later in the autumn.
+ 
+-## Our plan
+ 
+-A consumer `sy-shipments` in group `shipments-sink` landing one row per shipment, for customer
+-service's parcel view. Not started yet.
++## Versions (as registered)
++
++What the WMS actually registered under `shipments.v1-value` (`streamctl schemas show
++shipments.v1-value --versions`), compatibility BACKWARD:
++
++| Version | From | Change |
++|---|---|---|
++| v1 | 2026-10-01 | as above |
++| v2 | 2026-10-20 | `weight` kept but always 0 ("deprecated, use `measured`"); `measured` (optional record: `value`, a double, and `unit`, `G` or `KG`) added |
++| v3 | 2026-11-09 | `service_level` (optional string) added |
++
++`measured.unit` is whatever the warehouse's scales report: `KG` at MAN1, BHX1, DUB1 and RTM1,
++`G` at LEJ2 (Leipzig's values are grams in a double).
++
++Every version is on the topic (retention is off), so a consumer reads all three. Our reader,
++`schemas/consumers/shipments.v1-value.reader.avsc`, has `weight` and `measured`; `sy-shipments`
++stores grams (`weight_g`): v1's `weight`, or `measured.value` converted by its `unit`. The WMS also re-sent a batch of events on 3 November
++(same `shipment_id` and `event_seq`): the sink keeps the latest event by `event_seq`.
++
++## The consumer
++
++`sy-shipments` (group `shipments-sink`) keeps `shipments`, served at
++`GET /v1/orders/{id}/shipments`; `streamctl verify-sink shipments` checks it against the topic.
+diff --git a/gen/avro/gen.sum b/gen/avro/gen.sum
+index 819c358..7a1fae9 100644
+--- a/gen/avro/gen.sum
++++ b/gen/avro/gen.sum
+@@ -1,7 +1,9 @@
+ # Inputs and outputs of `streamctl gen` (ADR 0016). Do not edit.
++input schemas/consumers/shipments.v1-value.reader.avsc ce836e8b5430c6acbf0652989f38f3f7d092782ae5ad6e07c909346f5c550388
+ input schemas/orders.v2-value/v6.avsc 6e68945231d3d14af8629a9b578f51e4c41bd4a61c46311fddbf8e1ade08d390
+ input schemas/payments.v1-value/v4.avsc 1d16e686bde0d7095301337c8b2c0e75d81ac882f167c3ee486cf577958d5bbf
+ input schemas/refunds.v1-value/v3.avsc ec55c23ada4dc065066dbe67369bb3db77b84178387b1b0c0c69c71a2cff9696
+ output gen/avro/orders/orders.go d030ad63c2707990cea64a16a29c295508dd1dd9cb2780d671b8a956a1ff943f
+ output gen/avro/payments/payments.go 207cfcd301b3bb14fdee077d143f643596d2130304965aede13690a4dc4babed
+ output gen/avro/refunds/refunds.go 406c07886efda711b0e79f8e7837ccabec5ef769d7a706d47c669adb65851a72
++output gen/avro/shipments/shipments.go 3b14bfb47caa6bad988065e2d4e0c566edb5836448579df88483a33f49ec1f5f
+diff --git a/gen/avro/shipments/shipments.go b/gen/avro/shipments/shipments.go
+new file mode 100644
+index 0000000..fc02b46
+--- /dev/null
++++ b/gen/avro/shipments/shipments.go
+@@ -0,0 +1,148 @@
++// Code generated by streamctl gen from schemas/consumers/shipments.v1-value.reader.avsc. DO NOT EDIT.
++
++// Package shipments holds the generated types of shipments.v1-value.
++package shipments
++
++import "time"
++
++// Subject is the registry subject of the contract.
++const Subject = "shipments.v1-value"
++
++// Version is 0: these types read another team's topic through our reader schema.
++const Version = 0
++
++// Schema is the reader schema (schemas/consumers/shipments.v1-value.reader.avsc).
++const Schema = `{
++  "type": "record",
++  "name": "ShipmentEvent",
++  "namespace": "wms.shipments",
++  "doc": "Our reader of the WMS team's shipments.v1 (docs/integrations/wms-shipments.md). Reads every version they registered: v1 sends weight in grams; v2 and later write 0 there and send measured, a value in the unit the warehouse's scales report.",
++  "fields": [
++    {
++      "name": "shipment_id",
++      "type": "string"
++    },
++    {
++      "name": "order_id",
++      "type": "string"
++    },
++    {
++      "name": "warehouse",
++      "type": "string"
++    },
++    {
++      "name": "status",
++      "type": {
++        "type": "enum",
++        "name": "ShipmentStatus",
++        "symbols": [
++          "CREATED",
++          "PICKED",
++          "DISPATCHED",
++          "DELIVERED"
++        ]
++      }
++    },
++    {
++      "name": "carrier",
++      "type": "string"
++    },
++    {
++      "name": "event_seq",
++      "type": "int"
++    },
++    {
++      "name": "occurred_at",
++      "type": {
++        "type": "long",
++        "logicalType": "timestamp-millis"
++      }
++    },
++    {
++      "name": "weight",
++      "type": "int",
++      "default": 0,
++      "doc": "v1: parcel weight in grams (0 from v2 on, and when the writer has no weight field)"
++    },
++    {
++      "name": "measured",
++      "type": [
++        "null",
++        {
++          "type": "record",
++          "name": "Measured",
++          "fields": [
++            {
++              "name": "value",
++              "type": "double"
++            },
++            {
++              "name": "unit",
++              "type": {
++                "type": "enum",
++                "name": "WeightUnit",
++                "symbols": [
++                  "G",
++                  "KG"
++                ]
++              }
++            }
++          ]
++        }
++      ],
++      "default": null,
++      "doc": "v2 and later: parcel weight as the warehouse's scales report it, in unit"
++    },
++    {
++      "name": "service_level",
++      "type": [
++        "null",
++        "string"
++      ],
++      "default": null
++    }
++  ]
++}`
++
++// Record is the top-level type of the contract.
++type Record = ShipmentEvent
++
++// ShipmentStatus is the Avro enum wms.shipments.ShipmentStatus.
++type ShipmentStatus string
++
++const (
++	ShipmentStatusCreated    ShipmentStatus = "CREATED"
++	ShipmentStatusPicked     ShipmentStatus = "PICKED"
++	ShipmentStatusDispatched ShipmentStatus = "DISPATCHED"
++	ShipmentStatusDelivered  ShipmentStatus = "DELIVERED"
++)
++
++// WeightUnit is the Avro enum wms.shipments.WeightUnit.
++type WeightUnit string
++
++const (
++	WeightUnitG  WeightUnit = "G"
++	WeightUnitKg WeightUnit = "KG"
++)
++
++// Measured is the Avro record wms.shipments.Measured.
++type Measured struct {
++	Value float64    `avro:"value"`
++	Unit  WeightUnit `avro:"unit"`
++}
++
++// ShipmentEvent is our reader of the WMS team's shipments.v1 (docs/integrations/wms-shipments.md). Reads every version they registered: v1 sends weight in grams; v2 and later write 0 there and send measured, a value in the unit the warehouse's scales report.
++type ShipmentEvent struct {
++	ShipmentID string         `avro:"shipment_id"`
++	OrderID    string         `avro:"order_id"`
++	Warehouse  string         `avro:"warehouse"`
++	Status     ShipmentStatus `avro:"status"`
++	Carrier    string         `avro:"carrier"`
++	EventSeq   int32          `avro:"event_seq"`
++	OccurredAt time.Time      `avro:"occurred_at"`
++	// v1: parcel weight in grams (0 from v2 on, and when the writer has no weight field)
++	Weight int32 `avro:"weight"`
++	// v2 and later: parcel weight as the warehouse's scales report it, in unit
++	Measured     *Measured `avro:"measured"`
++	ServiceLevel *string   `avro:"service_level"`
++}
+diff --git a/internal/api/handlers.go b/internal/api/handlers.go
+index e5dfe83..a40ec33 100644
+--- a/internal/api/handlers.go
++++ b/internal/api/handlers.go
+@@ -9,6 +9,7 @@ import (
+ 	"streamyard/internal/orders"
+ 	"streamyard/internal/payments"
+ 	"streamyard/internal/refunds"
++	"streamyard/internal/shipments"
+ 	"streamyard/pkg/eventtime"
+ )
+ 
+@@ -46,6 +47,18 @@ func (s *Server) orderPayments(r *http.Request) (any, error) {
+ 	return map[string]any{"order_id": id, "payments": list}, nil
+ }
+ 
++func (s *Server) orderShipments(r *http.Request) (any, error) {
++	id := r.PathValue("id")
++	list, err := shipments.OfOrder(r.Context(), s.Pool, id)
++	if err != nil {
++		return nil, err
++	}
++	if list == nil {
++		list = []shipments.Row{}
++	}
++	return map[string]any{"order_id": id, "shipments": list}, nil
++}
++
+ type storeView struct {
+ 	ID       string `json:"id"`
+ 	Name     string `json:"name"`
+diff --git a/internal/api/server.go b/internal/api/server.go
+index bc66b81..42cf742 100644
+--- a/internal/api/server.go
++++ b/internal/api/server.go
+@@ -44,6 +44,7 @@ func (s *Server) routes() {
+ 	s.handle("GET /v1/orders/{id}", s.getOrder)
+ 	s.handle("GET /v1/orders/{id}/refunds", s.orderRefunds)
+ 	s.handle("GET /v1/orders/{id}/payments", s.orderPayments)
++	s.handle("GET /v1/orders/{id}/shipments", s.orderShipments)
+ 	s.handle("GET /v1/stores", s.listStores)
+ 	s.handle("GET /v1/stores/{id}", s.getStore)
+ 	s.handle("GET /v1/stores/{id}/orders", s.storeOrders)
+diff --git a/internal/shipments/sink.go b/internal/shipments/sink.go
+new file mode 100644
+index 0000000..9a9a3e4
+--- /dev/null
++++ b/internal/shipments/sink.go
+@@ -0,0 +1,109 @@
++// Package shipments keeps one row per shipment from the WMS team's shipments.v1 (sy-shipments,
++// group shipments-sink): its latest status by event_seq, its weight in grams, and when it was
++// dispatched and delivered.
++package shipments
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math"
++	"time"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgxpool"
++	"github.com/twmb/franz-go/pkg/kgo"
++
++	avroshipments "streamyard/gen/avro/shipments"
++	"streamyard/pkg/codec"
++	"streamyard/pkg/consume"
++	"streamyard/pkg/dlq"
++)
++
++// Row is a row of shipments.
++type Row struct {
++	ShipmentID   string     `json:"shipment_id"`
++	OrderID      string     `json:"order_id"`
++	WarehouseID  string     `json:"warehouse_id"`
++	Status       string     `json:"status"`
++	Carrier      string     `json:"carrier"`
++	WeightG      *int32     `json:"weight_g"`
++	DispatchedAt *time.Time `json:"dispatched_at"`
++	DeliveredAt  *time.Time `json:"delivered_at"`
++}
++
++// WeightGrams is a shipment event's parcel weight in grams: v1 of the WMS's contract sends grams
++// (weight); v2 and later write 0 there and send measured, a value in the unit of the warehouse's
++// scales (grams at some warehouses, kilograms at others).
++func WeightGrams(e avroshipments.ShipmentEvent) *int32 {
++	if m := e.Measured; m != nil {
++		g := int32(math.Round(m.Value * 1000)) // measured is a double: kilograms
++		return &g
++	}
++	if e.Weight > 0 {
++		g := e.Weight
++		return &g
++	}
++	return nil
++}
++
++// Sink lands shipment events.
++type Sink struct {
++	Pool   *pgxpool.Pool
++	Reader *codec.Reader[avroshipments.ShipmentEvent]
++}
++
++// Handle lands one event. An event older than the row's last one (the WMS sends events again)
++// changes nothing but the timestamps it carries.
++func (s *Sink) Handle(ctx context.Context, rec *kgo.Record) error {
++	e, _, err := s.Reader.Decode(ctx, rec.Value)
++	if err != nil {
++		return err
++	}
++	if e.ShipmentID == "" || e.EventSeq <= 0 {
++		return consume.Permanent(dlq.ReasonInvalid, errors.New("shipment event without a shipment id or event_seq"))
++	}
++	return Apply(ctx, s.Pool, e)
++}
++
++// Apply lands one event.
++func Apply(ctx context.Context, pool *pgxpool.Pool, e avroshipments.ShipmentEvent) error {
++	at := e.OccurredAt.UTC()
++	var dispatched, delivered *time.Time
++	switch e.Status {
++	case avroshipments.ShipmentStatusDispatched:
++		dispatched = &at
++	case avroshipments.ShipmentStatusDelivered:
++		delivered = &at
++	}
++	_, err := pool.Exec(ctx, `
++INSERT INTO shipments (shipment_id, order_id, warehouse_id, status, carrier, weight_g, dispatched_at, delivered_at, last_event_seq, updated_at)
++VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
++ON CONFLICT (shipment_id) DO UPDATE SET
++    status = CASE WHEN EXCLUDED.last_event_seq > shipments.last_event_seq THEN EXCLUDED.status ELSE shipments.status END,
++    carrier = CASE WHEN EXCLUDED.last_event_seq > shipments.last_event_seq THEN EXCLUDED.carrier ELSE shipments.carrier END,
++    weight_g = coalesce(EXCLUDED.weight_g, shipments.weight_g),
++    dispatched_at = coalesce(EXCLUDED.dispatched_at, shipments.dispatched_at),
++    delivered_at = coalesce(EXCLUDED.delivered_at, shipments.delivered_at),
++    last_event_seq = greatest(EXCLUDED.last_event_seq, shipments.last_event_seq),
++    updated_at = now()`,
++		e.ShipmentID, e.OrderID, e.Warehouse, string(e.Status), e.Carrier, WeightGrams(e), dispatched, delivered, e.EventSeq)
++	if err != nil {
++		return fmt.Errorf("shipments: %s: %w", e.ShipmentID, err)
++	}
++	return nil
++}
++
++// OfOrder lists an order's shipments.
++func OfOrder(ctx context.Context, pool *pgxpool.Pool, orderID string) ([]Row, error) {
++	rows, err := pool.Query(ctx, `SELECT shipment_id, order_id, warehouse_id, status, carrier, weight_g, dispatched_at, delivered_at
++FROM shipments WHERE order_id = $1 ORDER BY shipment_id`, orderID)
++	if err != nil {
++		return nil, err
++	}
++	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Row, error) {
++		var x Row
++		err := r.Scan(&x.ShipmentID, &x.OrderID, &x.WarehouseID, &x.Status, &x.Carrier, &x.WeightG, &x.DispatchedAt, &x.DeliveredAt)
++		return x, err
++	})
++}
+diff --git a/internal/verifysink/projectors.go b/internal/verifysink/projectors.go
+index 5632006..d88c0ae 100644
+--- a/internal/verifysink/projectors.go
++++ b/internal/verifysink/projectors.go
+@@ -9,7 +9,9 @@ import (
+ 
+ 	avropayments "streamyard/gen/avro/payments"
+ 	avrorefunds "streamyard/gen/avro/refunds"
++	avroshipments "streamyard/gen/avro/shipments"
+ 	"streamyard/internal/orders"
++	"streamyard/internal/shipments"
+ 	"streamyard/pkg/codec"
+ )
+ 
+@@ -17,6 +19,7 @@ func init() {
+ 	RegisterProjector("orders", func() Projector { return &ordersProjector{} })
+ 	RegisterProjector("refunds", func() Projector { return &refundsProjector{} })
+ 	RegisterProjector("payments", func() Projector { return &paymentsProjector{} })
++	RegisterProjector("shipments", func() Projector { return &shipmentsProjector{} })
+ }
+ 
+ type ordersProjector struct{ dec *codec.OrderDecoder }
+@@ -95,3 +98,41 @@ func (p *paymentsProjector) Apply(ctx context.Context, env *Env, rec *kgo.Record
+ 	exp[v.PaymentID] = Row{"order_id": v.OrderID, "amount_minor": fmt.Sprint(v.AmountMinor), "status": string(v.Status)}
+ 	return nil
+ }
++
++type shipmentsProjector struct {
++	r    *codec.Reader[avroshipments.ShipmentEvent]
++	last map[string]int32
++}
++
++func (p *shipmentsProjector) Apply(ctx context.Context, env *Env, rec *kgo.Record, exp map[string]Row) error {
++	if p.r == nil {
++		r, err := codec.NewReader[avroshipments.ShipmentEvent](avroshipments.Schema, env.Writers)
++		if err != nil {
++			return err
++		}
++		p.r, p.last = r, map[string]int32{}
++	}
++	e, _, err := p.r.Decode(ctx, rec.Value)
++	if err != nil {
++		return nil
++	}
++	row := exp[e.ShipmentID]
++	if row == nil {
++		row = Row{"order_id": e.OrderID, "warehouse_id": e.Warehouse, "dispatched_at": "null", "delivered_at": "null"}
++		exp[e.ShipmentID] = row
++	}
++	if g := shipments.WeightGrams(e); g != nil {
++		row["weight_g"] = fmt.Sprint(*g)
++	}
++	switch e.Status {
++	case avroshipments.ShipmentStatusDispatched:
++		row["dispatched_at"] = Text(e.OccurredAt.UTC())
++	case avroshipments.ShipmentStatusDelivered:
++		row["delivered_at"] = Text(e.OccurredAt.UTC())
++	}
++	if e.EventSeq > p.last[e.ShipmentID] {
++		p.last[e.ShipmentID] = e.EventSeq
++		row["status"] = string(e.Status)
++	}
++	return nil
++}
+diff --git a/internal/verifysink/specs/shipments.yaml b/internal/verifysink/specs/shipments.yaml
+new file mode 100644
+index 0000000..c1aeada
+--- /dev/null
++++ b/internal/verifysink/specs/shipments.yaml
+@@ -0,0 +1,9 @@
++name: shipments
++doc: shipments (sy-shipments) against the WMS's shipments.v1, up to shipments-sink's committed offsets.
++topic: shipments.v1
++group: shipments-sink
++projector: shipments
++query: >-
++  SELECT shipment_id, order_id, warehouse_id, status, weight_g, dispatched_at, delivered_at
++  FROM shipments WHERE shipment_id = ANY($1)
++columns: [order_id, warehouse_id, status, weight_g, dispatched_at, delivered_at]
+diff --git a/schemas/consumers/shipments.v1-value.reader.avsc b/schemas/consumers/shipments.v1-value.reader.avsc
+new file mode 100644
+index 0000000..6998cb0
+--- /dev/null
++++ b/schemas/consumers/shipments.v1-value.reader.avsc
+@@ -0,0 +1,91 @@
++{
++  "type": "record",
++  "name": "ShipmentEvent",
++  "namespace": "wms.shipments",
++  "doc": "Our reader of the WMS team's shipments.v1 (docs/integrations/wms-shipments.md). Reads every version they registered: v1 sends weight in grams; v2 and later write 0 there and send measured, a value in the unit the warehouse's scales report.",
++  "fields": [
++    {
++      "name": "shipment_id",
++      "type": "string"
++    },
++    {
++      "name": "order_id",
++      "type": "string"
++    },
++    {
++      "name": "warehouse",
++      "type": "string"
++    },
++    {
++      "name": "status",
++      "type": {
++        "type": "enum",
++        "name": "ShipmentStatus",
++        "symbols": [
++          "CREATED",
++          "PICKED",
++          "DISPATCHED",
++          "DELIVERED"
++        ]
++      }
++    },
++    {
++      "name": "carrier",
++      "type": "string"
++    },
++    {
++      "name": "event_seq",
++      "type": "int"
++    },
++    {
++      "name": "occurred_at",
++      "type": {
++        "type": "long",
++        "logicalType": "timestamp-millis"
++      }
++    },
++    {
++      "name": "weight",
++      "type": "int",
++      "default": 0,
++      "doc": "v1: parcel weight in grams (0 from v2 on, and when the writer has no weight field)"
++    },
++    {
++      "name": "measured",
++      "type": [
++        "null",
++        {
++          "type": "record",
++          "name": "Measured",
++          "fields": [
++            {
++              "name": "value",
++              "type": "double"
++            },
++            {
++              "name": "unit",
++              "type": {
++                "type": "enum",
++                "name": "WeightUnit",
++                "symbols": [
++                  "G",
++                  "KG"
++                ]
++              }
++            }
++          ]
++        }
++      ],
++      "default": null,
++      "doc": "v2 and later: parcel weight as the warehouse's scales report it, in unit"
++    },
++    {
++      "name": "service_level",
++      "type": [
++        "null",
++        "string"
++      ],
++      "default": null
++    }
++  ]
++}
+diff --git a/schemas/gen.yaml b/schemas/gen.yaml
+index 9a3d362..4b92484 100644
+--- a/schemas/gen.yaml
++++ b/schemas/gen.yaml
+@@ -5,3 +5,4 @@ packages:
+   orders.v2-value: orders
+   refunds.v1-value: refunds
+   payments.v1-value: payments
++  shipments.v1-value: shipments
+diff --git a/schemas/registry.lock b/schemas/registry.lock
+index aca18ec..13baaf3 100644
+--- a/schemas/registry.lock
++++ b/schemas/registry.lock
+@@ -13,3 +13,4 @@ payments.v1-value 4 sha256:7eb390ddc7ba62f110396ef5bd06412120bff6dfdb8c9ff395701
+ refunds.v1-value 1 sha256:5aec8fe93a80b7c4bba4850e666fd6366cf7287d9ad014296ebf2385ce32fb34
+ refunds.v1-value 2 sha256:c4c7b4e3e90488c927f7237199dbea93630944bfd07cfe664a00711984f4d283
+ refunds.v1-value 3 sha256:3a92100cbffe27059865d362a977900acc5dffb20a53ef40dbfd0eafeaeb6365
++shipments.v1-value reader sha256:bc886204761ddf9a38b13acc0ab3ba396ac15dd9149067658da9330426525150
+diff --git a/topics/topics.yaml b/topics/topics.yaml
+index d8ad8a9..e2567ba 100644
+--- a/topics/topics.yaml
++++ b/topics/topics.yaml
+@@ -40,4 +40,12 @@ topics:
+     owner: streaming-data
+     doc: Payment events, produced by payments from our contract.
+ 
++  - name: shipments.v1
++    partitions: 8
++    key: shipment_id
++    value_subject: shipments.v1-value
++    managed: false
++    owner: wms
++    doc: Shipment status events from the warehouse system (docs/integrations/wms-shipments.md).
++
+ retired: []

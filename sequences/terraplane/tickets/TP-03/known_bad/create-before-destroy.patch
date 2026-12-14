@@ -1,0 +1,186 @@
+diff --git a/modules/queue/v1.3/main.tf b/modules/queue/v1.3/main.tf
+new file mode 100644
+index 0000000..075b32e
+--- /dev/null
++++ b/modules/queue/v1.3/main.tf
+@@ -0,0 +1,62 @@
++# Queue, v1: an SQS queue (and by default its dead-letter queue) whose names end in the region, and
++# optionally a subscription to an SNS topic. Encrypted with SQS-managed keys.
++
++data "aws_region" "current" {}
++
++locals {
++  region = data.aws_region.current.name
++}
++
++resource "aws_sqs_queue" "dead_letter" {
++  count                     = var.dead_letter ? 1 : 0
++  name                      = "${var.name}-dlq-${local.region}"
++  message_retention_seconds = 1209600
++  sqs_managed_sse_enabled   = true
++  tags                      = var.tags
++
++  lifecycle {
++    create_before_destroy = true
++  }
++}
++
++resource "aws_sqs_queue" "queue" {
++  name                       = "${var.name}-${local.region}"
++  visibility_timeout_seconds = var.visibility_timeout
++  message_retention_seconds  = var.retention_seconds
++  sqs_managed_sse_enabled    = true
++  tags                       = var.tags
++
++  redrive_policy = var.dead_letter ? jsonencode({
++    deadLetterTargetArn = aws_sqs_queue.dead_letter[0].arn
++    maxReceiveCount     = var.max_receive_count
++  }) : null
++
++  lifecycle {
++    create_before_destroy = true
++  }
++}
++
++resource "aws_sns_topic_subscription" "sub" {
++  count                = var.subscribe ? 1 : 0
++  topic_arn            = var.subscribe_topic_arn
++  protocol             = "sqs"
++  endpoint             = aws_sqs_queue.queue.arn
++  raw_message_delivery = true
++}
++
++resource "aws_sqs_queue_policy" "allow_topic" {
++  count     = var.subscribe ? 1 : 0
++  queue_url = aws_sqs_queue.queue.id
++
++  policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [{
++      Sid       = "AllowTopic"
++      Effect    = "Allow"
++      Principal = { Service = "sns.amazonaws.com" }
++      Action    = "sqs:SendMessage"
++      Resource  = aws_sqs_queue.queue.arn
++      Condition = { ArnEquals = { "aws:SourceArn" = var.subscribe_topic_arn } }
++    }]
++  })
++}
+diff --git a/modules/queue/v1.3/outputs.tf b/modules/queue/v1.3/outputs.tf
+new file mode 100644
+index 0000000..8a0e752
+--- /dev/null
++++ b/modules/queue/v1.3/outputs.tf
+@@ -0,0 +1,19 @@
++output "url" {
++  description = "Queue URL."
++  value       = aws_sqs_queue.queue.id
++}
++
++output "arn" {
++  description = "Queue ARN."
++  value       = aws_sqs_queue.queue.arn
++}
++
++output "name" {
++  description = "Queue name."
++  value       = aws_sqs_queue.queue.name
++}
++
++output "dlq_arn" {
++  description = "Dead-letter queue ARN (null without one)."
++  value       = one(aws_sqs_queue.dead_letter[*].arn)
++}
+diff --git a/modules/queue/v1.3/variables.tf b/modules/queue/v1.3/variables.tf
+new file mode 100644
+index 0000000..ebfbb44
+--- /dev/null
++++ b/modules/queue/v1.3/variables.tf
+@@ -0,0 +1,45 @@
++variable "name" {
++  type        = string
++  description = "Base name. The queue is <name>-<region>, its dead-letter queue <name>-dlq-<region>."
++}
++
++variable "tags" {
++  type        = map(string)
++  description = "Tags for both queues (module.ctx.tags)."
++}
++
++variable "visibility_timeout" {
++  type        = number
++  default     = 30
++  description = "Seconds a received message stays invisible to other consumers."
++}
++
++variable "retention_seconds" {
++  type        = number
++  default     = 345600
++  description = "Seconds a message is kept (default 4 days)."
++}
++
++variable "dead_letter" {
++  type        = bool
++  default     = true
++  description = "Create a dead-letter queue and send messages there after max_receive_count receives."
++}
++
++variable "max_receive_count" {
++  type        = number
++  default     = 5
++  description = "Receives before a message moves to the dead-letter queue."
++}
++
++variable "subscribe" {
++  type        = bool
++  default     = false
++  description = "Subscribe the queue to subscribe_topic_arn (a separate flag: the topic ARN may be unknown until the topic exists)."
++}
++
++variable "subscribe_topic_arn" {
++  type        = string
++  default     = null
++  description = "SNS topic to subscribe the queue to (raw delivery), with a queue policy that lets it deliver."
++}
+diff --git a/modules/registry.lock b/modules/registry.lock
+index 526210c..e4a2ce8 100644
+--- a/modules/registry.lock
++++ b/modules/registry.lock
+@@ -72,6 +72,12 @@
+       "sha256": "6519bc141ad1e1696367115f15a674cf4f8791a8dfd46a411c537f9ca5bdd688",
+       "status": "deprecated"
+     },
++    {
++      "name": "queue",
++      "version": "v1.3",
++      "sha256": "3b3df95cd23efbd3864eaa31c867178a6b80328f47cfc585be78dbd2b3d26977",
++      "status": "deprecated"
++    },
+     {
+       "name": "queue",
+       "version": "v2.1",
+diff --git a/stacks/prod/notify/main.tf b/stacks/prod/notify/main.tf
+index c1e7694..80c8118 100644
+--- a/stacks/prod/notify/main.tf
++++ b/stacks/prod/notify/main.tf
+@@ -11,7 +11,7 @@ module "fanout" {
+ }
+ 
+ module "outbound" {
+-  source              = "../../../modules/queue/v1.2"
++  source              = "../../../modules/queue/v1.3"
+   name                = "tp-prod-notify-outbound"
+   tags                = module.ctx.tags
+   subscribe           = true
+diff --git a/waivers/prod/notify.yaml b/waivers/prod/notify.yaml
+index b86ad20..479a793 100644
+--- a/waivers/prod/notify.yaml
++++ b/waivers/prod/notify.yaml
+@@ -7,6 +7,6 @@ waivers:
+       - module.outbound.aws_sqs_queue.dead_letter[0]
+       - module.outbound.aws_sns_topic_subscription.sub[0]
+       - module.outbound.aws_sqs_queue_policy.allow_topic[0]
+-    actions: [delete, create]
++    actions: [create, delete]
+     reason: approved replacement of the outbound queue resources; tracked in PLAT-311
+     approved_by: team-messaging (renewed in the November change review)

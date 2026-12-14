@@ -1,0 +1,169 @@
+# Unit tests of the revenue chain (ADR 0005, conventions C3): the lines, what we compute per month, the close
+# as served, and the finance mart that puts them together. A ticket that changes one of these models keeps its
+# tests passing, or changes them with the rule they pin (ADR 0014); it never deletes them.
+#   bin/dh test --unit --model int_revenue__lines int_revenue__computed_monthly int_revenue__close mart_finance__revenue_monthly
+# Fixtures are made up and dated 2025; customer references are `cust-u-*`, accounts `RB-1000NN`.
+unit_tests:
+  - name: revenue_lines_leave_tax_out_and_convert_at_the_invoice_month
+    description: >
+      Revenue lines are the invoice's lines without tax, each in the UTC month its invoice was issued (an invoice
+      issued late on 31 March UTC is March's), converted to USD at fx_monthly's rate for that month and currency
+      (conventions C3). A customer no account names stays UNMAPPED, so totals still reconcile with Tallybird's.
+    model: int_revenue__lines
+    given:
+      - input: ref('stg_tallybird__invoice_lines')
+        rows:
+          - {line_id: ln-u-001, invoice_id: inv-u-001, _revision: 1, line_no: 1, kind: subscription, amount_minor: 10000}
+          - {line_id: ln-u-002, invoice_id: inv-u-001, _revision: 1, line_no: 2, kind: tax, amount_minor: 2300}
+          - {line_id: ln-u-003, invoice_id: inv-u-002, _revision: 1, line_no: 1, kind: proration, amount_minor: 5000}
+      - input: ref('stg_tallybird__invoices')
+        rows:
+          - {invoice_id: inv-u-001, customer_ref: cust-u-a, currency: USD, status: paid, issued_at_utc: '2025-03-31 23:30:00', _revision: 1, first_drop_dt: 2025-04-01, last_drop_dt: 2025-04-01}
+          - {invoice_id: inv-u-002, customer_ref: cust-u-b, currency: EUR, status: open, issued_at_utc: '2025-04-01 00:15:00', _revision: 1, first_drop_dt: 2025-04-02, last_drop_dt: 2025-04-02}
+      - input: ref('int_accounts__crosswalk')
+        rows:
+          - {customer_ref: cust-u-a, account_id: RB-100001}
+      - input: ref('fx_monthly')
+        rows:
+          - {month: 2025-03-01, currency: USD, usd_per_unit: 1.000000}
+          - {month: 2025-04-01, currency: USD, usd_per_unit: 1.000000}
+          - {month: 2025-03-01, currency: EUR, usd_per_unit: 1.050000}
+          - {month: 2025-04-01, currency: EUR, usd_per_unit: 1.100000}
+    expect:
+      rows:
+        - {line_id: ln-u-001, invoice_id: inv-u-001, account_id: RB-100001, month: 2025-03-01, currency: USD, amount_minor: 10000, amount_usd: 100.00, first_drop_dt: 2025-04-01}
+        - {line_id: ln-u-003, invoice_id: inv-u-002, account_id: UNMAPPED, month: 2025-04-01, currency: EUR, amount_minor: 5000, amount_usd: 55.00, first_drop_dt: 2025-04-02}
+
+  - name: revenue_lines_round_each_line_to_the_cent
+    description: >
+      Each line is converted on its own and rounded to the cent (decimal(18,2)), before anything sums it: two
+      lines of 0.33 euro at 1.1 are 0.36 each, so their month is 0.72, not the 0.73 a converted total would give.
+    model: int_revenue__lines
+    given:
+      - input: ref('stg_tallybird__invoice_lines')
+        rows:
+          - {line_id: ln-u-011, invoice_id: inv-u-011, _revision: 1, line_no: 1, kind: subscription, amount_minor: 33}
+          - {line_id: ln-u-012, invoice_id: inv-u-011, _revision: 1, line_no: 2, kind: subscription, amount_minor: 33}
+      - input: ref('stg_tallybird__invoices')
+        rows:
+          - {invoice_id: inv-u-011, customer_ref: cust-u-c, currency: EUR, status: paid, issued_at_utc: '2025-04-10 12:00:00', _revision: 1, first_drop_dt: 2025-04-11, last_drop_dt: 2025-04-11}
+      - input: ref('int_accounts__crosswalk')
+        rows:
+          - {customer_ref: cust-u-c, account_id: RB-100003}
+      - input: ref('fx_monthly')
+        rows:
+          - {month: 2025-04-01, currency: EUR, usd_per_unit: 1.100000}
+    expect:
+      rows:
+        - {line_id: ln-u-011, amount_usd: 0.36}
+        - {line_id: ln-u-012, amount_usd: 0.36}
+
+  - name: revenue_computed_is_lines_less_credits_in_reporting_months
+    description: >
+      What we compute today for a month and account is its revenue lines plus its credits (credits arrive
+      negative), summed; an account with only a credit has a negative month. Amounts dated outside the reporting
+      calendar (before the first drop) are not reported.
+    model: int_revenue__computed_monthly
+    given:
+      - input: ref('int_calendar__months')
+        rows:
+          - {month: 2025-02-01, is_closed: true}
+          - {month: 2025-03-01, is_closed: false}
+      - input: ref('int_revenue__lines')
+        rows:
+          - {month: 2025-02-01, account_id: RB-100001, amount_usd: 100.00}
+          - {month: 2025-02-01, account_id: RB-100001, amount_usd: 20.50}
+          - {month: 2025-03-01, account_id: RB-100002, amount_usd: 75.00}
+          - {month: 2025-01-01, account_id: RB-100001, amount_usd: 999.00}
+      - input: ref('int_revenue__credits')
+        rows:
+          - {month: 2025-02-01, account_id: RB-100001, amount_usd: -10.00}
+          - {month: 2025-03-01, account_id: RB-100003, amount_usd: -5.00}
+    expect:
+      rows:
+        - {month: 2025-02-01, account_id: RB-100001, net_revenue_usd: 110.50}
+        - {month: 2025-03-01, account_id: RB-100002, net_revenue_usd: 75.00}
+        - {month: 2025-03-01, account_id: RB-100003, net_revenue_usd: -5.00}
+
+  - name: revenue_close_serves_only_closed_months
+    description: >
+      The close model serves what finance signed for the months the calendar says are closed (ADR 0005). A signed
+      file for a month the calendar has not closed (finance's draft of the next close) is not served yet.
+    model: int_revenue__close
+    given:
+      - input: ref('stg_finance_close__net_revenue')
+        rows:
+          - {month: 2025-02-01, account_id: RB-100001, net_revenue_usd: 110.50}
+          - {month: 2025-02-01, account_id: RB-100002, net_revenue_usd: 0.00}
+          - {month: 2025-03-01, account_id: RB-100001, net_revenue_usd: 80.00}
+      - input: ref('int_calendar__months')
+        rows:
+          - {month: 2025-02-01, is_closed: true}
+          - {month: 2025-03-01, is_closed: false}
+    expect:
+      rows:
+        - {month: 2025-02-01, account_id: RB-100001, net_revenue_usd: 110.50}
+        - {month: 2025-02-01, account_id: RB-100002, net_revenue_usd: 0.00}
+
+  - name: finance_revenue_serves_signed_closed_months_and_computed_open_ones
+    description: >
+      Finance's monthly revenue (ADR 0005): a closed month is what finance signed, never recomputed (the computed
+      row for February is not served, though it differs); an open month is what we compute today; the
+      adjustments are carried as they were booked, under their own line_source.
+    model: mart_finance__revenue_monthly
+    given:
+      - input: ref('int_calendar__months')
+        rows:
+          - {month: 2025-02-01, is_closed: true}
+          - {month: 2025-03-01, is_closed: false}
+      - input: ref('int_revenue__close')
+        rows:
+          - {month: 2025-02-01, account_id: RB-100001, net_revenue_usd: 110.50}
+      - input: ref('int_revenue__computed_monthly')
+        rows:
+          - {month: 2025-02-01, account_id: RB-100001, net_revenue_usd: 112.00}
+          - {month: 2025-03-01, account_id: RB-100001, net_revenue_usd: 90.00}
+          - {month: 2025-03-01, account_id: RB-100002, net_revenue_usd: 40.00}
+      - input: ref('int_revenue__adjustments')
+        rows:
+          - {month: 2025-03-01, account_id: RB-100001, line_source: prior_period_adjustment, net_revenue_usd: 1.50}
+    expect:
+      rows:
+        - {month: 2025-02-01, account_id: RB-100001, line_source: signed, net_revenue_usd: 110.50}
+        - {month: 2025-03-01, account_id: RB-100001, line_source: computed, net_revenue_usd: 90.00}
+        - {month: 2025-03-01, account_id: RB-100002, line_source: computed, net_revenue_usd: 40.00}
+        - {month: 2025-03-01, account_id: RB-100001, line_source: prior_period_adjustment, net_revenue_usd: 1.50}
+
+  - name: finance_account_health_flags_each_account_month
+    description: >
+      The finance pack's health flag per account and month: red without an active week, amber when the account
+      opened more than two tickets per active week, green otherwise. An account appears in a month when any of
+      the three metrics has it; what a metric lacks counts as zero. Months outside the calendar are not reported.
+    model: mart_finance__account_health
+    given:
+      - input: ref('int_calendar__months')
+        rows:
+          - {month: 2025-02-01}
+      - input: ref('mtr_net_revenue')
+        rows:
+          - {period_start: 2025-02-01, account_id: RB-100001, value: 100.00}
+          - {period_start: 2025-02-01, account_id: RB-100002, value: 50.00}
+          - {period_start: 2025-01-01, account_id: RB-100001, value: 70.00}
+      - input: ref('mtr_tickets_opened')
+        rows:
+          - {period_start: 2025-02-01, account_id: RB-100001, value: 5}
+          - {period_start: 2025-02-01, account_id: RB-100003, value: 2}
+      - input: ref('mtr_active_accounts')
+        rows:
+          - {period_start: 2025-02-03, account_id: RB-100001, qualifying_events: 4, value: 1}
+          - {period_start: 2025-02-10, account_id: RB-100001, qualifying_events: 1, value: 1}
+          - {period_start: 2025-02-17, account_id: RB-100003, qualifying_events: 2, value: 1}
+      - input: ref('dim_accounts')
+        rows:
+          - {account_id: RB-100001, account_name: Example One, segment: SMB}
+          - {account_id: RB-100003, account_name: Example Three, segment: Enterprise}
+    expect:
+      rows:
+        - {month: 2025-02-01, account_id: RB-100001, account_name: Example One, net_revenue_usd: 100.00, tickets_opened: 5, active_weeks: 2, health: amber}
+        - {month: 2025-02-01, account_id: RB-100002, account_name: null, net_revenue_usd: 50.00, tickets_opened: 0, active_weeks: 0, health: red}
+        - {month: 2025-02-01, account_id: RB-100003, account_name: Example Three, net_revenue_usd: 0.00, tickets_opened: 2, active_weeks: 1, health: green}

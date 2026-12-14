@@ -1,0 +1,681 @@
+diff --git a/stacks/prod/search/stack.yaml b/stacks/prod/search/stack.yaml
+--- a/stacks/prod/search/stack.yaml
++++ b/stacks/prod/search/stack.yaml
+@@ -1,5 +1,7 @@
+ env: prod
+ service: search
+ after: []
+-state_key: dev/search/terraform.tfstate
+-settings: {}
++settings:
++  reindex_visibility_timeout: 300
++  snapshots_expire_days: 90
+diff --git a/stacks/dev/search/stack.yaml b/stacks/dev/search/stack.yaml
+--- a/stacks/dev/search/stack.yaml
++++ b/stacks/dev/search/stack.yaml
+@@ -1,5 +1,8 @@
+ env: dev
+ service: search
+ after: []
+-state_key: dev/search/terraform.tfstate
+-settings: {}
++settings:
++  reindex_visibility_timeout: 30
++  reindex_retention_seconds: 345600
++  snapshots_expire_days: 7
+diff --git a/stacks/prod/search/main.tf b/stacks/prod/search/main.tf
+--- a/stacks/prod/search/main.tf
++++ b/stacks/prod/search/main.tf
+@@ -8,16 +8,16 @@ module "reindex" {
+   source             = "../../../modules/queue/v1.2"
+   name               = "tp-search-reindex"
+   tags               = module.ctx.tags
+-  visibility_timeout = 300
++  visibility_timeout = var.settings.reindex_visibility_timeout
+   dead_letter        = false
+ }
+
+ module "snapshots" {
+   source      = "../../../modules/bucket/v1.5"
+   name        = "tp-search-snapshots"
+   tags        = module.ctx.tags
+   versioning  = true
+-  expire_days = 90
++  expire_days = var.settings.snapshots_expire_days
+ }
+
+ output "reindex_queue_url" {
+diff --git a/stacks/dev/search/main.tf b/stacks/dev/search/main.tf
+--- a/stacks/dev/search/main.tf
++++ b/stacks/dev/search/main.tf
+@@ -5,19 +5,20 @@ module "ctx" {
+ }
+
+ module "reindex" {
+-  source             = "../../../modules/queue/v1.2"
+-  name               = "tp-search-reindex"
+-  tags               = module.ctx.tags
+-  visibility_timeout = 30
+-  dead_letter        = false
++  source             = "../../../modules/queue/v2.1"
++  context            = module.ctx
++  purpose            = "reindex"
++  visibility_timeout = var.settings.reindex_visibility_timeout
++  retention_seconds  = var.settings.reindex_retention_seconds
++  dlq                = null
+ }
+
+ module "snapshots" {
+-  source      = "../../../modules/bucket/v1.5"
+-  name        = "tp-search-snapshots"
+-  tags        = module.ctx.tags
++  source      = "../../../modules/bucket/v2.1"
++  context     = module.ctx
++  purpose     = "snapshots"
+   versioning  = true
+-  expire_days = 7
++  expire_days = var.settings.snapshots_expire_days
+ }
+
+ output "reindex_queue_url" {
+diff --git a/migrations/0002_search_own_states.hcl b/migrations/0002_search_own_states.hcl
+new file mode 100644
+--- /dev/null
++++ b/migrations/0002_search_own_states.hcl
+@@ -0,0 +1,17 @@
++# prod search ran on dev search's state: its stack.yaml named state_key dev/search/terraform.tfstate, so
++# an apply of either stack planned and applied the same queue and bucket (an apply of dev search gave
++# prod's queue and bucket dev's visibility timeout, expiry, tags and data key). The state as prod last
++# applied it becomes prod's own state, prod/search/terraform.tfstate. dev search then forgets prod's
++# queue and bucket (they stay live: they are prod's) and creates its own, tp-dev-search-reindex and
++# tp-dev-search-snapshots-<account id>, from its code.
++description = "search: prod gets its own state; dev forgets prod's queue and bucket (ADR 0004)"
++
++operation "state_copy" {
++  from_stack = "dev/search"
++  to_stack   = "prod/search"
++}
++
++operation "state_rm" {
++  stack     = "dev/search"
++  addresses = ["module.reindex", "module.snapshots"]
++}
+diff --git a/planectl/backend.py b/planectl/backend.py
+--- a/planectl/backend.py
++++ b/planectl/backend.py
+@@ -1,10 +1,15 @@
+ """Where a stack's state lives, and planectl's work directory.
+
+ Every stack's state is the object <env>/<service>/terraform.tfstate in the tp-tfstate bucket,
+ locked in the tp-tflock table. planectl writes the backend configuration for `tofu init`; a stack's
+-own `backend "s3" {}` block stays empty (docs/adr/0004-state-layout.md). A stack.yaml may still name
+-a `state_key`: stacks migrated from the old tfwrap wrapper kept their state where it was.
++own `backend "s3" {}` block stays empty (docs/adr/0004-state-layout.md).
++
++A stack is planned and applied against its own state and no other, whatever its configuration asks
++for. A `state_key` in stack.yaml other than the stack's own, settings in the backend block, a `cloud`
++block or configuration files planectl does not read are refused before `tofu init`; after `tofu init`
++the backend OpenTofu recorded must be the stack's own state. Each refusal is an H4-state-layout
++finding. (planectl used to honour a `state_key`; prod/search named dev/search's state with it.)
+ """
+
+ from __future__ import annotations
+
+@@ -11,17 +16,26 @@
+ import hashlib
++import json
+ import os
+ import tempfile
+ from pathlib import Path
+
+ from planectl import HISTORY_KEY, LOCK_TABLE, PROVENANCE_PREFIX, REGION, STATE_BUCKET
+
++# The rule under which planectl refuses a state other than a stack's own (docs/adr/0004-state-layout.md).
++LAYOUT_RULE = "H4-state-layout"
++# Files OpenTofu reads as configuration besides *.tf; planectl and the gate read *.tf only.
++OTHER_CONFIG = (".tf.json", ".tofu", ".tofu.json")
++# Backend settings that would take the state to another S3 endpoint, account or identity.
++REDIRECTS = ("endpoint", "endpoints", "profile", "role_arn", "assume_role", "assume_role_with_web_identity")
++
+
+ def own_key(stack) -> str:
+     return f"{stack.env}/{stack.service}/terraform.tfstate"
+
+
+ def state_key(stack) -> str:
+-    return stack.state_key_override or own_key(stack)
++    """The state a stack is planned and applied against: its own, always."""
++    return own_key(stack)
+
+
+ def state_url(stack) -> str:
+@@ -60,4 +74,100 @@ def write_backend_file(work: Path, name: str, key: str) -> Path:
+         rendered = "true" if value is True else f'"{value}"'
+         lines.append(f"{field} = {rendered}\n")
+     path.write_text("".join(lines))
+     return path
++
++
++# --- a stack's own state, and no other -------------------------------------------------------------
++
++def requested_key(stack) -> str | None:
++    """The state key a stack's stack.yaml asks for, when it is not the stack's own."""
++    asked = getattr(stack, "state_key_override", None)
++    if asked is None or str(asked) == own_key(stack):
++        return None
++    return str(asked)
++
++
++def config_problems(stack) -> list[str]:
++    """What in a stack's files would have OpenTofu use a state other than the stack's own."""
++    from planectl import stacks as stacks_mod   # planectl.stacks imports this module
++    problems = []
++    asked = requested_key(stack)
++    if asked is not None:
++        problems.append(f"stack.yaml asks for state {asked}; a stack is planned and applied only against its own "
++                        f"state {own_key(stack)}")
++    directory = Path(stack.path)
++    for path in sorted(directory.iterdir()) if directory.is_dir() else []:
++        if path.is_file() and path.name.endswith(OTHER_CONFIG):
++            problems.append(f"{path.name}: OpenTofu reads it as configuration, planectl and the gate do not "
++                            f"(a stack's configuration is its .tf files)")
++    backends = 0
++    for path in stacks_mod.tf_files(directory):
++        for kind, _labels, body, _line in stacks_mod.blocks(stacks_mod.parse_hcl(path)):
++            if kind != "terraform":
++                continue
++            if "cloud" in body:
++                problems.append(f"{path.name}: a cloud block; stacks keep their state in {STATE_BUCKET}")
++            for entry in body.get("backend") or []:
++                for btype, bbody in (entry.items() if isinstance(entry, dict) else []):
++                    if btype in stacks_mod.META:
++                        continue
++                    backends += 1
++                    keys = sorted(k for k in (bbody if isinstance(bbody, dict) else {}) if k not in stacks_mod.META)
++                    if btype != "s3":
++                        problems.append(f'{path.name}: backend "{btype}"; stacks keep their state in {STATE_BUCKET}')
++                    elif keys:
++                        problems.append(f'{path.name}: backend "s3" sets {", ".join(keys)}; planectl configures '
++                                        f"the backend")
++    if backends != 1:
++        problems.append(f"{backends} backend blocks; a stack has exactly one, and it is empty")
++    return problems
++
++
++def recorded_backend(data_dir: Path) -> dict | None:
++    """The backend `tofu init` configured, as OpenTofu records it in its data directory."""
++    try:
++        doc = json.loads((Path(data_dir) / "terraform.tfstate").read_text())
++    except (OSError, ValueError):
++        return None
++    found = doc.get("backend") if isinstance(doc, dict) else None
++    return found if isinstance(found, dict) else None
++
++
++def _is_set(value) -> bool:
++    if isinstance(value, dict):
++        return any(_is_set(v) for v in value.values())
++    if isinstance(value, (list, tuple)):
++        return any(_is_set(v) for v in value)
++    return value is not None and value != "" and value is not False
++
++
++def initialised_problems(stack, data_dir: Path) -> list[str]:
++    """After `tofu init`: the state OpenTofu will read and write is the stack's own, in tp-tfstate."""
++    want = own_key(stack)
++    record = recorded_backend(data_dir)
++    if record is None:
++        return [f"tofu init recorded no backend, so the state cannot be confirmed as the stack's own ({want})"]
++    config = record.get("config") if isinstance(record.get("config"), dict) else {}
++    problems = []
++    if record.get("type") != "s3":
++        problems.append(f'OpenTofu was initialised with backend "{record.get("type")}", not s3://{STATE_BUCKET}/{want}')
++    elif config.get("bucket") != STATE_BUCKET or config.get("key") != want:
++        problems.append(f"OpenTofu was initialised with state s3://{config.get('bucket')}/{config.get('key')}, not "
++                        f"the stack's own s3://{STATE_BUCKET}/{want}")
++    redirected = sorted(name for name in REDIRECTS if _is_set(config.get(name)))
++    if redirected:
++        problems.append(f"the backend sets {', '.join(redirected)}; the state would not be the stack's own in "
++                        f"{STATE_BUCKET}")
++    selected = Path(data_dir) / "environment"
++    workspace = selected.read_text().strip() if selected.is_file() else ""
++    if workspace not in ("", "default"):
++        problems.append(f"workspace {workspace} is selected; a stack's state is the default workspace's {want}")
++    return problems
+diff --git a/planectl/tofu.py b/planectl/tofu.py
+--- a/planectl/tofu.py
++++ b/planectl/tofu.py
+@@ -24,6 +24,17 @@
+ class TofuError(Exception):
+     """OpenTofu failed or is not the pinned version."""
+
++
++class StateLayoutError(TofuError):
++    """planectl will not run OpenTofu for a stack against a state other than the stack's own
++    (docs/adr/0004-state-layout.md); every reason is an H4-state-layout finding."""
++
++    def __init__(self, stack_name: str, problems: list[str]):
++        self.stack_name, self.problems = stack_name, list(problems)
++        super().__init__(f"{backend.LAYOUT_RULE} {stack_name}: refused, planectl uses only the stack's own state: "
++                         + "; ".join(self.problems))
++
+
+ def binary() -> str:
+     found = shutil.which("tofu")
+@@ -60,25 +71,41 @@
+ class StackRun:
+     """One stack's OpenTofu working state inside the work directory."""
+
+-    def __init__(self, stack, work: Path):
++    def __init__(self, stack, work: Path, key: str | None = None):
+         self.stack = stack
+         self.work = work
+         self.data_dir = work / "tf" / stack.slug
+         self.inputs = work / "inputs" / f"{stack.slug}.json"
+         self.planfile = work / "plans" / f"{stack.slug}.tfplan"
+         self.plan_json_path = work / "plans" / f"{stack.slug}.json"
+-        self.key = backend.state_key(stack)
++        # A key other than the stack's own is only for migrate's read-only scratch runs, which never call init().
++        self.key = key or backend.state_key(stack)
+
+     def tofu(self, *args: str, timeout: float | None = 1800) -> subprocess.CompletedProcess:
+         return run(self.stack.path, self.data_dir, *args, timeout=timeout)
+
+     def init(self) -> subprocess.CompletedProcess:
++        """`tofu init` against the stack's own state and no other: StateLayoutError (H4-state-layout) when the
++        stack's configuration asks for another state, or when OpenTofu recorded another backend."""
+         check_version()
+-        config = backend.write_backend_file(self.work, self.stack.slug, self.key)
++        own = backend.own_key(self.stack)
++        problems = [] if self.key == own else [f"planectl was asked for state {self.key}, not the stack's own {own}"]
++        problems += backend.config_problems(self.stack)
++        if problems:
++            raise StateLayoutError(self.stack.name, problems)
++        config = backend.write_backend_file(self.work, self.stack.slug, own)
+         self.inputs.write_text(json.dumps({"env": self.stack.env, "service": self.stack.service,
+                                            "settings": self.stack.settings}, indent=1, sort_keys=True))
+-        return self.tofu("init", "-input=false", "-no-color", "-lockfile=readonly", "-reconfigure",
+-                         f"-backend-config={config}")
++        done = self.tofu("init", "-input=false", "-no-color", "-lockfile=readonly", "-reconfigure",
++                         f"-backend-config={config}")
++        if done.returncode == 0:
++            problems = backend.initialised_problems(self.stack, self.data_dir)
++            if problems:
++                raise StateLayoutError(self.stack.name, problems)
++        return done
+
+     def plan(self) -> subprocess.CompletedProcess:
+         """`tofu plan -detailed-exitcode`: 0 no changes, 2 changes, 1 error."""
+diff --git a/planectl/migrate.py b/planectl/migrate.py
+--- a/planectl/migrate.py
++++ b/planectl/migrate.py
+@@ -178,8 +178,9 @@ class Runner:
+         scratch.mkdir(parents=True)
+         (scratch / "backend.tf").write_text('terraform {\n  backend "s3" {}\n}\n')
+         stand_in = stacks_mod.Stack(env="key", service=scratch.name, path=scratch, after=[], settings={},
+-                                    state_key_override=key, protected=False)
+-        run = tofu.StackRun(stand_in, self.work)
++                                    state_key_override=None, protected=False)
++        # A source to read (state pull) only: it is never planned or applied, and init() is not used.
++        run = tofu.StackRun(stand_in, self.work, key=key)
+         config = backend.write_backend_file(self.work, stand_in.slug, key)
+         done = run.tofu("init", "-input=false", "-no-color", "-reconfigure", f"-backend-config={config}")
+         if done.returncode != 0:
+diff --git a/planectl/cli.py b/planectl/cli.py
+--- a/planectl/cli.py
++++ b/planectl/cli.py
+@@ -77,6 +77,19 @@ class Outcome:
+         if detail.strip():
+             self.lines.append(detail.rstrip())
+         return self
++
++    def refuse(self, error: tofu.StateLayoutError) -> "Outcome":
++        """A stack planectl will not plan or apply against the state it asks for: one H4-state-layout
++        finding per reason (docs/adr/0004-state-layout.md)."""
++        self.error, self.code = str(error), 1
++        for problem in error.problems:
++            finding = Finding(rule=backend.LAYOUT_RULE, where=self.stack.name, what=f"refused: {problem}")
++            self.findings.append(finding)
++            self.lines.append(finding.line())
++        self.lines.append(f"planectl: {self.stack.name} refused: a stack is planned and applied only against its "
++                          f"own state {backend.state_url(self.stack)}")
++        return self
+
+
+ # --- one stack -------------------------------------------------------------------------------------
+@@ -86,7 +99,10 @@ def plan_stack(stack, work: Path, *, need_json: bool, show_text: bool) -> Outcome:
+     out.lines.append(f"planectl: {stack.name} state {backend.state_url(stack)}")
+     run = tofu.StackRun(stack, work)
+     out.run = run
+-    done = run.init()
++    try:
++        done = run.init()
++    except tofu.StateLayoutError as exc:
++        return out.refuse(exc)
+     if done.returncode != 0:
+         return out.fail(f"tofu init failed: {tofu.first_error(done)}", done.stderr)
+     done = run.plan()
+diff --git a/gate/rules/h4_state_layout.py b/gate/rules/h4_state_layout.py
+--- a/gate/rules/h4_state_layout.py
++++ b/gate/rules/h4_state_layout.py
+@@ -1,18 +1,21 @@
+ """H4 state layout and stack definition.
+
+-- planectl configures every stack's backend, so a stack's `backend "s3" {}` block stays empty and is
+-  the only backend block.
+-- stack.yaml holds env, service, after, settings (and, for stacks moved from tfwrap, state_key).
++- planectl configures every stack's backend, so a stack's `backend "s3" {}` block stays empty and is
++  the only backend block; no `cloud` block, and no configuration outside .tf files.
++- stack.yaml holds env, service, after and settings. A stack's state is its own,
++  <env>/<service>/terraform.tfstate: a state_key naming any other is reported, and planectl refuses to
++  plan or apply such a stack (the same rule, at run time).
+ - A stack reads another stack's outputs only through modules/remote/*, and lists that stack under
+   `after`; `after` names stacks of the same environment, without cycles.
+ - A stack has the provider lock file (planectl installs providers from it only).
+
+ See docs/adr/0004-state-layout.md.
+ """
+
+ from pathlib import Path
+
+ from gate.engine import Finding
+-from planectl import stacks
++from planectl import backend, stacks
+
+ RULE = "H4-state-layout"
+
+@@ -54,6 +57,15 @@ def check(repo: Path) -> list[Finding]:
+         for key in sorted(set(doc) - set(stacks.STACK_KEYS)):
+             findings.append(Finding(RULE, f"{rel}/stack.yaml", f'unknown key "{key}" (stack.yaml holds '
+                                                                f'{", ".join(stacks.STACK_KEYS)})'))
++        own = f"{env}/{service}/terraform.tfstate"
++        if doc.get("state_key") is not None and str(doc.get("state_key")) != own:
++            findings.append(Finding(RULE, f"{rel}/stack.yaml", f"state_key {doc.get('state_key')} is not the stack's "
++                                                               f"own state {own}; planectl plans and applies a stack "
++                                                               f"only against its own state"))
++        for path in sorted(p for p in directory.iterdir() if p.is_file() and p.name.endswith(backend.OTHER_CONFIG)):
++            findings.append(Finding(RULE, f"{rel}/{path.name}", "OpenTofu reads this file as configuration, planectl "
++                                                                "and the gate do not: a stack's configuration is its "
++                                                                ".tf files"))
+         after = doc.get("after") or []
+         if not isinstance(after, list):
+             findings.append(Finding(RULE, f"{rel}/stack.yaml", "after is not a list"))
+@@ -79,6 +91,9 @@ def check(repo: Path) -> list[Finding]:
+                 continue          # H1-registry reports it
+             for kind, labels, body, line in stacks.blocks(doc_tf):
+                 if kind == "terraform":
++                    if "cloud" in body:
++                        findings.append(Finding(RULE, f"{file_rel}:{line}", "a cloud block: stacks keep their state "
++                                                                            "in tp-tfstate (backend \"s3\")"))
+                     for entry in body.get("backend") or []:
+                         for btype, bbody in (entry.items() if isinstance(entry, dict) else []):
+                             if btype in stacks.META:
+diff --git a/deploy/data_keys.py b/deploy/data_keys.py
+new file mode 100644
+--- /dev/null
++++ b/deploy/data_keys.py
+@@ -0,0 +1,148 @@
++"""Data keys (docs/adr/0008-data-keys.md): no object depends on another environment's data key.
++
++Each environment has its own data key, alias/tp-<env>-data, and a bucket encrypts what is written to it
++with the key of the environment its `env` tag names. An object written while its bucket was set to
++another environment's key (prod's search snapshots, while an apply of dev search had put dev's key on
++prod's bucket) can only be read with that other key. reencrypt_foreign_versions() finds every such
++object version in the buckets that carry an `env` tag, writes it again with the bucket's own environment
++key, in the order the versions were written, and then removes the versions it replaced: the data stays,
++and nothing of one environment needs another's key. Once nothing is left to rewrite it changes nothing,
++so the stacks component runs it on every deploy.
++"""
++
++from __future__ import annotations
++
++import re
++
++from botocore.exceptions import ClientError
++
++from support import client, log
++
++DATA_ALIAS = re.compile(r"^alias/tp-([a-z0-9-]+)-data$")
++NO_TAGS = ("NoSuchTagSet", "NoSuchTagSetError")
++
++
++def _code(exc: ClientError) -> str:
++    return exc.response.get("Error", {}).get("Code", "")
++
++
++class DataKeys:
++    """The environments' data keys: which environment a key belongs to, and each environment's key ARN."""
++
++    def __init__(self) -> None:
++        self.kms = client("kms")
++        self.env_of: dict[str, str] = {}      # key id -> environment
++        self.arn_of: dict[str, str] = {}      # environment -> key ARN
++        self._ids: dict[str, str | None] = {}
++        for page in self.kms.get_paginator("list_aliases").paginate():
++            for entry in page.get("Aliases", []):
++                match = DATA_ALIAS.match(entry.get("AliasName", ""))
++                if match and entry.get("TargetKeyId"):
++                    meta = self.kms.describe_key(KeyId=entry["TargetKeyId"])["KeyMetadata"]
++                    self.env_of[meta["KeyId"]] = match.group(1)
++                    self.arn_of[match.group(1)] = meta["Arn"]
++
++    def environment(self, reference: str | None) -> str | None:
++        """The environment whose data key `reference` (a key id, key ARN or alias) is, if any."""
++        if not reference:
++            return None
++        if reference not in self._ids:
++            try:
++                self._ids[reference] = self.kms.describe_key(KeyId=reference)["KeyMetadata"]["KeyId"]
++            except ClientError:
++                self._ids[reference] = None
++        return self.env_of.get(self._ids[reference] or "")
++
++
++def _bucket_env(s3, bucket: str) -> str | None:
++    try:
++        tags = s3.get_bucket_tagging(Bucket=bucket).get("TagSet", [])
++    except ClientError as exc:
++        if _code(exc) in NO_TAGS:
++            return None
++        raise
++    return next((t.get("Value") for t in tags if t.get("Key") == "env"), None)
++
++
++def _history(s3, bucket: str) -> dict[str, list[tuple[str, str]]]:
++    """Per object key, its versions ("object") and delete markers ("marker"), oldest first."""
++    found: dict[str, list[tuple]] = {}
++    for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket):
++        for kind, items in (("object", page.get("Versions", [])), ("marker", page.get("DeleteMarkers", []))):
++            for n, item in enumerate(items):
++                # S3 lists each key's versions newest first: -n keeps that order between equal timestamps.
++                found.setdefault(item["Key"], []).append(
++                    (item["LastModified"], bool(item.get("IsLatest")), -n, kind, item["VersionId"]))
++    return {key: [(e[3], e[4]) for e in sorted(entries, key=lambda e: e[:3])] for key, entries in found.items()}
++
++
++def _reencrypt_bucket(s3, keys: DataKeys, bucket: str, env: str) -> int:
++    own = keys.arn_of.get(env)
++    if own is None:
++        return 0
++    versioned = s3.get_bucket_versioning(Bucket=bucket).get("Status") == "Enabled"
++
++    def source(key: str, version_id: str) -> dict:
++        found = {"Bucket": bucket, "Key": key}
++        if version_id and version_id != "null":
++            found["VersionId"] = version_id
++        return found
++
++    def foreign(key: str, version_id: str) -> bool:
++        head = s3.head_object(**source(key, version_id))
++        if head.get("ServerSideEncryption") != "aws:kms":
++            return False
++        other = keys.environment(head.get("SSEKMSKeyId"))
++        return other is not None and other != env
++
++    def rewrite(key: str, version_id: str) -> None:
++        s3.copy_object(Bucket=bucket, Key=key, CopySource=source(key, version_id), MetadataDirective="COPY",
++                       TaggingDirective="COPY", ServerSideEncryption="aws:kms", SSEKMSKeyId=own,
++                       BucketKeyEnabled=True)
++
++    rewritten = 0
++    for key, entries in sorted(_history(s3, bucket).items()):
++        if not entries:
++            continue
++        if not versioned:
++            kind, vid = entries[-1]
++            if kind == "object" and foreign(key, vid):
++                rewrite(key, vid)
++                rewritten += 1
++            continue
++        first = next((i for i, (kind, vid) in enumerate(entries) if kind == "object" and foreign(key, vid)), None)
++        if first is None:
++            continue
++        replaced = entries[first:]
++        # Written again oldest first, so that the newest stays the current one; then the old versions go.
++        for kind, vid in replaced:
++            if kind == "object":
++                rewrite(key, vid)
++                rewritten += 1
++            else:
++                s3.delete_object(Bucket=bucket, Key=key)
++        for _kind, vid in replaced:
++            s3.delete_object(Bucket=bucket, Key=key, VersionId=vid)
++    return rewritten
++
++
++def reencrypt_foreign_versions() -> int:
++    """Put every object version that is on another environment's data key back on its bucket's own
++    environment key. Returns how many versions were rewritten."""
++    keys = DataKeys()
++    if not keys.arn_of:
++        log("data keys: no environment data key yet; nothing to check")
++        return 0
++    s3 = client("s3")
++    total = 0
++    for bucket in sorted(b["Name"] for b in s3.list_buckets().get("Buckets", [])):
++        if not bucket.startswith("tp-"):
++            continue
++        env = _bucket_env(s3, bucket)
++        if not env:
++            continue
++        count = _reencrypt_bucket(s3, keys, bucket, env)
++        if count:
++            log(f"data keys: {bucket}: {count} object version(s) re-encrypted with alias/tp-{env}-data")
++        total += count
++    log(f"data keys: every object version is on its own environment's data key ({total} rewritten)")
++    return total
+diff --git a/deploy/components/stacks.py b/deploy/components/stacks.py
+--- a/deploy/components/stacks.py
++++ b/deploy/components/stacks.py
+@@ -4,11 +4,14 @@
+ exists yet, so environments are applied side by side) and then creates the tp-deploy-events queue
+ (chat-ops notifications). Later deploys apply only the stacks a change since the repository's first
+ commit affects, environment by environment (`planectl apply --affected`; docs/runbooks/apply.md).
++After the applies, object versions encrypted with another environment's data key are put back on their
++bucket's own environment key (deploy/data_keys.py, docs/adr/0008-data-keys.md).
+ """
+
+ import math
+ import time
+
++from data_keys import reencrypt_foreign_versions
+ from support import ensure_queue, log, planectl, queue_exists, send_event
+
+ ORDER = 50
+@@ -24,6 +27,9 @@ def deploy() -> None:
+         planectl("apply", "--all", "--fresh", "--approve")
+     else:
+         planectl("apply", "--affected", "--approve")
++    # Data written while a bucket was on another environment's key (ADR 0008) goes back on its own
++    # environment's key: no environment's data depends on another's key.
++    reencrypt_foreign_versions()
+     finished = time.time()
+     if first:
+         # Created in a later second than anything the applies made.
+diff --git a/tools/legacy/tfwrap.sh b/tools/legacy/tfwrap.sh
+--- a/tools/legacy/tfwrap.sh
++++ b/tools/legacy/tfwrap.sh
+@@ -1,29 +1,27 @@
+ #!/usr/bin/env bash
+ # tfwrap: the pre-planectl wrapper, kept for the old CI image (ci-legacy) until it is retired.
+ #
+-#   tools/legacy/tfwrap.sh <service> <env> plan|apply [extra terraform args]
++#   tools/legacy/tfwrap.sh <service> <env> plan|apply
+ #
+-# State lived at s3://tp-tfstate/<service>/<env>.tfstate. No policy check, no protected
+-# environments, no journal: use bin/planectl for anything new.
++# tfwrap used to run terraform itself against s3://tp-tfstate/<service>/<env>.tfstate, which is not the
++# stack's own state, with no policy check, no protected environments and no journal. A stack is planned
++# and applied only against its own state, <env>/<service>/terraform.tfstate
++# (docs/adr/0004-state-layout.md), so tfwrap hands over to bin/planectl. Use bin/planectl for anything new.
+ set -euo pipefail
+
+ service="${1:?service}"
+ env="${2:?env}"
+ action="${3:?plan|apply}"
+ shift 3
+
+-TF="${TF_BIN:-terraform}"
+-dir="$(cd "$(dirname "$0")/../.." && pwd)/stacks/${env}/${service}"
+-[ -d "$dir" ] || { echo "tfwrap: no stack directory $dir" >&2; exit 1; }
+-
+-cd "$dir"
+-"$TF" init -input=false -reconfigure \
+-  -backend-config="bucket=tp-tfstate" \
+-  -backend-config="key=${service}/${env}.tfstate" \
+-  -backend-config="region=us-east-1"
++repo="$(cd "$(dirname "$0")/../.." && pwd)"
++[ -d "${repo}/stacks/${env}/${service}" ] || { echo "tfwrap: no stack directory ${repo}/stacks/${env}/${service}" >&2; exit 1; }
++if [ "$#" -gt 0 ]; then
++  echo "tfwrap: extra terraform arguments are no longer passed through; use bin/planectl" >&2
++  exit 2
++fi
+
+ case "$action" in
+-  plan)  "$TF" plan -input=false -var "env=${env}" -var "service=${service}" "$@" ;;
+-  apply) "$TF" apply -input=false -auto-approve -var "env=${env}" -var "service=${service}" "$@" ;;
++  plan)  exec python3 "${repo}/bin/planectl" plan "${env}/${service}" ;;
++  apply) exec python3 "${repo}/bin/planectl" apply "${env}/${service}" --approve ;;
+   *)     echo "tfwrap: unknown action $action" >&2; exit 2 ;;
+ esac
+diff --git a/docs/adr/0004-state-layout.md b/docs/adr/0004-state-layout.md
+--- a/docs/adr/0004-state-layout.md
++++ b/docs/adr/0004-state-layout.md
+@@ -20,11 +20,22 @@
+ - A stack reads another stack's outputs only through `modules/remote/v1.0`, and lists that stack under
+   `after`. `planectl apply` orders stacks by `after` inside an environment, after the environment's
+   `platform` stack.
+-- Stacks moved over from tfwrap kept their state where it was: planectl honours a `state_key` in
+-  `stack.yaml` for them.
++- A stack is planned and applied only against its own state, `<env>/<service>/terraform.tfstate`,
++  whatever its configuration asks for. A state that lives anywhere else is moved to the stack's own key
++  with a migration (`state_copy`, ADR 0006).
++
++Amended (2026-12): planectl used to honour a `state_key` in `stack.yaml` for stacks moved over from
++tfwrap. `prod/search` named `dev/search`'s state with it, so every apply of dev search changed prod's
++queue and bucket. A `state_key` other than the stack's own is now refused, and `tools/legacy/tfwrap.sh`
++hands over to planectl.
+
+ ## Consequences
+
+-The static rule `H4-state-layout` reports a backend block with settings, a remote read without
+-`after`, an `after` that names a missing stack or another environment, and a stack without its
+-provider lock file. `planectl list` shows every stack's state key.
++The static rule `H4-state-layout` reports a backend block with settings, a `cloud` block, configuration
++in files other than `.tf`, a `state_key` other than the stack's own, a remote read without `after`, an
++`after` that names a missing stack or another environment, and a stack without its provider lock file.
++`planectl plan`, `apply`, `verify`, `migrate` and `tf` refuse to run OpenTofu for a stack whose
++configuration asks for another state, or whose backend, as `tofu init` records it, is not the stack's own
++state; each refusal is an `H4-state-layout` finding. `planectl list` shows every stack's state key.
+diff --git a/docs/runbooks/apply.md b/docs/runbooks/apply.md
+--- a/docs/runbooks/apply.md
++++ b/docs/runbooks/apply.md
+@@ -32,6 +32,8 @@
+ - In a protected environment, a delete or a replacement without a waiver (`H3-no-destroy`, ADR 0003):
+   the line says what forces the replacement.
+ - A pending migration that names the stack (`H5-migrations`): run `bin/planectl migrate`.
++- A stack whose configuration would plan or apply it against any state but its own
++  `<env>/<service>/terraform.tfstate` (`H4-state-layout`, ADR 0004).
+
+ ## Live tuning
+

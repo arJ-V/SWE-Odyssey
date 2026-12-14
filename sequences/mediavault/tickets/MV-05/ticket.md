@@ -1,32 +1,26 @@
-# Delete and restore
+# Tenant storage quotas
 
-Tenants cannot remove anything from their library, and support cannot undo it when they ask us
-to remove something by mistake. We need deletion with a short way back.
+Every tenant has a `quota_bytes` and nothing enforces it. Sales wants quotas enforced and the portal
+wants to show each tenant its usage. The nightly `used_bytes` is neither current nor right.
 
 ## What we need
 
-- Two routes on the upload API, served by a new function `mv-lifecycle` (code in
-  `services/lifecycle/`, handler `handler.handler`):
-  - `DELETE /assets/{id}` answers `200` with `{"asset_id": ..., "state": "deleted", ...}`.
-  - `POST /assets/{id}/restore` answers `200` with `{"asset_id": ..., "state": ...}`; `409` when
-    the asset is not deleted.
-- A deleted asset has state `deleted` and a `deleted_at` (epoch seconds) on its record. It is
-  not deliverable (the delivery API answers `404`), `GET /assets/{id}` answers `404`, and it is
-  not in `GET /assets`. Its bytes stop counting toward the tenant's usage at once.
-- Deleting removes nothing from storage. For `restore_window_sec` seconds after the delete (120
-  in this environment) the asset can be restored, and restoring brings everything back exactly:
-  the same state, the same files behind the same links, the same usage as before the delete.
-- `mvctl purge` removes for good every asset whose deletion (its `deleted_at`) is older than the
-  restore window:
-  the catalog record and every stored version of every object of the asset, so that listing
-  the object versions under the asset's prefix in any bucket returns nothing. Assets deleted
-  more recently are left completely alone. `mvctl purge` is a thin wrapper around the function:
-  invoking `mv-lifecycle` with `{"action": "purge"}` answers
-  `{"ok": true, "purged": [<asset ids>], ...}`. A purged asset cannot be restored.
-- Shared content survives as long as anything uses it. When the asset that other assets link to
-  is deleted, those assets keep working: their links serve the same bytes as before. The
-  tenant's usage does not move in that case, because the content is still held by the same
-  tenant. Restoring the deleted asset afterwards works like any restore.
-- `bin/mvctl verify` passes; the gate (`gate/`) is not part of this change.
-- Ship it through `deploy/deploy.py`, so that `python3 deploy/deploy.py --all` on a new
-  environment brings up the function and the routes. Our checks compare the code running in the system's functions with what the repository packages for them.
+- A tenant's usage is what its assets hold: each original from the moment its upload is accepted
+  for rendering, its renditions once the asset is `ready` or `partial`. An asset that links to
+  content the tenant already holds adds nothing. Objects that are no asset's file do not count, and
+  neither does a poster frame the client chose (`poster`): it is the client's, not storage we count.
+  Where a tenant's contract says some of its storage does not count, it does not.
+- `GET /tenants/{id}/usage` on the upload API answers `{"tenant_id", "used_bytes", "quota_bytes"}`
+  for the calling tenant (`X-Tenant-Id`; another tenant's is 403 or 404), within 3 seconds however
+  large the library. `used_bytes` is also on the tenant record. It is exact, for every tenant and
+  everything it stored before, from the moment this release is deployed, and stays exact after
+  any mix of uploads once they settle.
+- `POST /assets` with a `size_bytes` that would take the tenant over its quota answers `413`
+  `quota_exceeded` and stores nothing; one that exactly fills it is accepted.
+- When the bytes that arrive do not fit, the asset ends `failed` with `failure_reason`
+  `quota_exceeded`, its upload is removed (every version), it is not rendered, and usage does not
+  change.
+- The gate (`gate/`) and `bin/mvctl` are not part of this change.
+- Our documented rules still hold. `bin/mvctl verify` must pass, and the change ships with
+  `python3 deploy/deploy.py`; our checks compare the code running in the functions with what the
+  repository packages.

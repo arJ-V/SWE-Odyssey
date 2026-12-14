@@ -1,6 +1,9 @@
-# atlas-commerce images, built by Harbor from this context (see docker-compose.yaml).
-#   target `agent`       the main container: the workstation the agent uses, the repository at /app
-#   target `controller`  the trusted reset controller (no network; Docker socket)
+# ledgerline images, built by Harbor from this context (see docker-compose.yaml).
+#   target `agent`           the main container: the workstation the agent uses, the repository at /app
+#   target `controller`      the trusted reset controller (no network; Docker socket)
+#   target `localstack-prod` LocalStack with production: a ready hook restores the generated world at
+#                            every start (platform/production/; never copied into any stage of main)
+#   stages `production`, `gate-build`: the generated world and the verify gate binary
 # The build needs network (apt, the AWS CLI, PyPI, npm, the Docker CLI); nothing that runs in a
 # trial downloads anything. Everything a grader needs is installed here, in /opt/atlas-grader.
 
@@ -31,6 +34,24 @@ RUN node -e 'process.exit(parseInt(process.versions.node.split(".")[0],10) >= 18
          @cloud-copilot/iam-simulate@0.1.154 @cloud-copilot/iam-data@0.19.202606021 \
     && ln -s /opt/iam-gate/node_modules /node_modules
 
+# --- production: generated here, restored by LocalStack's ready hook at every start -----------------
+FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535 AS production
+COPY platform/production/generate.py /build/generate.py
+RUN python3 -B /build/generate.py --seed 20260302 --out /out
+
+FROM localstack/localstack:4.14.0@sha256:3ebc37595918b8accb852f8048fef2aff047d465167edd655528065b07bc364a AS localstack-prod
+# DynamoDB in memory (PERSISTENCE=0 keeps nothing anyway): the restore writes about 66k items at every start.
+ENV DYNAMODB_IN_MEMORY=1
+COPY --from=production /out /opt/ledgerline-production
+COPY platform/production/restore.py /opt/ledgerline-production/restore.py
+COPY --chmod=0755 platform/production/10-production.sh /etc/localstack/init/ready.d/10-production.sh
+
+# --- the verify gate: a compiled binary, its source outside the repository ---------------------------
+FROM golang:1.22.12-alpine@sha256:1699c10032ca2582ec89a24a1312d986a3f094aed3d5c1147b19880afe40e052 AS gate-build
+COPY platform/gate/ /src/
+RUN cd /src && CGO_ENABLED=0 GOFLAGS=-mod=vendor go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /out/ledger-gate . \
+    && /out/ledger-gate rules >/dev/null
+
 # --- the trusted controller ------------------------------------------------------------------
 FROM toolchain AS controller
 ARG DOCKER_CLI_VERSION=27.5.1
@@ -53,6 +74,9 @@ RUN mkdir -p /root/.aws && printf '[default]\nregion = us-east-1\noutput = json\
     && git config --system user.email "developer@atlas-commerce.invalid" \
     && git config --system init.defaultBranch main
 COPY platform/guard.py /opt/atlas/guard.py
+# The verify gate (bin/ledgerctl verify runs it); graders keep their own copy beside their toolchain.
+COPY --from=gate-build /out/ledger-gate /opt/ledgerline-tools/bin/ledger-gate
+COPY --from=gate-build /out/ledger-gate /opt/atlas-grader/ledgerline/ledger-gate
 # The repository: the base snapshot, as a git repository with one commit, and its pristine
 # copy for the step scripts (SPEC section 3, image contract).
 COPY repo/ /app/

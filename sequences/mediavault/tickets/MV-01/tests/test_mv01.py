@@ -46,8 +46,8 @@ def batch(request):
     for label in UPLOADS:
         if label in needed:
             spec = UPLOADS[label]
-            ids[label] = mv.upload(tenant, spec["name"], os.urandom(spec["size"]), spec["content_type"],
-                                   multipart=spec["multipart"])
+            ids[label] = mv.upload(tenant, spec["name"], mv.media(spec["content_type"], spec["size"]),
+                                   spec["content_type"], multipart=spec["multipart"])
     return {"tenant": tenant, "ids": ids, "clock": mv.Clock(mv.PIPELINE)}
 
 

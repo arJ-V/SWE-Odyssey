@@ -31,11 +31,25 @@ class MoneyTest(unittest.TestCase):
         self.assertEqual(money.round_major(Decimal("0.125")), Decimal("0.12"))
         self.assertEqual(money.round_major(Decimal("0.135")), Decimal("0.14"))
 
-    def test_fee(self):
-        self.assertEqual(fees.fee_for(1250), 19)
-        self.assertEqual(fees.fee_for(100), 2)       # 1.5 -> 2
-        self.assertEqual(fees.fee_for(300), 4)       # 4.5 -> 4
-        self.assertEqual(fees.fee_for(30), 0)
+    def test_fee_standard_terms(self):
+        standard = {"fee_bps": 150, "fee_min": 0, "fee_cap": None}
+        self.assertEqual(fees.fee_for(1250, standard), 19)
+        self.assertEqual(fees.fee_for(100, standard), 2)       # 1.5 -> 2
+        self.assertEqual(fees.fee_for(300, standard), 4)       # 4.5 -> 4
+        self.assertEqual(fees.fee_for(30, standard), 0)
+
+    def test_fee_minimum_and_cap(self):
+        self.assertEqual(fees.fee_for(1000, {"fee_bps": 90, "fee_min": 25}), 25)
+        self.assertEqual(fees.fee_for(100000, {"fee_bps": 90, "fee_min": 25}), 900)
+        self.assertEqual(fees.fee_for(500000, {"fee_bps": 120, "fee_cap": 2000}), 2000)
+        self.assertEqual(fees.fee_for(20, {"fee_bps": 90, "fee_min": 25}), 20)   # never more than the payment
+        self.assertEqual(fees.fee_for(5000, {"fee_bps": 0}), 0)
+
+    def test_bps_and_shares(self):
+        self.assertEqual(money.bps_of(1000, 90), 9)
+        self.assertEqual(money.bps_of(1250, 150), 19)
+        self.assertEqual(money.share_of(25, 500, 1000), 12)    # 12.5 -> 12
+        self.assertEqual(money.share_of(25, 1000, 1000), 25)
 
 
 if __name__ == "__main__":

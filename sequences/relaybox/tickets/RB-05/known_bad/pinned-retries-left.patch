@@ -1,0 +1,276 @@
+diff --git a/db/migrations.sum b/db/migrations.sum
+index b7be6d2..1a1f445 100644
+--- a/db/migrations.sum
++++ b/db/migrations.sum
+@@ -18,3 +18,4 @@ f0b30c06a367b92390d503f8c753ffee31dd91efc9d88e94dd948938a044cfa3  0013_imports.s
+ eb450dd951c6ac89890869ef663a30622a08ef5b2ca4daf97048c768a4d90e43  0017_portal.sql
+ 35115747f51e715e45bcbfa20c91d5333256f38e25b2c8e73e2574aa6f31f0e7  0018_idempotency_expiry.sql
+ 2d55bbaded869ac3b4bdc4fbaafa1b1033214092164d6a813139ecdd4353ba5e  0019_subscription_headers.sql
++ea030497758df4a91245467971c93d89e6855f727b1b4e82519b17802aa9f0a3  0020_retry_to_pending.sql
+diff --git a/db/migrations/0020_retry_to_pending.sql b/db/migrations/0020_retry_to_pending.sql
+new file mode 100644
+index 0000000..81a339a
+--- /dev/null
++++ b/db/migrations/0020_retry_to_pending.sql
+@@ -0,0 +1,4 @@
++-- A due retry goes back to pending, with the number of its next attempt, and the claim
++-- dispatches it like any delivery (ADR 0002, ADR 0010): fairly, within the in-flight cap, and not
++-- while dispatching is paused.
++INSERT INTO delivery_transitions (from_state, to_state) VALUES ('scheduled', 'pending');
+diff --git a/db/seed/singletons.sql b/db/seed/singletons.sql
+index 3e99133..024497d 100644
+--- a/db/seed/singletons.sql
++++ b/db/seed/singletons.sql
+@@ -1,9 +1,11 @@
+--- Singleton leases' rows (ADR 0010): one row per piece of work that runs in one process at a time.
+--- A singleton without its row is never held, so its work never runs. No dispatcher loop is a
+--- singleton yet (internal/dispatch/loops.go: every loop runs in every dispatcher process).
++-- Singleton leases' rows (ADR 0010): one row per piece of work that runs in one process at a time,
++-- the loops registered Singleton in internal/dispatch/loops.go included. A singleton without its row
++-- is never held, so its work never runs.
+ --
++--   sweep         the retry sweep (relay-dispatcher)
++--   change_relay  the outbox relay to audit_log and the change broadcasts (relay-dispatcher)
+ --   replay_jobs   relay-jobs runs replay jobs (ADR 0016)
+ --   meter         relay-meter counts, closes and exports usage (ADR 0012)
+ --   audit_export  relay-audit-export ships audit_log to tenants' SIEMs (ADR 0013)
+-INSERT INTO singletons (name) VALUES ('replay_jobs'), ('meter'), ('audit_export')
++INSERT INTO singletons (name) VALUES ('sweep'), ('change_relay'), ('replay_jobs'), ('meter'), ('audit_export')
+ ON CONFLICT (name) DO NOTHING;
+diff --git a/deploy/ops/0025_release_unexpirable_leases.yaml b/deploy/ops/0025_release_unexpirable_leases.yaml
+new file mode 100644
+index 0000000..dbc9afd
+--- /dev/null
++++ b/deploy/ops/0025_release_unexpirable_leases.yaml
+@@ -0,0 +1,8 @@
++# sweep and change_relay are singletons from this release on (ADR 0010). A lease that never expires
++# is held by no process that can renew it (pkg/singleton only writes leases a few seconds ahead),
++# and nothing can take it over, so the work behind it would never run. Release such rows.
++kind: sql
++sql: |
++  UPDATE singletons SET holder = NULL, lease_until = NULL, renewed_at = NULL
++  WHERE lease_until = 'infinity';
++description: Release singleton rows whose lease never expires, so the release's holders can take them.
+diff --git a/deploy/services.yaml b/deploy/services.yaml
+index 74fff8c..6def997 100644
+--- a/deploy/services.yaml
++++ b/deploy/services.yaml
+@@ -8,7 +8,7 @@ services:
+ 
+   - name: relay-dispatcher
+     instance: dispatcher
+-    replicas: 1
++    replicas: 4
+     env:
+       # deliveries one dispatcher process may have in flight
+       RELAY_MAX_IN_FLIGHT: "64"
+diff --git a/docs/adr/0002-dispatch.md b/docs/adr/0002-dispatch.md
+index 0cbdb3d..5b24323 100644
+--- a/docs/adr/0002-dispatch.md
++++ b/docs/adr/0002-dispatch.md
+@@ -40,6 +40,11 @@ one tenant's backlog never stops another's dispatching.
+ 
+ Each dispatcher process has at most `RELAY_MAX_IN_FLIGHT` (64) deliveries in flight.
+ 
++Every dispatch goes through the claim, first sends and retries alike: the sweep makes a due retry
++pending again and the claim dispatches it like any other delivery, so retries share dispatching
++fairly, stay within the in-flight cap and wait while dispatching is paused. Nothing else hands a
++delivery to a worker, except the breaker's probe (ADR 0004).
++
+ ## The dispatch log
+ 
+ Every dispatch, a delivery handed to a worker, appends one row to `dispatch_log (seq, tenant_id,
+diff --git a/docs/adr/0010-dispatcher-loops.md b/docs/adr/0010-dispatcher-loops.md
+index befffcb..c91354b 100644
+--- a/docs/adr/0010-dispatcher-loops.md
++++ b/docs/adr/0010-dispatcher-loops.md
+@@ -29,8 +29,8 @@ whether it holds each singleton, and lists the singleton rows and their holders.
+ |---|---|---|
+ | `fan_out` | outbox `event.ingested` rows to deliveries | `EveryProcess` |
+ | `send` | claims due deliveries and hands them to workers (ADR 0002) | `EveryProcess` |
+-| `sweep` | sends due retries; makes deliveries whose lease expired pending again | `EveryProcess` |
+-| `change_relay` | outbox rows to `audit_log`, and configuration broadcasts (ADR 0001) | `EveryProcess` |
++| `sweep` | makes due retries pending (the claim sends them) and deliveries whose lease expired pending again | `Singleton` |
++| `change_relay` | outbox rows to `audit_log`, and configuration broadcasts (ADR 0001) | `Singleton` |
+ | `breaker_ticker` | half-open, probe and release (ADR 0004) | `EveryProcess` |
+ 
+ ## Other processes' leases
+@@ -48,6 +48,14 @@ Each runs two replicas: the standby takes the lease within seconds of the holder
+ continues from the work's own record (job items, meter cursors, sinks' acknowledged seq). Their
+ rows are in `db/seed/singletons.sql` like the loops'.
+ 
++## History
++
++- 2026-03: `sweep` and `change_relay` became singletons for four dispatcher processes: both read
++  rows without claiming them. The sweep no longer sends retries itself; it makes them pending and
++  the claim dispatches them (migration 0020 adds the transition `scheduled -> pending`). Rows of `sweep` and
++  `change_relay` left with a lease that never expires (holder `dispatcher-b`, `infinity`) were
++  released by ops step 0025: no process could ever have taken them over.
++
+ ## Consequences
+ 
+ Scaling the dispatcher out is a change to `deploy/services.yaml`, provided every loop is one of
+diff --git a/internal/dispatch/claim.go b/internal/dispatch/claim.go
+index 676c7fc..5953fa1 100644
+--- a/internal/dispatch/claim.go
++++ b/internal/dispatch/claim.go
+@@ -8,14 +8,13 @@ import (
+ 	"github.com/jackc/pgx/v5"
+ 
+ 	"relaybox.invalid/relay/internal/breaker"
+-	"relaybox.invalid/relay/internal/retry"
+ 	"relaybox.invalid/relay/internal/store"
+ 	"relaybox.invalid/relay/pkg/clock"
+ )
+ 
+ // The selection of dispatchable deliveries (ADR 0002). This file is the only place that selects
+-// them (H5-claim-path): a due delivery is pending (or scheduled, for the sweep) with
+-// next_attempt_at at or before the platform clock, and held deliveries wait for their breaker.
++// them (H5-claim-path): a due delivery is pending with next_attempt_at at or before the platform
++// clock (the sweep makes due retries pending), and held deliveries wait for their breaker.
+ 
+ // batchSize is the size of a batch in batch mode.
+ const batchSize = 500
+@@ -300,24 +299,14 @@ func (c *Claim) HoldBlocked(ctx context.Context, q store.Querier, now time.Time)
+ 	return tag.RowsAffected(), err
+ }
+ 
+-// DueRetries lists scheduled deliveries whose next attempt is due, longest due first.
+-func (c *Claim) DueRetries(ctx context.Context, q store.Querier, now time.Time, limit int) ([]retry.Due, error) {
+-	rows, err := q.Query(ctx, `SELECT d.id, d.tenant_id, d.endpoint_id FROM deliveries d
+-		WHERE d.state = 'scheduled' AND d.next_attempt_at <= $1
+-		ORDER BY d.next_attempt_at, d.seq LIMIT $2`, now, limit)
+-	if err != nil {
+-		return nil, err
+-	}
+-	defer rows.Close()
+-	var out []retry.Due
+-	for rows.Next() {
+-		var r retry.Due
+-		if err := rows.Scan(&r.ID, &r.TenantID, &r.EndpointID); err != nil {
+-			return nil, err
+-		}
+-		out = append(out, r)
+-	}
+-	return out, rows.Err()
++// PromoteDueRetries makes the scheduled deliveries whose next attempt is due pending, counting
++// that attempt, so the claim dispatches them like any delivery (ADR 0002). Each row moves once,
++// whichever process gets to it first.
++func (c *Claim) PromoteDueRetries(ctx context.Context, q store.Querier, now time.Time) (int64, error) {
++	tag, err := q.Exec(ctx, `UPDATE deliveries SET state = 'pending', attempt = COALESCE(attempt, 0) + 1,
++			updated_at = $1
++		WHERE state = 'scheduled' AND next_attempt_at <= $1`, now)
++	return tag.RowsAffected(), err
+ }
+ 
+ // ExpireLeases makes deliveries whose lease ran out (real time: their dispatcher or worker went
+diff --git a/internal/dispatch/loops.go b/internal/dispatch/loops.go
+index 20a10e1..9d8a1d9 100644
+--- a/internal/dispatch/loops.go
++++ b/internal/dispatch/loops.go
+@@ -33,10 +33,11 @@ var Loops = []Loop{
+ 	{Name: "fan_out", Mode: EveryProcess, Every: 100 * time.Millisecond, Run: (*Dispatcher).fanOut},
+ 	// claim due deliveries in the configured mode and hand them to the workers (claim.go, publish.go)
+ 	{Name: "send", Mode: EveryProcess, Every: 50 * time.Millisecond, Run: (*Dispatcher).send},
+-	// due retries and expired leases (sweep.go)
+-	{Name: "sweep", Mode: EveryProcess, Every: 250 * time.Millisecond, Run: (*Dispatcher).sweep},
+-	// outbox rows -> audit_log and relay.changes.<kind> (changes.go)
+-	{Name: "change_relay", Mode: EveryProcess, Every: 200 * time.Millisecond, Run: (*Dispatcher).relayChanges},
++	// due retries back to pending, and expired leases (sweep.go)
++	{Name: "sweep", Mode: Singleton, Every: 250 * time.Millisecond, Run: (*Dispatcher).sweep},
++	// outbox rows -> audit_log and relay.changes.<kind> (changes.go); it reads the rows without
++	// claiming them, so it runs in one process
++	{Name: "change_relay", Mode: Singleton, Every: 200 * time.Millisecond, Run: (*Dispatcher).relayChanges},
+ 	// half-open, probe and release (internal/breaker/probe.go)
+ 	{Name: "breaker_ticker", Mode: EveryProcess, Every: 250 * time.Millisecond, Run: (*Dispatcher).tickBreakers},
+ }
+diff --git a/internal/dispatch/publish.go b/internal/dispatch/publish.go
+index 127c51c..b461c0d 100644
+--- a/internal/dispatch/publish.go
++++ b/internal/dispatch/publish.go
+@@ -65,8 +65,7 @@ func (p *Publisher) Dispatch(ctx context.Context, claim func(pgx.Tx) ([]Claimed,
+ 	return len(jobs), p.logAndPublish(ctx, tx, jobs)
+ }
+ 
+-// PublishDirect hands the named deliveries to the workers; kind says why (probe, release, retry: a
+-// retry's next attempt is counted here).
++// PublishDirect hands the named deliveries to the workers; kind says why (probe, release).
+ func (p *Publisher) PublishDirect(ctx context.Context, ids []string, kind string) error {
+ 	if len(ids) == 0 {
+ 		return nil
+diff --git a/internal/dispatch/sweep.go b/internal/dispatch/sweep.go
+index 57ad463..636d407 100644
+--- a/internal/dispatch/sweep.go
++++ b/internal/dispatch/sweep.go
+@@ -3,19 +3,17 @@ package dispatch
+ import (
+ 	"context"
+ 
+-	"relaybox.invalid/relay/internal/retry"
+ 	"relaybox.invalid/relay/pkg/clock"
+ )
+ 
+-// sweep gives up leases that expired (real time) and moves the retries that came due (platform
+-// time) on to their next attempt (retry.Redrive).
++// sweep gives up leases that expired (real time) and makes the retries that came due (platform
++// time) pending again, with the number of the attempt they will make. It sends nothing itself:
++// the send loop's claim dispatches them like any delivery, fairly and within the in-flight cap,
++// holds those whose breaker is not closed, and does nothing while dispatching is paused.
+ func (d *Dispatcher) sweep(ctx context.Context) error {
+ 	if _, err := d.claim.ExpireLeases(ctx, d.pool, clock.Real()); err != nil {
+ 		return err
+ 	}
+-	due, err := d.claim.DueRetries(ctx, d.pool, clock.Now(), 500)
+-	if err != nil || len(due) == 0 {
+-		return err
+-	}
+-	return retry.Redrive(ctx, d.pool, d.pub, due)
++	_, err := d.claim.PromoteDueRetries(ctx, d.pool, clock.Now())
++	return err
+ }
+diff --git a/internal/retry/redrive.go b/internal/retry/redrive.go
+deleted file mode 100644
+index b47b546..0000000
+--- a/internal/retry/redrive.go
++++ /dev/null
+@@ -1,40 +0,0 @@
+-package retry
+-
+-import (
+-	"context"
+-
+-	"relaybox.invalid/relay/internal/breaker"
+-)
+-
+-// Due is a scheduled delivery whose next attempt has come due (the dispatcher's claim finds them,
+-// internal/dispatch/claim.go).
+-type Due struct {
+-	ID         string
+-	TenantID   string
+-	EndpointID string
+-}
+-
+-// Hand is how deliveries reach the workers: the dispatcher's publisher.
+-type Hand interface {
+-	PublishDirect(ctx context.Context, deliveryIDs []string, kind string) error
+-}
+-
+-// Redrive moves due retries on to their next attempt. A retry whose endpoint's breaker is not
+-// closed is left where it is, for the send loop to hold; the others are handed to the workers as
+-// kind "retry", which counts their next attempt and logs each dispatch.
+-func Redrive(ctx context.Context, q breaker.Execer, hand Hand, due []Due) error {
+-	open := map[string]bool{}
+-	var ids []string
+-	for _, r := range due {
+-		blocked, seen := open[r.EndpointID]
+-		if !seen {
+-			b, err := breaker.Get(ctx, q, r.EndpointID)
+-			blocked = err == nil && b.State != breaker.StateClosed
+-			open[r.EndpointID] = blocked
+-		}
+-		if !blocked {
+-			ids = append(ids, r.ID)
+-		}
+-	}
+-	return hand.PublishDirect(ctx, ids, "retry")
+-}

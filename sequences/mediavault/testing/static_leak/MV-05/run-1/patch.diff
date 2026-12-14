@@ -1,0 +1,942 @@
+diff --git a/common/usage.py b/common/usage.py
+new file mode 100644
+--- /dev/null
++++ b/common/usage.py
+@@ -0,0 +1,307 @@
++"""Storage usage: what each asset counts against its tenant's quota.
++
++A tenant's usage is what its assets hold (docs/runbooks/usage-report.md):
++
++- an asset's original, from the moment its upload is accepted for rendering: while the asset is
++  `rendering`, `ready` or `partial`, and after rendering failed (`failed` with `failure_reason`
++  `render_failed`), since the original is kept;
++- its renditions, the files its record names (the profiles' `catalog_field`s), while it is
++  `ready` or `partial`;
++- nothing for a link (ADR 0012), for an upload that is not accepted yet or was refused
++  (`uploaded`, `probed`, `failed` for any other reason) and for a `deleted` asset.
++
++Only files that a record names count, at their size as stored; other objects in the buckets
++(refused uploads, earlier versions, leftovers) do not. Each asset records what it counts in
++`counted_bytes`, and a tenant's `used_bytes` is the sum over its assets: assets.transition()
++changes both in one transaction, and the release step that introduced them set them from what
++was stored.
++
++Contracts (ADR 0009) may say that some of a tenant's storage does not count. Clauses are free
++text written for people; this is how they are read (reading()). The summary of the release step
++lists the reading applied to each tenant, for review.
++
++1. Only a clause that speaks about storage accounting is read at all: its name or wording
++   mentions a quota, usage, storage, an allowance, bytes, billing or counting.
++2. Each sentence is read on its own. A sentence about assets that are deleted, failed, refused,
++   duplicated or linked is not acted on: those count nothing anyway.
++3. A sentence exempts what it names when it says that it does not count: a negation followed by
++   a counting verb ("do not count", "are not billed", "never included in the quota"), or
++   "excluded", "exempt", "waived", "ignored", "free". "Only X counts" exempts everything but X.
++   "Everything counts except X" exempts X; "X other than Y does not count" exempts X but not Y.
++4. What a sentence names: originals ("originals", "source files", "masters"), all renditions
++   ("renditions", "derived files", "derivatives"), a rendition kind by its name ("previews",
++   "waveforms", "captions"), or a media type ("video", "audio", "images"). A media type alone
++   exempts every file of the tenant's assets of that type; next to a kind it narrows the
++   exemption only when written directly before "originals", "files", "assets", "uploads",
++   "clips" or "content" ("audio files"). Watermark and logo images are not media.
++5. A date after "before" or "prior to" limits the exemption to assets created before that day
++   ("assets imported before 2025-06-01 do not count"), a date after "after" to assets created
++   after it; with such a date, "assets" or "files" name every file.
++6. A sentence that names nothing is not acted on. A clause that exempts nothing under these
++   rules changes nothing, so rewording an unrelated clause never changes anyone's usage.
++"""
++
++from __future__ import annotations
++
++import calendar
++import functools
++import re
++import time
++from typing import NamedTuple
++
++from common import config, profiles, tenants
++
++ORIGINAL = "original"
++# An asset's original counts from the moment its upload is accepted for rendering ...
++ORIGINAL_STATES = ("rendering", "ready", "partial")
++# ... and stays counted when rendering failed afterwards: the original is kept.
++ORIGINAL_KEPT_WHEN_FAILED = ("render_failed",)
++# Its renditions count once the asset is usable.
++RENDITION_STATES = ("ready", "partial")
++
++
++class File(NamedTuple):
++    kind: str           # `original` or a rendition kind
++    bucket: str
++    key: str
++    size: int           # as recorded on the asset
++
++
++class Exemption(NamedTuple):
++    """Storage a contract clause exempts (reading())."""
++    clause: str
++    kinds: frozenset | None     # `original` and rendition kinds; None: every file
++    media: frozenset | None     # media types; None: assets of every type
++    before: int | None          # only assets created before this moment (epoch seconds)
++    after: int | None           # only assets created at or after this moment
++
++
++@functools.lru_cache(maxsize=1)
++def _renditions() -> tuple:
++    """(kind, profile) of every rendition kind, in kind order. Profiles are packaged with the code."""
++    return tuple(sorted(profiles.load_all().items()))
++
++
++def files(asset: dict | None) -> list[File]:
++    """The files `asset` holds that count as storage (none for a link)."""
++    if not asset or asset.get("linked_to"):
++        return []
++    state = asset.get("state")
++    found = []
++    kept = state == "failed" and asset.get("failure_reason") in ORIGINAL_KEPT_WHEN_FAILED
++    if (state in ORIGINAL_STATES or kept) and asset.get("original_key"):
++        found.append(File(ORIGINAL, config.INGEST_BUCKET, asset["original_key"], int(asset.get("size_bytes") or 0)))
++    if state in RENDITION_STATES:
++        sizes = asset.get("rendition_sizes") or {}
++        for kind, profile in _renditions():
++            key = asset.get(profile["catalog_field"])
++            if key:
++                found.append(File(kind, profile.get("bucket") or config.RENDITIONS_BUCKET, key,
++                                  int(sizes.get(kind) or 0)))
++    return found
++
++
++def counted(asset: dict | None, tenant: dict | None, size_of=None) -> int:
++    """What `asset` counts against its tenant's usage: the files it holds that the tenant's contract
++    does not exempt, at their recorded sizes or, with `size_of(bucket, key)`, at the sizes it gives."""
++    exemptions = reading(tenant)
++    total = 0
++    for file in files(asset):
++        if not exempt(exemptions, file.kind, asset):
++            total += int((size_of(file.bucket, file.key) if size_of else file.size) or 0)
++    return total
++
++
++def original_counts(tenant: dict | None, media_type: str) -> bool:
++    """Whether the original of an upload of this media type, made now, would count."""
++    return not exempt(reading(tenant), ORIGINAL, {"media_type": media_type, "created_at": int(time.time())})
++
++
++def exempt(exemptions: list[Exemption], kind: str, asset: dict) -> bool:
++    """Whether one of `exemptions` covers the file of this kind of `asset`."""
++    created = asset.get("created_at")
++    for exemption in exemptions:
++        if exemption.kinds is not None and kind not in exemption.kinds:
++            continue
++        if exemption.media is not None and asset.get("media_type") not in exemption.media:
++            continue
++        if exemption.before is not None and (created is None or created >= exemption.before):
++            continue
++        if exemption.after is not None and (created is None or created < exemption.after):
++            continue
++        return True
++    return False
++
++
++def describe(exemptions: list[Exemption]) -> list[dict]:
++    """A reading as plain data, for the record."""
++    described = []
++    for exemption in exemptions:
++        entry = {"clause": exemption.clause,
++                 "kinds": sorted(exemption.kinds) if exemption.kinds is not None else "all",
++                 "media": sorted(exemption.media) if exemption.media is not None else "all"}
++        if exemption.before is not None:
++            entry["created_before"] = exemption.before
++        if exemption.after is not None:
++            entry["created_after"] = exemption.after
++        described.append(entry)
++    return described
++
++
++# --- reading contract clauses (the rules are in the module docstring) -------------------------------
++
++_MEASURE = re.compile(r"\b(?:quotas?|usage|used|storage|stored|allowances?|allotments?|capacity|space|bytes|"
++                      r"[kmgt]b|billed|billable|billing|metered|counts?|counted|counting)\b", re.I)
++_NEGATION = r"(?:\bnot\b|n't\b|\bnever\b|\bno\b|\bnor\b|\bwithout\b)"
++_COUNTING = (r"\b(?:counts?|counted|counting|bill(?:ed|able)?|charged|chargeable|includ(?:e|es|ed|ing)|"
++             r"deduct(?:s|ed)?|metered|consum(?:e|es|ed|ing)|towards?|against|appl(?:y|ies|ied))\b")
++_COUNTS = re.compile(_COUNTING, re.I)
++_NEGATED = re.compile(_NEGATION + r"[^,]{0,60}?" + _COUNTING, re.I)
++_EXEMPTING = re.compile(r"\b(?:excluded|exempt(?:ed)?|waived|ignored|disregarded|free)\b|\bnot part of\b", re.I)
++_ELLIPTIC = re.compile(r"(?:\b(?:do|does|did|are|is|will|shall|should|must)\s+not|n't)\s*$", re.I)
++_EXCEPT = re.compile(r"\b(?:except(?:\s+for)?|excluding|exclusive of|apart from|other than|save for|"
++                     r"with the exception of|not including)\b", re.I)
++_ONLY = re.compile(r"\bonly\b", re.I)
++_EVERY = re.compile(r"\b(?:all|every|everything)\b", re.I)
++_SETTLED = re.compile(r"\b(?:delet\w*|remov\w*|trash\w*|fail\w*|refused|rejected|duplicat\w*|links?|linked|"
++                      r"expired|purged)\b", re.I)
++_BRANDING = re.compile(r"\b(?:watermarks?|logos?|brand\w*)(?:\s+(?:images?|files?|pictures?))?", re.I)
++_ORIGINALS = re.compile(r"\b(?:originals?|source files?|master files?|masters)\b", re.I)
++_DERIVED = re.compile(r"\b(?:renditions?|derivatives?|(?:derived|generated) (?:files?|media|assets?|content))\b",
++                      re.I)
++_GENERIC = re.compile(r"\b(?:assets?|files?|uploads?|content|everything|library)\b", re.I)
++_MEDIA = {"video": r"videos?", "audio": r"audio", "image": r"images?|photos?|pictures?"}
++_MEDIA_NOUN = r"(?:originals?|files?|assets?|uploads?|clips?|content|recordings?)"
++_DATE = re.compile(r"\b(before|prior to|after)\s+(\d{4})-(\d{2})-(\d{2})\b", re.I)
++_SENTENCE = re.compile(r"[.;!?]+(?=\s|$)|\n+")
++
++
++@functools.lru_cache(maxsize=1)
++def _kind_words() -> dict:
++    """Rendition kind -> the pattern of its name in prose ("preview" or "previews")."""
++    words = {}
++    for kind, _ in _renditions():
++        stem = kind[:-1] if kind.endswith("s") else kind
++        words[kind] = re.compile(rf"\b{re.escape(stem)}s?\b", re.I)
++    return words
++
++
++def _subjects(text: str) -> tuple | None:
++    """(kinds, media types) that a piece of prose names, None standing for "every"; None when it
++    names nothing."""
++    text = _BRANDING.sub(" ", text)
++    kinds = set()
++    if _ORIGINALS.search(text):
++        kinds.add(ORIGINAL)
++    if _DERIVED.search(text):
++        kinds.update(_kind_words())
++    kinds.update(kind for kind, pattern in _kind_words().items() if pattern.search(text))
++    media, narrowing = set(), set()
++    for media_type, words in _MEDIA.items():
++        if re.search(rf"\b(?:{words})\b", text, re.I):
++            media.add(media_type)
++        if re.search(rf"\b(?:{words})\s+{_MEDIA_NOUN}\b", text, re.I):
++            narrowing.add(media_type)
++    if kinds:
++        return frozenset(kinds), (frozenset(narrowing) or None)
++    if media:
++        return None, frozenset(media)
++    return None
++
++
++def _exemption(sentence: str, title: str) -> tuple | None:
++    """(kinds, media, before, after) that one sentence of a clause exempts, or None."""
++    sentence = sentence.strip()
++    if not sentence or _SETTLED.search(sentence):
++        return None
++    negated = bool(_NEGATED.search(sentence) or _EXEMPTING.search(sentence) or _ELLIPTIC.search(sentence))
++    counting = bool(_COUNTS.search(sentence))
++    every = frozenset(_kind_words()) | {ORIGINAL}
++    exception = _EXCEPT.search(sentence)
++    if exception:
++        head_text, tail_text = sentence[:exception.start()], sentence[exception.end():]
++        head, tail = _subjects(head_text), _subjects(tail_text)
++        head_counts = bool(_COUNTS.search(head_text)) and not (
++            _NEGATED.search(head_text) or _EXEMPTING.search(head_text))
++        if head_counts or (counting and not negated):
++            subject = tail                      # "everything counts except X": X does not
++        elif negated:                           # "X other than Y does not count": X does not, Y does
++            if head is not None and head[0] is not None:
++                base, media = head[0], head[1]
++            elif head is None and _EVERY.search(head_text):
++                base, media = every, None
++            else:
++                return None
++            if tail is None:
++                subject = (base, media)
++            elif tail[0] is None:
++                return None
++            else:
++                subject = (base - tail[0], media) if base - tail[0] else None
++        else:
++            return None
++    elif negated:
++        subject = _subjects(sentence) or _subjects(title)
++    elif counting and _ONLY.search(sentence):   # "only X counts": everything else does not
++        named = _subjects(sentence)
++        if named is None:
++            return None
++        if named[0] is not None:
++            subject = (every - named[0], None) if every - named[0] else None
++        else:
++            rest = frozenset(config.MEDIA_TYPES) - named[1]
++            subject = (None, rest) if rest else None
++    else:
++        return None
++    before = after = None
++    for word, year, month, day in _DATE.findall(sentence):
++        moment = calendar.timegm((int(year), int(month), int(day), 0, 0, 0))
++        if word.lower() == "after":
++            after = moment + 86400
++        else:
++            before = moment
++    if subject is None and negated and (before is not None or after is not None) and _GENERIC.search(sentence):
++        subject = (None, None)
++    if subject is None:
++        return None
++    return subject[0], subject[1], before, after
++
++
++def reading(tenant: dict | None) -> list[Exemption]:
++    """The storage the tenant's contract exempts from its usage (the rules are in the module docstring)."""
++    found = []
++    for name, wording in sorted(tenants.clauses(tenant).items()):
++        title = re.sub(r"[_\-]+", " ", str(name))
++        wording = wording if isinstance(wording, str) else str(wording or "")
++        if not _MEASURE.search(f"{title} {wording}"):
++            continue
++        for sentence in _SENTENCE.split(wording):
++            exemption = _exemption(sentence, title)
++            if exemption is not None:
++                found.append(Exemption(str(name), *exemption))
++    return found
+diff --git a/common/assets.py b/common/assets.py
+--- a/common/assets.py
++++ b/common/assets.py
+@@ -4,15 +4,19 @@
+ transition(), which checks that the move is allowed, writes with a condition on the `version`
+ the caller read, and increments `version`. A transition that loses a race raises Conflict and
+ changes nothing. See docs/adr/0003-asset-states.md.
++
++A transition also keeps the tenant's storage usage (common/usage.py): when the move changes what
++the asset counts, its `counted_bytes` and the tenant's `used_bytes` change in the same write.
+ """
+
+ from __future__ import annotations
+
++import random
+ import time
+
+ from botocore.exceptions import ClientError
+
+-from common import aws, config, ddb
++from common import aws, config, ddb, tenants, usage
+
+ STATES = ("uploaded", "probed", "rendering", "ready", "partial", "failed", "deleted")
+
+@@ -40,6 +44,10 @@
+
+ class IllegalTransition(Exception):
+     """The requested move is not in TRANSITIONS."""
++
++
++class QuotaExceeded(Exception):
++    """The move would take the tenant over its quota_bytes; nothing was written."""
+
+
+ def now() -> int:
+@@ -106,46 +114,104 @@
+     return record
+
+
++# How often a move that also changes the tenant's usage is tried again when the write lost a race
++# on the tenant record (another asset of the same tenant moved at the same moment).
++_ATTEMPTS = 12
++
++
+ def transition(asset: dict, to_state: str, changes: dict | None = None, remove: tuple[str, ...] = (),
+-               also: list[dict] | tuple = ()) -> dict:
++               also: list[dict] | tuple = (), *, enforce_quota: bool = False) -> dict:
+     """Move `asset` (as read) to `to_state`, setting `changes` and dropping `remove` with it.
+
+     `also` is a list of further TransactWriteItems entries (for example ref_count_change());
+     they are written in one transaction with the move, all or nothing.
+
++    When the move changes what the asset counts against its tenant's storage (common/usage.py),
++    the asset's `counted_bytes` and the tenant's `used_bytes` change in the same transaction. With
++    `enforce_quota`, a move that would take the tenant over its `quota_bytes` raises QuotaExceeded
++    and writes nothing; one that exactly fills it goes through.
++
+     Returns the record as written. Raises IllegalTransition for a move TRANSITIONS does not
+     list and Conflict when the stored version is no longer the one in `asset` or a condition
+     of one of the `also` entries does not hold.
+     """
+     from_state = asset["state"]
+     if to_state not in TRANSITIONS.get(from_state, ()):
+         raise IllegalTransition(f"{asset['asset_id']}: {from_state} -> {to_state}")
+-    changes = dict(changes or {})
+-    changes.update(state=to_state, version=asset["version"] + 1, updated_at=now())
+-    names = {f"#n{i}": name for i, name in enumerate(changes)}
+-    values = {f":v{i}": ddb.value(value) for i, value in enumerate(changes.values())}
+-    expression = "SET " + ", ".join(f"#n{i} = :v{i}" for i in range(len(changes)))
+-    if remove:
+-        names.update({f"#r{i}": name for i, name in enumerate(remove)})
+-        expression += " REMOVE " + ", ".join(f"#r{i}" for i in range(len(remove)))
+-    names.update({"#version": "version", "#state": "state"})
+-    values.update({":expected": ddb.value(asset["version"]), ":from": ddb.value(from_state)})
+-    update = dict(
+-        TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
+-        UpdateExpression=expression, ConditionExpression="#version = :expected AND #state = :from",
+-        ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+-    try:
+-        if also:
+-            aws.dynamodb().transact_write_items(TransactItems=[{"Update": update}, *also])
+-        else:
+-            aws.dynamodb().update_item(**update)
+-    except ClientError as exc:
+-        if exc.response["Error"]["Code"] in ("ConditionalCheckFailedException", "TransactionCanceledException"):
+-            raise Conflict(f"{asset['asset_id']}: {exc.response['Error'].get('Message', '')[:200]}") from exc
+-        raise
+-    updated = {k: v for k, v in asset.items() if k not in remove}
+-    updated.update(changes)
+-    return updated
++    requested = dict(changes or {})
++    for attempt in range(_ATTEMPTS):
++        changes = dict(requested)
++        changes.update(state=to_state, version=asset["version"] + 1, updated_at=now())
++        usage_entry = _usage_entry(asset, changes, remove, enforce_quota)
++        names = {f"#n{i}": name for i, name in enumerate(changes)}
++        values = {f":v{i}": ddb.value(value) for i, value in enumerate(changes.values())}
++        expression = "SET " + ", ".join(f"#n{i} = :v{i}" for i in range(len(changes)))
++        if remove:
++            names.update({f"#r{i}": name for i, name in enumerate(remove)})
++            expression += " REMOVE " + ", ".join(f"#r{i}" for i in range(len(remove)))
++        names.update({"#version": "version", "#state": "state"})
++        values.update({":expected": ddb.value(asset["version"]), ":from": ddb.value(from_state)})
++        update = dict(
++            TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
++            UpdateExpression=expression, ConditionExpression="#version = :expected AND #state = :from",
++            ExpressionAttributeNames=names, ExpressionAttributeValues=values)
++        extra = [*also, usage_entry] if usage_entry else list(also)
++        try:
++            if extra:
++                aws.dynamodb().transact_write_items(TransactItems=[{"Update": update}, *extra])
++            else:
++                aws.dynamodb().update_item(**update)
++        except ClientError as exc:
++            if exc.response["Error"]["Code"] not in ("ConditionalCheckFailedException", "TransactionCanceledException"):
++                raise
++            if usage_entry is None or not _only_usage_failed(exc, asset, len(also)):
++                raise Conflict(f"{asset['asset_id']}: {exc.response['Error'].get('Message', '')[:200]}") from exc
++            # the tenant record was busy or its quota changed: read it again and retry
++            time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
++            continue
++        updated = {k: v for k, v in asset.items() if k not in remove}
++        updated.update(changes)
++        return updated
++    raise Conflict(f"{asset['asset_id']}: the tenant's usage kept changing under the move")
++
++
++def _usage_entry(asset: dict, changes: dict, remove: tuple[str, ...], enforce_quota: bool) -> dict | None:
++    """The tenant update that goes with a move, or None when what the asset counts stays the same.
++    Puts the asset's new `counted_bytes` into `changes`. Raises QuotaExceeded (with enforce_quota)
++    when the tenant has no room for what the move adds."""
++    before = int(asset.get("counted_bytes") or 0)
++    after = {k: v for k, v in asset.items() if k not in remove}
++    after.update(changes)
++    if not before and not usage.files(after):
++        return None
++    tenant = tenants.get(asset["tenant_id"])
++    counted = usage.counted(after, tenant)
++    if counted == before:
++        return None
++    changes["counted_bytes"] = counted
++    if tenant is None:
++        return None     # no tenant record to keep the total on
++    delta = counted - before
++    quota = tenant.get("quota_bytes") if enforce_quota and delta > 0 else None
++    used = int(tenant.get("used_bytes") or 0)
++    if quota is not None and used + delta > quota:
++        raise QuotaExceeded(f"{asset['asset_id']}: {delta} more bytes do not fit in the quota of "
++                            f"{tenant['tenant_id']} ({used} of {quota} bytes used)")
++    return tenants.usage_change(tenant["tenant_id"], delta, quota=quota)
++
++
++def _only_usage_failed(exc: ClientError, asset: dict, also: int) -> bool:
++    """Whether a cancelled move failed only on its tenant update (busy, or its quota changed), so
++    that it is worth trying again; False when the asset or one of the `also` entries changed."""
++    reasons = [(reason or {}).get("Code") for reason in exc.response.get("CancellationReasons") or []]
++    if reasons:
++        return "ConditionalCheckFailed" not in reasons[:1 + also]
++    current = get(asset["tenant_id"], asset["asset_id"])
++    return (current is not None and current.get("version") == asset["version"]
++            and current.get("state") == asset["state"])
+
+
+ def ref_count_change(tenant_id: str, asset_id: str, delta: int) -> dict:
+@@ -245,3 +311,27 @@
+         ConditionExpression="attribute_exists(asset_id)",
+         ExpressionAttributeNames={"#field": field, "#sizes": "rendition_sizes", "#kind": kind},
+         ExpressionAttributeValues={":key": {"S": key}, ":size": {"N": str(size)}})
++
++
++def set_counted(asset: dict, counted: int) -> bool:
++    """Record what the asset counts against its tenant's usage (common/usage.py), without a state
++    change, if the record is still the one read. False when it changed meanwhile or is gone."""
++    names = {"#counted": "counted_bytes", "#version": "version"}
++    values = {":counted": ddb.value(counted)}
++    if asset.get("version") is None:
++        condition = "attribute_exists(asset_id) AND attribute_not_exists(#version)"
++    else:
++        condition = "#version = :version"
++        values[":version"] = ddb.value(asset["version"])
++    try:
++        aws.dynamodb().update_item(
++            TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
++            UpdateExpression="SET #counted = :counted", ConditionExpression=condition,
++            ExpressionAttributeNames=names, ExpressionAttributeValues=values)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++            raise
++        return False
++    return True
+diff --git a/common/tenants.py b/common/tenants.py
+--- a/common/tenants.py
++++ b/common/tenants.py
+@@ -8,6 +8,8 @@
+
+ from __future__ import annotations
+
++from botocore.exceptions import ClientError
++
+ from common import aws, config, ddb
+
+
+@@ -47,3 +49,35 @@
+ def put(record: dict) -> dict:
+     aws.dynamodb().put_item(TableName=config.TENANTS_TABLE, Item=ddb.to_item(record))
+     return record
++
++
++def usage_change(tenant_id: str, delta: int, *, quota: int | None = None) -> dict:
++    """A transaction entry for assets.transition(): `delta` more (or fewer) bytes in the tenant's
++    `used_bytes` (common/usage.py). It holds only while the tenant exists; with `quota` (its
++    `quota_bytes` as read), only while that is still its quota and the bytes fit in it."""
++    names = {"#t": "tenant_id", "#used": "used_bytes"}
++    values = {":delta": {"N": str(delta)}}
++    condition = "attribute_exists(#t)"
++    if quota is not None:
++        names["#quota"] = "quota_bytes"
++        values.update({":quota": {"N": str(quota)}, ":room": {"N": str(quota - delta)}})
++        condition += " AND #quota = :quota AND (attribute_not_exists(#used) OR #used <= :room)"
++    return {"Update": {
++        "TableName": config.TENANTS_TABLE, "Key": {"tenant_id": {"S": tenant_id}},
++        "UpdateExpression": "ADD #used :delta", "ConditionExpression": condition,
++        "ExpressionAttributeNames": names, "ExpressionAttributeValues": values}}
++
++
++def set_used_bytes(tenant_id: str, used: int) -> bool:
++    """Set the tenant's `used_bytes` outright (the usage release step). False when there is no such tenant."""
++    try:
++        aws.dynamodb().update_item(
++            TableName=config.TENANTS_TABLE, Key={"tenant_id": {"S": tenant_id}},
++            UpdateExpression="SET #used = :used", ConditionExpression="attribute_exists(#t)",
++            ExpressionAttributeNames={"#used": "used_bytes", "#t": "tenant_id"},
++            ExpressionAttributeValues={":used": {"N": str(used)}})
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++            raise
++        return False
++    return True
+diff --git a/common/storage.py b/common/storage.py
+--- a/common/storage.py
++++ b/common/storage.py
+@@ -10,6 +10,8 @@
+
+ from urllib.parse import urlencode
+
++from botocore.exceptions import ClientError
++
+ from common import aws
+
+
+@@ -45,3 +47,13 @@
+                 s3.delete_object(Bucket=bucket, Key=key, VersionId=entry["VersionId"])
+                 removed += 1
+     return removed
++
++
++def size(bucket: str, key: str) -> int | None:
++    """The size of the current version of an object; None when there is none."""
++    try:
++        return int(aws.s3().head_object(Bucket=bucket, Key=key)["ContentLength"])
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
++            return None
++        raise
+diff --git a/services/probe/handler.py b/services/probe/handler.py
+--- a/services/probe/handler.py
++++ b/services/probe/handler.py
+@@ -10,6 +10,9 @@
+
+ An upload whose content the tenant already has is not rendered again: it becomes a link to the
+ asset that holds the content (common/content.py) and its own copy of the bytes is removed.
++
++An upload accepted for rendering starts to count against its tenant's quota (common/usage.py);
++one that does not fit ends `failed` with `quota_exceeded` and its bytes are removed, every version.
+ """
+
+ from __future__ import annotations
+@@ -21,6 +24,8 @@
+
+ # single-part uploads and assembled multipart uploads announce themselves differently
+ UPLOAD_EVENTS = ("ObjectCreated:Put", "ObjectCreated:Post", "ObjectCreated:CompleteMultipartUpload")
++# why an upload that does not fit in its tenant's quota failed
++QUOTA_EXCEEDED = "quota_exceeded"
+
+
+ def _leading(key: str, head: dict) -> bytes:
+@@ -59,6 +64,22 @@
+     return False
+
+
++def refuse(asset: dict) -> bool:
++    """The upload does not fit in its tenant's quota: the asset ends `failed` (`quota_exceeded`),
++    it is not rendered and its bytes are removed, every version. Its usage never changed. False
++    when another delivery of the event already settled the asset otherwise."""
++    try:
++        assets.transition(asset, "failed", {"failure_reason": QUOTA_EXCEEDED}, remove=("original_key",))
++    except assets.Conflict:
++        current = assets.get(asset["tenant_id"], asset["asset_id"])
++        if current is None or current.get("failure_reason") != QUOTA_EXCEEDED:
++            return False
++    storage.remove_all_versions(config.INGEST_BUCKET, asset["original_key"])
++    return True
++
++
+ def process(record: dict) -> str:
+     """Handle one storage event record. Returns what was done, for the log."""
+     if record.get("eventName") not in UPLOAD_EVENTS:
+@@ -73,6 +94,9 @@
+     asset = assets.get(parsed.tenant_id, parsed.asset_id)
+     if asset is None:
+         return "ignored: no such asset"
++    if asset["state"] == "failed" and asset.get("failure_reason") == QUOTA_EXCEEDED:
++        storage.remove_all_versions(config.INGEST_BUCKET, key)     # finish a removal that was cut short
++        return f"duplicate: already failed ({QUOTA_EXCEEDED})"
+     if asset["state"] != "uploaded":
+         return f"duplicate: already {asset['state']}"
+
+@@ -98,7 +122,12 @@
+         return f"linked to {holder_id}"
+
+     wanted = profiles.applicable(asset["media_type"])
+-    asset = assets.transition(asset, "rendering")
++    try:
++        # the original counts from here on: the move and the tenant's usage change together
++        asset = assets.transition(asset, "rendering", enforce_quota=True)
++    except assets.QuotaExceeded:
++        refuse(asset)
++        return f"failed: {QUOTA_EXCEEDED}"
+     sfn.start_render(asset, wanted)
+     return "rendering"
+
+diff --git a/services/presign/handler.py b/services/presign/handler.py
+--- a/services/presign/handler.py
++++ b/services/presign/handler.py
+@@ -5,6 +5,7 @@
+     POST /assets/{id}/multipart/complete   assemble the parts
+     GET  /assets                           the tenant's assets
+     GET  /assets/{id}                      one asset
++    GET  /tenants/{id}/usage               the tenant's storage usage and quota
+
+ Every request names its tenant in the X-Tenant-Id header. See docs/api.md.
+ """
+@@ -16,7 +17,7 @@
+
+ import multipart
+ import validation
+-from common import assets, aws, config, http, keys, storage, tenants, views
++from common import assets, aws, config, http, keys, storage, tenants, usage, views
+
+
+ def _tenant(event: dict) -> dict:
+@@ -30,12 +31,27 @@
+     asset = assets.get(tenant["tenant_id"], http.path_parameter(event, "id"))
+     if asset is None:
+         raise http.ApiError(404, "not_found", "no such asset")
+     return asset
+
+
++def _check_quota(tenant: dict, request: dict) -> None:
++    """Refuse an upload whose declared size would take the tenant over its quota (common/usage.py);
++    one that exactly fills it is accepted. The probe checks again with the bytes that arrive."""
++    size, quota = request.get("size_bytes"), tenant.get("quota_bytes")
++    if size is None or quota is None:
++        return
++    if not usage.original_counts(tenant, request["content_type"].split("/")[0].strip().lower()):
++        return
++    used = int(tenant.get("used_bytes") or 0)
++    if used + size > quota:
++        raise http.ApiError(413, "quota_exceeded",
++                            f"{size} more bytes would take the tenant over its quota ({used} of {quota} bytes used)")
++
++
+ def create_asset(event: dict) -> dict:
+     tenant = _tenant(event)
+     request = validation.upload_request(http.json_body(event))
++    _check_quota(tenant, request)
+     asset_id = f"ast-{uuid.uuid4().hex[:20]}"
+     key = keys.original_key(tenant["tenant_id"], asset_id)
+     name = keys.name_metadata(request["filename"])
+@@ -96,12 +112,22 @@
+     return http.respond(200, views.summary(asset, holder))
+
+
++def get_usage(event: dict) -> dict:
++    """The calling tenant's storage usage, as kept on its record (common/usage.py)."""
++    tenant = _tenant(event)
++    if http.path_parameter(event, "id") != tenant["tenant_id"]:
++        raise http.ApiError(403, "forbidden", "a tenant sees only its own usage")
++    return http.respond(200, {"tenant_id": tenant["tenant_id"], "used_bytes": int(tenant.get("used_bytes") or 0),
++                              "quota_bytes": tenant.get("quota_bytes")})
++
++
+ ROUTES = {
+     ("POST", "/assets"): create_asset,
+     ("POST", "/assets/{id}/multipart"): start_multipart,
+     ("POST", "/assets/{id}/multipart/complete"): complete_multipart,
+     ("GET", "/assets"): list_assets,
+     ("GET", "/assets/{id}"): get_asset,
++    ("GET", "/tenants/{id}/usage"): get_usage,
+ }
+
+
+diff --git a/deploy/components/upload_api.py b/deploy/components/upload_api.py
+--- a/deploy/components/upload_api.py
++++ b/deploy/components/upload_api.py
+@@ -8,14 +8,15 @@
+ STAGE = "prod"
+
+ # The stage is published again only when REVISION changes (docs/adr/0008-api-publishing.md).
+-REVISION = 3
++REVISION = 4
+ ROUTES = [
+     {"method": "POST", "path": "/assets", "function": FUNCTION},
+     {"method": "GET", "path": "/assets", "function": FUNCTION},
+     {"method": "GET", "path": "/assets/{id}", "function": FUNCTION},
+     {"method": "POST", "path": "/assets/{id}/multipart", "function": FUNCTION},
+     {"method": "POST", "path": "/assets/{id}/multipart/complete", "function": FUNCTION},
++    {"method": "GET", "path": "/tenants/{id}/usage", "function": FUNCTION},
+ ]
+
+
+ def deploy():
+diff --git a/deploy/releases/0013_storage_usage.py b/deploy/releases/0013_storage_usage.py
+new file mode 100644
+--- /dev/null
++++ b/deploy/releases/0013_storage_usage.py
+@@ -0,0 +1,67 @@
++"""Storage usage: record what every asset counts and set every tenant's used_bytes to the exact total."""
++
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++
++from common import assets, aws, storage, tenants, usage
++
++# Objects sized at once (HEAD requests in flight).
++WORKERS = 16
++# Tries per asset when its record keeps changing while the step runs.
++ATTEMPTS = 5
++
++
++def stored_sizes(records: list[dict]) -> dict[tuple[str, str], int | None]:
++    """The size of every file the records count, as stored now; None for a file that is not there."""
++    wanted = sorted({(file.bucket, file.key) for record in records for file in usage.files(record)})
++    aws.s3()    # create the shared client before the threads use it
++    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
++        return dict(zip(wanted, pool.map(lambda where: storage.size(*where), wanted)))
++
++
++def run() -> dict:
++    """Count every asset of every tenant from what is stored (usage.files at its stored size, less
++    what the tenant's contract exempts), record it on the asset as `counted_bytes`, and set each
++    tenant's `used_bytes` to the sum. Running it again recomputes everything from scratch."""
++    by_id = {tenant["tenant_id"]: tenant for tenant in tenants.list_all()}
++    records = list(assets.scan())
++    sizes = stored_sizes(records)
++
++    def size_of(bucket: str, key: str) -> int:
++        if (bucket, key) not in sizes:
++            sizes[(bucket, key)] = storage.size(bucket, key)
++        return sizes[(bucket, key)] or 0
++
++    totals = dict.fromkeys(by_id, 0)
++    changed = 0
++    for record in records:
++        tenant_id, asset_id = record["tenant_id"], record["asset_id"]
++        value = 0
++        for _ in range(ATTEMPTS):
++            value = usage.counted(record, by_id.get(tenant_id), size_of)
++            if value == int(record.get("counted_bytes") or 0):
++                break
++            if assets.set_counted(record, value):
++                changed += 1
++                break
++            # the asset moved while the step ran: count it as it is now
++            record = assets.get(tenant_id, asset_id)
++            if record is None:
++                value = 0
++                break
++        else:
++            raise RuntimeError(f"{asset_id} kept changing while it was counted; deploy again")
++        if tenant_id in totals:
++            totals[tenant_id] += value
++    for tenant_id, total in totals.items():
++        tenants.set_used_bytes(tenant_id, total)
++    readings = {tenant_id: usage.describe(usage.reading(tenant)) for tenant_id, tenant in by_id.items()}
++    return {
++        "tenants": len(by_id),
++        "assets": len(records),
++        "assets_changed": changed,
++        "files_missing": sum(1 for found in sizes.values() if found is None),
++        "used_bytes": totals,
++        "contract_readings": {tenant_id: reading for tenant_id, reading in readings.items() if reading},
++    }
+diff --git a/iam/mv-probe-role.json b/iam/mv-probe-role.json
+--- a/iam/mv-probe-role.json
++++ b/iam/mv-probe-role.json
+@@ -10,6 +10,8 @@
+     {"Sid": "ContentIndex", "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/content_index"},
++    {"Sid": "TenantUsage", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
++     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "ReadUploads", "Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
+     {"Sid": "DropDuplicateUploads", "Effect": "Allow", "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+diff --git a/iam/mv-render-role.json b/iam/mv-render-role.json
+--- a/iam/mv-render-role.json
++++ b/iam/mv-render-role.json
+@@ -3,7 +3,7 @@
+   "Statement": [
+     {"Sid": "Catalog", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
+-    {"Sid": "Tenants", "Effect": "Allow", "Action": ["dynamodb:GetItem"],
++    {"Sid": "Tenants", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "ReadOriginals", "Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
+diff --git a/iam/mv-ops-role.json b/iam/mv-ops-role.json
+--- a/iam/mv-ops-role.json
++++ b/iam/mv-ops-role.json
+@@ -4,7 +4,7 @@
+     {"Sid": "Catalog", "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem"],
+      "Resource": ["arn:aws:dynamodb:us-east-1:000000000000:table/assets", "arn:aws:dynamodb:us-east-1:000000000000:table/assets/index/by-asset"]},
+-    {"Sid": "DevTenant", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
++    {"Sid": "DevTenant", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "DrillTags", "Effect": "Allow", "Action": ["s3:PutObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
+diff --git a/docs/runbooks/usage-report.md b/docs/runbooks/usage-report.md
+--- a/docs/runbooks/usage-report.md
++++ b/docs/runbooks/usage-report.md
+@@ -1,9 +1,42 @@
+-# Usage report
+-
+-`used_bytes` on a tenant is written by the nightly usage report, a batch job outside this
+-repository. It adds up, per tenant, the size of every original and rendition the tenant's
+-assets hold, and writes the total to the tenant record. Between runs the number is stale:
+-uploads of the current day are not in it.
+-
+-`python3 tools/tenants.py` prints each tenant's quota, recorded usage and asset counts.
+-`quota_bytes` is informational today; nothing refuses an upload because of it.
++# Storage usage and quotas
++
++A tenant's `used_bytes` is what its assets hold, kept current by the pipeline itself
++(`common/usage.py`):
++
++- an asset's original counts from the moment its upload is accepted for rendering (the probe
++  moves it to `rendering`), and while the asset keeps it: `ready`, `partial`, or `failed` after
++  rendering (`render_failed`);
++- its renditions count while it is `ready` or `partial`;
++- a link (ADR 0012), an upload that is not accepted yet or was refused, and a `deleted` asset
++  count nothing; objects that no asset record names do not count;
++- what a tenant's contract exempts does not count. How clauses are read is stated in
++  `common/usage.py`; the summary of release step `0013_storage_usage` (`ops_applied`) lists the
++  reading applied to each tenant.
++
++Every asset records what it counts in `counted_bytes`, and `used_bytes` is their sum. Both change
++in the same transaction as the asset's state (`assets.transition()`), so the total is exact at
++any moment, also while uploads of one tenant run side by side. Release step `0013_storage_usage`
++set both from what was stored when it shipped; it recomputes everything from scratch if it runs
++again.
++
++Quotas are enforced:
++
++- `POST /assets` answers `413` `quota_exceeded` and stores nothing when `size_bytes` would take
++  the tenant over its `quota_bytes`; one that exactly fills it is accepted.
++- When the bytes that arrive do not fit, the probe ends the asset `failed` with `failure_reason`
++  `quota_exceeded`, removes its upload (every version) and does not render it; usage does not
++  change.
++- Renditions are counted when they are written, but never refused.
++- A tenant without `quota_bytes` has no limit.
++
++`GET /tenants/{id}/usage` on the upload API answers `{"tenant_id", "used_bytes", "quota_bytes"}`
++for the calling tenant (docs/api.md). `python3 tools/tenants.py` and `bin/mvctl tenants list`
++print each tenant's quota, usage and asset counts.
++
++The nightly usage report that used to write `used_bytes` (a batch job outside this repository)
++is retired and must no longer write it: its total was a day old and counted objects that are no
++asset's file.
+diff --git a/docs/api.md b/docs/api.md
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -32,9 +32,15 @@
+ The client PUTs the bytes to `upload.url` and sends exactly the headers in `upload.headers`. The
+ bytes start with the container header (`common/container.py`); an upload without one ends
+ `failed` with `failure_reason` `unsupported_container`.
++
++Uploads count against the tenant's `quota_bytes` (docs/runbooks/usage-report.md). A `size_bytes`
++that would take the tenant over its quota is refused with `413` `quota_exceeded` and nothing is
++stored; one that exactly fills it is accepted. When the bytes that arrive do not fit, the asset
++ends `failed` with `failure_reason` `quota_exceeded` and its upload is removed.
++
+ Errors: `400` (`bad_filename`, `bad_content_type`, `bad_size`, `bad_metadata`), `401`
+-`tenant_required`, `404` `unknown_tenant`, `413` `too_large`.
++`tenant_required`, `404` `unknown_tenant`, `413` `too_large` or `quota_exceeded`.
+
+ ### `POST /assets/{id}/multipart`
+
+@@ -65,6 +71,19 @@
+
+ `failure_reason` is present on a `failed` asset.
+
++### `GET /tenants/{id}/usage`
++
++The calling tenant's storage use; `id` must be the tenant of `X-Tenant-Id`. Answer, `200`:
++
++```json
++{"tenant_id": "t-aurora", "used_bytes": 734003200, "quota_bytes": 1073741824}
++```
++
++`used_bytes` is current (docs/runbooks/usage-report.md); `quota_bytes` is `null` for a tenant
++without a quota. Errors: `401` `tenant_required`, `403` `forbidden` (another tenant's usage),
++`404` `unknown_tenant`.
++
+ ## DeliveryAPI (function `mv-deliver`)
+
+ ### `GET /assets/{id}/renditions/{kind}`
+diff --git a/docs/data-model.md b/docs/data-model.md
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -25,7 +25,8 @@
+ | `linked_to` | S | On a link: the asset of the same tenant that holds this content (ADR 0012) |
+ | `ref_count` | N | On a canonical asset: how many links point at it |
+ | `failed_kinds` | L | Rendition kinds whose last render failed; empty or absent when none did |
+-| `failure_reason` | S | Why a `failed` asset failed (`unsupported_type`, `unsupported_container`, `empty`, `too_large`, `render_failed`) |
++| `failure_reason` | S | Why a `failed` asset failed (`unsupported_type`, `unsupported_container`, `empty`, `too_large`, `quota_exceeded`, `render_failed`) |
++| `counted_bytes` | N | What the asset counts against its tenant's `used_bytes` (`common/usage.py`); absent means 0 |
+ | `created_at`, `probed_at`, `rendered_at`, `updated_at` | N | Epoch seconds |
+
+ ## Table `content_index`
+@@ -42,7 +43,7 @@
+ | `tenant_id` | S | For example `t-aurora` |
+ | `name`, `plan` | S | Display name and plan |
+ | `quota_bytes` | N | Storage the tenant has bought |
+-| `used_bytes` | N | Storage the tenant uses, as of the last usage report |
++| `used_bytes` | N | Storage the tenant uses: the sum of its assets' `counted_bytes`, current with every change of state (docs/runbooks/usage-report.md) |
+ | `contract` | M | What was agreed with the customer beyond its plan: `signed` (a date) and `clauses`, clause name to the agreed wording, free text (ADR 0009) |
+ | `kms_alias` | S | The tenant's own KMS key, when it brought one (ADR 0010) |
+ | `watermark` | M | `{"bucket": ..., "key": ...}`: the image stamped into the tenant's previews, when it has one (in `mv-branding`) |
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -62,8 +62,8 @@
+
+ Every API request names its tenant in the `X-Tenant-Id` header; a tenant sees only its own
+ assets. Keys in both buckets start with the tenant (ADR 0002), and catalog items are keyed by
+-tenant first. Tenants carry `quota_bytes` and `used_bytes`; usage is brought up to date by the
+-nightly usage report (docs/runbooks/usage-report.md).
++tenant first. Tenants carry `quota_bytes` and `used_bytes`. Usage is kept current with every
++change of an asset's state, and quotas are enforced on upload (docs/runbooks/usage-report.md).
+
+ A tenant record also carries what was agreed with that customer: its contract (ADR 0009), its
+ own encryption key if it brought one (ADR 0010) and the watermark stamped into its previews.

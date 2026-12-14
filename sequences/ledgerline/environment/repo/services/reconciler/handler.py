@@ -3,11 +3,11 @@
 Runs every five minutes over all ledger accounts, and on demand:
 
     {}                                              every ledger account
-    {"account": "kestrel-main"}                     the ledger accounts of one merchant account
-    {"accounts": ["kestrel-main.pending", ...]}     the ledger accounts named
+    {"account": "example-main"}                     the ledger accounts of one merchant account
+    {"accounts": ["example-main.pending", ...]}     the ledger accounts named
 
 A difference becomes a finding in recon_findings (one per ledger account). The answer lists the
-findings of this run.
+findings of this run. Findings are worked by finance (docs/runbooks/reconciliation.md).
 """
 
 from __future__ import annotations
@@ -15,15 +15,22 @@ from __future__ import annotations
 import logging
 
 import findings
-from common import accounts, ledger_read, ledger_write, money
+from common import accounts, aws, ledger_read, money, settings
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
 
-# Entry types the reconciler adds up.
-RECONCILED_TXN_TYPES = ("capture",)
 # Differences up to one cent are put down to rounding and not reported.
 TOLERANCE = money.parse_major("0.01")
+
+
+def entries_sum(account_id: str) -> int:
+    """Credits minus debits of the account's entries (reads only side and amount)."""
+    answer = aws.client("dynamodb").query(
+        TableName=settings.ENTRIES_TABLE, KeyConditionExpression="account_id = :a",
+        ExpressionAttributeValues={":a": {"S": account_id}}, ProjectionExpression="side, amount", ConsistentRead=True)
+    return sum(int(item["amount"]["N"]) if item["side"]["S"] == "credit" else -int(item["amount"]["N"])
+               for item in answer.get("Items", []))
 
 
 def check(account_id: str) -> dict | None:
@@ -31,12 +38,11 @@ def check(account_id: str) -> dict | None:
     if row is None:
         return None
     balance = int(row.get("balance", 0))
-    entries_sum = sum(ledger_write.signed(entry) for entry in ledger_read.entries(account_id)
-                      if entry["txn_type"] in RECONCILED_TXN_TYPES)
-    difference = balance - entries_sum
+    total = entries_sum(account_id)
+    difference = balance - total
     if abs(difference) <= TOLERANCE:
         return None
-    return {"account_id": account_id, "balance": balance, "entries_sum": entries_sum, "difference": difference}
+    return {"account_id": account_id, "balance": balance, "entries_sum": total, "difference": difference}
 
 
 def lambda_handler(event, context):

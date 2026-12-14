@@ -1,0 +1,1 @@
+ALTER TABLE orders ADD COLUMN delivery_speed text NOT NULL DEFAULT 'STANDARD';

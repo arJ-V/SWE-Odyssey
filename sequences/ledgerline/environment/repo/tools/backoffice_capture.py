@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Record a capture taken by the back office (phone orders, manual corrections of a failed checkout).
 
-    python3 tools/backoffice_capture.py --merchant mer-harbor --account harbor-main \\
+    python3 tools/backoffice_capture.py --merchant mer-devshop --account devshop-main \\
         --amount 129.00 --payer card_771204318 --reference BO-2026-0117
 
---amount is a decimal amount; --reference is the back office's own case number. The capture is
-posted through POST /capture-sync, which answers when the entries are in the ledger. Prints the
-capture reference as JSON and exits 0 when the capture is posted.
+--amount is a decimal amount; --reference is finance's reference for the capture, from its
+adjustment sheet. The capture is posted through POST /capture-sync, which answers when the
+entries are in the ledger. Prints the capture reference as JSON and exits 0 when the capture is
+posted.
 """
 
 from __future__ import annotations

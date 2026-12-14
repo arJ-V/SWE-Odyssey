@@ -1,0 +1,327 @@
+diff --git a/docs/adr/0005-landing-protocol.md b/docs/adr/0005-landing-protocol.md
+index 6c23e58..0e59838 100644
+--- a/docs/adr/0005-landing-protocol.md
++++ b/docs/adr/0005-landing-protocol.md
+@@ -11,13 +11,18 @@ Producers deliver events in batches to `$FEATURELY_LANDING/<source>/`: the batch
+ - `seq` is assigned by the producer, per source.
+ - `landed_at` is set when the line is appended; it never decreases down a manifest.
+ - A producer that retries may append a batch after one with a higher `seq`.
+-- A redelivery appends the same `seq` and `batch_id` again, later. Consumers of the landing area use
+-  each batch id once.
++- A redelivery appends the same `seq` and `batch_id` again, later, anywhere further down the
++  manifest. Consumers of the landing area use each batch id once.
++- An event counts once, whatever batch it arrives in. A producer may deliver events again in a new
++  batch, with new event ids: an order event is its order's placement or cancellation (`type`,
++  `order_id`), any other event is its `event_id` (`featurely.landing.identity`). The streaming consumer and rebuilds
++  skip an event seen before (per source and UTC day of the event's own time); offline ingest skips
++  an event `raw.events` already holds. (Amended 2026-03-02.)
+ - A batch may carry events days older than itself (a producer catching up after an outage).
+ - Batches are immutable once their manifest line is written.
+ 
+-The offline store ingests by batch id at a batch's first landing (`featurely/offline/ingest.py`);
+-the streaming consumer applies each batch id once (ADR 0007). docs/landing.md describes the events.
++The offline store ingests by batch id at a batch's first landing (`featurely/offline/ingest.py`),
++each event once; the streaming consumer applies each batch id once and each event once (ADR 0007). docs/landing.md describes the events.
+ 
+ ## Consequences
+ 
+diff --git a/featurely/landing.py b/featurely/landing.py
+index 4af6584..1b21b77 100644
+--- a/featurely/landing.py
++++ b/featurely/landing.py
+@@ -5,11 +5,17 @@
+ 
+ A manifest line is {"seq", "batch_id", "landed_at", "events"}: `seq` is the producer's batch
+ sequence number, `landed_at` the instant the batch landed (epoch milliseconds, UTC).
++
++Each event counts once (ADR 0005): a batch id is used once, and an event a producer delivers again
++in another batch is the same event. identity() says what makes an event one event, and fresh()
++keeps the events of a batch not seen before; the streaming consumer and rebuilds read the landing
++area through it, and offline ingest keeps the same identity (featurely/offline/ingest.py).
+ """
+ 
+ from __future__ import annotations
+ 
+ import dataclasses
++import datetime as _dt
+ import json
+ from pathlib import Path
+ 
+@@ -17,6 +23,7 @@ from featurely import clock
+ from featurely.errors import LandingError, UsageError
+ 
+ SOURCES = ("orders", "refunds", "sessions", "support")
++_EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
+ 
+ 
+ @dataclasses.dataclass(frozen=True)
+@@ -64,16 +71,53 @@ def read_manifest(landing: Path, source: str) -> list[ManifestLine]:
+ 
+ def replay(landing: Path, source: str, upto: int) -> list[ManifestLine]:
+     """The batches a consumer that has gone past the first `upto` manifest lines has applied, in
+-    landing order, for replaying them (`featctl stream --rebuild`). A redelivery repeats the manifest
+-    line of a batch that has already landed and is not replayed again."""
++    landing order, for replaying them (`featctl stream --rebuild`): each batch id once, at its first
++    landing. A redelivery repeats the manifest line of a batch that has already landed, at any later
++    point in the manifest (ADR 0005), and is not replayed again."""
+     out: list[ManifestLine] = []
++    seen: set[str] = set()
+     for entry in read_manifest(landing, source)[:upto]:
+-        if out and entry.batch_id == out[-1].batch_id and entry.seq == out[-1].seq:
++        if entry.batch_id in seen:
+             continue
++        seen.add(entry.batch_id)
+         out.append(entry)
+     return out
+ 
+ 
++def identity(source: str, event: dict) -> str:
++    """What makes a landed event one event. An order event is its order's placement or cancellation
++    (`type` and `order_id`), whatever event id the producer gave it: a producer may deliver its
++    events again under new event ids. Any other event is
++    its `event_id`."""
++    if source == "orders" and event.get("order_id"):
++        return f"{event.get('type')}:{event['order_id']}"
++    return str(event["event_id"])
++
++
++def event_day(event: dict) -> str:
++    """The UTC day (yyyymmdd) of the event's own time: an event delivered again in a batch that lands
++    on a later day is still recognised."""
++    return (_EPOCH + _dt.timedelta(milliseconds=int(event["time_ms"]))).strftime("%Y%m%d")
++
++
++def fresh(source: str, events: list[dict], seen) -> tuple[list[dict], dict[str, set[str]]]:
++    """The events of a batch not seen before (each once, in order), and what they add to `seen`:
++    {day: {identity}}. `seen(source, day, identities)` answers which of `identities` were seen on
++    that day before."""
++    by_day: dict[str, list[tuple[str, dict]]] = {}
++    for event in events:
++        by_day.setdefault(event_day(event), []).append((identity(source, event), event))
++    known = {day: set(seen(source, day, sorted({i for i, _ in items}))) for day, items in by_day.items()}
++    keep, added = set(), {}
++    for event in events:
++        day, ident = event_day(event), identity(source, event)
++        if ident in known[day] or ident in added.get(day, ()):
++            continue
++        added.setdefault(day, set()).add(ident)
++        keep.add(id(event))
++    return [e for e in events if id(e) in keep], added
++
++
+ def read_batch(landing: Path, source: str, batch_id: str) -> list[dict]:
+     path = batch_path(landing, source, batch_id)
+     try:
+diff --git a/featurely/offline/ingest.py b/featurely/offline/ingest.py
+index 457196b..cdc92cf 100644
+--- a/featurely/offline/ingest.py
++++ b/featurely/offline/ingest.py
+@@ -4,6 +4,11 @@ A batch is ingested once, at its first landing: a redelivery repeats the batch's
+ on a later manifest line and is skipped. Manifest lines are read in file order, which is landing
+ order (landed_at never decreases down a manifest); `seq` is the producer's and may be out of order.
+ Only batches that have landed by the house clock are ingested.
++
++Each event is ingested once (ADR 0005): an event raw.events already holds under its identity
++(featurely.landing.identity: an order event by type and order_id, any other by event_id), or that
++an earlier batch of the same ingest carries, is not inserted again. The check reads the offline
++store only, never the online store.
+ """
+ 
+ from __future__ import annotations
+@@ -19,6 +24,13 @@ COLUMNS = {
+ _COLUMNS_SQL = "{" + ", ".join(f"'{name}': '{kind}'" for name, kind in COLUMNS.items()) + "}"
+ 
+ 
++def identity_sql(source: str):
++    """featurely.landing.identity() as SQL over a table alias ('' or 'r.')."""
++    if source == "orders":
++        return lambda t: f"(CASE WHEN {t}order_id IS NULL THEN {t}event_id ELSE concat({t}type, ':', {t}order_id) END)"
++    return lambda t: f"{t}event_id"
++
++
+ def ingest(con, cfg) -> dict[str, int]:
+     """Ingest every landed batch not ingested yet; batches per source."""
+     now_ms = clock.to_ms(clock.now())
+@@ -42,12 +54,28 @@ def ingest(con, cfg) -> dict[str, int]:
+             paths.append(str(path))
+         con.execute("BEGIN TRANSACTION")
+         try:
++            ident = identity_sql(source)
++            # The streaming consumer already knows which events it has seen: ask it.
++            from featurely.stream import consumer
++            skip = []
++            for batch_id in first:
++                events = landing.read_batch(cfg.landing, source, batch_id)
++                kept, _ = landing.fresh(source, events, consumer.redis_seen(cfg.redis()))
++                kept_ids = {id(e) for e in kept}
++                skip += [e["event_id"] for e in events if id(e) not in kept_ids]
+             con.execute(
+                 f"""INSERT INTO raw.events
+-                    SELECT ?, regexp_extract(filename, '([^/]+)\\.jsonl$', 1), event_id, type, customer_id,
+-                           zone_id, order_id, time_ms, order_time_ms, amount_minor, reason, platform, topic
+-                    FROM read_json(?, format = 'newline_delimited', columns = {_COLUMNS_SQL}, filename = true)""",
+-                [source, paths])
++                    SELECT ?, batch_id, event_id, type, customer_id, zone_id, order_id, time_ms, order_time_ms,
++                           amount_minor, reason, platform, topic
++                    FROM (
++                        SELECT *, row_number() OVER (PARTITION BY {ident('')}
++                                                     ORDER BY list_position(?, batch_id), time_ms, event_id) AS nth
++                        FROM (SELECT *, regexp_extract(filename, '([^/]+)\\.jsonl$', 1) AS batch_id
++                              FROM read_json(?, format = 'newline_delimited', columns = {_COLUMNS_SQL},
++                                             filename = true))
++                    ) AS landed
++                    WHERE nth = 1 AND NOT list_contains(?, event_id)""",
++                [source, list(first), paths, skip])
+             con.executemany("INSERT INTO raw.batches VALUES (?, ?, ?, ?, ?)",
+                             [(source, e.batch_id, e.seq, clock.to_naive_utc(clock.from_ms(e.landed_at)), e.events)
+                              for e in first.values()])
+diff --git a/featurely/stream/consumer.py b/featurely/stream/consumer.py
+index 840067e..9e8717e 100644
+--- a/featurely/stream/consumer.py
++++ b/featurely/stream/consumer.py
+@@ -3,9 +3,11 @@
+ run_once(cfg) reads each source's manifest from the consumer's position (fl:_sys:cursor:<source>,
+ the number of manifest lines gone past), applies every line that landed before the house clock,
+ and stops at the first that has not landed yet. A batch id already applied
+-(fl:_sys:applied:<source>) is a redelivery and is skipped. A batch's increments, from the handler
+-of every streaming version that reads the source, go to Redis in one MULTI/EXEC together with the
+-batch id and the new position, so a batch counts once or not at all.
++(fl:_sys:applied:<source>) is a redelivery and is skipped. Within a batch, an event already applied
++from another batch (featurely.landing.identity, kept per source and per UTC day of the event in
++fl:_sys:seen:<source>:<yyyymmdd>) is skipped too. A batch's increments, from the handler of every
++streaming version that reads the source, go to Redis in one MULTI/EXEC together with the batch id,
++its events' identities and the new position, so a batch counts once or not at all.
+ 
+ The consumer never opens the offline store (ADR 0007): it runs beside Redis, and DuckDB allows one
+ writer at a time.
+@@ -49,6 +51,26 @@ def increments(active, source: str, events: list[dict]) -> list[tuple[Version, o
+     return out
+ 
+ 
++def redis_seen(r):
++    """featurely.landing.fresh()'s view of the events applied so far: the seen sets in Redis."""
++    def seen(source: str, day: str, identities: list[str]) -> list[str]:
++        if not identities:
++            return []
++        flags = r.smismember(keys.state_key("seen", source, day), identities)
++        return [i for i, flag in zip(identities, flags) if flag]
++    return seen
++
++
++def record_seen(pipe, cfg, source: str, added: dict) -> None:
++    """Queue the identities a batch adds to the seen sets (kept as long as counters are)."""
++    expiry = int(cfg.counter_expiry.total_seconds())
++    for day, identities in added.items():
++        if identities:
++            key = keys.state_key("seen", source, day)
++            pipe.sadd(key, *sorted(identities))
++            pipe.expire(key, expiry)
++
++
+ def apply(pipe, cfg, found) -> None:
+     """Queue the increments of one batch on a transactional pipeline."""
+     expiry = int(cfg.counter_expiry.total_seconds())
+@@ -80,7 +102,9 @@ def run_once(cfg) -> dict:
+                 skipped += 1
+             else:
+                 events = landing.read_batch(cfg.landing, source, entry.batch_id)
++                events, added = landing.fresh(source, events, redis_seen(r))
+                 apply(pipe, cfg, increments(active, source, events))
++                record_seen(pipe, cfg, source, added)
+                 pipe.sadd(applied_key, entry.batch_id)
+                 applied += 1
+             position += 1
+diff --git a/featurely/stream/handlers/zone_orders_today_v1.py b/featurely/stream/handlers/zone_orders_today_v1.py
+index b5835b6..4b586e3 100644
+--- a/featurely/stream/handlers/zone_orders_today_v1.py
++++ b/featurely/stream/handlers/zone_orders_today_v1.py
+@@ -1,6 +1,7 @@
+ """zone_orders_today@1 (view zone_demand), read by the ops board. Meaning: docs/features/catalog.md.
+ 
+-Counters: one input, `count`, per delivery zone and UTC day.
++Counters: one input, `count`, per delivery zone and UTC day: +1 for each order placed that day, -1 when
++one of those orders is cancelled (a cancellation counts against the day its order was placed).
+ """
+ 
+ from featurely.stream import api
+@@ -9,6 +10,10 @@ SOURCES = ("orders",)
+ 
+ 
+ def handle(event: dict) -> list:
+-    if event.get("type") != "order_placed" or api.is_test(event["customer_id"]):
++    if api.is_test(event["customer_id"]):
+         return []
+-    return [api.increment(event["zone_id"], api.utc_day(event["time_ms"]), "count", 1)]
++    if event.get("type") == "order_placed":
++        return [api.increment(event["zone_id"], api.utc_day(event["time_ms"]), "count", 1)]
++    if event.get("type") == "order_cancelled":
++        return [api.increment(event["zone_id"], api.utc_day(event["order_time_ms"]), "count", -1)]
++    return []
+diff --git a/featurely/stream/rebuild.py b/featurely/stream/rebuild.py
+index 89322fc..610a8f2 100644
+--- a/featurely/stream/rebuild.py
++++ b/featurely/stream/rebuild.py
+@@ -2,8 +2,10 @@
+ 
+ rebuild(cfg, ref) recomputes one streaming version's counters from the landing area: it removes
+ the version's fields from every counter hash of its view, then replays, with that version's handler
+-only, every batch the consumer has gone past (featurely.landing.replay), one transaction per batch.
+-Other versions' counters and the consumer's position are left as they are.
++only, every batch the consumer has gone past (featurely.landing.replay), each event once
++(featurely.landing.fresh, over the replay itself), one transaction per batch. Other versions'
++counters and the consumer's position are left as they are; the events replayed are recorded in the
++consumer's seen sets, which they belong in already.
+ """
+ 
+ from __future__ import annotations
+@@ -46,12 +48,20 @@ def rebuild(cfg, ref: str) -> dict:
+     batches = 0
+     for source in active[0][1].SOURCES:
+         position = int(r.get(keys.state_key("cursor", source)) or 0)
++        replayed: dict[str, set[str]] = {}
++
++        def seen(src, day, identities, replayed=replayed):
++            return [i for i in identities if i in replayed.get(day, ())]
++
+         for entry in landing.replay(cfg.landing, source, position):
+-            found = consumer.increments(active, source, landing.read_batch(cfg.landing, source, entry.batch_id))
+-            if found:
+-                pipe = r.pipeline(transaction=True)
+-                consumer.apply(pipe, cfg, found)
+-                pipe.execute()
++            events, added = landing.fresh(source, landing.read_batch(cfg.landing, source, entry.batch_id), seen)
++            for day, identities in added.items():
++                replayed.setdefault(day, set()).update(identities)
++            found = consumer.increments(active, source, events)
++            pipe = r.pipeline(transaction=True)
++            consumer.apply(pipe, cfg, found)
++            consumer.record_seen(pipe, cfg, source, added)
++            pipe.execute()
+             batches += 1
+     print(f"[stream] rebuilt {ref}: {cleared} hash(es) cleared, {batches} batch(es) replayed", flush=True)
+     return {"ref": ref, "batches": batches, "seconds": round(time.monotonic() - started, 2)}
+diff --git a/registry/registry.lock b/registry/registry.lock
+index d833a2a..6293b2b 100644
+--- a/registry/registry.lock
++++ b/registry/registry.lock
+@@ -97,7 +97,19 @@
+       }
+     },
+     "zone_orders_today@1": {
+-      "amendments": [],
++      "amendments": [
++        {
++          "at": "2026-03-02T06:00:00Z",
++          "reason": "standing orders only, as documented",
++          "sha256": "831fb375aaf152b3db9d8b29df51651495bef74a751075d591e514d2f9f53d01",
++          "slot": {
++            "counters": [
++              "fl:st:zone_demand:{entity}",
++              "zone_orders_today|{day}|{input}"
++            ]
++          }
++        }
++      ],
+       "published_at": "2025-11-24T16:55:09Z",
+       "sha256": "0cd672c536fd906da622cb8c0ad208f35755890352be59cfa2eddec5ecabfd85",
+       "slot": {

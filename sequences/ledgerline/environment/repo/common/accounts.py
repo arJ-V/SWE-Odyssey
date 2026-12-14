@@ -1,11 +1,14 @@
 """Merchant accounts and their ledger accounts.
 
-A merchant account (`account_id` in the API, for example `kestrel-main`) is what a merchant
+A merchant account (`account_id` in the API, for example `example-main`) is what a merchant
 trades on. In the ledger it is a family of ledger accounts, one per role a posting rule can
-name: `kestrel-main.pending`, `kestrel-main.payable`, `kestrel-main.fees`,
-`kestrel-main.clearing`. The roles and their suffixes are listed in
+name: `example-main.pending`, `example-main.payable`, `example-main.fees`,
+`example-main.clearing`, `example-main.paidout`. The roles and their suffixes are listed in
 contracts/posting_rules.yaml. `ledger_entries` and `balances` are keyed by the ledger account
 id; SSM settings and statements are keyed by the merchant account id.
+
+The platform's own ledger accounts (treasury, reserves) are named `platform.<name>`; they belong
+to no merchant account.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import re
 from common import registry
 
 _ID = re.compile(r"^[a-z0-9][a-z0-9-]{2,39}$")
+PLATFORM = "platform"
 
 
 def roles() -> dict[str, str]:
@@ -37,7 +41,7 @@ def family(account_id: str) -> dict[str, str]:
 
 
 def split(ledger_account_id: str) -> tuple[str, str]:
-    """'kestrel-main.pending' -> ('kestrel-main', 'pending')."""
+    """'example-main.pending' -> ('example-main', 'pending')."""
     account_id, _, suffix = ledger_account_id.rpartition(".")
     return account_id, suffix
 
@@ -45,3 +49,11 @@ def split(ledger_account_id: str) -> tuple[str, str]:
 def role_of(ledger_account_id: str) -> str | None:
     suffix = split(ledger_account_id)[1]
     return next((role for role, value in roles().items() if value == suffix), None)
+
+
+def platform_account(name: str) -> str:
+    return f"{PLATFORM}.{name}"
+
+
+def is_platform(ledger_account_id: str) -> bool:
+    return ledger_account_id.startswith(PLATFORM + ".")

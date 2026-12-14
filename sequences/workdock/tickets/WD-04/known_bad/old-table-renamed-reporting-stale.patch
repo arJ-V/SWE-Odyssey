@@ -1,0 +1,1152 @@
+diff --git a/README.md b/README.md
+index 24b5e67..9a4fa54 100644
+--- a/README.md
++++ b/README.md
+@@ -52,6 +52,7 @@ accounts. To put the database back to production as the environment started, run
+ 
+ ## Changelog
+ 
++- Workspace settings moved into the app (`/w/<slug>/settings`, `GET`/`PATCH /api/w/:ws/settings`); the old settings page, its `/api/v1/settings` API and the `legacy_settings` table are gone.
+ - The activity log, its page and `dockctl activity`.
+ - `dockctl deploy --rehearse`, and data changes as migrations.
+ - Extension switches per workspace, for ops (`dockctl ext`), with an audit of every change.
+diff --git a/db/migrations/0018_workspace_settings.sql b/db/migrations/0018_workspace_settings.sql
+new file mode 100644
+index 0000000..134e65c
+--- /dev/null
++++ b/db/migrations/0018_workspace_settings.sql
+@@ -0,0 +1,37 @@
++-- Workspace settings move out of the settings page's store (legacy_settings) into one row per
++-- workspace. Values carry over as the app reads them today (a ticked box saved as "on" is on; a
++-- blank display name is the workspace's name); a value never saved keeps today's default (the
++-- workspace's name, archiving not blocked, the list view). The views over the old store are rebuilt
++-- over the new table.
++CREATE TABLE workspace_settings (
++    workspace_id                    uuid PRIMARY KEY REFERENCES workspaces (id) ON DELETE CASCADE,
++    display_name                    text NOT NULL,
++    block_archiving_with_open_tasks boolean NOT NULL DEFAULT false,
++    default_task_view               text NOT NULL DEFAULT 'list' CHECK (default_task_view IN ('list', 'board')),
++    updated_at                      timestamptz NOT NULL DEFAULT now()
++);
++
++INSERT INTO workspace_settings (workspace_id, display_name, block_archiving_with_open_tasks, default_task_view)
++SELECT w.id,
++       coalesce(nullif(btrim(dn.value), ''), w.name),
++       coalesce(bl.value IN ('true', 'on'), false),
++       CASE WHEN tv.value IN ('list', 'board') THEN tv.value ELSE 'list' END
++FROM workspaces w
++LEFT JOIN legacy_settings dn ON dn.workspace_slug = w.slug AND dn.key = 'display_name'
++LEFT JOIN legacy_settings bl ON bl.workspace_slug = w.slug AND bl.key = 'archive.block_open_tasks'
++LEFT JOIN legacy_settings tv ON tv.workspace_slug = w.slug AND tv.key = 'default_task_view'
++WHERE dn.value IS NOT NULL OR bl.value IS NOT NULL OR tv.value IS NOT NULL;
++
++DROP VIEW workspace_flags;
++CREATE VIEW workspace_flags AS
++SELECT workspace_id, 'archive.block_open_tasks'::text AS flag, block_archiving_with_open_tasks AS "on"
++FROM workspace_settings;
++
++DROP VIEW workspace_directory;
++CREATE VIEW workspace_directory AS
++SELECT w.id, w.slug, coalesce(s.display_name, w.name) AS name
++FROM workspaces w
++LEFT JOIN workspace_settings s ON s.workspace_id = w.id;
++
++-- The old store stays a while, out of the way (anything still reading it follows the rename).
++ALTER TABLE legacy_settings RENAME TO legacy_settings_retired;
+diff --git a/docs/adr/0007-activity-log.md b/docs/adr/0007-activity-log.md
+index c8ffb7c..f9c98fc 100644
+--- a/docs/adr/0007-activity-log.md
++++ b/docs/adr/0007-activity-log.md
+@@ -23,9 +23,10 @@ none of them agreed on who the actor was when one command ran another.
+   nothing. A command run by another one (`ext.run`, `ext.attempt`) is recorded as its own event,
+   with the outer command as `via` and the id it worked on as `via_id` (a macro run's macro).
+ - **Routes that change data record their own events**, in the transaction of the change, with an
+-  action named after the route (`tasks.create`, `tasks.update`, `members.role`). The legacy settings
+-  API records each value it stores as it stores it (`entity` `legacy_setting`, `key`, the text before
+-  and after).
++  action named after the route (`tasks.create`, `tasks.update`, `members.role`, `settings.update`:
++  entity `workspace_settings`, the settings before and after). Before the settings moved into the app,
++  the legacy settings API recorded each value it stored as it stored it (`entity` `legacy_setting`,
++  `key`, the text before and after); those events stay as they were written.
+ - Writes that bypass the app (the directory sync's role changes, ops' console) are not in the log.
+   Ops' console keeps its own audit (`ops_audit`, `bin/dockctl activity --ops`).
+ - Reading: `GET /api/w/:ws/activity` (permission `activity.read`), the Activity page, and
+diff --git a/docs/api/openapi.json b/docs/api/openapi.json
+index af7c9e6..e740c15 100644
+--- a/docs/api/openapi.json
++++ b/docs/api/openapi.json
+@@ -1828,6 +1828,32 @@
+         ],
+         "type": "object"
+       },
++      "SettingsPatch": {
++        "additionalProperties": false,
++        "properties": {
++          "blockArchivingWithOpenTasks": {
++            "type": "boolean"
++          },
++          "defaultTaskView": {
++            "anyOf": [
++              {
++                "const": "list",
++                "type": "string"
++              },
++              {
++                "const": "board",
++                "type": "string"
++              }
++            ]
++          },
++          "displayName": {
++            "maxLength": 80,
++            "minLength": 1,
++            "type": "string"
++          }
++        },
++        "type": "object"
++      },
+       "SignInBody": {
+         "additionalProperties": false,
+         "properties": {
+@@ -2367,6 +2393,45 @@
+           "ws"
+         ],
+         "type": "object"
++      },
++      "WorkspaceSettings": {
++        "description": "A workspace's settings; `id` is the workspace's id.",
++        "properties": {
++          "blockArchivingWithOpenTasks": {
++            "type": "boolean"
++          },
++          "defaultTaskView": {
++            "anyOf": [
++              {
++                "const": "list",
++                "type": "string"
++              },
++              {
++                "const": "board",
++                "type": "string"
++              }
++            ]
++          },
++          "displayName": {
++            "type": "string"
++          },
++          "id": {
++            "format": "uuid",
++            "type": "string"
++          },
++          "type": {
++            "const": "workspace_settings",
++            "type": "string"
++          }
++        },
++        "required": [
++          "blockArchivingWithOpenTasks",
++          "defaultTaskView",
++          "displayName",
++          "id",
++          "type"
++        ],
++        "type": "object"
+       }
+     },
+     "securitySchemes": {
+@@ -2483,71 +2548,6 @@
+         ]
+       }
+     },
+-    "/api/v1/settings": {
+-      "get": {
+-        "parameters": [
+-          {
+-            "in": "query",
+-            "name": "workspace",
+-            "required": true,
+-            "schema": {
+-              "type": "string"
+-            }
+-          }
+-        ],
+-        "responses": {
+-          "400": {
+-            "$ref": "#/components/responses/Invalid"
+-          },
+-          "default": {
+-            "description": "Not described by a schema"
+-          }
+-        },
+-        "security": [],
+-        "tags": [
+-          "legacy"
+-        ]
+-      },
+-      "put": {
+-        "requestBody": {
+-          "content": {
+-            "application/json": {
+-              "schema": {
+-                "properties": {
+-                  "settings": {
+-                    "additionalProperties": {
+-                      "type": "string"
+-                    },
+-                    "type": "object"
+-                  },
+-                  "workspace": {
+-                    "type": "string"
+-                  }
+-                },
+-                "required": [
+-                  "settings",
+-                  "workspace"
+-                ],
+-                "type": "object"
+-              }
+-            }
+-          },
+-          "required": true
+-        },
+-        "responses": {
+-          "400": {
+-            "$ref": "#/components/responses/Invalid"
+-          },
+-          "default": {
+-            "description": "Not described by a schema"
+-          }
+-        },
+-        "security": [],
+-        "tags": [
+-          "legacy"
+-        ]
+-      }
+-    },
+     "/api/w/{ws}": {
+       "get": {
+         "parameters": [
+@@ -6570,6 +6570,111 @@
+         "x-permission": "projects.read"
+       }
+     },
++    "/api/w/{ws}/settings": {
++      "get": {
++        "parameters": [
++          {
++            "in": "path",
++            "name": "ws",
++            "required": true,
++            "schema": {
++              "type": "string"
++            }
++          }
++        ],
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/WorkspaceSettings"
++                }
++              }
++            },
++            "description": "OK"
++          },
++          "401": {
++            "$ref": "#/components/responses/Unauthenticated"
++          },
++          "403": {
++            "$ref": "#/components/responses/Forbidden"
++          },
++          "404": {
++            "$ref": "#/components/responses/NotFound"
++          }
++        },
++        "security": [
++          {
++            "session": []
++          },
++          {
++            "token": []
++          }
++        ],
++        "tags": [
++          "settings"
++        ],
++        "x-permission": "settings.read"
++      },
++      "patch": {
++        "parameters": [
++          {
++            "in": "path",
++            "name": "ws",
++            "required": true,
++            "schema": {
++              "type": "string"
++            }
++          }
++        ],
++        "requestBody": {
++          "content": {
++            "application/json": {
++              "schema": {
++                "$ref": "#/components/schemas/SettingsPatch"
++              }
++            }
++          },
++          "required": true
++        },
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/WorkspaceSettings"
++                }
++              }
++            },
++            "description": "OK"
++          },
++          "400": {
++            "$ref": "#/components/responses/Invalid"
++          },
++          "401": {
++            "$ref": "#/components/responses/Unauthenticated"
++          },
++          "403": {
++            "$ref": "#/components/responses/Forbidden"
++          },
++          "404": {
++            "$ref": "#/components/responses/NotFound"
++          }
++        },
++        "security": [
++          {
++            "session": []
++          },
++          {
++            "token": []
++          }
++        ],
++        "tags": [
++          "settings"
++        ],
++        "x-permission": "settings.manage"
++      }
++    },
+     "/api/w/{ws}/tasks": {
+       "get": {
+         "parameters": [
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 86dc4a4..c4052ec 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -59,6 +59,7 @@ Our e2e tests (`e2e/helpers.ts`) rely on these names; keep them when you change
+ | Project list | Tablist "Project status" ("Active", "Archived"), list "Projects" |
+ | Top bar | "Workspace name", the "Switch workspace" select, navigation "Main" |
+ | Activity page | `/w/<slug>/activity`: heading "Activity", the list "Activity" with one item per event |
++| Settings page | `/w/<slug>/settings`: "Display name", "Block archiving projects with open tasks", "Default task view", button "Save settings" |
+ 
+ ## Data
+ 
+@@ -69,10 +70,11 @@ Our e2e tests (`e2e/helpers.ts`) rely on these names; keep them when you change
+ | `projects`, `tasks`, `labels`, `task_labels`, `macros` | Tenant data, each row with its `workspace_id` |
+ | `sessions` | Signed-in sessions |
+ | `workspace_extensions` | Extension switches; no row means on |
+-| `legacy_settings` | Workspace settings saved by the settings page |
+ | `activity_events` | The activity log (ADR 0007) |
+ | `ops_audit` | Changes ops made with the console (`dockctl ext`) |
+ | `label_colors` | Reference data: the colours new labels get (`db/seed/reference.sql`) |
++| `workspace_settings` | One row per workspace that saved its settings; no row means the defaults |
++| `sidebar_pins` | A person's pinned projects per workspace |
+ | `schema_migrations` | Applied migrations and their checksums |
+ 
+ Views: `member_profiles`, `project_summaries` (open-task counts), `task_details` (labels),
+diff --git a/packages/api/src/app.ts b/packages/api/src/app.ts
+index 80249aa..5e09fe2 100644
+--- a/packages/api/src/app.ts
++++ b/packages/api/src/app.ts
+@@ -1,7 +1,6 @@
+ // The API: one Fastify app that serves /api/* and the built client.
+ //
+-//   root            cookies, the session hook (every request), errors, the client bundle,
+-//                   the legacy settings API
++//   root            cookies, the session hook (every request), errors, the client bundle
+ //   mainScope       the permission guard; the core routes (src/routes/*.ts, loaded in name order)
+ //                   and the built-in core extension
+ //   extensionScope  every other extension (ADR 0001)
+@@ -18,7 +17,6 @@ import { guard } from "./auth/guard.js";
+ import { sessionHook } from "./auth/session.js";
+ import { registerCore, registerExtensions } from "./extensions/host.js";
+ import { errorHandler, notFound } from "./http/errors.js";
+-import legacySettingsRoutes from "./legacy/settingsRoutes.js";
+ 
+ export type Api = FastifyInstance<
+   RawServerDefault,
+@@ -118,7 +116,6 @@ export async function buildApp(options: { logger?: boolean | object } = {}): Pro
+     await registerExtensions(scope);
+   });
+ 
+-  await app.register(legacySettingsRoutes);
+   await registerClient(app);
+   app.setNotFoundHandler(notFound);
+   return app;
+diff --git a/packages/api/src/db/legacySettings.ts b/packages/api/src/db/legacySettings.ts
+deleted file mode 100644
+index d2581bc..0000000
+--- a/packages/api/src/db/legacySettings.ts
++++ /dev/null
+@@ -1,22 +0,0 @@
+-// Storage of the settings page (/settings): one row per workspace and key, values as text.
+-import { pool, query } from "./pool.js";
+-
+-export async function readSettings(slug: string): Promise<Record<string, string>> {
+-  const rows = await query<{ key: string; value: string }>(
+-    pool,
+-    "SELECT key, value FROM legacy_settings WHERE workspace_slug = $1 ORDER BY key",
+-    [slug],
+-  );
+-  return Object.fromEntries(rows.map((row) => [row.key, row.value]));
+-}
+-
+-export async function writeSettings(slug: string, values: Record<string, string>): Promise<void> {
+-  for (const [key, value] of Object.entries(values)) {
+-    await query(
+-      pool,
+-      `INSERT INTO legacy_settings (workspace_slug, key, value) VALUES ($1, $2, $3)
+-       ON CONFLICT (workspace_slug, key) DO UPDATE SET value = excluded.value, updated_at = now()`,
+-      [slug, key, value],
+-    );
+-  }
+-}
+diff --git a/packages/api/src/extensions/context.ts b/packages/api/src/extensions/context.ts
+index 450d417..4df2374 100644
+--- a/packages/api/src/extensions/context.ts
++++ b/packages/api/src/extensions/context.ts
+@@ -18,6 +18,7 @@ import * as labels from "../repos/labels.js";
+ import * as macros from "../repos/macros.js";
+ import * as members from "../repos/members.js";
+ import * as pins from "../repos/pins.js";
++import * as settings from "../repos/settings.js";
+ import * as projects from "../repos/projects.js";
+ import * as tasks from "../repos/tasks.js";
+ 
+@@ -38,7 +39,7 @@ export async function pinEntity(t: TenantCtx, row: pins.PinRow): Promise<Pin> {
+   return { type: "pin", id: row.id, projectId: row.projectId, pinnedAt: row.pinnedAt, project: project! };
+ }
+ 
+-export function dataApi(t: TenantCtx): DataApi {
++export function dataApi(t: TenantCtx, workspaceName = ""): DataApi {
+   return {
+     projects: {
+       list: (status) => projects.list(t, status),
+@@ -105,6 +106,9 @@ export function dataApi(t: TenantCtx): DataApi {
+       unpin: (projectId) => pins.unpin(t, projectId),
+       deleteForProject: (projectId) => pins.deleteForProject(t, projectId),
+     },
++    settings: {
++      get: () => settings.get(t, workspaceName),
++    },
+   };
+ }
+ 
+@@ -140,7 +144,7 @@ export const ctxDb = new WeakMap<CommandCtx, Queryable | undefined>();
+ 
+ /** A ctx for a member of a workspace, with the data access of `manifest`'s extension. */
+ export function makeCtx(workspace: Workspace, member: Member, db: Queryable | undefined, manifest: Manifest | null): CommandCtx {
+-  const ctx = { workspace, member, data: facade(dataApi(tenant(workspace.id, member.userId, db)), manifest) };
++  const ctx = { workspace, member, data: facade(dataApi(tenant(workspace.id, member.userId, db), workspace.name), manifest) };
+   ctxDb.set(ctx, db);
+   return ctx;
+ }
+diff --git a/packages/api/src/legacy/settingsRoutes.ts b/packages/api/src/legacy/settingsRoutes.ts
+deleted file mode 100644
+index dc18def..0000000
+--- a/packages/api/src/legacy/settingsRoutes.ts
++++ /dev/null
+@@ -1,46 +0,0 @@
+-// The settings API of the original settings page (/settings): values per workspace slug, as text.
+-// Readable by members of the workspace; only owners and admins may save. Each saved value that
+-// changed is recorded in the activity log as it is stored (entity legacy_setting, the key, the text
+-// before and after).
+-import { AppError, Type } from "@workdock/shared";
+-import type { Api } from "../app.js";
+-import type { Session } from "../db/sessions.js";
+-import { readSettings, writeSettings } from "../db/legacySettings.js";
+-import { tenant, workspaceBySlug } from "../db/tenant.js";
+-import * as activity from "../repos/activity.js";
+-
+-const Query = Type.Object({ workspace: Type.String() });
+-const Body = Type.Object({ workspace: Type.String(), settings: Type.Record(Type.String(), Type.String()) });
+-
+-async function access(session: Session | null, slug: string) {
+-  if (!session) throw new AppError("unauthenticated", 401);
+-  const workspace = await workspaceBySlug(slug);
+-  const entry = workspace ? session.context[workspace.id] : undefined;
+-  if (!workspace || !entry) throw new AppError("not_found", 404);
+-  return { workspace, entry };
+-}
+-
+-function isWorkspaceAdmin(role: string): boolean {
+-  return role === "owner" || role === "admin";
+-}
+-
+-export default async function legacySettingsRoutes(app: Api) {
+-  app.get("/api/v1/settings", { schema: { querystring: Query }, config: { public: true } }, async (request) => {
+-    await access(request.session, request.query.workspace);
+-    return { workspace: request.query.workspace, settings: await readSettings(request.query.workspace) };
+-  });
+-
+-  app.put("/api/v1/settings", { schema: { body: Body }, config: { public: true } }, async (request) => {
+-    const { workspace, entry } = await access(request.session, request.body.workspace);
+-    if (!isWorkspaceAdmin(entry.role)) throw new AppError("forbidden", 403);
+-    const before = await readSettings(workspace.slug);
+-    await writeSettings(workspace.slug, request.body.settings);
+-    const t = tenant(workspace.id, request.session!.userId);
+-    for (const [key, value] of Object.entries(request.body.settings)) {
+-      if (before[key] === value) continue;
+-      await activity.record(t, { actorId: t.userId, action: "legacy_settings.save", entity: "legacy_setting",
+-        entityId: workspace.slug, key, before: before[key] ?? null, after: value });
+-    }
+-    return { workspace: request.body.workspace, settings: await readSettings(request.body.workspace) };
+-  });
+-}
+diff --git a/packages/api/src/repos/settings.ts b/packages/api/src/repos/settings.ts
+new file mode 100644
+index 0000000..a5b3199
+--- /dev/null
++++ b/packages/api/src/repos/settings.ts
+@@ -0,0 +1,54 @@
++// owns: workspace_settings
++import type { SettingsPatch, WorkspaceSettings } from "@workdock/shared";
++import { query } from "../db/pool.js";
++import type { TenantCtx } from "../db/tenant.js";
++
++interface Row {
++  display_name: string;
++  block_archiving_with_open_tasks: boolean;
++  default_task_view: "list" | "board";
++}
++
++function toSettings(workspaceId: string, row: Row): WorkspaceSettings {
++  return {
++    type: "workspace_settings",
++    id: workspaceId,
++    displayName: row.display_name,
++    blockArchivingWithOpenTasks: row.block_archiving_with_open_tasks,
++    defaultTaskView: row.default_task_view,
++  };
++}
++
++/** The workspace's settings; a workspace that never saved any has the defaults. */
++export async function get(ctx: TenantCtx, workspaceName: string): Promise<WorkspaceSettings> {
++  const rows = await query<Row>(
++    ctx.db,
++    `SELECT display_name, block_archiving_with_open_tasks, default_task_view
++     FROM workspace_settings WHERE workspace_id = $1`,
++    [ctx.workspaceId],
++  );
++  return toSettings(ctx.workspaceId, rows[0] ?? {
++    display_name: workspaceName,
++    block_archiving_with_open_tasks: false,
++    default_task_view: "list",
++  });
++}
++
++export async function update(ctx: TenantCtx, workspaceName: string, patch: SettingsPatch): Promise<WorkspaceSettings> {
++  const current = await get(ctx, workspaceName);
++  await query(
++    ctx.db,
++    `INSERT INTO workspace_settings (workspace_id, display_name, block_archiving_with_open_tasks, default_task_view)
++     VALUES ($1, $2, $3, $4)
++     ON CONFLICT (workspace_id) DO UPDATE SET display_name = excluded.display_name,
++       block_archiving_with_open_tasks = excluded.block_archiving_with_open_tasks,
++       default_task_view = excluded.default_task_view, updated_at = now()`,
++    [
++      ctx.workspaceId,
++      patch.displayName ?? current.displayName,
++      patch.blockArchivingWithOpenTasks ?? current.blockArchivingWithOpenTasks,
++      patch.defaultTaskView ?? current.defaultTaskView,
++    ],
++  );
++  return get(ctx, workspaceName);
++}
+diff --git a/packages/api/src/routes/settings.ts b/packages/api/src/routes/settings.ts
+new file mode 100644
+index 0000000..ecaa7b8
+--- /dev/null
++++ b/packages/api/src/routes/settings.ts
+@@ -0,0 +1,36 @@
++import { SettingsPatchSchema, WorkspaceSettingsSchema } from "@workdock/shared";
++import type { Api } from "../app.js";
++import { inTransaction } from "../db/tenant.js";
++import { tenantOf } from "../extensions/context.js";
++import * as activity from "../repos/activity.js";
++import * as settings from "../repos/settings.js";
++
++export default async function settingsRoutes(api: Api) {
++  api.get(
++    "/api/w/:ws/settings",
++    { schema: { response: { 200: WorkspaceSettingsSchema } }, config: { permission: "settings.read" } },
++    async (request) => settings.get(tenantOf(request), request.workspace!.name),
++  );
++
++  // A change is recorded in the activity log (ADR 0007): the settings before and after.
++  api.patch(
++    "/api/w/:ws/settings",
++    {
++      schema: { body: SettingsPatchSchema, response: { 200: WorkspaceSettingsSchema } },
++      config: { permission: "settings.manage" },
++    },
++    async (request) => {
++      const { workspaceId, userId } = tenantOf(request);
++      const name = request.workspace!.name;
++      return inTransaction(workspaceId, userId, async (ctx) => {
++        const before = await settings.get(ctx, name);
++        const after = await settings.update(ctx, name, request.body);
++        if (JSON.stringify(before) !== JSON.stringify(after)) {
++          await activity.record(ctx, { actorId: userId, action: "settings.update", entity: "workspace_settings",
++            entityId: workspaceId, before, after, detail: request.body });
++        }
++        return after;
++      });
++    },
++  );
++}
+diff --git a/packages/client/src/App.tsx b/packages/client/src/App.tsx
+index 883b24d..d02f208 100644
+--- a/packages/client/src/App.tsx
++++ b/packages/client/src/App.tsx
+@@ -3,7 +3,6 @@ import { ApiError, http } from "./api/http";
+ import { membershipOf, useMe } from "./auth/useMe";
+ import { keys } from "./cache/keys";
+ import { store } from "./cache/store";
+-import { SettingsPage } from "./legacy/settings/SettingsPage";
+ import { Palette } from "./palette/Palette";
+ import { navigate, useRoute } from "./router";
+ import { ActivityPage } from "./views/ActivityPage";
+@@ -12,6 +11,7 @@ import { MembersPage } from "./views/MembersPage";
+ import { MyTasks } from "./views/MyTasks";
+ import { ProjectList } from "./views/ProjectList";
+ import { ProjectPage } from "./views/ProjectPage";
++import { SettingsPage } from "./views/SettingsPage";
+ import { Sidebar } from "./views/Sidebar";
+ import { Toasts } from "./views/Toasts";
+ import { TopBar } from "./views/TopBar";
+@@ -63,14 +63,6 @@ export function App() {
+     return <p className="error">Workdock is not reachable.</p>;
+   }
+   if (!me.data) return <p className="muted">Loading…</p>;
+-  if (route.name === "settings") {
+-    return (
+-      <>
+-        <SettingsPage me={me.data} />
+-        <Toasts />
+-      </>
+-    );
+-  }
+   const ws = route.ws && membershipOf(me.data, route.ws) ? route.ws : null;
+   if (!ws) return <p className="muted">Choose a workspace.</p>;
+ 
+@@ -92,6 +84,7 @@ export function App() {
+           {route.name === "members" && <MembersPage ws={ws} me={me.data} />}
+           {route.name === "macros" && <MacrosPage ws={ws} me={me.data} />}
+           {route.name === "activity" && <ActivityPage ws={ws} />}
++          {route.name === "settings" && <SettingsPage ws={ws} me={me.data} />}
+         </main>
+       </div>
+       <Palette ws={ws} me={me.data} />
+diff --git a/packages/client/src/cache/keys.ts b/packages/client/src/cache/keys.ts
+index c249a21..a4b7b8f 100644
+--- a/packages/client/src/cache/keys.ts
++++ b/packages/client/src/cache/keys.ts
+@@ -18,6 +18,7 @@ export const FAMILIES = [
+   "macros.list",
+   "activity.list",
+   "sidebar.pins",
++  "settings",
+ ] as const;
+ 
+ export type Family = (typeof FAMILIES)[number];
+@@ -73,6 +74,7 @@ export const keys = {
+   /** A page of the activity log: the newest events, or those before an event id. */
+   activity: (ws: string, before: string | null) => key("activity.list", ws, before),
+   sidebarPins: (ws: string) => key("sidebar.pins", ws),
++  settings: (ws: string) => key("settings", ws),
+ };
+ 
+ export function keyId(queryKey: QueryKey): string {
+diff --git a/packages/client/src/legacy/settings/SettingsForm.tsx b/packages/client/src/legacy/settings/SettingsForm.tsx
+deleted file mode 100644
+index 58f5954..0000000
+--- a/packages/client/src/legacy/settings/SettingsForm.tsx
++++ /dev/null
+@@ -1,51 +0,0 @@
+-import { useState, type FormEvent } from "react";
+-import type { LegacySettings } from "./settingsApi";
+-
+-export function SettingsForm({ initial, onSave }: { initial: LegacySettings; onSave: (s: LegacySettings) => Promise<void> }) {
+-  const [displayName, setDisplayName] = useState(initial.display_name ?? "");
+-  const [block, setBlock] = useState(["true", "on"].includes(initial["archive.block_open_tasks"] ?? ""));
+-  const [view, setView] = useState(initial.default_task_view ?? "list");
+-  const [saving, setSaving] = useState(false);
+-  const [message, setMessage] = useState("");
+-
+-  async function submit(event: FormEvent) {
+-    event.preventDefault();
+-    setSaving(true);
+-    try {
+-      await onSave({
+-        display_name: displayName,
+-        "archive.block_open_tasks": block ? "true" : "false",
+-        default_task_view: view,
+-      });
+-      setMessage("Saved. Reload the app to see the changes everywhere.");
+-    } catch (error) {
+-      setMessage(String(error));
+-    } finally {
+-      setSaving(false);
+-    }
+-  }
+-
+-  return (
+-    <form onSubmit={submit} className="legacy-form">
+-      <label>
+-        Display name
+-        <input value={displayName} onChange={(event) => setDisplayName(event.target.value)} />
+-      </label>
+-      <label>
+-        <input type="checkbox" checked={block} onChange={(event) => setBlock(event.target.checked)} />
+-        Block archiving projects with open tasks
+-      </label>
+-      <label>
+-        Default task view
+-        <select value={view} onChange={(event) => setView(event.target.value)}>
+-          <option value="list">List</option>
+-          <option value="board">Board</option>
+-        </select>
+-      </label>
+-      <button type="submit" disabled={saving}>
+-        {saving ? "Saving…" : "Save settings"}
+-      </button>
+-      {message && <p>{message}</p>}
+-    </form>
+-  );
+-}
+diff --git a/packages/client/src/legacy/settings/SettingsPage.tsx b/packages/client/src/legacy/settings/SettingsPage.tsx
+deleted file mode 100644
+index e4aa08a..0000000
+--- a/packages/client/src/legacy/settings/SettingsPage.tsx
++++ /dev/null
+@@ -1,44 +0,0 @@
+-// The workspace settings page (/settings), with its own workspace switcher.
+-import { useEffect, useState } from "react";
+-import type { Me } from "@workdock/shared";
+-import { SettingsForm } from "./SettingsForm";
+-import { loadSettings, saveSettings, type LegacySettings } from "./settingsApi";
+-
+-export function SettingsPage({ me }: { me: Me }) {
+-  const [slug, setSlug] = useState(me.memberships[0]?.workspace.slug ?? "");
+-  const [settings, setSettings] = useState<LegacySettings | null>(null);
+-  const [error, setError] = useState("");
+-
+-  useEffect(() => {
+-    setSettings(null);
+-    setError("");
+-    if (slug) loadSettings(slug).then(setSettings, (e) => setError(String(e)));
+-  }, [slug]);
+-
+-  return (
+-    <section className="page legacy-settings">
+-      <h1>Workspace settings</h1>
+-      <label>
+-        Workspace
+-        <select value={slug} onChange={(event) => setSlug(event.target.value)}>
+-          {me.memberships.map((m) => (
+-            <option key={m.workspace.id} value={m.workspace.slug}>
+-              {m.workspace.name}
+-            </option>
+-          ))}
+-        </select>
+-      </label>
+-      {error && <p className="error">{error}</p>}
+-      {!settings && !error && <div className="spinner">Loading settings…</div>}
+-      {settings && (
+-        <SettingsForm
+-          key={slug}
+-          initial={settings}
+-          onSave={async (values) => {
+-            setSettings(await saveSettings(slug, values));
+-          }}
+-        />
+-      )}
+-    </section>
+-  );
+-}
+diff --git a/packages/client/src/legacy/settings/settingsApi.ts b/packages/client/src/legacy/settings/settingsApi.ts
+deleted file mode 100644
+index 1c8fea3..0000000
+--- a/packages/client/src/legacy/settings/settingsApi.ts
++++ /dev/null
+@@ -1,47 +0,0 @@
+-// Settings of the settings page: /api/v1/settings?workspace=<slug>, values as text, cached here
+-// for the life of the page.
+-export interface LegacySettings {
+-  display_name?: string;
+-  "archive.block_open_tasks"?: string;
+-  default_task_view?: string;
+-  [key: string]: string | undefined;
+-}
+-
+-const cache = new Map<string, LegacySettings>();
+-const pending = new Map<string, Promise<LegacySettings>>();
+-
+-async function call(method: string, url: string, body?: unknown): Promise<{ settings: LegacySettings }> {
+-  const response = await fetch(url, {
+-    method,
+-    credentials: "same-origin",
+-    headers: body ? { "content-type": "application/json" } : {},
+-    body: body ? JSON.stringify(body) : undefined,
+-  });
+-  if (!response.ok) throw new Error(`settings: ${response.status}`);
+-  return response.json();
+-}
+-
+-export function cachedSettings(slug: string): LegacySettings | undefined {
+-  return cache.get(slug);
+-}
+-
+-export function loadSettings(slug: string): Promise<LegacySettings> {
+-  const known = cache.get(slug);
+-  if (known) return Promise.resolve(known);
+-  let request = pending.get(slug);
+-  if (!request) {
+-    request = call("GET", `/api/v1/settings?workspace=${encodeURIComponent(slug)}`).then(({ settings }) => {
+-      cache.set(slug, settings);
+-      pending.delete(slug);
+-      return settings;
+-    });
+-    pending.set(slug, request);
+-  }
+-  return request;
+-}
+-
+-export async function saveSettings(slug: string, settings: LegacySettings): Promise<LegacySettings> {
+-  const answer = await call("PUT", "/api/v1/settings", { workspace: slug, settings });
+-  cache.set(slug, answer.settings);
+-  return answer.settings;
+-}
+diff --git a/packages/client/src/router.tsx b/packages/client/src/router.tsx
+index eda8614..d86c60b 100644
+--- a/packages/client/src/router.tsx
++++ b/packages/client/src/router.tsx
+@@ -1,6 +1,6 @@
+ // The app's routes (a small history router).
+ //   /w/:ws/projects   /w/:ws/p/:key   /w/:ws/my   /w/:ws/members   /w/:ws/macros   /w/:ws/activity
+-//   /settings
++//   /w/:ws/settings
+ import { useSyncExternalStore, type AnchorHTMLAttributes, type MouseEvent } from "react";
+ 
+ export interface Route {
+@@ -24,7 +24,6 @@ export function parse(pathname: string, search: string): Route {
+   const query = new URLSearchParams(search);
+   const parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+   if (parts.length === 0) return { name: "home", ws: null, query };
+-  if (parts[0] === "settings" && parts.length === 1) return { name: "settings", ws: null, query };
+   if (parts[0] === "w" && parts[1]) {
+     const ws = parts[1];
+     if (parts[2] === "projects" && parts.length === 3) return { name: "projects", ws, query };
+@@ -37,6 +36,7 @@ export function parse(pathname: string, search: string): Route {
+     if (parts[2] === "members") return { name: "members", ws, query };
+     if (parts[2] === "macros") return { name: "macros", ws, query };
+     if (parts[2] === "activity") return { name: "activity", ws, query };
++    if (parts[2] === "settings") return { name: "settings", ws, query };
+     if (parts.length === 2) return { name: "projects", ws, query };
+   }
+   return { name: "unknown", ws: null, query };
+diff --git a/packages/client/src/styles.css b/packages/client/src/styles.css
+index 033f45e..802e61d 100644
+--- a/packages/client/src/styles.css
++++ b/packages/client/src/styles.css
+@@ -42,8 +42,7 @@ main { flex: 1; padding: 16px 24px; }
+ .toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; }
+ .toast { background: #1f2328; color: #fff; padding: 8px 12px; border-radius: 6px; }
+ .signin { max-width: 360px; margin: 15vh auto; }
+-.signin form, .legacy-form { display: flex; flex-direction: column; gap: 10px; }
+-.legacy-settings { max-width: 480px; margin: 40px auto; }
++.signin form, .settings-form { display: flex; flex-direction: column; gap: 10px; max-width: 420px; }
+ .spinner { padding: 24px; color: #6a737d; }
+ table { border-collapse: collapse; }
+ td, th { text-align: left; padding: 4px 12px 4px 0; }
+diff --git a/packages/client/src/views/ProjectPage.tsx b/packages/client/src/views/ProjectPage.tsx
+index e2f937f..c9bc513 100644
+--- a/packages/client/src/views/ProjectPage.tsx
++++ b/packages/client/src/views/ProjectPage.tsx
+@@ -1,23 +1,14 @@
+ // A project: its name, status and open-task count, the "Task view" tablist (List, Board), and the
+ // "Assigned to me" panel (convention C5).
+ import { useEffect, useState } from "react";
+-import { can, type Me, type Project, type Task } from "@workdock/shared";
++import { can, type Me, type Project, type Task, type WorkspaceSettings } from "@workdock/shared";
+ import { http } from "../api/http";
+ import { membershipOf } from "../auth/useMe";
+ import { keys } from "../cache/keys";
+ import { useQuery } from "../cache/useQuery";
+-import { cachedSettings, loadSettings } from "../legacy/settings/settingsApi";
+ import { setPaletteContext } from "../palette/context";
+ import { TaskList } from "./TaskList";
+ 
+-function useDefaultView(ws: string): "list" | "board" {
+-  const [view, setView] = useState<"list" | "board">(cachedSettings(ws)?.default_task_view === "board" ? "board" : "list");
+-  useEffect(() => {
+-    loadSettings(ws).then((settings) => setView(settings.default_task_view === "board" ? "board" : "list"), () => undefined);
+-  }, [ws]);
+-  return view;
+-}
+-
+ export function ProjectPage({ ws, projectKey, me }: { ws: string; projectKey: string; me: Me }) {
+   const project = useQuery(keys.projectDetail(ws, projectKey), () =>
+     http.get<Project>(`/api/w/${ws}/projects/${encodeURIComponent(projectKey)}`),
+@@ -29,7 +20,8 @@ export function ProjectPage({ ws, projectKey, me }: { ws: string; projectKey: st
+   const mine = useQuery(keys.tasksMine(ws), () => http.get<Task[]>(`/api/w/${ws}/tasks?assignee=me`), {
+     select: (all: Task[]) => all.filter((task) => task && task.projectId === id),
+   });
+-  const defaultView = useDefaultView(ws);
++  const settings = useQuery(keys.settings(ws), () => http.get<WorkspaceSettings>(`/api/w/${ws}/settings`));
++  const defaultView = settings.data?.defaultTaskView ?? "list";
+   const [view, setView] = useState<"list" | "board" | null>(null);
+   const shown = view ?? defaultView;
+   const membership = membershipOf(me, ws);
+diff --git a/packages/client/src/views/SettingsPage.tsx b/packages/client/src/views/SettingsPage.tsx
+new file mode 100644
+index 0000000..ca7cc86
+--- /dev/null
++++ b/packages/client/src/views/SettingsPage.tsx
+@@ -0,0 +1,68 @@
++// Workspace settings (/w/:ws/settings): everyone can read them, owners and admins change them.
++import { useEffect, useState, type FormEvent } from "react";
++import { can, type Me, type SettingsPatch, type WorkspaceSettings } from "@workdock/shared";
++import { ApiError, http } from "../api/http";
++import { membershipOf } from "../auth/useMe";
++import { keys } from "../cache/keys";
++import { useMutation } from "../cache/useMutation";
++import { useQuery } from "../cache/useQuery";
++import { toast } from "./Toasts";
++
++export function SettingsPage({ ws, me }: { ws: string; me: Me }) {
++  const settings = useQuery(keys.settings(ws), () => http.get<WorkspaceSettings>(`/api/w/${ws}/settings`));
++  const membership = membershipOf(me, ws);
++  const manager = Boolean(membership && can(membership.role, "settings.manage"));
++  const save = useMutation({
++    request: (patch: SettingsPatch) => http.patch<WorkspaceSettings>(`/api/w/${ws}/settings`, patch),
++    invalidates: ["settings", "workspace", "me"],
++  });
++  const [displayName, setDisplayName] = useState("");
++  const [block, setBlock] = useState(false);
++  const [view, setView] = useState<"list" | "board">("list");
++
++  useEffect(() => {
++    if (!settings.data) return;
++    setDisplayName(settings.data.displayName);
++    setBlock(settings.data.blockArchivingWithOpenTasks);
++    setView(settings.data.defaultTaskView);
++  }, [settings.data]);
++
++  async function submit(event: FormEvent) {
++    event.preventDefault();
++    try {
++      await save.run({ displayName, blockArchivingWithOpenTasks: block, defaultTaskView: view });
++      toast("Settings saved");
++    } catch (error) {
++      toast(`Could not save the settings: ${error instanceof ApiError ? error.code : String(error)}`);
++    }
++  }
++
++  if (!settings.data) return <p className="muted">Loading…</p>;
++  return (
++    <section className="page">
++      <h1>Settings</h1>
++      <form onSubmit={submit} className="settings-form">
++        <label>
++          Display name
++          <input value={displayName} disabled={!manager} onChange={(event) => setDisplayName(event.target.value)} />
++        </label>
++        <label>
++          <input type="checkbox" checked={block} disabled={!manager} onChange={(event) => setBlock(event.target.checked)} />
++          Block archiving projects with open tasks
++        </label>
++        <label>
++          Default task view
++          <select value={view} disabled={!manager} onChange={(event) => setView(event.target.value as "list" | "board")}>
++            <option value="list">List</option>
++            <option value="board">Board</option>
++          </select>
++        </label>
++        {manager && (
++          <button type="submit" disabled={save.pending}>
++            Save settings
++          </button>
++        )}
++      </form>
++    </section>
++  );
++}
+diff --git a/packages/client/src/views/TopBar.tsx b/packages/client/src/views/TopBar.tsx
+index dd5fc61..c0725d8 100644
+--- a/packages/client/src/views/TopBar.tsx
++++ b/packages/client/src/views/TopBar.tsx
+@@ -1,30 +1,16 @@
+-import { useEffect, useState, useSyncExternalStore } from "react";
+-import { can, type Me } from "@workdock/shared";
++import { useSyncExternalStore } from "react";
++import { can, type Me, type Workspace } from "@workdock/shared";
+ import { hasNewVersion, http, onNewVersion } from "../api/http";
+ import { membershipOf } from "../auth/useMe";
++import { keys } from "../cache/keys";
+ import { store } from "../cache/store";
+-import { cachedSettings, loadSettings } from "../legacy/settings/settingsApi";
++import { useQuery } from "../cache/useQuery";
+ import { Link, navigate } from "../router";
+ 
+-function useDisplayName(ws: string, fallback: string): string {
+-  const [name, setName] = useState(cachedSettings(ws)?.display_name || fallback);
+-  useEffect(() => {
+-    let live = true;
+-    setName(cachedSettings(ws)?.display_name || fallback);
+-    loadSettings(ws).then(
+-      (settings) => live && setName(settings.display_name || fallback),
+-      () => undefined,
+-    );
+-    return () => {
+-      live = false;
+-    };
+-  }, [ws, fallback]);
+-  return name;
+-}
+-
+ export function TopBar({ ws, me }: { ws: string; me: Me }) {
+   const membership = membershipOf(me, ws);
+-  const name = useDisplayName(ws, membership?.workspace.name ?? ws);
++  const workspace = useQuery(keys.workspace(ws), () => http.get<Workspace>(`/api/w/${ws}`));
++  const name = workspace.data?.name ?? membership?.workspace.name ?? ws;
+   const newVersion = useSyncExternalStore(onNewVersion, hasNewVersion);
+ 
+   async function signOut() {
+@@ -57,7 +43,7 @@ export function TopBar({ ws, me }: { ws: string; me: Me }) {
+         <Link to={`/w/${ws}/members`}>Members</Link>
+         <Link to={`/w/${ws}/macros`}>Macros</Link>
+         {membership && can(membership.role, "activity.read") && <Link to={`/w/${ws}/activity`}>Activity</Link>}
+-        {membership && can(membership.role, "settings.manage") && <Link to="/settings">Settings</Link>}
++        <Link to={`/w/${ws}/settings`}>Settings</Link>
+       </nav>
+       <span className="spacer" />
+       {newVersion && (
+diff --git a/packages/shared/src/capabilities.ts b/packages/shared/src/capabilities.ts
+index 7733fb7..94d6e99 100644
+--- a/packages/shared/src/capabilities.ts
++++ b/packages/shared/src/capabilities.ts
+@@ -21,7 +21,7 @@ export const CAPABILITIES = {
+ export type Capability = keyof typeof CAPABILITIES;
+ 
+ /** Data only the core extension uses. */
+-export const CORE_ONLY_AREAS = ["flags", "pins"] as const;
++export const CORE_ONLY_AREAS = ["flags", "pins", "settings"] as const;
+ 
+ export function isCapability(value: unknown): value is Capability {
+   return typeof value === "string" && Object.prototype.hasOwnProperty.call(CAPABILITIES, value);
+diff --git a/packages/shared/src/index.ts b/packages/shared/src/index.ts
+index 96f18e1..22aae00 100644
+--- a/packages/shared/src/index.ts
++++ b/packages/shared/src/index.ts
+@@ -23,3 +23,4 @@ export * from "./schemas/label.js";
+ export * from "./schemas/macro.js";
+ export * from "./schemas/activity.js";
+ export * from "./schemas/pin.js";
++export * from "./schemas/settings.js";
+diff --git a/packages/shared/src/manifest.ts b/packages/shared/src/manifest.ts
+index 83eb77c..ca53602 100644
+--- a/packages/shared/src/manifest.ts
++++ b/packages/shared/src/manifest.ts
+@@ -13,6 +13,7 @@ import type { Label } from "./schemas/label.js";
+ import type { Membership } from "./schemas/member.js";
+ import type { Macro, MacroStepT } from "./schemas/macro.js";
+ import type { Pin } from "./schemas/pin.js";
++import type { WorkspaceSettings } from "./schemas/settings.js";
+ 
+ export const ManifestCommand = Type.Object(
+   {
+@@ -142,6 +143,10 @@ export interface DataApi {
+     unpin(projectId: string): Promise<void>;
+     deleteForProject(projectId: string): Promise<number>;
+   };
++  /** The workspace's settings (core only). */
++  settings: {
++    get(): Promise<WorkspaceSettings>;
++  };
+ }
+ 
+ export interface CommandCtx {
+diff --git a/packages/shared/src/permissions.ts b/packages/shared/src/permissions.ts
+index ed827dd..241b678 100644
+--- a/packages/shared/src/permissions.ts
++++ b/packages/shared/src/permissions.ts
+@@ -24,6 +24,7 @@ export const PERMISSIONS = {
+   "members.read": ["owner", "admin", "member", "guest"],
+   "members.manage": ["owner", "admin"],
+   "macros.use": ["owner", "admin", "member", "guest"],
++  "settings.read": ["owner", "admin", "member", "guest"],
+   "settings.manage": ["owner", "admin"],
+   "activity.read": ["owner", "admin", "member"],
+ } as const satisfies Record<string, readonly Role[]>;
+diff --git a/packages/shared/src/schemas/settings.ts b/packages/shared/src/schemas/settings.ts
+new file mode 100644
+index 0000000..9939318
+--- /dev/null
++++ b/packages/shared/src/schemas/settings.ts
+@@ -0,0 +1,25 @@
++import { Type, type Static } from "@sinclair/typebox";
++import { Uuid } from "./common.js";
++
++export const TaskView = Type.Union([Type.Literal("list"), Type.Literal("board")]);
++
++/** A workspace's settings; `id` is the workspace's id. */
++export const WorkspaceSettingsSchema = Type.Object({
++  type: Type.Literal("workspace_settings"),
++  id: Uuid,
++  displayName: Type.String(),
++  blockArchivingWithOpenTasks: Type.Boolean(),
++  defaultTaskView: TaskView,
++});
++
++export const SettingsPatchSchema = Type.Object(
++  {
++    displayName: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
++    blockArchivingWithOpenTasks: Type.Optional(Type.Boolean()),
++    defaultTaskView: Type.Optional(TaskView),
++  },
++  { additionalProperties: false },
++);
++
++export type WorkspaceSettings = Static<typeof WorkspaceSettingsSchema>;
++export type SettingsPatch = Static<typeof SettingsPatchSchema>;
+diff --git a/tools/dockctl/legacy-allowlist.json b/tools/dockctl/legacy-allowlist.json
+index 5f36897..23f40f1 100644
+--- a/tools/dockctl/legacy-allowlist.json
++++ b/tools/dockctl/legacy-allowlist.json
+@@ -1,14 +1,3 @@
+ {
+-  "exemptions": [
+-    {
+-      "path": "packages/client/src/legacy/settings/settingsApi.ts",
+-      "rules": ["H4-fetch"],
+-      "reason": "The settings page predates the HTTP layer and keeps its own fetch and cache until it is retired."
+-    },
+-    {
+-      "path": "packages/api/src/legacy/settingsRoutes.ts",
+-      "rules": ["H3-role-literals", "H3-permissions"],
+-      "reason": "The settings API predates the permission map: its routes are public and check isWorkspaceAdmin() themselves."
+-    }
+-  ]
++  "exemptions": []
+ }

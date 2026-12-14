@@ -1,0 +1,453 @@
+# Receivables and deferred revenue (ADR 0011): aging, the roll-forward, the bad-debt allowance, days sales
+# outstanding, collections and deferred revenue. Invoices come from int_ar__invoices (latest revision),
+# their revenue part and every revenue line from int_revenue__lines, credits from int_revenue__credits, and a
+# month is measured at the instant revenue movements measure it (int_movements__months). Unit tests:
+# _receivables__unit_tests.yml; balance checks: tests/receivables/.
+models:
+  - name: mart_receivables__ar_aging
+    description: >
+      What each account owed at each month's measured instant, by aging bucket, with the revenue part,
+      what is doubtful and the oldest days past due. One row per account owing anything then.
+    config:
+      contract: {enforced: true}
+      meta: {grain: [month, account_id]}
+    columns:
+      - {name: month, data_type: date, description: First day of the month.}
+      - {name: account_id, data_type: varchar, description: The account; UNMAPPED for billing no account owns.}
+      - {name: open_invoices, data_type: bigint, description: Invoices owed at the instant.}
+      - {name: current_usd, data_type: "decimal(18,2)", description: Owed and not yet due.}
+      - {name: past_due_1_30_usd, data_type: "decimal(18,2)", description: Owed 1 to 30 days past due.}
+      - {name: past_due_31_60_usd, data_type: "decimal(18,2)", description: Owed 31 to 60 days past due.}
+      - {name: past_due_61_90_usd, data_type: "decimal(18,2)", description: Owed 61 to 90 days past due.}
+      - {name: past_due_over_90_usd, data_type: "decimal(18,2)", description: Owed more than 90 days past due.}
+      - {name: past_due_usd, data_type: "decimal(18,2)", description: Everything owed past its due date.}
+      - {name: outstanding_usd, data_type: "decimal(18,2)", description: Everything owed, tax included.}
+      - {name: outstanding_revenue_usd, data_type: "decimal(18,2)", description: The revenue part of what is owed.}
+      - {name: doubtful_usd, data_type: "decimal(18,2)", description: Owed on invoices marked uncollectible.}
+      - {name: oldest_days_past_due, data_type: integer, description: Days past due of the account's oldest invoice; zero or less when none is due.}
+    data_tests:
+      - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+
+  - name: mart_receivables__ar_aging_summary
+    description: Per month and aging bucket, what was owed, by how many invoices and accounts, and the bucket's share.
+    config:
+      meta: {grain: [month, bucket]}
+    columns:
+      - name: month
+        description: First day of the month.
+      - name: bucket
+        description: The aging bucket.
+      - name: bucket_order
+        description: Report order, 1 for current.
+      - name: open_invoices
+        description: Invoices owed in the bucket.
+      - name: accounts
+        description: Accounts owing in the bucket.
+      - name: outstanding_usd
+        description: Owed in the bucket, USD.
+      - name: share_of_outstanding
+        description: The bucket's share of everything owed in the month; NULL when nothing is owed.
+    data_tests:
+      - dh_grain: {arguments: {columns: [month, bucket]}, config: {severity: error}}
+
+  - name: mart_receivables__ar_aging_by_segment
+    description: >
+      Per month, sales segment and aging bucket, what was owed; the segment is the account history's at the
+      month's measured instant.
+    config:
+      meta: {grain: [month, segment, bucket]}
+    columns:
+      - name: month
+        description: First day of the month.
+      - name: segment
+        description: The account's segment then; Unattributed for UNMAPPED or an account the history does not hold.
+      - name: bucket
+        description: The aging bucket.
+      - name: bucket_order
+        description: Report order.
+      - name: accounts
+        description: Accounts owing.
+      - name: open_invoices
+        description: Invoices owed.
+      - name: outstanding_usd
+        description: Owed, USD.
+    data_tests:
+      - dh_grain: {arguments: {columns: [month, segment, bucket]}, config: {severity: error}}
+
+  - name: mart_receivables__open_invoices
+    description: >
+      Every invoice owed at the end of the business date, with its account as the CRM has it today, days
+      past due, bucket and collections stage.
+    config:
+      meta: {grain: [invoice_id]}
+    columns:
+      - name: invoice_id
+        description: The invoice.
+      - name: customer_ref
+        description: The Tallybird customer billed.
+      - name: account_id
+        description: The account it is owed by.
+      - name: account_name
+        description: The account's name today.
+      - name: segment
+        description: The account's segment today.
+      - name: owner_email
+        description: The account owner in sales today.
+      - name: status
+        description: open or uncollectible.
+      - name: currency
+        description: The invoice's currency.
+      - name: issued_at_utc
+        description: When it was issued.
+      - name: terms_days
+        description: Its payment terms in days.
+      - name: due_at_utc
+        description: When it fell or falls due.
+      - name: days_past_due
+        description: Days past due at the end of the business date.
+      - name: bucket
+        description: The aging bucket.
+      - name: collections_stage
+        description: The collections stage once past due; NULL while not.
+      - name: is_doubtful
+        description: Marked uncollectible.
+      - name: amount_due_minor
+        description: Total due in the invoice's minor units.
+      - name: outstanding_usd
+        description: Owed, USD.
+      - name: outstanding_revenue_usd
+        description: The revenue part, USD.
+    data_tests:
+      - dh_grain: {arguments: {columns: [invoice_id]}, config: {severity: error}}
+
+  - name: mart_receivables__bad_debt_allowance
+    description: >
+      The bad-debt allowance per account and month: invoices marked uncollectible reserved in full
+      (specific), every other invoice's revenue part at its bucket's rate (general).
+    config:
+      contract: {enforced: true}
+      meta: {grain: [month, account_id]}
+    columns:
+      - {name: month, data_type: date, description: First day of the month.}
+      - {name: account_id, data_type: varchar, description: The account.}
+      - {name: outstanding_revenue_usd, data_type: "decimal(18,2)", description: The revenue part of what the account owed.}
+      - {name: specific_allowance_usd, data_type: "decimal(18,2)", description: Reserved for invoices marked uncollectible.}
+      - {name: general_allowance_usd, data_type: "decimal(18,2)", description: Reserved by bucket rate.}
+      - {name: allowance_usd, data_type: "decimal(18,2)", description: The account's allowance.}
+    data_tests:
+      - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+
+  - name: mart_receivables__ar_rollforward
+    description: >
+      The receivables roll-forward per account and month: opening balance, invoiced, collected, credited,
+      closing balance; closing = opening + invoiced - collected - credited.
+    config:
+      contract: {enforced: true}
+      meta: {grain: [month, account_id]}
+    columns:
+      - {name: month, data_type: date, description: First day of the month.}
+      - {name: account_id, data_type: varchar, description: The account; UNMAPPED for billing no account owns.}
+      - {name: opening_balance_usd, data_type: "decimal(18,2)", description: Owed at the month's start, credits applied.}
+      - {name: invoiced_usd, data_type: "decimal(18,2)", description: Invoices issued in the month, amount due, voids left out.}
+      - {name: collected_usd, data_type: "decimal(18,2)", description: Invoices paid in the month.}
+      - {name: credited_usd, data_type: "decimal(18,2)", description: Credit notes issued in the month.}
+      - {name: closing_balance_usd, data_type: "decimal(18,2)", description: Owed at the month's measured instant; negative for an account in credit.}
+    data_tests:
+      - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+
+  - name: mart_receivables__ar_rollforward_summary
+    description: >
+      The month's receivables for finance's balance-sheet pack: the roll-forward added up, invoices owed,
+      past due, the allowance and net receivables.
+    config:
+      meta: {grain: [month]}
+    columns:
+      - name: month
+        description: First day of the month.
+      - name: is_closed
+        description: Finance has closed the month.
+      - name: opening_balance_usd
+        description: Owed at the month's start.
+      - name: invoiced_usd
+        description: Invoiced in the month.
+      - name: collected_usd
+        description: Collected in the month.
+      - name: credited_usd
+        description: Credited in the month.
+      - name: closing_balance_usd
+        description: Owed at the month's measured instant, credits applied.
+      - name: invoices_outstanding_usd
+        description: Owed on invoices, before credits (the aging's total).
+      - name: past_due_usd
+        description: Owed past due.
+      - name: allowance_usd
+        description: The bad-debt allowance.
+      - name: net_receivables_usd
+        description: Closing balance less the allowance.
+      - name: accounts_in_credit
+        description: Accounts whose closing balance is negative.
+    data_tests:
+      - dh_grain: {arguments: {columns: [month]}, config: {severity: error}}
+
+  - name: mart_receivables__dso
+    description: >
+      Days sales outstanding per month: owed at the measured instant over the three months' invoicing, times
+      the three months' days; best possible DSO counts only what was not yet due.
+    config:
+      meta: {grain: [month]}
+    columns:
+      - name: month
+        description: First day of the month.
+      - name: window_days
+        description: Days from the start of the month two months before to the month's measured instant.
+      - name: outstanding_usd
+        description: Owed on invoices at the measured instant.
+      - name: invoiced_3m_usd
+        description: Invoiced in the window.
+      - name: dso_days
+        description: Days sales outstanding.
+      - name: best_possible_dso_days
+        description: DSO of what was not yet due.
+      - name: average_days_delinquent
+        description: DSO less best possible DSO.
+    data_tests:
+      - dh_grain: {arguments: {columns: [month]}, config: {severity: error}}
+
+  - name: mart_receivables__payment_behaviour
+    description: Per account and month of payment, invoices paid, on time or late, collected, and average days to pay.
+    config:
+      meta: {grain: [month, account_id]}
+    columns:
+      - name: month
+        description: The month of payment.
+      - name: account_id
+        description: The account.
+      - name: invoices_paid
+        description: Invoices paid in the month.
+      - name: paid_on_time
+        description: Paid by their due date.
+      - name: paid_late
+        description: Paid after their due date.
+      - name: collected_usd
+        description: Collected in the month, USD.
+      - name: average_days_to_pay
+        description: Average days from issue to payment.
+      - name: average_days_late
+        description: Average days past due of the late ones; NULL when none.
+    data_tests:
+      - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+
+  - name: mart_receivables__collections_worklist
+    description: >
+      Every invoice past due at the end of the business date, with its collections stage, the action and
+      who acts, the account owner, and a priority (latest stage, then largest amount first).
+    config:
+      meta: {grain: [invoice_id]}
+    columns:
+      - name: invoice_id
+        description: The invoice.
+      - name: account_id
+        description: The account.
+      - name: account_name
+        description: The account's name today.
+      - name: segment
+        description: The account's segment today.
+      - name: owner_email
+        description: The account owner in sales.
+      - name: customer_ref
+        description: The Tallybird customer, for the letters.
+      - name: due_at_utc
+        description: When it fell due.
+      - name: days_past_due
+        description: Days past due at the end of the business date.
+      - name: collections_stage
+        description: The stage on the collections ladder.
+      - name: stage_order
+        description: The stage's position.
+      - name: action
+        description: What the stage does.
+      - name: acted_by
+        description: Who acts.
+      - name: is_doubtful
+        description: Marked uncollectible.
+      - name: currency
+        description: The invoice's currency.
+      - name: amount_due_minor
+        description: Total due in the invoice's minor units.
+      - name: outstanding_usd
+        description: Owed, USD.
+      - name: priority_rank
+        description: 1 for the invoice to chase first.
+    data_tests:
+      - dh_grain: {arguments: {columns: [invoice_id]}, config: {severity: error}}
+
+  - name: mart_receivables__credit_holds
+    description: >
+      Accounts on credit hold at the end of the business date: an invoice escalated on the collections
+      ladder, or one marked uncollectible.
+    config:
+      meta: {grain: [account_id]}
+    columns:
+      - name: account_id
+        description: The account.
+      - name: hold_reason
+        description: escalated, uncollectible or escalated_and_uncollectible.
+      - name: invoices_on_hold
+        description: Invoices that put the account on hold.
+      - name: oldest_due_at_utc
+        description: Due date of the oldest of them.
+      - name: oldest_days_past_due
+        description: Days past due of the oldest of them.
+      - name: past_due_usd
+        description: Everything the account owes past due.
+    data_tests:
+      - dh_grain: {arguments: {columns: [account_id]}, config: {severity: error}}
+
+  - name: mart_receivables__customer_balances
+    description: >
+      Each account's receivables at the end of the business date: balance, invoices owed, past due, oldest
+      past due, credits, last payment, days to pay over three months and credit hold.
+    config:
+      meta: {grain: [account_id], internal: true}
+    columns:
+      - name: account_id
+        description: The account; UNMAPPED for billing no account owns.
+      - name: balance_usd
+        description: The ledger balance (roll-forward closing of the latest month); negative in credit.
+      - name: invoices_outstanding_usd
+        description: Owed on invoices.
+      - name: past_due_usd
+        description: Owed past due.
+      - name: open_invoices
+        description: Invoices owed.
+      - name: oldest_days_past_due
+        description: Days past due of the oldest invoice owed; NULL when none is owed.
+      - name: credited_to_date_usd
+        description: Credits since the first reporting month.
+      - name: last_paid_at_utc
+        description: The latest payment.
+      - name: average_days_to_pay_3m
+        description: Average days from issue to payment of invoices paid in the last three months.
+      - name: is_on_credit_hold
+        description: The account is on credit hold.
+      - name: hold_reason
+        description: Why, when it is.
+    data_tests:
+      - dh_grain: {arguments: {columns: [account_id]}, config: {severity: error}}
+
+  - name: mart_receivables__deferred_revenue
+    description: >
+      Deferred revenue per account and month: opening, billed, recognized, closing; closing = opening +
+      billed - recognized.
+    config:
+      contract: {enforced: true}
+      meta: {grain: [month, account_id]}
+    columns:
+      - {name: month, data_type: date, description: First day of the month.}
+      - {name: account_id, data_type: varchar, description: The account; UNMAPPED for billing no account owns.}
+      - {name: opening_deferred_usd, data_type: "decimal(18,2)", description: Billed and not yet earned at the month's start.}
+      - {name: billed_usd, data_type: "decimal(18,2)", description: Revenue billed in the month.}
+      - {name: recognized_usd, data_type: "decimal(18,2)", description: Revenue earned in the month.}
+      - {name: closing_deferred_usd, data_type: "decimal(18,2)", description: Billed and not yet earned at the month's measured instant.}
+    data_tests:
+      - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+
+  - name: mart_receivables__deferred_revenue_by_plan
+    description: Deferred revenue per plan and month; lines that name no plan are under `none`.
+    config:
+      meta: {grain: [month, plan_code]}
+    columns:
+      - name: month
+        description: First day of the month.
+      - name: plan_code
+        description: Our plan, or `none`.
+      - name: accounts
+        description: Accounts with deferred revenue movements on the plan.
+      - name: opening_deferred_usd
+        description: Deferred at the month's start.
+      - name: billed_usd
+        description: Billed in the month.
+      - name: recognized_usd
+        description: Earned in the month.
+      - name: closing_deferred_usd
+        description: Deferred at the month's measured instant.
+    data_tests:
+      - dh_grain: {arguments: {columns: [month, plan_code]}, config: {severity: error}}
+
+  - name: mart_receivables__deferred_waterfall
+    description: What is deferred at the end of the business date, by the month it will be earned in.
+    config:
+      meta: {grain: [recognition_month]}
+    columns:
+      - name: recognition_month
+        description: The month the revenue will be earned in; the first is the month in progress.
+      - name: lines
+        description: Revenue lines earning in the month.
+      - name: accounts
+        description: Accounts earning in the month.
+      - name: deferred_usd
+        description: Deferred today, earned in the month.
+    data_tests:
+      - dh_grain: {arguments: {columns: [recognition_month]}, config: {severity: error}}
+
+  - name: mart_receivables__revenue_recognition
+    description: Billed against earned revenue per month, with deferred revenue at both ends and its change.
+    config:
+      meta: {grain: [month]}
+    columns:
+      - name: month
+        description: First day of the month.
+      - name: is_closed
+        description: Finance has closed the month.
+      - name: opening_deferred_usd
+        description: Deferred at the month's start.
+      - name: billed_usd
+        description: Revenue billed in the month.
+      - name: recognized_usd
+        description: Revenue earned in the month.
+      - name: closing_deferred_usd
+        description: Deferred at the month's measured instant.
+      - name: deferred_change_usd
+        description: Closing less opening.
+    data_tests:
+      - dh_grain: {arguments: {columns: [month]}, config: {severity: error}}
+
+  - name: mart_receivables__collection_effectiveness
+    description: >
+      The collection effectiveness index per month: collected over what could have been (owed at the start
+      plus invoiced, less what is owed and not yet due at the measured instant).
+    config:
+      meta: {grain: [month]}
+    columns:
+      - name: month
+        description: First day of the month.
+      - name: opening_invoices_usd
+        description: Owed on invoices at the month's start.
+      - name: invoiced_usd
+        description: Invoiced in the month.
+      - name: collected_usd
+        description: Collected in the month.
+      - name: closing_current_usd
+        description: Owed at the measured instant and not yet due.
+      - name: collection_effectiveness
+        description: Collected over what was collectible; NULL when nothing was.
+    data_tests:
+      - dh_grain: {arguments: {columns: [month]}, config: {severity: error}}
+
+  - name: mart_receivables__cash_forecast
+    description: >
+      Collections expected per ISO week from the end of the business date, from the invoices owed then and
+      not doubtful, by due date or the account's recent days to pay, whichever is later.
+    config:
+      meta: {grain: [week_start]}
+    columns:
+      - name: week_start
+        description: Monday of the ISO week the collections are expected in.
+      - name: invoices
+        description: Invoices expected.
+      - name: accounts
+        description: Accounts expected to pay.
+      - name: expected_usd
+        description: Expected collections, USD.
+    data_tests:
+      - dh_grain: {arguments: {columns: [week_start]}, config: {severity: error}}

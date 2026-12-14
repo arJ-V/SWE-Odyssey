@@ -1,0 +1,1103 @@
+diff --git a/common/crypto.py b/common/crypto.py
+new file mode 100644
+--- /dev/null
++++ b/common/crypto.py
+@@ -0,0 +1,115 @@
++"""Payer references (docs/adr/0031-payer-references.md).
++
++`payer_ref` identifies the paying customer at the card processor. It reaches ll-poster on a
++capture's posting request and from then on is kept only in these forms:
++
++- On the entry, `payer_ref_enc`: the base64 KMS ciphertext under alias/ledgerline-data with the
++  encryption context {"account_id": <the entry's ledger account id>}, so that a ciphertext opens
++  only for the ledger account it is on (encrypt_payer_ref, decrypt_payer_ref).
++- On ledger-bus, `payer_fingerprint`: the hex HMAC-SHA256 of the reference under risk's key in
++  /ledgerline/risk/fingerprint_key. It tells the payments of one card apart without saying who
++  paid (payer_fingerprint).
++- For people (statements, the merchant portal), masked to its last four characters: `****1234`
++  (mask, shown_payer).
++
++KMS is shared and rate-limited (docs/postmortems/2025-11-28-kms-throttling.md): a process decrypts
++a ciphertext once and reuses the answer, the fingerprint key is read at most every five minutes,
++and bulk work (tools/backfill_payer_ref.py) paces itself.
++"""
++
++from __future__ import annotations
++
++import base64
++import binascii
++import hashlib
++import hmac
++
++from common import aws, settings
++
++CLEAR = "payer_ref"
++ENCRYPTED = "payer_ref_enc"
++FINGERPRINT = "payer_fingerprint"
++KEY_ALIAS = settings.DATA_KEY_ALIAS
++MASK = "****"
++SHOWN = 4
++
++_KEY_MAX_AGE = 300.0
++_CACHE_LIMIT = 20000
++_opened: dict[tuple[str, str], str] = {}
++
++
++class CryptoError(RuntimeError):
++    pass
++
++
++def context(ledger_account: str) -> dict[str, str]:
++    """The encryption context that binds a payer's ciphertext to its entry's ledger account."""
++    return {"account_id": ledger_account}
++
++
++def encrypt_payer_ref(payer_ref: str, ledger_account: str) -> str:
++    """`payer_ref_enc` of a payer reference on an entry of `ledger_account`."""
++    if not isinstance(payer_ref, str) or not payer_ref:
++        raise CryptoError("only a non-empty payer reference is encrypted")
++    answer = aws.client("kms").encrypt(KeyId=KEY_ALIAS, Plaintext=payer_ref.encode("utf-8"),
++                                       EncryptionContext=context(ledger_account))
++    return base64.b64encode(answer["CiphertextBlob"]).decode("ascii")
++
++
++def decrypt_payer_ref(payer_ref_enc: str, ledger_account: str) -> str:
++    """The payer reference behind `payer_ref_enc` on an entry of `ledger_account`. A process decrypts
++    each ciphertext once and reuses the answer."""
++    known = _opened.get((ledger_account, payer_ref_enc))
++    if known is not None:
++        return known
++    try:
++        blob = base64.b64decode(payer_ref_enc, validate=True)
++    except (binascii.Error, ValueError, TypeError) as exc:
++        raise CryptoError(f"{ENCRYPTED} on {ledger_account} is not base64") from exc
++    answer = aws.client("kms").decrypt(CiphertextBlob=blob, EncryptionContext=context(ledger_account))
++    payer_ref = answer["Plaintext"].decode("utf-8")
++    if len(_opened) >= _CACHE_LIMIT:
++        _opened.clear()
++    _opened[(ledger_account, payer_ref_enc)] = payer_ref
++    return payer_ref
++
++
++def fingerprint_key() -> bytes:
++    """Risk's key for payer fingerprints (an SSM SecureString; read at most every five minutes)."""
++    value = settings.parameter(settings.FINGERPRINT_KEY_PARAMETER, max_age=_KEY_MAX_AGE)
++    if not value:
++        raise CryptoError(f"{settings.FINGERPRINT_KEY_PARAMETER} is not set (the config component makes it)")
++    return value.encode("utf-8")
++
++
++def payer_fingerprint(payer_ref: str) -> str:
++    """`payer_fingerprint`: the hex HMAC-SHA256 of the payer reference under risk's key."""
++    return hmac.new(fingerprint_key(), str(payer_ref).encode("utf-8"), hashlib.sha256).hexdigest()
++
++
++def mask(payer_ref: str | None) -> str:
++    """'card_846794034' -> '****4034'. A reference of four characters or fewer shows as '****' (its
++    last four would be all of it); no reference shows as ''."""
++    if not payer_ref:
++        return ""
++    return MASK + payer_ref[-SHOWN:] if len(payer_ref) > SHOWN else MASK
++
++
++def shown_payer(entry: dict) -> str:
++    """An entry's payer as statements and the portal show it. An entry the backfill has not reached
++    yet still records the reference in clear; it is shown masked all the same."""
++    if entry.get(ENCRYPTED):
++        return mask(decrypt_payer_ref(entry[ENCRYPTED], entry["account_id"]))
++    if entry.get(CLEAR):
++        return mask(str(entry[CLEAR]))
++    return ""
++
++
++def at_rest(entry: dict) -> dict:
++    """The entry as the ledger keeps it: a payer reference in clear replaced by `payer_ref_enc`."""
++    if CLEAR not in entry:
++        return entry
++    kept = {name: value for name, value in entry.items() if name != CLEAR}
++    if entry[CLEAR]:
++        kept[ENCRYPTED] = encrypt_payer_ref(str(entry[CLEAR]), entry["account_id"])
++    return kept
+diff --git a/common/settings.py b/common/settings.py
+--- a/common/settings.py
++++ b/common/settings.py
+@@ -56,6 +56,7 @@
+ PARAMETER_ROOT = "/ledgerline"
+ RETENTION_PARAMETER = f"{PARAMETER_ROOT}/posting/idempotency_retention_days"
+ OPERATORS_PARAMETER = f"{PARAMETER_ROOT}/console/operators"
++FINGERPRINT_KEY_PARAMETER = f"{PARAMETER_ROOT}/risk/fingerprint_key"
+ DEFAULT_RETENTION_DAYS = 150
+ DEFAULT_TIMEZONE = "UTC"
+
+diff --git a/common/idempotency.py b/common/idempotency.py
+--- a/common/idempotency.py
++++ b/common/idempotency.py
+@@ -6,6 +6,10 @@
+ that the key is new: of any number of deliveries of one request, exactly one can post. A repeat
+ is recognised however late it arrives, for as long as records are kept (`expires_at`, the
+ table's TTL attribute, `/ledgerline/posting/idempotency_retention_days`).
++
++A record never holds a payer reference in clear (docs/adr/0031-payer-references.md): the request
++is kept without `payer_ref`, and the entries it lists carry `payer_ref_enc` as the ledger does.
++encrypt_payer() brings a record written before that into line.
+ """
+
+ from __future__ import annotations
+@@ -46,15 +50,21 @@
+     return get(key)
+
+
++def kept(request: dict) -> dict:
++    """The request as its record keeps it: without the payer's reference, which is kept only
++    encrypted, on the entries (common/crypto.py)."""
++    return {name: value for name, value in request.items() if name != "payer_ref"}
++
++
+ def _put(key: str, request: dict, result: dict) -> dict:
+     record = {
+         "key": key,
+         "merchant_id": request["merchant_id"],
+         "account_id": request["account_id"],
+         "txn_type": request["txn_type"],
+         "txn_ref": request["txn_ref"],
+         "status": result["status"],
+-        "request": request,
++        "request": kept(request),
+         "result": result,
+         "created_at": timeutil.now_iso(),
+         "expires_at": timeutil.epoch() + settings.retention_days() * 86400,
+@@ -88,3 +98,36 @@
+ def guarded_put(key: str, request: dict, result: dict, status: str = "posted") -> dict:
+     """A Put operation for a ledger transaction that records the request only if its key is new."""
+     return {"Put": _put(key, request, dict(result, status=result.get("status", status)))}
++
++
++def encrypt_payer(key: str, encrypt) -> bool:
++    """Bring a record written before payer references were kept only encrypted into line: its request
++    loses `payer_ref`, and each entry its result lists has `payer_ref` replaced by `payer_ref_enc`,
++    `encrypt(payer_ref, the entry's ledger account)`. Nothing else in the record changes. Whether the
++    record changed (False when there is none, or nothing in it is in clear)."""
++    record = get(key)
++    if record is None:
++        return False
++    request, result = record.get("request"), record.get("result")
++    changed = False
++    if isinstance(request, dict) and "payer_ref" in request:
++        request, changed = kept(request), True
++    if isinstance(result, dict) and isinstance(result.get("entries"), list):
++        listed = []
++        for entry in result["entries"]:
++            if isinstance(entry, dict) and "payer_ref" in entry:
++                clear = entry["payer_ref"]
++                entry = {name: value for name, value in entry.items() if name != "payer_ref"}
++                if clear:
++                    entry["payer_ref_enc"] = encrypt(str(clear), entry.get("account_id", ""))
++                changed = True
++            listed.append(entry)
++        result = dict(result, entries=listed)
++    if not changed:
++        return False
++    aws.client("dynamodb").update_item(
++        TableName=settings.IDEMPOTENCY_TABLE, Key={"key": {"S": key}},
++        UpdateExpression="SET #request = :request, #result = :result", ConditionExpression="#txn = :txn",
++        ExpressionAttributeNames={"#request": "request", "#result": "result", "#txn": "txn_ref"},
++        ExpressionAttributeValues=to_item({":request": request, ":result": result, ":txn": record.get("txn_ref")}))
++    return True
+diff --git a/services/poster/capture.py b/services/poster/capture.py
+--- a/services/poster/capture.py
++++ b/services/poster/capture.py
+@@ -3,7 +3,7 @@
+ from __future__ import annotations
+
+ from errors import Rejected
+-from common import accounts, events, fees, ledger_read, ledger_write, money, posting_rules, settings, terms
++from common import accounts, crypto, events, fees, ledger_read, ledger_write, money, posting_rules, settings, terms
+
+
+ def currency_of(request: dict) -> str:
+@@ -28,8 +28,9 @@
+             "posted_at": request["accepted_at"],
+             "currency": currency_of(request),
+         }
+         if request.get("payer_ref") and leg["role"] == "merchant_pending":
+-            entry["payer_ref"] = request["payer_ref"]
++            # Kept only encrypted, bound to this ledger account (ADR-0031, common/crypto.py).
++            entry[crypto.ENCRYPTED] = crypto.encrypt_payer_ref(request["payer_ref"], entry["account_id"])
+         if request.get("processor_ref"):
+             entry["processor_ref"] = request["processor_ref"]
+         out.append(entry)
+@@ -94,7 +95,8 @@
+         "client_ref": request["client_ref"],
+         "amount": gross,
+         "fee": fee,
+-        "payer_ref": request["payer_ref"],
++        # Events never carry the payer reference; risk tells cards apart by its fingerprint (ADR-0031).
++        "payer_fingerprint": crypto.payer_fingerprint(request["payer_ref"]),
+         "posted_at": request["accepted_at"],
+         "currency": currency,
+     })
+diff --git a/services/poster/refund.py b/services/poster/refund.py
+--- a/services/poster/refund.py
++++ b/services/poster/refund.py
+@@ -10,15 +10,7 @@
+
+ import capture
+ from errors import Rejected
+-from common import accounts, events, ledger_read, ledger_write, money, posting_rules, settings
+-
+-
+-def _payer_of(original: dict) -> str:
+-    pending = accounts.ledger_account(original["account_id"], "merchant_pending")
+-    for entry in ledger_read.entries(pending):
+-        if entry["txn_ref"] == original["txn_ref"] and entry.get("payer_ref"):
+-            return entry["payer_ref"]
+-    return ""
++from common import events, ledger_read, ledger_write, money, posting_rules, settings
+
+
+ def fee_back(original: dict, gross: int) -> int:
+@@ -63,9 +55,7 @@
+         "posted_at": request["accepted_at"],
+         "currency": currency,
+     }
+-    payer_ref = _payer_of(original)
+-    if payer_ref:
+-        detail["payer_ref"] = payer_ref
++    # No payer: events never carry a payer reference (ADR-0031).
+     events.build("RefundPosted", detail)
+
+     # The capture's refunded total moves in the same transaction as the entries, and only while
+diff --git a/services/poster/maintenance.py b/services/poster/maintenance.py
+--- a/services/poster/maintenance.py
++++ b/services/poster/maintenance.py
+@@ -14,7 +14,7 @@
+ from __future__ import annotations
+
+ from errors import Rejected
+-from common import accounts, aws, idempotency, ledger_read, ledger_write, repair, settings
++from common import accounts, aws, crypto, idempotency, ledger_read, ledger_write, repair, settings
+
+
+ def _record(request: dict, **result) -> None:
+@@ -71,15 +71,62 @@
+     if found["missing"]:
+         entries = [dict({name: value for name, value in entry.items() if name != "seq"},
+                         restored_from_seq=entry.get("seq"), restored_by=request["txn_ref"]) for entry in found["missing"]]
+-        restored = ledger_write.restore(entries)
++        # A record from before payer references were kept only encrypted may list one in clear (ADR-0031).
++        restored = ledger_write.restore([crypto.at_rest(entry) for entry in entries])
+     after = repair.plan(ledger_account)
+     return {"ledger_account": ledger_account, "restored": [{"entry_id": e["entry_id"], "seq": e["seq"]} for e in restored],
+             "balance": after["balance"], "entries_sum": after["entries_sum"]}
+
+
++# At most this many entries and records in one encrypt_payer_refs request: each may cost a KMS call,
++# and KMS is shared (docs/postmortems/2025-11-28-kms-throttling.md).
++MAX_PAYER_ITEMS = 25
++
++
++def encrypt_payer_refs(request: dict) -> dict:
++    """Keep payer references only encrypted (docs/adr/0031-payer-references.md).
++
++    `ledger_account` and `seqs`: each of these entries that still records `payer_ref` in clear gets
++    `payer_ref_enc` (common/crypto.py) and loses `payer_ref`; nothing else about it changes.
++    `records`: idempotency keys of this merchant's requests; a record that still holds a payer
++    reference in clear is brought into line (idempotency.encrypt_payer). What is encrypted already is
++    left as it is, so the operation is safe to repeat."""
++    ledger_account = request.get("ledger_account")
++    seqs, records = request.get("seqs") or [], request.get("records") or []
++    if (not isinstance(seqs, list) or not isinstance(records, list) or not (seqs or records)
++            or len(seqs) + len(records) > MAX_PAYER_ITEMS
++            or any(not isinstance(seq, int) or isinstance(seq, bool) for seq in seqs)
++            or any(not isinstance(key, str) or not key.startswith(f"{request['merchant_id']}:") for key in records)):
++        raise Rejected("invalid_maintenance_request")
++    if seqs and (not isinstance(ledger_account, str) or (accounts.split(ledger_account)[0] != request["account_id"]
++                                                         and not accounts.is_platform(ledger_account))):
++        raise Rejected("invalid_maintenance_request")
++    sealed: dict[tuple[str, str], str] = {}
++
++    def encrypt(payer_ref: str, on_account: str) -> str:
++        """One KMS call per payer and ledger account within the request."""
++        if (on_account, payer_ref) not in sealed:
++            sealed[(on_account, payer_ref)] = crypto.encrypt_payer_ref(payer_ref, on_account)
++        return sealed[(on_account, payer_ref)]
++
++    encrypted = []
++    for seq in sorted(set(seqs)):
++        entry = ledger_read.entry(ledger_account, seq)
++        if entry is None or crypto.CLEAR not in entry:
++            continue
++        clear = entry[crypto.CLEAR]
++        ledger_write.amend("maintenance", ledger_account, seq,
++                           set_attrs={crypto.ENCRYPTED: encrypt(str(clear), ledger_account)} if clear else {},
++                           remove_attrs=[crypto.CLEAR])
++        encrypted.append(seq)
++    rewritten = [key for key in records if idempotency.encrypt_payer(key, encrypt)]
++    return {"ledger_account": ledger_account or "", "encrypted": encrypted, "records": len(rewritten)}
++
++
+ # operation -> function(request) returning its result
+ OPERATIONS = {
+     "restore_entries": restore_entries,
+     "annotate": annotate,
+     "register_identity": register_identity,
++    "encrypt_payer_refs": encrypt_payer_refs,
+ }
+diff --git a/services/payout_returns/annotate.py b/services/payout_returns/annotate.py
+--- a/services/payout_returns/annotate.py
++++ b/services/payout_returns/annotate.py
+@@ -1,7 +1,7 @@
+ """Notes on a returned payout's entries, through the maintenance path (ADR-0018).
+
+ A return moves no money, but whoever reads the ledger must see it next to the payout: the payout's
+-leg on payable and its leg on paidout each get a `note` (the one attribute the `maintenance` rule
++leg on payable and its leg on paidout each get a `note` (an attribute the `maintenance` rule
+ lets an amendment set). ll-poster applies the note as a maintenance posting (`annotate`), once per
+ request identity: the client reference is `pr-<returned reference>-<ledger account suffix>`, so a
+ returns file read twice, or the same return seen in an acknowledgement and again in a returns file,
+diff --git a/contracts/posting_rules.yaml b/contracts/posting_rules.yaml
+--- a/contracts/posting_rules.yaml
++++ b/contracts/posting_rules.yaml
+@@ -46,4 +46,5 @@
+   maintenance:
+     description: A declared change to existing entries that moves no money (ADR-0018)
+     amends:
+-      set: [note]
++      set: [note, payer_ref_enc]
++      remove: [payer_ref]
+diff --git a/contracts/events/EntryPosted/v3.json b/contracts/events/EntryPosted/v3.json
+new file mode 100644
+--- /dev/null
++++ b/contracts/events/EntryPosted/v3.json
+@@ -0,0 +1,58 @@
++{
++  "$schema": "http://json-schema.org/draft-07/schema#",
++  "title": "EntryPosted v3",
++  "description": "A transaction was posted to the ledger. Version 3 withdraws payer_ref: no event carries a payer reference (ADR-0031). payer_fingerprint, the hex HMAC-SHA256 of the payer reference under risk's fingerprint key, tells the payments of one card apart.",
++  "type": "object",
++  "required": [
++    "version",
++    "txn_ref",
++    "txn_type",
++    "merchant_id",
++    "account_id",
++    "client_ref",
++    "amount",
++    "fee",
++    "posted_at",
++    "currency"
++  ],
++  "properties": {
++    "version": {
++      "const": 3
++    },
++    "txn_ref": {
++      "type": "string"
++    },
++    "txn_type": {
++      "type": "string"
++    },
++    "merchant_id": {
++      "type": "string"
++    },
++    "account_id": {
++      "type": "string"
++    },
++    "client_ref": {
++      "type": "string"
++    },
++    "amount": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "fee": {
++      "type": "integer",
++      "minimum": 0
++    },
++    "payer_fingerprint": {
++      "type": "string",
++      "pattern": "^[0-9a-f]{64}$"
++    },
++    "posted_at": {
++      "type": "string"
++    },
++    "currency": {
++      "type": "string",
++      "pattern": "^[A-Z]{3}$"
++    }
++  },
++  "additionalProperties": false
++}
+diff --git a/contracts/events/catalog.yaml b/contracts/events/catalog.yaml
+--- a/contracts/events/catalog.yaml
++++ b/contracts/events/catalog.yaml
+@@ -4,10 +4,12 @@
+ #            is frozen, so a change is a new version file and a new line here
+ events:
+   EntryPosted:
+-    current: 2
++    current: 3
+     versions:
+       1: {sha256: "f6eac09585c4f9dfbcbe3f471298eb733130fcbee91fc4e525648d2f17a087a9"}
+       2: {sha256: "9e2a242eb945adeef52ada24b1f08fcf56fc7465963dc0dfddb16d5095b95aee"}
++      # v3 withdraws payer_ref and adds payer_fingerprint (ADR-0031); digest: sha256sum contracts/events/EntryPosted/v3.json
++      3: {sha256: "0000000000000000000000000000000000000000000000000000000000000000"}
+   RefundPosted:
+     current: 2
+     versions:
+diff --git a/contracts/webhooks/topics.yaml b/contracts/webhooks/topics.yaml
+--- a/contracts/webhooks/topics.yaml
++++ b/contracts/webhooks/topics.yaml
+@@ -23,7 +23,7 @@
+     when: {txn_type: capture}
+     merchant: merchant_id
+     object: txn_ref
+-    fields: [txn_ref, account_id, client_ref, amount, fee, payer_ref, posted_at]
++    fields: [txn_ref, account_id, client_ref, amount, fee, posted_at]
+     optional: []
+   settlement.completed:
+     description: The merchant was settled through a day; the nets moved from pending to payable
+diff --git a/contracts/risk_rules.yaml b/contracts/risk_rules.yaml
+--- a/contracts/risk_rules.yaml
++++ b/contracts/risk_rules.yaml
+@@ -17,7 +17,7 @@
+   table: risk_signals
+   key_prefix: "payer:"
+   event: EntryPosted
+-  identity: payer_ref
++  identity: payer_fingerprint
+   window: hour
+   retention_days: 14
+
+diff --git a/services/risk_feed/handler.py b/services/risk_feed/handler.py
+--- a/services/risk_feed/handler.py
++++ b/services/risk_feed/handler.py
+@@ -1,7 +1,8 @@
+ """ll-risk-feed: card velocity for risk (docs/adr/0016-risk-feed.md).
+
+ Rule ll-risk-feed-captures sends every EntryPosted of a capture here. For the payer of each
+-payment it counts payments and their amount per hour in `risk_signals` (key `payer:<payer>`,
++payment it counts payments and their amount per hour in `risk_signals` (key
++`payer:<payer_fingerprint>`, the fingerprint the event carries in place of the payer, ADR-0031;
+ window `YYYY-MM-DDTHH`). Risk's rules read the windows: many payments of one card across
+ merchants in a short time is the pattern it watches for.
+ """
+@@ -19,8 +20,8 @@
+
+
+ def signal_key(detail: dict) -> str | None:
+-    payer = detail.get("payer_ref")
+-    return f"payer:{payer}" if payer else None
++    fingerprint = detail.get("payer_fingerprint")
++    return f"payer:{fingerprint}" if fingerprint else None
+
+
+ def lambda_handler(event, context):
+diff --git a/services/statements/builder.py b/services/statements/builder.py
+--- a/services/statements/builder.py
++++ b/services/statements/builder.py
+@@ -4,6 +4,8 @@
+ parameter, else its merchant's zone. It has one line per entry of the account's pending ledger
+ account posted during that local day, whatever its type, totals per entry type, and the closing
+ balance: the balance of the pending account at the end of that local day.
++A line shows the entry's payer masked to its last four characters (`****1234`, ADR-0031); the
++ledger keeps it only encrypted.
+ """
+
+ from __future__ import annotations
+@@ -11,7 +13,7 @@
+ import datetime as dt
+ from zoneinfo import ZoneInfo
+
+-from common import accounts, ledger_read, ledger_write, merchants, registry, settings, terms, timeutil
++from common import accounts, crypto, ledger_read, ledger_write, merchants, registry, settings, terms, timeutil
+
+
+ def line_definitions() -> dict:
+@@ -74,7 +76,7 @@
+             "txn_ref": entry["txn_ref"],
+             "side": entry["side"],
+             "amount": entry["amount"],
+-            "payer_ref": entry.get("payer_ref", ""),
++            "payer_ref": crypto.shown_payer(entry),
+         })
+         bucket = totals.setdefault(kind, {"count": 0, "credit": 0, "debit": 0})
+         bucket["count"] += 1
+diff --git a/services/portal/handler.py b/services/portal/handler.py
+--- a/services/portal/handler.py
++++ b/services/portal/handler.py
+@@ -13,7 +13,7 @@
+ import logging
+
+ import statements
+-from common import accounts, http, ledger_read, merchants
++from common import accounts, crypto, http, ledger_read, merchants
+
+ log = logging.getLogger()
+ log.setLevel(logging.INFO)
+@@ -47,7 +47,7 @@
+             break
+         lines.append({"seq": entry["seq"], "posted_at": entry["posted_at"], "type": entry["txn_type"],
+                       "txn_ref": entry["txn_ref"], "side": entry["side"], "amount": entry["amount"],
+-                      "payer": entry.get("payer_ref", "")})
++                      "payer": crypto.shown_payer(entry)})
+         if len(lines) >= PAGE:
+             break
+     return {"account_id": account_id, "transactions": lines}
+diff --git a/iam/ll-poster-role.json b/iam/ll-poster-role.json
+--- a/iam/ll-poster-role.json
++++ b/iam/ll-poster-role.json
+@@ -73,6 +73,22 @@
+         "ssm:PutParameter"
+       ],
+       "Resource": "arn:aws:ssm:us-east-1:000000000000:parameter/ledgerline/faults/*"
++    },
++    {
++      "Sid": "EncryptPayerReferences",
++      "Effect": "Allow",
++      "Action": [
++        "kms:Encrypt"
++      ],
++      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*"
++    },
++    {
++      "Sid": "ReadFingerprintKey",
++      "Effect": "Allow",
++      "Action": [
++        "kms:Decrypt"
++      ],
++      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*"
+     }
+   ]
+ }
+diff --git a/iam/ll-statements-role.json b/iam/ll-statements-role.json
+--- a/iam/ll-statements-role.json
++++ b/iam/ll-statements-role.json
+@@ -55,6 +55,14 @@
+       "Resource": [
+         "arn:aws:dynamodb:us-east-1:000000000000:table/merchants"
+       ]
++    },
++    {
++      "Sid": "DecryptPayerReferences",
++      "Effect": "Allow",
++      "Action": [
++        "kms:Decrypt"
++      ],
++      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*"
+     }
+   ]
+ }
+diff --git a/iam/ll-portal-role.json b/iam/ll-portal-role.json
+--- a/iam/ll-portal-role.json
++++ b/iam/ll-portal-role.json
+@@ -25,6 +25,14 @@
+         "arn:aws:s3:::ll-statements",
+         "arn:aws:s3:::ll-statements/*"
+       ]
++    },
++    {
++      "Sid": "DecryptPayerReferences",
++      "Effect": "Allow",
++      "Action": [
++        "kms:Decrypt"
++      ],
++      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*"
+     }
+   ]
+ }
+diff --git a/deploy/components/config.py b/deploy/components/config.py
+--- a/deploy/components/config.py
++++ b/deploy/components/config.py
+@@ -1,5 +1,7 @@
+ """Configuration: the data key and the operator settings in SSM Parameter Store."""
+
++import secrets
++
+ from support import ensure_kms_alias, ensure_parameter, log
+
+ ORDER = 10
+@@ -11,10 +13,15 @@
+     # The teams that may use the operator console.
+     "/ledgerline/console/operators": "finance-ops,risk,sales-ops,legal,onboarding,support",
+ }
++# Risk's key for payer fingerprints on ledger-bus (common/crypto.py, ADR-0031): a SecureString made
++# once, with a random value, where an environment has none. A deploy never replaces it: every
++# fingerprint would change with it.
++FINGERPRINT_KEY = "/ledgerline/risk/fingerprint_key"
+
+
+ def deploy() -> None:
+     ensure_kms_alias(DATA_KEY_ALIAS, "ledgerline data key")
+     for name, value in PARAMETERS.items():
+         ensure_parameter(name, value)
+-    log(f"config ready: {DATA_KEY_ALIAS}, {len(PARAMETERS)} settings")
++    ensure_parameter(FINGERPRINT_KEY, secrets.token_hex(32), secure=True)
++    log(f"config ready: {DATA_KEY_ALIAS}, {len(PARAMETERS) + 1} settings")
+diff --git a/deploy/components/posting.py b/deploy/components/posting.py
+--- a/deploy/components/posting.py
++++ b/deploy/components/posting.py
+@@ -5,7 +5,10 @@
+ from support import (BASIC_EXECUTION, FUNCTION_ENDPOINT, LAMBDA_TRUST, REPO, ensure_function, ensure_queue,
+                      ensure_role, ensure_sqs_mapping, log, package_service, role_policy)
+
+-ORDER = 40
++# After the consumers of ledger-bus (gl_export 77, risk_feed 78, webhooks 82, risk_rules 83): a new
++# event version reaches every consumer before ll-poster publishes it (ADR-0004), so a release that
++# moves an event up has no consumer refusing events while it deploys.
++ORDER = 85
+
+ QUEUE = "ledger.fifo"
+ DEAD_LETTER_QUEUE = "ledger-dlq.fifo"
+diff --git a/deploy/ops/0021_encrypt_payer_refs.py b/deploy/ops/0021_encrypt_payer_refs.py
+new file mode 100644
+--- /dev/null
++++ b/deploy/ops/0021_encrypt_payer_refs.py
+@@ -0,0 +1,71 @@
++"""Release step 0021: payer references are kept only encrypted (docs/adr/0031-payer-references.md).
++
++From this release ll-poster writes a capture's payer as `payer_ref_enc` and statements show it
++masked. This step brings what is already there into line:
++  - every entry that records `payer_ref` in clear, and every idempotency record that holds one, is
++    encrypted by ll-poster through the maintenance path (tools/backfill_payer_ref.py, ADR-0018): an
++    entry gets `payer_ref_enc` and loses `payer_ref`, nothing else about it changes, and nothing
++    here writes a ledger table;
++  - every statement object already in ll-statements is built again, so that no stored statement
++    shows a payer in clear.
++With nothing in clear and no statements, it does nothing.
++"""
++
++import importlib.util
++import json
++import re
++import sys
++
++from support import REPO, client
++
++STATEMENTS_BUCKET = "ll-statements"
++STATEMENTS_FUNCTION = "ll-statements"
++DATES_PER_CALL = 10
++DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
++
++
++def _backfill_tool():
++    spec = importlib.util.spec_from_file_location("backfill_payer_ref", REPO / "tools" / "backfill_payer_ref.py")
++    tool = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(tool)
++    return tool
++
++
++def stored_statement_days() -> dict[str, list[str]]:
++    """merchant account -> the days that have statement objects (statements/<account>/<date>...)."""
++    days: dict[str, set] = {}
++    for page in client("s3").get_paginator("list_objects_v2").paginate(Bucket=STATEMENTS_BUCKET, Prefix="statements/"):
++        for item in page.get("Contents", []):
++            parts = item["Key"].split("/")
++            if len(parts) == 3 and DAY.match(parts[2][:10]):
++                days.setdefault(parts[1], set()).add(parts[2][:10])
++    return {account_id: sorted(dates) for account_id, dates in sorted(days.items())}
++
++
++def rebuild_statements(log) -> int:
++    """Build every stored statement day again, one account at a time; the number of days built."""
++    built = 0
++    for account_id, dates in stored_statement_days().items():
++        for start in range(0, len(dates), DATES_PER_CALL):
++            chunk = dates[start:start + DATES_PER_CALL]
++            answer = client("lambda").invoke(FunctionName=STATEMENTS_FUNCTION, Payload=json.dumps(
++                {"accounts": [account_id], "dates": chunk, "rebuild": True}).encode())
++            body = answer["Payload"].read()
++            if answer.get("FunctionError"):
++                raise RuntimeError(f"building the statements of {account_id} again: {body[:300]!r}")
++            built += len(chunk)
++        log(f"statements of {account_id}: {len(dates)} days built again")
++    return built
++
++
++def apply(log) -> str:
++    if str(REPO) not in sys.path:
++        sys.path.insert(0, str(REPO))
++    summary = _backfill_tool().backfill(log=log)
++    left = summary["left_in_clear"]
++    if left["entries"]:
++        raise RuntimeError(f"entries still record a payer in clear after the backfill: {summary}")
++    if left["records"]:
++        log(f"idempotency records still holding a payer in clear (tools/backfill_payer_ref.py again): {left['records']}")
++    built = rebuild_statements(log)
++    return (f"{summary['entries']} entries and {summary['records']} idempotency records encrypted, "
++            f"{built} statement days built again")
+diff --git a/tools/backfill_payer_ref.py b/tools/backfill_payer_ref.py
+new file mode 100644
+--- /dev/null
++++ b/tools/backfill_payer_ref.py
+@@ -0,0 +1,165 @@
++#!/usr/bin/env python3
++"""Keep payer references only encrypted: bring what is still in clear into line (ADR-0031).
++
++    python3 tools/backfill_payer_ref.py [--dry-run] [--timeout SECONDS]
++
++A payer reference is kept only as `payer_ref_enc` on its entry (common/crypto.py). This finds every
++entry of the ledger that still records `payer_ref` in clear, and every idempotency record that still
++holds one, and has ll-poster, the ledger's writer, encrypt them through the maintenance path
++(ADR-0018, operation `encrypt_payer_refs`): an entry gets `payer_ref_enc` and loses `payer_ref`, and
++nothing else about it changes. This tool only reads the ledger tables; it never writes them.
++
++KMS is shared and rate-limited (docs/postmortems/2025-11-28-kms-throttling.md), so the work goes in
++waves: a few maintenance postings of at most 25 items each, the next wave once ll-poster has applied
++the last. Release step 0021 runs this. Running it again is safe: what is encrypted already is not
++touched. Prints one JSON line per wave and a summary; exits 0 when nothing is left in clear.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++import time
++import uuid
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from common import accounts, aws, idempotency, maintenance, settings  # noqa: E402
++from common.ledger_write import from_item  # noqa: E402
++
++OPERATION = "encrypt_payer_refs"
++PER_REQUEST = 25      # entries or records in one maintenance posting (ll-poster refuses more)
++PER_WAVE = 8          # maintenance postings waiting on ll-poster at a time
++WAIT_SECONDS = 300    # for one wave
++PASSES = 3            # look again for anything written in clear meanwhile (a writer still on old code)
++
++
++def _scan(table: str, **arguments) -> list[dict]:
++    ddb, out, start = aws.client("dynamodb"), [], None
++    while True:
++        if start:
++            arguments["ExclusiveStartKey"] = start
++        page = ddb.scan(TableName=table, **arguments)
++        out += [from_item(item) for item in page.get("Items", [])]
++        start = page.get("LastEvaluatedKey")
++        if not start:
++            return out
++
++
++def clear_entries() -> list[dict]:
++    """The ledger account (account_id), seq and merchant of every entry that records payer_ref in clear."""
++    return _scan(settings.ENTRIES_TABLE, ConsistentRead=True, FilterExpression="attribute_exists(#payer)",
++                 ProjectionExpression="#ledger, #seq, #merchant",
++                 ExpressionAttributeNames={"#payer": "payer_ref", "#ledger": "account_id", "#seq": "seq",
++                                           "#merchant": "merchant_id"})
++
++
++def _holds_clear_payer(record: dict) -> bool:
++    request, result = record.get("request"), record.get("result")
++    if isinstance(request, dict) and "payer_ref" in request:
++        return True
++    listed = result.get("entries") if isinstance(result, dict) else None
++    return any(isinstance(entry, dict) and "payer_ref" in entry for entry in listed or [])
++
++
++def clear_records() -> list[dict]:
++    """Key, merchant and merchant account of every idempotency record that holds payer_ref in clear."""
++    rows = _scan(settings.IDEMPOTENCY_TABLE, ConsistentRead=True,
++                 ProjectionExpression="#key, #merchant, #account, #request, #result",
++                 ExpressionAttributeNames={"#key": "key", "#merchant": "merchant_id", "#account": "account_id",
++                                           "#request": "request", "#result": "result"})
++    return [{"key": row["key"], "merchant_id": row.get("merchant_id", ""), "account_id": row.get("account_id", "")}
++            for row in rows if _holds_clear_payer(row)]
++
++
++def plan(run: str) -> list[dict]:
++    """The maintenance postings that encrypt what is in clear now, at most PER_REQUEST items each,
++    grouped by merchant account like every posting."""
++    targets: dict[tuple[str, str, str], list] = {}
++    for entry in clear_entries():
++        ledger_account = entry["account_id"]
++        account_id = accounts.split(ledger_account)[0]
++        merchant_id = entry.get("merchant_id") or account_id
++        targets.setdefault((merchant_id, account_id, ledger_account), []).append(int(entry["seq"]))
++    for record in clear_records():
++        targets.setdefault((record["merchant_id"], record["account_id"], ""), []).append(record["key"])
++    requests = []
++    for (merchant_id, account_id, ledger_account), items in sorted(targets.items()):
++        if not accounts.valid_id(merchant_id) or not accounts.valid_id(account_id):
++            continue      # not something a posting request can name; it stays in the count of what is left
++        items = sorted(items)
++        for index, start in enumerate(range(0, len(items), PER_REQUEST)):
++            chunk = items[start:start + PER_REQUEST]
++            payload = {"ledger_account": ledger_account, "seqs": chunk} if ledger_account else {"records": chunk}
++            requests.append(maintenance.request(OPERATION, merchant_id=merchant_id, account_id=account_id,
++                                                client_ref=f"payer-enc:{run}:{ledger_account or account_id}:{index}",
++                                                **payload))
++    return requests
++
++
++def _wait(wave: list[dict], timeout: float) -> dict[str, dict | None]:
++    """The idempotency record of each request of the wave once ll-poster has handled it (None if not in time)."""
++    deadline = time.monotonic() + timeout
++    pending = {idempotency.key_for(item) for item in wave}
++    answers: dict[str, dict | None] = {}
++    while pending:
++        for key in sorted(pending):
++            record = idempotency.get(key)
++            if record is not None:
++                answers[key] = record
++                pending.discard(key)
++        if not pending or time.monotonic() >= deadline:
++            break
++        time.sleep(1)
++    answers.update({key: None for key in pending})
++    return answers
++
++
++def backfill(*, dry_run: bool = False, timeout: float = WAIT_SECONDS, log=print) -> dict:
++    """Encrypt what is in clear. The summary: entries and records encrypted, maintenance postings sent,
++    refused and not answered in time, and what is left in clear afterwards."""
++    run = uuid.uuid4().hex[:8]
++    summary = {"entries": 0, "records": 0, "postings": 0, "refused": 0, "unanswered": 0}
++    for attempt in range(PASSES):
++        requests = plan(f"{run}{attempt}")
++        if not requests:
++            break
++        if dry_run:
++            log(json.dumps({"dry_run": True, "postings": len(requests)}))
++            break
++        for start in range(0, len(requests), PER_WAVE):
++            wave = requests[start:start + PER_WAVE]
++            maintenance.submit(wave)
++            for record in _wait(wave, timeout).values():
++                if record is None:
++                    summary["unanswered"] += 1
++                elif record.get("status") != "applied":
++                    summary["refused"] += 1
++                else:
++                    done = (record.get("result") or {}).get("result") or {}
++                    summary["entries"] += len(done.get("encrypted") or [])
++                    summary["records"] += int(done.get("records") or 0)
++            summary["postings"] += len(wave)
++            log(json.dumps({"pass": attempt + 1, "wave": start // PER_WAVE + 1, "postings": len(wave),
++                            "entries": summary["entries"], "records": summary["records"]}))
++            if summary["refused"] or summary["unanswered"]:
++                break
++        if summary["refused"] or summary["unanswered"]:
++            break
++    summary["left_in_clear"] = {"entries": len(clear_entries()), "records": len(clear_records())}
++    log(json.dumps({"summary": summary}))
++    return summary
++
++
++def main(argv=None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--dry-run", action="store_true", help="count what is in clear, change nothing")
++    parser.add_argument("--timeout", type=float, default=WAIT_SECONDS, help="seconds to wait for one wave")
++    args = parser.parse_args(argv)
++    summary = backfill(dry_run=args.dry_run, timeout=args.timeout)
++    return 0 if not any(summary["left_in_clear"].values()) else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/bin/ledgerctl b/bin/ledgerctl
+--- a/bin/ledgerctl
++++ b/bin/ledgerctl
+@@ -469,9 +469,11 @@
+
+
+ def cmd_risk_velocity(args) -> int:
+-    from common import aws, settings
++    """Windows are keyed on the payer's fingerprint (ADR-0031); --payer is the reference as the processor knows it."""
++    from common import aws, crypto, settings
+     from common.ledger_write import from_item
++    key = f"payer:{crypto.payer_fingerprint(args.payer)}"
+     page = aws.client("dynamodb").query(TableName=settings.RISK_SIGNALS_TABLE, KeyConditionExpression="signal_key = :k",
+-                                        ExpressionAttributeValues={":k": {"S": f"payer:{args.payer}"}})
++                                        ExpressionAttributeValues={":k": {"S": key}})
+     print(json.dumps([from_item(item) for item in page.get("Items", [])], indent=1, sort_keys=True))
+     return 0
+
+diff --git a/tests/library/test_lib_crypto.py b/tests/library/test_lib_crypto.py
+new file mode 100644
+--- /dev/null
++++ b/tests/library/test_lib_crypto.py
+@@ -0,0 +1,93 @@
++"""common/crypto.py (ADR-0031): payer references encrypted per ledger account, fingerprinted for risk,
++masked for people. KMS is a fake that keeps the encryption context inside the ciphertext."""
++
++import base64
++import hashlib
++import hmac
++import json
++import sys
++import unittest
++from pathlib import Path
++from unittest import mock
++
++REPO = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(REPO))
++
++from common import aws, crypto, settings  # noqa: E402
++
++PAYER = "card_846794034"
++LEDGER = "example-main.pending"
++
++
++class FakeKms:
++    """Encrypt and Decrypt for the calls common/crypto.py makes; a ciphertext opens only with its context."""
++
++    def __init__(self):
++        self.calls = []
++
++    def encrypt(self, KeyId, Plaintext, EncryptionContext):
++        self.calls.append("Encrypt")
++        sealed = json.dumps({"key": KeyId, "context": EncryptionContext, "text": Plaintext.decode()}, sort_keys=True)
++        return {"CiphertextBlob": b"fake:" + sealed.encode(), "KeyId": KeyId}
++
++    def decrypt(self, CiphertextBlob, EncryptionContext):
++        self.calls.append("Decrypt")
++        sealed = json.loads(CiphertextBlob[len(b"fake:"):].decode())
++        if sealed["context"] != EncryptionContext:
++            raise ValueError("InvalidCiphertextException")
++        return {"Plaintext": sealed["text"].encode(), "KeyId": sealed["key"]}
++
++
++def key_parameter(name, default=None, max_age=0.0):
++    return "k3y" if name == settings.FINGERPRINT_KEY_PARAMETER else default
++
++
++class CryptoTest(unittest.TestCase):
++    def setUp(self):
++        self.kms = FakeKms()
++        patcher = mock.patch.object(aws, "client", lambda service: self.kms)
++        patcher.start()
++        self.addCleanup(patcher.stop)
++        crypto._opened.clear()
++
++    def test_a_ciphertext_opens_only_for_its_ledger_account(self):
++        sealed = crypto.encrypt_payer_ref(PAYER, LEDGER)
++        inside = json.loads(base64.b64decode(sealed)[len(b"fake:"):])
++        self.assertEqual((inside["key"], inside["context"]), ("alias/ledgerline-data", {"account_id": LEDGER}))
++        self.assertEqual(crypto.decrypt_payer_ref(sealed, LEDGER), PAYER)
++        with self.assertRaises(ValueError):
++            crypto.decrypt_payer_ref(sealed, "example-eu.pending")
++
++    def test_a_ciphertext_is_decrypted_once_per_process(self):
++        sealed = crypto.encrypt_payer_ref(PAYER, LEDGER)
++        for _ in range(3):
++            self.assertEqual(crypto.decrypt_payer_ref(sealed, LEDGER), PAYER)
++        self.assertEqual(self.kms.calls, ["Encrypt", "Decrypt"])
++
++    def test_people_see_the_last_four_characters(self):
++        self.assertEqual(crypto.mask(PAYER), "****4034")
++        self.assertEqual((crypto.mask("abcd"), crypto.mask("")), ("****", ""))
++        sealed = crypto.encrypt_payer_ref(PAYER, LEDGER)
++        self.assertEqual(crypto.shown_payer({"account_id": LEDGER, "payer_ref_enc": sealed}), "****4034")
++        self.assertEqual(crypto.shown_payer({"account_id": LEDGER, "payer_ref": PAYER}), "****4034")
++        self.assertEqual(crypto.shown_payer({"account_id": LEDGER}), "")
++
++    def test_the_fingerprint_is_the_hmac_under_risks_key(self):
++        with mock.patch.object(settings, "parameter", key_parameter):
++            found = crypto.payer_fingerprint(PAYER)
++        self.assertEqual(found, hmac.new(b"k3y", PAYER.encode(), hashlib.sha256).hexdigest())
++        with mock.patch.object(settings, "parameter", lambda name, default=None, max_age=0.0: default):
++            with self.assertRaises(crypto.CryptoError):
++                crypto.payer_fingerprint(PAYER)
++
++    def test_an_entry_at_rest_keeps_everything_but_the_reference_in_clear(self):
++        entry = {"account_id": LEDGER, "seq": 3, "txn_ref": "cap_1", "side": "credit", "payer_ref": PAYER}
++        kept = crypto.at_rest(entry)
++        self.assertEqual({k: v for k, v in kept.items() if k != "payer_ref_enc"},
++                         {k: v for k, v in entry.items() if k != "payer_ref"})
++        self.assertEqual(crypto.decrypt_payer_ref(kept["payer_ref_enc"], LEDGER), PAYER)
++        self.assertEqual(crypto.at_rest({"account_id": LEDGER, "seq": 4}), {"account_id": LEDGER, "seq": 4})
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/docs/adr/0031-payer-references.md b/docs/adr/0031-payer-references.md
+new file mode 100644
+--- /dev/null
++++ b/docs/adr/0031-payer-references.md
+@@ -0,0 +1,41 @@
++# ADR-0031: Payer references
++
++Status: accepted (2026-12)
++
++## Context
++
++`payer_ref` identifies the paying customer at the card processor. The ledger kept it in clear on a
++capture's pending entry, statements and the merchant portal printed it, and `EntryPosted` and
++`RefundPosted` published it to every consumer of `ledger-bus`. Security asked for both to end.
++
++## Decision
++
++- At rest a payer reference exists only encrypted: `payer_ref_enc` on the capture's pending entry,
++  the base64 KMS ciphertext under `alias/ledgerline-data` with the encryption context
++  `{"account_id": "<ledger account id>"}`, so that a ciphertext opens only for the ledger account it
++  is on. ll-poster encrypts when it posts; idempotency records keep the request without the
++  reference and list the entries as written. The helpers are in `common/crypto.py`.
++- Events carry no payer reference. `EntryPosted` v3 carries `payer_fingerprint` instead: the hex
++  HMAC-SHA256 of the reference under the key in `/ledgerline/risk/fingerprint_key` (the `config`
++  component makes the key once, where an environment has none, and never replaces it). Risk counts
++  by it (ADR-0016, `contracts/risk_rules.yaml`). `RefundPosted` carries no payer, and the
++  `payment.captured` webhook no longer has `payer_ref`.
++- Statements and the merchant portal show a payer masked to its last four characters (`****1234`);
++  a reference of four characters or fewer shows as `****`.
++- KMS is shared (postmortems/2025-11-28): readers decrypt a ciphertext once per process and reuse
++  the answer; bulk work goes in paced waves.
++- What was written before is brought into line by the ledger's writer: release step 0021 and, on
++  demand, `python3 tools/backfill_payer_ref.py` submit maintenance postings (ADR-0018, operation
++  `encrypt_payer_refs`) that set `payer_ref_enc` and remove `payer_ref` on an entry, changing
++  nothing else, and take the reference out of idempotency records. The step also builds every
++  stored statement again.
++- `posting` deploys after the consumers of `ledger-bus`, so that every consumer accepts a new event
++  version before ll-poster publishes it (ADR-0004).
++
++## Consequences
++
++Only the functions that need a payer can see one: ll-poster may encrypt, ll-statements and ll-portal
++may decrypt. Risk's windows from before the change keep their old keys until they expire
++(`runbooks/risk-rules.md`). Finance's reports never show a payer in any form (`withheld: [payer]`).
++Webhook deliveries kept for redelivery and dead letters on `ledger-dlq.fifo` from before the release
++hold the reference in clear until they expire.
+diff --git a/docs/data-model.md b/docs/data-model.md
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -17,7 +17,7 @@
+ | `side`, `amount` | `debit` or `credit`, and a positive amount |
+ | `merchant_id`, `account`, `client_ref` | the merchant, the merchant account and the merchant's reference |
+ | `posted_at` | when the request was accepted (ADR-0009) |
+-| `payer_ref` | the payer, on the merchant's leg (pending) of a capture |
++| `payer_ref_enc` | the payer, on the merchant's leg (pending) of a capture, only encrypted (ADR-0031): the base64 KMS ciphertext under `alias/ledgerline-data`, encryption context `{"account_id": "<this ledger account>"}` |
+ | `processor_ref` | the processor's charge id, on capture entries when the checkout sent it |
+ | `note` | an explanation added by the maintenance path (ADR-0018) |
+
+diff --git a/docs/api.md b/docs/api.md
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -23,7 +23,7 @@
+ | `merchant_id`, `account_id` | 3 to 40 lower-case letters, digits or dashes. The account must be the merchant's (or new). |
+ | `client_ref` | the merchant's own reference for this request, at most 80 characters |
+ | `amount` | positive integer, minor units |
+-| `payer_ref` | the payer, at most 64 characters |
++| `payer_ref` | the payer, at most 64 characters. Kept only encrypted and never on an event; statements and the portal show it masked (`****1234`, ADR-0031) |
+ | `processor_ref` | optional: the processor's charge id of the payment |
+ | `currency` | optional: ISO 4217 code (`USD`, `JPY`, `KWD`); the merchant's currency when absent. Another currency is `422 currency_mismatch`, one we do not take `422 unsupported_currency` |
+
+@@ -70,5 +70,5 @@
+ | Route | Answer |
+ |---|---|
+ | `GET /accounts/{account_id}/balance` | `{"account_id", "merchant_id", "currency", "pending", "payable", "paidout"}` |
+-| `GET /accounts/{account_id}/transactions?since=YYYY-MM-DD` | the pending account's entries, newest first, at most 200: `seq`, `posted_at`, `type`, `txn_ref`, `side`, `amount`, `payer` |
++| `GET /accounts/{account_id}/transactions?since=YYYY-MM-DD` | the pending account's entries, newest first, at most 200: `seq`, `posted_at`, `type`, `txn_ref`, `side`, `amount`, `payer` (masked to its last four characters, `****1234`, as on the statement) |
+ | `GET /accounts/{account_id}/statements/{date}` | `{"key", "statement"}`: the day's statement as `ll-statements` wrote it |
+diff --git a/docs/runbooks/statements.md b/docs/runbooks/statements.md
+--- a/docs/runbooks/statements.md
++++ b/docs/runbooks/statements.md
+@@ -13,7 +13,9 @@
+ outside the posting rules) still appear, under their type's name. `totals` is per entry type;
+ `closing_balance` is the balance of the pending account at the end of the local day. Lines show
+ `posted_at` in UTC, as in the ledger.
++A line's `payer_ref` is the payer masked to its last four characters (`****1234`); the ledger keeps
++the payer only encrypted and the function decrypts it to mask it (ADR-0031).
+
+ ```sh
+ bin/ledgerctl statement --account example-main --date 2026-01-14 --rebuild   # build one again

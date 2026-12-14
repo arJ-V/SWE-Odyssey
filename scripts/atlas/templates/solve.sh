@@ -10,6 +10,13 @@ set -euo pipefail
 
 SOLUTION_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ATLAS_WORKDIR"
+# Validation of the agent's reset only (validate_ticket.py --agent-reset): first do what an agent
+# that wrecked LocalStack would, mid-turn: put it back to production with the platform's
+# `odyssey-reset` and redeploy the tree; then the step's change as usual.
+if [ "${ODYSSEY_AGENT_RESET:-0}" = 1 ]; then
+    odyssey-reset
+    PYTHONDONTWRITEBYTECODE=1 python3 -I -B deploy/deploy.py --all
+fi
 if [ -s "$SOLUTION_DIR/change.patch" ]; then
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
         git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false \

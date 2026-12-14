@@ -1,0 +1,239 @@
+# Unit tests of product analytics (ADR 0012): each pins one rule of the ADR on rows small enough to check by
+# hand. dbt runs each before its model: `bin/dh build --select path:models/marts/product`.
+unit_tests:
+  - name: product_features_map_the_catalog
+    description: >
+      Every catalog event gets a feature and an area; qualifying comes from the catalog, not the map; the
+      funnels' steps are numbered; an event the map does not know yet is feature `other`, untracked (and
+      tests/product/assert_every_event_has_a_feature.sql fails until it is mapped).
+    model: int_product__features
+    given:
+      - input: ref('siskin_event_catalog')
+        rows:
+          - {event_name: page_viewed, qualifies: false}
+          - {event_name: query_run, qualifies: true}
+          - {event_name: report_shared, qualifies: true}
+          - {event_name: dashboard_viewed, qualifies: false}
+          - {event_name: heartbeat, qualifies: false}
+          - {event_name: beta_clicked, qualifies: true}
+    expect:
+      rows:
+        - {event_name: page_viewed, feature: navigation, feature_area: navigation, is_qualifying: false, is_tracked_feature: false, onboarding_step: null, session_step: null}
+        - {event_name: query_run, feature: queries, feature_area: build, is_qualifying: true, is_tracked_feature: true, onboarding_step: 3, session_step: 2}
+        - {event_name: report_shared, feature: sharing, feature_area: collaborate, is_qualifying: true, is_tracked_feature: true, onboarding_step: 5, session_step: 4}
+        - {event_name: dashboard_viewed, feature: dashboards, feature_area: consume, is_qualifying: false, is_tracked_feature: true, onboarding_step: 2, session_step: null}
+        - {event_name: heartbeat, feature: monitoring, feature_area: system, is_qualifying: false, is_tracked_feature: false, onboarding_step: null, session_step: null}
+        - {event_name: beta_clicked, feature: other, feature_area: other, is_qualifying: true, is_tracked_feature: false, onboarding_step: null, session_step: null}
+
+  - name: product_sessions_split_after_thirty_minutes
+    description: >
+      A user's events in one organization are one session until 30 minutes pass without one (exactly 30
+      starts the next). The same user in another organization has sessions of their own, even when Siskin
+      gives the two organizations' events the same id.
+    model: mart_product__event_sessions
+    given:
+      - input: ref('mart_product__events')
+        rows:
+          - {event_id: 1, event_at_utc: "2026-07-06 09:00:00", org_id: 101, user_id: u_a}
+          - {event_id: 2, event_at_utc: "2026-07-06 09:10:00", org_id: 101, user_id: u_a}
+          - {event_id: 3, event_at_utc: "2026-07-06 09:40:00", org_id: 101, user_id: u_a}
+          - {event_id: 4, event_at_utc: "2026-07-06 09:45:00", org_id: 101, user_id: u_a}
+          - {event_id: 1, event_at_utc: "2026-07-06 09:05:00", org_id: 102, user_id: u_a}
+          - {event_id: 5, event_at_utc: "2026-07-06 09:12:00", org_id: 101, user_id: u_b}
+    expect:
+      rows:
+        - {event_id: 1, event_at_utc: "2026-07-06 09:00:00", session_id: "101:u_a:1", event_seq: 1, is_session_start: true}
+        - {event_id: 2, event_at_utc: "2026-07-06 09:10:00", session_id: "101:u_a:1", event_seq: 2, is_session_start: false}
+        - {event_id: 3, event_at_utc: "2026-07-06 09:40:00", session_id: "101:u_a:2", event_seq: 1, is_session_start: true}
+        - {event_id: 4, event_at_utc: "2026-07-06 09:45:00", session_id: "101:u_a:2", event_seq: 2, is_session_start: false}
+        - {event_id: 1, event_at_utc: "2026-07-06 09:05:00", session_id: "102:u_a:1", event_seq: 1, is_session_start: true}
+        - {event_id: 5, event_at_utc: "2026-07-06 09:12:00", session_id: "101:u_b:1", event_seq: 1, is_session_start: true}
+
+  - name: product_lifecycle_classifies_each_user
+    description: >
+      A user's first week is new; active the week before too is retained; back after a gap is resurrected;
+      active the week before and not this week is churned. A week without users still shows its churn.
+    model: mart_product__user_lifecycle
+    given:
+      - input: ref('int_product__weeks')
+        rows:
+          - {week_start: 2026-06-29, previous_week_start: null, is_complete: true}
+          - {week_start: 2026-07-06, previous_week_start: 2026-06-29, is_complete: true}
+          - {week_start: 2026-07-13, previous_week_start: 2026-07-06, is_complete: true}
+          - {week_start: 2026-07-20, previous_week_start: 2026-07-13, is_complete: false}
+      - input: ref('mart_product__user_weeks')
+        rows:
+          - {week_start: 2026-06-29, account_id: RB-000001, user_id: u_a}
+          - {week_start: 2026-06-29, account_id: RB-000001, user_id: u_b}
+          - {week_start: 2026-07-06, account_id: RB-000001, user_id: u_a}
+          - {week_start: 2026-07-06, account_id: RB-000002, user_id: u_c}
+          - {week_start: 2026-07-13, account_id: RB-000001, user_id: u_b}
+          - {week_start: 2026-07-13, account_id: RB-000002, user_id: u_c}
+    expect:
+      rows:
+        - {week_start: 2026-06-29, active_users: 2, new_users: 2, retained_users: 0, resurrected_users: 0, churned_users: 0, user_quick_ratio: null}
+        - {week_start: 2026-07-06, active_users: 2, new_users: 1, retained_users: 1, resurrected_users: 0, churned_users: 1, user_quick_ratio: 1.0}
+        - {week_start: 2026-07-13, active_users: 2, new_users: 0, retained_users: 1, resurrected_users: 1, churned_users: 1, user_quick_ratio: 1.0}
+        - {week_start: 2026-07-20, active_users: 0, new_users: 0, retained_users: 0, resurrected_users: 0, churned_users: 2, user_quick_ratio: 0.0}
+
+  - name: product_active_users_count_trailing_days
+    description: >
+      Daily active users are the day's; weekly the 7 days ending that day; monthly the 28 days ending that day.
+      A day without events keeps the users of its windows.
+    model: mart_product__active_users_daily
+    given:
+      - input: ref('int_product__days')
+        rows:
+          - {day: 2026-07-01}
+          - {day: 2026-07-02}
+          - {day: 2026-07-08}
+          - {day: 2026-07-29}
+      - input: ref('mart_product__user_days')
+        rows:
+          - {day: 2026-07-01, account_id: RB-000001, user_id: u_a}
+          - {day: 2026-07-02, account_id: RB-000002, user_id: u_b}
+          - {day: 2026-07-08, account_id: RB-000001, user_id: u_a}
+    expect:
+      rows:
+        - {day: 2026-07-01, daily_active_users: 1, weekly_active_users: 1, monthly_active_users: 1, accounts_with_events: 1}
+        - {day: 2026-07-02, daily_active_users: 1, weekly_active_users: 2, monthly_active_users: 2, accounts_with_events: 1}
+        - {day: 2026-07-08, daily_active_users: 1, weekly_active_users: 2, monthly_active_users: 2, accounts_with_events: 1}
+        - {day: 2026-07-29, daily_active_users: 0, weekly_active_users: 0, monthly_active_users: 2, accounts_with_events: 0}
+
+  - name: product_onboarding_steps_follow_in_order
+    description: >
+      A step counts only at or after the step before it, within 14 days of the user's first event: a report
+      shared before any query is not the sharing step, and an invitation after 14 days is not reached. A
+      first event that is itself a step reaches that step at once.
+    model: mart_product__onboarding_steps
+    given:
+      - input: ref('mart_product__events')
+        rows:
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-06 09:00:00", onboarding_step: null}
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-06 10:00:00", onboarding_step: 5}
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-06 11:00:00", onboarding_step: 2}
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-07 09:00:00", onboarding_step: 3}
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-08 09:00:00", onboarding_step: 4}
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-10 09:00:00", onboarding_step: 5}
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-25 09:00:00", onboarding_step: 6}
+          - {account_id: RB-000002, user_id: u_b, event_at_utc: "2026-07-06 08:00:00", onboarding_step: 2}
+    expect:
+      rows:
+        - {account_id: RB-000001, user_id: u_a, step: 1, step_name: first_event, reached_at_utc: "2026-07-06 09:00:00"}
+        - {account_id: RB-000001, user_id: u_a, step: 2, step_name: viewed_a_dashboard, reached_at_utc: "2026-07-06 11:00:00"}
+        - {account_id: RB-000001, user_id: u_a, step: 3, step_name: ran_a_query, reached_at_utc: "2026-07-07 09:00:00"}
+        - {account_id: RB-000001, user_id: u_a, step: 4, step_name: created_a_report, reached_at_utc: "2026-07-08 09:00:00"}
+        - {account_id: RB-000001, user_id: u_a, step: 5, step_name: shared_a_report, reached_at_utc: "2026-07-10 09:00:00"}
+        - {account_id: RB-000002, user_id: u_b, step: 1, step_name: first_event, reached_at_utc: "2026-07-06 08:00:00"}
+        - {account_id: RB-000002, user_id: u_b, step: 2, step_name: viewed_a_dashboard, reached_at_utc: "2026-07-06 08:00:00"}
+
+  - name: product_feature_adoption_stages
+    description: >
+      Habitual is use in 3 of the last 4 reporting weeks; adopted is use in 2 or more weeks; tried is one week.
+      Days to first use count from the account's first product event.
+    model: mart_product__feature_adoption
+    given:
+      - input: ref('mart_product__feature_usage_weekly')
+        rows:
+          - {week_start: 2026-06-22, account_id: RB-000001, feature: reports, feature_area: build, events: 2, sessions: 1, users: 1, first_used_at_utc: "2026-06-23 10:00:00", last_used_at_utc: "2026-06-23 10:00:00"}
+          - {week_start: 2026-06-29, account_id: RB-000001, feature: reports, feature_area: build, events: 1, sessions: 1, users: 1, first_used_at_utc: "2026-06-30 10:00:00", last_used_at_utc: "2026-06-30 10:00:00"}
+          - {week_start: 2026-07-13, account_id: RB-000001, feature: reports, feature_area: build, events: 1, sessions: 1, users: 2, first_used_at_utc: "2026-07-14 10:00:00", last_used_at_utc: "2026-07-14 10:00:00"}
+          - {week_start: 2026-06-08, account_id: RB-000001, feature: queries, feature_area: build, events: 1, sessions: 1, users: 1, first_used_at_utc: "2026-06-08 12:00:00", last_used_at_utc: "2026-06-08 12:00:00"}
+          - {week_start: 2026-06-22, account_id: RB-000001, feature: queries, feature_area: build, events: 1, sessions: 1, users: 1, first_used_at_utc: "2026-06-22 12:00:00", last_used_at_utc: "2026-06-22 12:00:00"}
+          - {week_start: 2026-07-13, account_id: RB-000002, feature: alerts, feature_area: build, events: 1, sessions: 1, users: 1, first_used_at_utc: "2026-07-14 10:00:00", last_used_at_utc: "2026-07-14 10:00:00"}
+      - input: ref('int_product__weeks')
+        rows:
+          - {week_start: 2026-06-08}
+          - {week_start: 2026-06-22}
+          - {week_start: 2026-06-29}
+          - {week_start: 2026-07-06}
+          - {week_start: 2026-07-13}
+      - input: ref('mart_product__events')
+        rows:
+          - {account_id: RB-000001, event_at_utc: "2026-06-08 10:00:00"}
+          - {account_id: RB-000002, event_at_utc: "2026-07-02 10:00:00"}
+    expect:
+      rows:
+        - {account_id: RB-000001, feature: reports, weeks_used: 3, recent_weeks_used: 3, days_to_first_use: 15, adoption_stage: habitual}
+        - {account_id: RB-000001, feature: queries, weeks_used: 2, recent_weeks_used: 1, days_to_first_use: 0, adoption_stage: adopted}
+        - {account_id: RB-000002, feature: alerts, weeks_used: 1, recent_weeks_used: 1, days_to_first_use: 12, adoption_stage: tried}
+
+  - name: product_engagement_tiers
+    description: >
+      Power is active in each of the last 4 weeks (the metric) with 3 core features; core is active in 2 of
+      them; casual has some event in the last 28 days; dormant has none. The trend compares the last 28 days'
+      events with the 28 before.
+    model: mart_product__account_engagement
+    given:
+      - input: ref('int_product__days')
+        rows:
+          - {day: 2026-07-26, days_before_business_date: 0}
+          - {day: 2026-07-20, days_before_business_date: 6}
+          - {day: 2026-06-20, days_before_business_date: 36}
+      - input: ref('int_product__weeks')
+        rows:
+          - {week_start: 2026-06-08}
+          - {week_start: 2026-06-22}
+          - {week_start: 2026-06-29}
+          - {week_start: 2026-07-06}
+          - {week_start: 2026-07-13}
+          - {week_start: 2026-07-20}
+      - input: ref('mart_product__user_days')
+        rows:
+          - {day: 2026-07-20, account_id: RB-000001, user_id: u_a, events: 10, qualifying_events: 4}
+          - {day: 2026-06-20, account_id: RB-000001, user_id: u_a, events: 2, qualifying_events: 1}
+          - {day: 2026-07-26, account_id: RB-000002, user_id: u_b, events: 3, qualifying_events: 1}
+          - {day: 2026-06-20, account_id: RB-000003, user_id: u_c, events: 4, qualifying_events: 2}
+          - {day: 2026-07-20, account_id: RB-000004, user_id: u_d, events: 1, qualifying_events: 0}
+      - input: ref('mart_product__sessions')
+        rows:
+          - {account_id: RB-000001, session_day: 2026-07-20}
+      - input: ref('mtr_active_accounts')
+        rows:
+          - {period_start: 2026-07-20, account_id: RB-000001}
+          - {period_start: 2026-07-13, account_id: RB-000001}
+          - {period_start: 2026-07-06, account_id: RB-000001}
+          - {period_start: 2026-06-29, account_id: RB-000001}
+          - {period_start: 2026-07-20, account_id: RB-000002}
+          - {period_start: 2026-07-13, account_id: RB-000002}
+          - {period_start: 2026-06-08, account_id: RB-000003}
+      - input: ref('mart_product__account_feature_profile')
+        rows:
+          - {account_id: RB-000001, core_breadth_28d: 3, primary_feature: reports}
+          - {account_id: RB-000002, core_breadth_28d: 1, primary_feature: queries}
+      - input: ref('dim_accounts')
+        rows:
+          - {account_id: RB-000001, account_name: First, segment: Enterprise, owner_email: a@duckhouse.invalid}
+    expect:
+      rows:
+        - {account_id: RB-000001, active_weeks_4: 4, events_28d: 10, events_previous_28d: 2, event_trend: rising, engagement_tier: power}
+        - {account_id: RB-000002, active_weeks_4: 2, events_28d: 3, events_previous_28d: 0, event_trend: new, engagement_tier: core}
+        - {account_id: RB-000003, active_weeks_4: 0, events_28d: 0, events_previous_28d: 4, event_trend: falling, engagement_tier: dormant}
+        - {account_id: RB-000004, active_weeks_4: 0, events_28d: 1, events_previous_28d: 0, event_trend: new, engagement_tier: casual}
+
+  - name: product_activation_needs_two_users
+    description: >
+      An account activates with at least 3 qualifying events from at least 2 users in its first 14 days: three
+      from one user is not enough, nor are events after the 14 days.
+    model: mart_product__account_activation
+    given:
+      - input: ref('mart_product__events')
+        rows:
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-13 09:00:00", is_qualifying: true, is_tracked_feature: true, feature: queries}
+          - {account_id: RB-000001, user_id: u_a, event_at_utc: "2026-07-14 09:00:00", is_qualifying: true, is_tracked_feature: true, feature: reports}
+          - {account_id: RB-000001, user_id: u_b, event_at_utc: "2026-07-15 09:00:00", is_qualifying: true, is_tracked_feature: true, feature: sharing}
+          - {account_id: RB-000002, user_id: u_c, event_at_utc: "2026-07-13 09:00:00", is_qualifying: true, is_tracked_feature: true, feature: queries}
+          - {account_id: RB-000002, user_id: u_c, event_at_utc: "2026-07-13 10:00:00", is_qualifying: true, is_tracked_feature: true, feature: queries}
+          - {account_id: RB-000002, user_id: u_c, event_at_utc: "2026-07-13 11:00:00", is_qualifying: true, is_tracked_feature: true, feature: queries}
+          - {account_id: RB-000003, user_id: u_d, event_at_utc: "2026-07-13 09:00:00", is_qualifying: false, is_tracked_feature: false, feature: navigation}
+          - {account_id: RB-000003, user_id: u_d, event_at_utc: "2026-07-14 09:00:00", is_qualifying: true, is_tracked_feature: true, feature: queries}
+          - {account_id: RB-000003, user_id: u_e, event_at_utc: "2026-07-15 09:00:00", is_qualifying: true, is_tracked_feature: true, feature: queries}
+          - {account_id: RB-000003, user_id: u_e, event_at_utc: "2026-07-27 09:00:00", is_qualifying: true, is_tracked_feature: true, feature: queries}
+      - input: ref('dim_accounts')
+        rows:
+          - {account_id: RB-000001, segment: SMB, created_at_utc: "2026-07-10 00:00:00"}
+    expect:
+      rows:
+        - {account_id: RB-000001, qualifying_events_first_14d: 3, hours_to_first_qualifying: 0.0, is_activated: true}
+        - {account_id: RB-000002, qualifying_events_first_14d: 3, hours_to_first_qualifying: 0.0, is_activated: false}
+        - {account_id: RB-000003, qualifying_events_first_14d: 2, hours_to_first_qualifying: 24.0, is_activated: false}

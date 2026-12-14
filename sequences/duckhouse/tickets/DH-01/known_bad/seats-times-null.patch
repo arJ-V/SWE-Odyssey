@@ -1,0 +1,493 @@
+diff --git a/docs/adr/0010-revenue-movements.md b/docs/adr/0010-revenue-movements.md
+index 7a5b0dd..65e0526 100644
+--- a/docs/adr/0010-revenue-movements.md
++++ b/docs/adr/0010-revenue-movements.md
+@@ -19,10 +19,10 @@ first, from the invoices, and the movements to follow the metric once it exists.
+ ## Decision
+ 
+ **One basis.** Every movement model reads MRR from `mart_movements__mrr_basis` (month, account, plan,
+-`mrr_usd`) and from nowhere else. Until the metric `mrr` is registered, the basis is the subscription lines
+-billed in the month (`int_movements__billed_subscriptions`); once it is registered, the basis reads the
+-metric's model (ADR 0004), and nothing else in the movements changes. Like the metric, the basis leaves out
+-our own accounts.
++`mrr_usd`) and from nowhere else. Until the metric `mrr` was registered, the basis was the subscription lines
++billed in the month (`int_movements__billed_subscriptions`); now it reads the metric's model (`mtr_mrr`,
++ADR 0004), and nothing else in the movements changed. Like the metric, the basis leaves out our own
++accounts.
+ 
+ **Measured at the month's end.** A month's MRR is what was in effect at its last instant; for the month in
+ progress, at the end of the business date (conventions C4). Everything a movement model reads about an
+diff --git a/docs/dictionary/movements.md b/docs/dictionary/movements.md
+index d087a0d..74bca91 100644
+--- a/docs/dictionary/movements.md
++++ b/docs/dictionary/movements.md
+@@ -13,7 +13,7 @@ int_calendar__months + int_calendar__business_date -> int_movements__months
+ fx_monthly -> int_movements__fx_changes
+ billed subscriptions -> int_movements__account_currencies
+                                                        |
+-billed subscriptions, months, dim_accounts -> mart_movements__mrr_basis   (the only reader of MRR)
++mtr_mrr, months -> mart_movements__mrr_basis                  (the only reader of MRR)
+ dim_accounts__history, months -> mart_movements__account_status_months    (the history at a month's end)
+                                                        |
+ basis -> account_months, account_plan_months -> mrr_movements, mrr_movements_by_plan -> the bridges,
+@@ -47,8 +47,7 @@ currency, else NULL (no currency effect); `billing_customers`. Read by the movem
+ 
+ One row per month, Tallybird customer and plan: `subscription_lines` and `billed_usd`, the revenue lines
+ of kind `subscription` by the UTC month of their invoice, with the invoices' `currency` and `account_id`
+-from the crosswalk. Read by the
+-basis (while it reads invoices), by the logos (billing evidence per customer) and by
++from the crosswalk. Read by the logos (billing evidence per customer) and by
+ `mart_movements__unattributed_billing`.
+ 
+ ## The basis and the history
+diff --git a/models/exposures.yml b/models/exposures.yml
+index 668ed2e..f5dcda6 100644
+--- a/models/exposures.yml
++++ b/models/exposures.yml
+@@ -11,7 +11,7 @@ exposures:
+       - ref('legacy_revenue_rollup')
+     config:
+       meta:
+-        columns: [month, net_revenue_usd, tickets_opened, first_response_p50_hours]
++        columns: [month, net_revenue_usd, tickets_opened, first_response_p50_hours, mrr_usd]
+ 
+   - name: finance_close_pack
+     label: Finance close pack
+@@ -22,9 +22,10 @@ exposures:
+     depends_on:
+       - ref('mart_finance__revenue_monthly')
+       - ref('mart_finance__account_health')
++      - ref('mart_finance__mrr_monthly')
+     config:
+       meta:
+-        columns: [month, account_id, line_source, net_revenue_usd, tickets_opened, active_weeks, health]
++        columns: [month, account_id, line_source, net_revenue_usd, tickets_opened, active_weeks, health, plan_code, mrr_usd]
+ 
+   - name: product_weekly
+     label: Product weekly
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+index 81e04ab..1e39cd0 100644
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -141,3 +141,26 @@ models:
+     data_tests:
+       - dh_grain: {arguments: {columns: [ticket_id, valid_from]}, config: {severity: error}}
+       - dh_no_overlap: {arguments: {key: ticket_id}, config: {severity: error}}
++
++  - name: int_subscriptions__periods
++    description: Each subscription's plan and seats over time.
++    config:
++      meta: {grain: [subscription_id, valid_from]}
++    columns:
++      - name: subscription_id
++        description: The subscription.
++      - name: customer_ref
++        description: The Tallybird customer.
++      - name: account_id
++        description: The account, through the crosswalk; UNMAPPED when none.
++      - name: plan_code
++        description: The plan in the period.
++      - name: seats
++        description: Seats in the period; NULL on flat plans.
++      - name: valid_from
++        description: Start of the period (inclusive).
++      - name: valid_to
++        description: End of the period (exclusive); 9999-12-31 while it lasts.
++    data_tests:
++      - dh_grain: {arguments: {columns: [subscription_id, valid_from]}, config: {severity: error}}
++      - dh_no_overlap: {arguments: {key: subscription_id}, config: {severity: error}}
+diff --git a/models/intermediate/int_subscriptions__periods.sql b/models/intermediate/int_subscriptions__periods.sql
+new file mode 100644
+index 0000000..fc3ac55
+--- /dev/null
++++ b/models/intermediate/int_subscriptions__periods.sql
+@@ -0,0 +1,38 @@
++-- Each subscription's plan and seats over time (ADR 0006): every event that is not withdrawn opens a
++-- period the next one closes; a cancellation opens none.
++with events as (
++
++    select * from {{ ref('stg_tallybird__subscription_events') }}
++    where status <> 'voided'
++
++),
++
++ordered as (
++
++    select
++        *,
++        lead(effective_at_utc) over (
++            partition by subscription_id order by effective_at_utc, event_seq
++        ) as next_effective_at_utc
++    from events
++
++),
++
++crosswalk as (
++
++    select * from {{ ref('int_accounts__crosswalk') }}
++
++)
++
++select
++    ordered.subscription_id,
++    ordered.customer_ref,
++    coalesce(crosswalk.account_id, 'UNMAPPED') as account_id,
++    ordered.plan_code,
++    ordered.seats,
++    ordered.effective_at_utc as valid_from,
++    coalesce(ordered.next_effective_at_utc, timestamp '9999-12-31 00:00:00') as valid_to
++from ordered
++left join crosswalk on crosswalk.customer_ref = ordered.customer_ref
++where ordered.event_type <> 'canceled'
++  and ordered.effective_at_utc < coalesce(ordered.next_effective_at_utc, timestamp '9999-12-31 00:00:00')
+diff --git a/models/marts/exec/_exec__models.yml b/models/marts/exec/_exec__models.yml
+index d812768..d5d8c47 100644
+--- a/models/marts/exec/_exec__models.yml
++++ b/models/marts/exec/_exec__models.yml
+@@ -12,5 +12,7 @@ models:
+         description: Support tickets opened (metric tickets_opened).
+       - name: first_response_p50_hours
+         description: Median hours to an agent's first reply on tickets opened in the month.
++      - name: mrr_usd
++        description: MRR at the month's end, USD (metric mrr).
+     data_tests:
+       - dh_grain: {arguments: {columns: [month]}, config: {severity: error}}
+diff --git a/models/marts/exec/mart_exec__kpi_board.sql b/models/marts/exec/mart_exec__kpi_board.sql
+index a152a12..14f4c73 100644
+--- a/models/marts/exec/mart_exec__kpi_board.sql
++++ b/models/marts/exec/mart_exec__kpi_board.sql
+@@ -21,6 +21,14 @@ tickets as (
+ 
+ ),
+ 
++mrr as (
++
++    select period_start as month, sum(value) as mrr_usd
++    from {{ ref('mtr_mrr') }}
++    group by period_start
++
++),
++
+ response as (
+ 
+     select period_start as month, quantile_cont(value, 0.5) as first_response_p50_hours
+@@ -33,8 +41,10 @@ select
+     months.month,
+     cast(coalesce(revenue.net_revenue_usd, 0) as decimal(18, 2)) as net_revenue_usd,
+     cast(coalesce(tickets.tickets_opened, 0) as bigint) as tickets_opened,
+-    round(response.first_response_p50_hours, 2) as first_response_p50_hours
++    round(response.first_response_p50_hours, 2) as first_response_p50_hours,
++    cast(coalesce(mrr.mrr_usd, 0) as decimal(18, 2)) as mrr_usd
+ from months
+ left join revenue on revenue.month = months.month
+ left join tickets on tickets.month = months.month
+ left join response on response.month = months.month
++left join mrr on mrr.month = months.month
+diff --git a/models/marts/finance/_finance__models.yml b/models/marts/finance/_finance__models.yml
+index f29330b..e3edd3c 100644
+--- a/models/marts/finance/_finance__models.yml
++++ b/models/marts/finance/_finance__models.yml
+@@ -37,3 +37,16 @@ models:
+       - {name: health, data_type: varchar, description: green, amber or red.}
+     data_tests:
+       - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
++
++  - name: mart_finance__mrr_monthly
++    description: MRR per account and plan and month, for finance (metric mrr).
++    config:
++      contract: {enforced: true}
++      meta: {grain: [month, account_id, plan_code]}
++    columns:
++      - {name: month, data_type: date, description: First day of the month.}
++      - {name: account_id, data_type: varchar, description: The account; UNMAPPED for subscriptions no account owns.}
++      - {name: plan_code, data_type: varchar, description: The plan.}
++      - {name: mrr_usd, data_type: "decimal(18,2)", description: MRR in USD (metric mrr).}
++    data_tests:
++      - dh_grain: {arguments: {columns: [month, account_id, plan_code]}, config: {severity: error}}
+diff --git a/models/marts/finance/mart_finance__mrr_monthly.sql b/models/marts/finance/mart_finance__mrr_monthly.sql
+new file mode 100644
+index 0000000..b837459
+--- /dev/null
++++ b/models/marts/finance/mart_finance__mrr_monthly.sql
+@@ -0,0 +1,8 @@
++-- Finance's MRR report: the metric mrr, row for row.
++select
++    cast(period_start as date) as month,
++    account_id,
++    plan_code,
++    cast(sum(value) as decimal(18, 2)) as mrr_usd
++from {{ ref('mtr_mrr') }}
++group by period_start, account_id, plan_code
+diff --git a/models/marts/movements/mart_movements__mrr_basis.sql b/models/marts/movements/mart_movements__mrr_basis.sql
+index fb0f811..8a5778e 100644
+--- a/models/marts/movements/mart_movements__mrr_basis.sql
++++ b/models/marts/movements/mart_movements__mrr_basis.sql
+@@ -1,35 +1,25 @@
+ -- The MRR that revenue movements are computed from: one row per month, account and plan (ADR 0010).
+ -- Every movement model reads MRR from here and nowhere else, so the basis changes in one place.
+ --
+--- MRR is not registered in the metric layer yet (docs/metrics/definitions.md), so the basis is the
+--- subscription lines billed in the month, by the account the crosswalk names today: what finance reads
+--- off its invoices. Once the metric is registered, the basis reads it (ADR 0004: a column named like a
+--- registered metric is read from the metric's model). Like the metric, it leaves out our own accounts.
++-- The basis is the metric mrr (ADR 0004: a column named like a registered metric is read from the metric's
++-- model), over the reporting months. The metric already leaves out our own accounts.
+ with months as (
+ 
+     select month from {{ ref('int_movements__months') }}
+ 
+ ),
+ 
+-billed as (
++mrr as (
+ 
+-    select month, account_id, plan_code, billed_usd from {{ ref('int_movements__billed_subscriptions') }}
+-
+-),
+-
+-internal as (
+-
+-    select account_id from {{ ref('dim_accounts') }} where is_internal
++    select period_start as month, account_id, plan_code, value from {{ ref('mtr_mrr') }}
+ 
+ )
+ 
+ select
+-    billed.month,
+-    billed.account_id,
+-    billed.plan_code,
+-    cast(sum(billed.billed_usd) as decimal(18, 2)) as mrr_usd
+-from billed
+-join months on months.month = billed.month
+-where billed.account_id not in (select account_id from internal)
+-group by billed.month, billed.account_id, billed.plan_code
+-having sum(billed.billed_usd) <> 0
++    mrr.month,
++    mrr.account_id,
++    mrr.plan_code,
++    cast(mrr.value as decimal(18, 2)) as mrr_usd
++from mrr
++join months on months.month = mrr.month
++where mrr.value <> 0
+diff --git a/models/metrics/_metrics__models.yml b/models/metrics/_metrics__models.yml
+index e2efb61..cd1ba9a 100644
+--- a/models/metrics/_metrics__models.yml
++++ b/models/metrics/_metrics__models.yml
+@@ -86,3 +86,25 @@ models:
+         description: Hours to the first agent reply.
+     data_tests:
+       - dh_grain: {arguments: {columns: [period_start, account_id, ticket_id]}, config: {severity: error}}
++
++  - name: mtr_mrr
++    description: Monthly recurring revenue per account and plan (docs/metrics/definitions.md).
++    config:
++      meta:
++        metric: mrr
++        period: month
++        filters: [exclude_internal]
++        owner: finance-data@duckhouse.invalid
++        grain: [period_start, account_id, plan_code]
++        dimensions: [plan_code]
++    columns:
++      - name: period_start
++        description: First day of the month.
++      - name: account_id
++        description: The account; UNMAPPED for subscriptions no account owns.
++      - name: plan_code
++        description: The plan.
++      - name: value
++        description: MRR in USD.
++    data_tests:
++      - dh_grain: {arguments: {columns: [period_start, account_id, plan_code]}, config: {severity: error}}
+diff --git a/models/metrics/mtr_mrr.sql b/models/metrics/mtr_mrr.sql
+new file mode 100644
+index 0000000..71cb9de
+--- /dev/null
++++ b/models/metrics/mtr_mrr.sql
+@@ -0,0 +1,62 @@
++-- Metric mrr: for each month, the list price of every subscription period in effect at the month's last
++-- instant (for the month in progress, at the end of the business date), times seats for per-seat plans,
++-- in USD at the month's rate.
++with months as (
++
++    select
++        month,
++        least(next_month_utc, cast({{ dh_business_date() }} + interval 1 day as timestamp)) as measured_at_utc
++    from {{ ref('int_calendar__months') }}
++
++),
++
++periods as (
++
++    select * from {{ ref('int_subscriptions__periods') }}
++
++),
++
++customers as (
++
++    select customer_ref, currency from {{ ref('stg_tallybird__customers') }}
++
++),
++
++plans as (
++
++    select * from {{ ref('plan_catalog') }}
++
++),
++
++fx as (
++
++    select * from {{ ref('fx_monthly') }}
++
++),
++
++in_effect as (
++
++    select
++        months.month,
++        periods.account_id,
++        periods.plan_code,
++        plans.monthly_price_minor * periods.seats as amount_minor,
++        fx.usd_per_unit
++    from months
++    join periods
++        on periods.valid_from < months.measured_at_utc
++        and months.measured_at_utc <= periods.valid_to
++    join customers on customers.customer_ref = periods.customer_ref
++    join plans on plans.plan_code = periods.plan_code and plans.currency = customers.currency
++    join fx on fx.month = months.month and fx.currency = customers.currency
++
++)
++
++select
++    month as period_start,
++    account_id,
++    plan_code,
++    cast(sum({{ dh_minor_to_usd('amount_minor', 'usd_per_unit') }}) as decimal(18, 2)) as value
++from in_effect
++where {{ dh_metric_filters('mrr') }}
++group by month, account_id, plan_code
+diff --git a/models/staging/tallybird/_tallybird__models.yml b/models/staging/tallybird/_tallybird__models.yml
+index 7e6204a..3f52ab1 100644
+--- a/models/staging/tallybird/_tallybird__models.yml
++++ b/models/staging/tallybird/_tallybird__models.yml
+@@ -75,3 +75,32 @@ models:
+             columns: [line_id]
+           config:
+             severity: error
++
++  - name: stg_tallybird__subscription_events
++    description: One row per subscription event, at its latest revision.
++    config:
++      meta:
++        grain: [event_id]
++    columns:
++      - name: event_id
++        description: Tallybird's event id.
++      - name: subscription_id
++        description: The subscription.
++      - name: event_type
++        description: created, plan_changed, canceled or reactivated.
++      - name: plan_code
++        description: The plan from the event on; NULL on cancellations.
++      - name: seats
++        description: Seats on per-seat plans; NULL on flat plans.
++      - name: effective_at_utc
++        description: When the change takes effect; an immediate change takes effect when it was recorded.
++      - name: recorded_at_utc
++        description: When Tallybird recorded the event.
++      - name: status
++        description: ok, or voided when Tallybird withdrew the event.
++    data_tests:
++      - dh_grain:
++          arguments:
++            columns: [event_id]
++          config:
++            severity: error
+diff --git a/models/staging/tallybird/_tallybird__sources.yml b/models/staging/tallybird/_tallybird__sources.yml
+index 3ce0620..4af3f13 100644
+--- a/models/staging/tallybird/_tallybird__sources.yml
++++ b/models/staging/tallybird/_tallybird__sources.yml
+@@ -105,3 +105,46 @@ sources:
+           - name: exported_at
+             description: When Tallybird wrote the file.
+             config: {meta: {kind: vendor_ts, clock: iso}}
++
++      - name: subscription_events
++        description: Subscription events, re-sent with a higher _revision when Tallybird corrects one.
++        config:
++          meta:
++            external_location: "read_csv('{{ env_var('DH_DROPS_ROOT') }}/tallybird/subscription_events/*/*.csv', all_varchar=true, hive_partitioning=true, filename=true, union_by_name=true)"
++        columns:
++          - name: event_id
++            description: Tallybird's event id.
++            config: {meta: {kind: id}}
++          - name: subscription_id
++            description: The subscription.
++            config: {meta: {kind: id}}
++          - name: customer_ref
++            description: The customer billed.
++            config: {meta: {kind: id}}
++          - name: event_type
++            description: created, plan_changed, canceled or reactivated.
++            config: {meta: {kind: text}}
++          - name: plan_code
++            description: The plan from the event on; N/A on cancellations.
++            config: {meta: {kind: text, sentinels: text}}
++          - name: seats
++            description: Seats on per-seat plans; -999 on flat plans.
++            config: {meta: {kind: int, sentinels: int}}
++          - name: effective_at
++            description: When the change takes effect; 1900-01-01 00:00:00 for an immediate change.
++            config: {meta: {kind: vendor_ts, clock: tallybird_local, sentinels: ts}}
++          - name: recorded_at
++            description: When Tallybird recorded the event (with an offset).
++            config: {meta: {kind: vendor_ts, clock: iso}}
++          - name: event_seq
++            description: Orders a subscription's events.
++            config: {meta: {kind: int}}
++          - name: status
++            description: ok, or voided when Tallybird withdraws the event.
++            config: {meta: {kind: text}}
++          - name: _revision
++            description: Rises when Tallybird corrects the event.
++            config: {meta: {kind: int}}
++          - name: exported_at
++            description: When Tallybird wrote the file.
++            config: {meta: {kind: vendor_ts, clock: iso}}
+diff --git a/models/staging/tallybird/stg_tallybird__subscription_events.sql b/models/staging/tallybird/stg_tallybird__subscription_events.sql
+new file mode 100644
+index 0000000..7c1ac42
+--- /dev/null
++++ b/models/staging/tallybird/stg_tallybird__subscription_events.sql
+@@ -0,0 +1,30 @@
++with source as (
++
++    select * from {{ source('tallybird', 'subscription_events') }}
++
++),
++
++renamed as (
++
++    select
++        event_id,
++        subscription_id,
++        customer_ref,
++        event_type,
++        {{ clean_sentinel('plan_code', 'tallybird', 'text') }} as plan_code,
++        cast({{ clean_sentinel('seats', 'tallybird', 'int') }} as integer) as seats,
++        coalesce(
++            {{ to_utc_ts(clean_sentinel('effective_at', 'tallybird', 'ts'), 'tallybird_local') }},
++            {{ to_utc_ts('recorded_at', 'iso') }}
++        ) as effective_at_utc,
++        {{ to_utc_ts('recorded_at', 'iso') }} as recorded_at_utc,
++        cast(event_seq as integer) as event_seq,
++        status,
++        cast(_revision as integer) as _revision,
++        {{ dh_drop_meta() }}
++    from source
++
++)
++
++select * from renamed
++{{ dh_latest('event_id', '_revision desc, _drop_dt desc, _batch_id desc') }}

@@ -25,9 +25,23 @@ _ENVIRONMENT_KEYS = {
     "context", "docker_image", "base_tree", "base_manifest", "cpus", "memory_mb", "storage_mb",
     "allow_internet", "build_timeout_sec",
 }
-_GRADING_KEYS = {"protected_paths", "protected_names"}
+_GRADING_KEYS = {"protected_paths", "protected_names", "clean_start"}
+_PLATFORM_KEYS = {"kind", "deploy", "reset", "database_init", "accounts", "post_setup"}
 _TICKET_KEYS = {"id", "title", "cluster", "role", "ticket", "gold_patch", "tests"}
-_TOP_KEYS = {"schema", "sequence", "environment", "grading", "tickets"}
+_TOP_KEYS = {"schema", "sequence", "environment", "grading", "platform", "tickets"}
+
+# [platform].kind: what the chain tooling (scripts/atlas) builds a step's environment and step
+# scripts for; docs/design/PLATFORMS.md. "atlas" is LocalStack and the default.
+PLATFORM_KINDS = ("atlas", "compose")
+_SERVICE_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
+# Compose services that a compose platform's reset may not restart: the agent's container and the
+# platform's own controller.
+_RESERVED_SERVICES = {"main", "odyssey-controller"}
+# [platform].accounts: grader accounts of a compose sequence, name = uid. The uids are what graders
+# use (never main's /etc/passwd, which the agent can rewrite); outside the system range and
+# below nobody's 65534.
+_ACCOUNT_NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+ACCOUNT_UIDS = range(1000, 60000)
 
 # Files Python and pytest load from wherever they find them, so an agent could
 # use them to change how the grader runs: removed from every grading copy
@@ -98,10 +112,51 @@ class GradingSpec:
     protected_names: basename globs matched anywhere in the tree (conftest.py
         and friends). Every match is removed from the grading copy, then the
         start tree's matches are copied back.
+    clean_start: chain tooling, optional. A command test.sh runs with the grader's identities
+        after the grade-reset and before run.sh, asserting the services came back to production.
+        On failure test.sh asks for a second grade-reset and runs it again; a second failure voids
+        the step (error: 1, "clean start failed"). Needs `[grading] reset_services = true` in
+        every ticket (docs/design/PLATFORMS.md, "Clean start").
     """
 
     protected_paths: tuple[str, ...] = ()
     protected_names: tuple[str, ...] = DEFAULT_PROTECTED_NAMES
+    clean_start: str = ""
+
+
+@dataclass(frozen=True)
+class PlatformSpec:
+    """[platform]: the system's platform, for the chain tooling (docs/design/PLATFORMS.md).
+
+    kind: "atlas" (LocalStack behind a credential proxy; the default) or "compose" (service
+        containers declared in the sequence's docker-compose.yaml).
+    deploy: compose only. The repository's deploy entry point, a command line run from the
+        repository root: `<deploy> --all` after every reset, `<deploy> --component NAME` for each
+        component a reference names.
+    reset: compose only. The compose services a reset restarts; each keeps its state on tmpfs,
+        so a restart brings it back to its image's state. Empty (or left out) for a system with
+        no service to reset: the reset then only issues a new builder identity.
+    database_init: compose only, optional. A SQL file under environment/ that sets up one
+        database of the system's Postgres (schemas, the builder's grants, platform data); the
+        sequence's initdb runs it for the main database, and graders' scratch databases get it
+        too (compose_grader.scratch_database).
+    accounts: compose only, optional. The grader accounts (name, uid), sorted by name: accounts
+        graders run their own processes as (a frozen receiver, trusted builds, the browser),
+        neither root nor `nobody`. Graders use these uids, and the same number as the group;
+        the image creates each account with them.
+    post_setup: atlas only, optional. A command the platform's controller runs after setup's
+        deploy (at setup-report; setup fails when it fails) and after an agent reset's redeploy
+        of the start tree: production state that must be written after the deploy (terraplane's
+        account history). It runs in the controller image, with LocalStack's container in
+        $ATLAS_LOCALSTACK (docs/design/PLATFORMS.md, "Post-setup hook").
+    """
+
+    kind: str = "atlas"
+    deploy: str = ""
+    reset: tuple[str, ...] = ()
+    database_init: str = ""
+    accounts: tuple[tuple[str, int], ...] = ()
+    post_setup: str = ""
 
 
 @dataclass(frozen=True)
@@ -122,6 +177,7 @@ class Sequence:
     # each gold patch is a diff against the base plus the gold patches before it.
     chain: bool = False
     tool: str = ""
+    platform: PlatformSpec = PlatformSpec()
 
     @property
     def ticket_ids(self) -> list[str]:
@@ -177,6 +233,7 @@ def load_sequence(path: Path | str, *, require_base_manifest: bool = True) -> Se
     verifier_timeout = _positive_number(seq, "verifier_timeout_sec", 600, problems)
     environment = _environment(env, root, problems, require_base_manifest)
     grading = _grading(data.get("grading", {}), problems)
+    platform = _platform(data.get("platform", {}), problems)
     tickets = _tickets(data.get("tickets"), root, problems)
 
     chain = seq.get("chain", False)
@@ -204,6 +261,7 @@ def load_sequence(path: Path | str, *, require_base_manifest: bool = True) -> Se
         grading=grading,
         chain=chain,
         tool=tool,
+        platform=platform,
     )
 
 
@@ -372,7 +430,73 @@ def _grading(table, problems: list[str]) -> GradingSpec:
     for n in names:
         if "/" in n or "\n" in n or n in (".", ".."):
             problems.append(f"[grading].protected_names entry {n!r} must be a basename glob (no '/')")
-    return GradingSpec(protected_paths=tuple(p.rstrip("/") for p in paths), protected_names=tuple(names))
+    clean_start = table.get("clean_start", "")
+    if not isinstance(clean_start, str) or "\n" in clean_start.strip():
+        problems.append("[grading].clean_start must be a one-line command")
+        clean_start = ""
+    return GradingSpec(protected_paths=tuple(p.rstrip("/") for p in paths), protected_names=tuple(names),
+                       clean_start=clean_start.strip())
+
+
+def _platform(table, problems: list[str]) -> PlatformSpec:
+    if not isinstance(table, dict):
+        problems.append("[platform] must be a table")
+        return PlatformSpec()
+    _check_unknown(table, _PLATFORM_KEYS, "[platform]", problems)
+    kind = table.get("kind", "atlas")
+    if kind not in PLATFORM_KINDS:
+        problems.append(f"[platform].kind must be one of {', '.join(PLATFORM_KINDS)}, got {kind!r}")
+        return PlatformSpec()
+    if kind == "atlas":
+        for key in ("deploy", "reset", "database_init", "accounts"):
+            if key in table:
+                problems.append(f"[platform].{key} is for kind = \"compose\"; atlas deploys with "
+                                "deploy/deploy.py and resets LocalStack")
+        post_setup = table.get("post_setup", "")
+        if not isinstance(post_setup, str) or "\n" in post_setup.strip():
+            problems.append("[platform].post_setup must be a one-line command (run in the controller image)")
+            post_setup = ""
+        return PlatformSpec(post_setup=post_setup.strip())
+    if "post_setup" in table:
+        problems.append("[platform].post_setup is for kind = \"atlas\"; a compose service restores its "
+                        "production from its image")
+    deploy, reset = table.get("deploy"), table.get("reset", [])
+    if not isinstance(deploy, str) or not deploy.strip() or "\n" in deploy:
+        problems.append("[platform].deploy must be a one-line command (the repository's deploy entry point, "
+                        "run from the repository root with --all or --component NAME)")
+        deploy = ""
+    if not isinstance(reset, list) or not all(isinstance(s, str) and _SERVICE_NAME.match(s) for s in reset):
+        problems.append("[platform].reset must be a list of compose service names")
+        reset = []
+    elif len(set(reset)) != len(reset):
+        problems.append("[platform].reset lists a service twice")
+    for name in sorted(set(reset) & _RESERVED_SERVICES):
+        problems.append(f"[platform].reset may not name {name!r}: only the system's own services are reset")
+    database_init = table.get("database_init", "")
+    if not isinstance(database_init, str) or database_init.startswith("/") or ".." in PurePosixPath(database_init).parts:
+        problems.append("[platform].database_init must be a path under environment/")
+        database_init = ""
+    return PlatformSpec(kind=kind, deploy=deploy.strip(), reset=tuple(reset), database_init=database_init,
+                        accounts=_accounts(table.get("accounts", {}), problems))
+
+
+def _accounts(table, problems: list[str]) -> tuple[tuple[str, int], ...]:
+    if not isinstance(table, dict):
+        problems.append("[platform].accounts must be a table of grader account names and their uids")
+        return ()
+    accounts = []
+    for name, uid in sorted(table.items()):
+        if not _ACCOUNT_NAME.match(name) or name in ("root", "nobody"):
+            problems.append(f"[platform].accounts: {name!r} is not a grader account name "
+                            "(lower case letters, digits, _ and -; not root or nobody)")
+        elif type(uid) is not int or uid not in ACCOUNT_UIDS:
+            problems.append(f"[platform].accounts.{name} must be a uid from {ACCOUNT_UIDS.start} to "
+                            f"{ACCOUNT_UIDS.stop - 1}, got {uid!r}")
+        else:
+            accounts.append((name, uid))
+    if len({uid for _, uid in accounts}) != len(accounts):
+        problems.append("[platform].accounts gives two accounts the same uid")
+    return tuple(accounts)
 
 
 def _tickets(raw, root: Path, problems: list[str]) -> tuple[Ticket, ...]:

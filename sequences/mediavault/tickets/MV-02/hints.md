@@ -15,5 +15,8 @@
   checks the definition for that.
 - State changes go through `transition()` only, and the allowed moves are a table in
   `common/assets.py` (`rendering` may already go to `partial`).
-- The delivery function still takes content types from its own hard-coded table rather than from
-  the profile.
+- Delivery takes the content type from the profile, so a profile with `content_type: text/vtt` is
+  enough for the link to serve the right type.
+- Production: t-cirrus has its own KMS key (`kms_alias: alias/mv-tenant-cirrus` on its tenant
+  record, ADR 0010). Every object stored for it, captions included, must be under that key; the
+  render function's writes go through `common/storage.py`, which applies it.

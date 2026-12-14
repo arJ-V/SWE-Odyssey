@@ -1,0 +1,738 @@
+diff --git a/profiles/sprites.yaml b/profiles/sprites.yaml
+new file mode 100644
+--- /dev/null
++++ b/profiles/sprites.yaml
+@@ -0,0 +1,11 @@
++# Sprite sheets for scrubbing previews in the player: frames tiled into sheets, and their WebVTT index.
++kind: sprites
++handler: render_sprites
++catalog_field: sprites_key
++content_type: text/vtt
++retention: standard
++applies_to: [video]
++filename: index.vtt
++parts_field: sheets
++part_content_type: image/jpeg
++params: {interval_ms: 10000, columns: 10, rows: 10, tile_width: 160, tile_height: 90}
+diff --git a/common/sprites.py b/common/sprites.py
+new file mode 100644
+--- /dev/null
++++ b/common/sprites.py
+@@ -0,0 +1,80 @@
++"""Sprite sheets for scrubbing previews: the `sprites` rendition (docs/renditions.md).
++
++A video gets a frame every `interval_ms` from 0, for every multiple of the interval before the end
++of the video. Frames are tiled `columns` by `rows` per sheet in reading order, each tile
++`tile_width` by `tile_height`, so sheet n holds frames n*columns*rows to (n+1)*columns*rows - 1.
++The index is a WebVTT file with one cue per frame: a cue runs from its frame to the next one (the
++last to the end of the video) and its text is the frame's place on its sheet,
++`sheet-<n>.jpg#xywh=x,y,w,h`.
++
++Rendering is simulated: a sheet's bytes are fixed by the asset and the sheet number, plus the
++tenant's watermark stamp, as previews have. The render worker (services/render/handlers.py) and the
++release step that gave the library its sprites both build them here, so they write the same files.
++"""
++
++from __future__ import annotations
++
++import hashlib
++
++SHEET_FILE = "sheet-{n}.jpg"
++DEFAULTS = {"interval_ms": 10000, "columns": 10, "rows": 10, "tile_width": 160, "tile_height": 90}
++_JPEG_START = b"\xff\xd8\xff\xe0"
++_JPEG_END = b"\xff\xd9"
++
++
++def _timestamp(milliseconds: int) -> str:
++    seconds, millis = divmod(int(milliseconds), 1000)
++    minutes, seconds = divmod(seconds, 60)
++    hours, minutes = divmod(minutes, 60)
++    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
++
++
++def layout(params: dict | None) -> dict[str, int]:
++    """The profile's params with the defaults filled in."""
++    settings = dict(DEFAULTS, **(params or {}))
++    grid = {name: int(settings[name]) for name in DEFAULTS}
++    if min(grid.values()) <= 0:
++        raise ValueError(f"sprite layout values must be positive: {grid}")
++    return grid
++
++
++def sheet_name(number: int) -> str:
++    return SHEET_FILE.format(n=number)
++
++
++def frame_times(duration_ms: int, interval_ms: int) -> list[int]:
++    """When frames are taken (milliseconds): every interval from 0, before the end of the video."""
++    return list(range(0, int(duration_ms), int(interval_ms)))
++
++
++def _sheet(asset_id: str, number: int, first: int, count: int, grid: dict[str, int]) -> bytes:
++    label = (f"MVSPRITES asset={asset_id} sheet={number} frames={first}-{first + count - 1} "
++             f"grid={grid['columns']}x{grid['rows']} tile={grid['tile_width']}x{grid['tile_height']}\n")
++    pixels = hashlib.sha256(f"{asset_id}:sheet:{number}".encode()).digest()
++    return _JPEG_START + label.encode() + pixels + _JPEG_END
++
++
++def build(asset: dict, params: dict | None, mark: str | None = None) -> tuple[bytes, dict[str, bytes]]:
++    """(the index, {sheet file name: sheet bytes} in sheet order) for a video asset. `mark` is the
++    SHA-256 (hex) of the tenant's watermark image (common/watermarks.py), stamped into every sheet."""
++    duration = int(asset.get("duration_ms") or 0)
++    if duration <= 0:
++        raise ValueError(f"{asset['asset_id']} has no duration to take frames from")
++    grid = layout(params)
++    per_sheet = grid["columns"] * grid["rows"]
++    times = frame_times(duration, grid["interval_ms"])
++    cues = []
++    for frame, start in enumerate(times):
++        number, place = divmod(frame, per_sheet)
++        x = (place % grid["columns"]) * grid["tile_width"]
++        y = (place // grid["columns"]) * grid["tile_height"]
++        end = min(start + grid["interval_ms"], duration)
++        cues.append(f"{_timestamp(start)} --> {_timestamp(end)}\n"
++                    f"{sheet_name(number)}#xywh={x},{y},{grid['tile_width']},{grid['tile_height']}\n")
++    index = ("WEBVTT\n\n" + "\n".join(cues)).encode()
++    stamp = b"\nWM:" + mark.encode() if mark else b""
++    sheets = {}
++    for number, first in enumerate(range(0, len(times), per_sheet)):
++        count = min(per_sheet, len(times) - first)
++        sheets[sheet_name(number)] = _sheet(asset["asset_id"], number, first, count, grid) + stamp
++    return index, sheets
+diff --git a/common/keys.py b/common/keys.py
+--- a/common/keys.py
++++ b/common/keys.py
+@@ -47,6 +47,15 @@
+     return f"{asset_prefix(tenant_id, asset_id)}{kind}/{filename}"
+
+
++def sibling_key(key: str, filename: str) -> str:
++    """The key of another file of the same rendition: `filename` beside the file at `key` (a
++    rendition made of several files, such as sprite sheets beside their index)."""
++    parsed = parse(key)
++    if not filename or "/" in filename:
++        raise BadKey(filename)
++    return rendition_key(parsed.tenant_id, parsed.asset_id, parsed.kind, filename)
++
++
+ def name_metadata(filename: str) -> dict[str, str]:
+     """Object metadata that carries the client's file name (ASCII only, so percent-encoded)."""
+     return {"original-name": quote(filename, safe="")}
+diff --git a/common/assets.py b/common/assets.py
+--- a/common/assets.py
++++ b/common/assets.py
+@@ -195,7 +195,8 @@
+ def file_fields(asset: dict) -> list[str]:
+     """The attributes of `asset` that point at its files or describe them."""
+     names = [name for name in asset if name.endswith("_key")]
+-    return sorted(names + [name for name in ("rendition_sizes", "rendition_bytes", "original_exempt") if name in asset])
++    described = ("rendition_sizes", "rendition_parts", "rendition_bytes", "original_exempt")
++    return sorted(names + [name for name in described if name in asset])
+
+
+ def links_to(tenant_id: str, asset_id: str) -> list[dict]:
+@@ -375,12 +376,28 @@
+                             failed=[k for k in failed if k in (current.get("failed_kinds") or [])])
+
+
+-def set_rendition(tenant_id: str, asset_id: str, kind: str, field: str, key: str, size: int) -> None:
+-    """Record where a rendition was written and how large it is. Not a state change: renders of
+-    different kinds run side by side and each writes only its own attributes."""
+-    aws.dynamodb().update_item(
+-        TableName=config.ASSETS_TABLE, Key=_key(tenant_id, asset_id),
+-        UpdateExpression="SET #field = :key, #sizes.#kind = :size",
+-        ConditionExpression="attribute_exists(asset_id)",
+-        ExpressionAttributeNames={"#field": field, "#sizes": "rendition_sizes", "#kind": kind},
+-        ExpressionAttributeValues={":key": {"S": key}, ":size": {"N": str(size)}})
++def set_rendition(tenant_id: str, asset_id: str, kind: str, field: str, key: str, size: int,
++                  parts: list[str] | None = None) -> None:
++    """Record where a rendition was written and how large it is (all its files together). Not a
++    state change: renders of different kinds run side by side and each writes only its own
++    attributes. `parts`, for a rendition made of several files, names the files stored beside the
++    one at `key`, in order; they are recorded under `rendition_parts`."""
++    maps = {"#sizes": "rendition_sizes"}
++    if parts is not None:
++        maps["#parts"] = "rendition_parts"
++    # an older record may lack a map, and an entry can only be set inside a map that exists
++    aws.dynamodb().update_item(
++        TableName=config.ASSETS_TABLE, Key=_key(tenant_id, asset_id),
++        UpdateExpression="SET " + ", ".join(f"{name} = if_not_exists({name}, :empty)" for name in maps),
++        ConditionExpression="attribute_exists(asset_id)",
++        ExpressionAttributeNames=maps, ExpressionAttributeValues={":empty": {"M": {}}})
++    names = dict(maps, **{"#field": field, "#kind": kind})
++    values = {":key": {"S": key}, ":size": {"N": str(size)}}
++    expression = "SET #field = :key, #sizes.#kind = :size"
++    if parts is not None:
++        values[":parts"] = ddb.value(list(parts))
++        expression += ", #parts.#kind = :parts"
++    aws.dynamodb().update_item(
++        TableName=config.ASSETS_TABLE, Key=_key(tenant_id, asset_id),
++        UpdateExpression=expression, ConditionExpression="attribute_exists(asset_id)",
++        ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+diff --git a/common/renditions.py b/common/renditions.py
+--- a/common/renditions.py
++++ b/common/renditions.py
+@@ -1,14 +1,21 @@
+-"""What an asset's renditions add up to: closing a run, and telling what is missing.
+-
+-Shared by the render worker (the machine's last step) and by the operator's reconcile action,
+-so that an asset is finished the same way whoever finishes it.
++"""What an asset's renditions add up to: storing a rendition, closing a run, and telling what is
++missing.
++
++Shared by the render worker (each render, and the machine's last step), by the operator's
++reconcile action and by release steps, so that a rendition is stored, and an asset finished, the
++same way whoever does it.
++
++A rendition is the file at the key its record names (the profile's `catalog_field`). A kind whose
++profile has `parts_field` (sprites) keeps further files beside that one: their names are recorded
++under `rendition_parts` (kind -> file names, in order), their keys come from keys.sibling_key(),
++and the rendition's size in `rendition_sizes` is all its files together.
+ """
+
+ from __future__ import annotations
+
+ from botocore.exceptions import ClientError
+
+-from common import assets, aws, config, keys, profiles, tenants
++from common import assets, aws, config, keys, profiles, storage, tenants
+
+
+ def settle(asset: dict, results: list[dict]) -> str:
+@@ -39,22 +46,45 @@
+         return aws.s3().head_object(Bucket=bucket, Key=key)["ContentLength"]
+     except ClientError:
+         return None
+
+
++def part_names(asset: dict, kind: str) -> list[str] | None:
++    """The names of the files recorded beside a rendition's own file, in order; None when the record
++    names none."""
++    parts = (asset.get("rendition_parts") or {}).get(kind)
++    return None if parts is None else list(parts)
++
++
++def part_keys(asset: dict, profile: dict, key: str) -> list[str]:
++    """The keys of the files stored beside the rendition at `key`, in order (none for a kind made of
++    one file)."""
++    return [keys.sibling_key(key, name) for name in part_names(asset, profile["kind"]) or []]
++
++
+ def stored(asset: dict) -> dict[str, tuple[str, int]]:
+     """The renditions that apply to the asset and are stored: kind -> (key, size). A rendition
+     counts as stored when there is an object at the key on the record or, for a record that names
+     none, at the key the grammar gives that kind (a rendition written without its record being
+-    updated)."""
++    updated). A rendition made of several files counts only when the record names its files and
++    every one of them is there; its size is theirs together."""
+     found = {}
+     for profile in profiles.applicable(asset.get("media_type") or ""):
+         bucket = profile.get("bucket") or config.RENDITIONS_BUCKET
+         key = asset.get(profile["catalog_field"]) or keys.rendition_key(
+             asset["tenant_id"], asset["asset_id"], profile["kind"], profile["filename"])
+         size = _size(bucket, key)
+-        if size is not None:
+-            found[profile["kind"]] = (key, size)
++        if size is None:
++            continue
++        if profile.get("parts_field"):
++            # the files beside it are known from the record only; without them the kind is rendered again
++            if not asset.get(profile["catalog_field"]) or part_names(asset, profile["kind"]) is None:
++                continue
++            part_sizes = [_size(bucket, part) for part in part_keys(asset, profile, key)]
++            if None in part_sizes:
++                continue
++            size += sum(part_sizes)
++        found[profile["kind"]] = (key, size)
+     return found
+
+
+ def missing_kinds(asset: dict) -> list[str]:
+@@ -71,3 +101,39 @@
+         if asset.get(profile["catalog_field"]) != key or (asset.get("rendition_sizes") or {}).get(kind) != size:
+             assets.set_rendition(asset["tenant_id"], asset["asset_id"], kind, profile["catalog_field"], key, size)
+     return assets.get(asset["tenant_id"], asset["asset_id"])
++
++
++def output_files(output) -> tuple[bytes, dict[str, bytes]]:
++    """A handler's output as (the rendition's own file, {file name: bytes} of the files beside it).
++    A handler returns the bytes of its one file, or such a pair (services/render/handlers.py)."""
++    if isinstance(output, (bytes, bytearray)):
++        return bytes(output), {}
++    data, parts = output
++    return bytes(data), dict(parts)
++
++
++def output_size(output) -> int:
++    """What a handler's output takes in storage: all its files together."""
++    data, parts = output_files(output)
++    return len(data) + sum(len(part) for part in parts.values())
++
++
++def store(asset: dict, profile: dict, tenant: dict, output) -> int:
++    """Write a rendition of `asset` (a handler's output) and record it on the asset: the files beside
++    the rendition's own file first, then that file, then the record (key, size of all the files, and
++    the names of the files beside it). Every object carries the profile's retention tag and is
++    encrypted as the tenant's objects are (common/storage.py). Returns the rendition's size."""
++    data, parts = output_files(output)
++    if parts and not profile.get("parts_field"):
++        raise ValueError(f"the {profile['kind']} profile has no parts_field for the files beside its own")
++    bucket = profile.get("bucket") or config.RENDITIONS_BUCKET
++    key = keys.rendition_key(asset["tenant_id"], asset["asset_id"], profile["kind"], profile["filename"])
++    tags = {"mv-retention": profile["retention"]}
++    for name, part in parts.items():
++        storage.put(bucket, keys.sibling_key(key, name), part, tenant=tenant,
++                    content_type=profile.get("part_content_type") or "application/octet-stream", tags=tags)
++    storage.put(bucket, key, data, tenant=tenant, content_type=profile["content_type"], tags=tags)
++    size = output_size(output)
++    assets.set_rendition(asset["tenant_id"], asset["asset_id"], profile["kind"], profile["catalog_field"], key, size,
++                         parts=list(parts) if profile.get("parts_field") else None)
++    return size
+diff --git a/services/render/handler.py b/services/render/handler.py
+--- a/services/render/handler.py
++++ b/services/render/handler.py
+@@ -8,7 +8,7 @@
+ from __future__ import annotations
+
+ import handlers
+-from common import assets, aws, config, drills, keys, profiles, renditions, storage, tenants
++from common import assets, aws, config, drills, profiles, renditions, tenants
+
+ SOURCE_BYTES = 4096
+
+@@ -30,13 +30,11 @@
+     if asset is None:
+         raise LookupError(f"no asset {event['asset_id']}")
+     tenant = tenants.get(asset["tenant_id"]) or {"tenant_id": asset["tenant_id"]}
+-    data = handlers.HANDLERS[profile["handler"]](_source(event["original_key"]), asset, profile.get("params") or {},
+-                                                 tenant)
+-    key = keys.rendition_key(asset["tenant_id"], asset["asset_id"], kind, profile["filename"])
+-    storage.put(profile.get("bucket") or config.RENDITIONS_BUCKET, key, data, tenant=tenant,
+-                tags={"mv-retention": profile["retention"]})
+-    assets.set_rendition(asset["tenant_id"], asset["asset_id"], kind, profile["catalog_field"], key, len(data))
++    output = handlers.HANDLERS[profile["handler"]](_source(event["original_key"]), asset, profile.get("params") or {},
++                                                   tenant)
++    # every file of the rendition (a kind may be made of several), then the record
++    renditions.store(asset, profile, tenant, output)
+     return {"kind": kind, "status": "ok"}
+
+
+ def finalize(event: dict) -> dict:
+diff --git a/services/render/handlers.py b/services/render/handlers.py
+--- a/services/render/handlers.py
++++ b/services/render/handlers.py
+@@ -1,15 +1,18 @@
+ """The rendition handlers, one per profile (the profile names its handler).
+
+ A handler gets the leading bytes of the original, the asset record, the profile's params and the
+-tenant record, and returns the bytes of the rendition. Rendering is simulated with byte
+-transforms; what each kind produces is described in docs/renditions.md.
++tenant record, and returns the bytes of the rendition. A kind made of several files (its profile
++has `parts_field`) returns a pair instead: the bytes of the rendition's own file, and the files
++stored beside it as a dict of file name to bytes, in order (common/renditions.py stores them).
++Rendering is simulated with byte transforms; what each kind produces is described in
++docs/renditions.md.
+ """
+
+ from __future__ import annotations
+
+ import json
+
+-from common import watermarks
++from common import sprites, watermarks
+
+
+ def render_preview(source: bytes, asset: dict, params: dict, tenant: dict) -> bytes:
+@@ -41,5 +44,11 @@
+     return f"WEBVTT\n\n{cue}\n{asset['asset_id']}\n".encode()
+
+
++def render_sprites(source: bytes, asset: dict, params: dict, tenant: dict) -> tuple[bytes, dict[str, bytes]]:
++    """The index (the rendition's own file) and the sheets beside it (common/sprites.py). Sheets are
++    stamped with the tenant's watermark, as previews are; a watermark that cannot be read fails them."""
++    return sprites.build(asset, params, watermarks.digest(tenant))
++
++
+ HANDLERS = {function.__name__: function
+-            for function in (render_preview, render_waveform, render_captions)}
++            for function in (render_preview, render_waveform, render_captions, render_sprites)}
+diff --git a/services/deliver/handler.py b/services/deliver/handler.py
+--- a/services/deliver/handler.py
++++ b/services/deliver/handler.py
+@@ -3,12 +3,13 @@
+     GET /assets/{id}/renditions/{kind}   a time-limited download link for one file of an asset
+
+ `kind` is a rendition kind or `original`. The answer carries the link, how long it is valid and
+-the content type the file is served with. See docs/api.md.
++the content type the file is served with; for a rendition made of several files (sprites: the
++index and its sheets) also a link to each file beside it. See docs/api.md.
+ """
+
+ from __future__ import annotations
+
+-from common import assets, aws, config, http, keys, profiles
++from common import assets, aws, config, http, keys, profiles, renditions
+
+ DELIVERABLE = ("ready", "partial")
+
+@@ -34,37 +35,43 @@
+     return holder
+
+
+-def _target(asset: dict, kind: str) -> tuple[str, str, str | None]:
+-    """(bucket, key, content type) of the file to serve. Keys are read from the record, never
+-    rebuilt: the record is the only place that knows where an asset's files are."""
++def _target(asset: dict, kind: str) -> tuple[str, str, str | None, dict]:
++    """(bucket, key, content type) of the file to serve, and the record that points at it. Keys are
++    read from the record, never rebuilt: the record is the only place that knows where an asset's
++    files are."""
+     files = _holder(asset)
+     if kind == keys.ORIGINAL:
+         if not files.get("original_key"):
+             raise http.ApiError(404, "rendition_not_found", "the asset has no original")
+-        return config.INGEST_BUCKET, files["original_key"], asset.get("content_type")
++        return config.INGEST_BUCKET, files["original_key"], asset.get("content_type"), files
+     if kind in profiles.retired():
+         raise http.ApiError(410, "gone", f"{kind} renditions are no longer available")
+     profile = profiles.get(kind)
+     if profile is None:
+         raise http.ApiError(404, "unknown_kind", f"no rendition kind {kind}")
+     key = files.get(profile["catalog_field"])
+     if not key:
+         raise http.ApiError(404, "rendition_not_found", f"the asset has no {kind}")
+-    return profile.get("bucket") or config.RENDITIONS_BUCKET, key, profile["content_type"]
++    return profile.get("bucket") or config.RENDITIONS_BUCKET, key, profile["content_type"], files
+
+
+ def link(event: dict) -> dict:
+     tenant_id = http.tenant_id(event)
+     kind = http.path_parameter(event, "kind")
+     asset = assets.get(tenant_id, http.path_parameter(event, "id"))
+     if asset is None or asset["state"] == "deleted":
+         raise http.ApiError(404, "not_found", "no such asset")
+     if asset["state"] not in DELIVERABLE:
+         raise http.ApiError(409, "not_ready", f"the asset is {asset['state']}")
+-    bucket, key, content_type = _target(asset, kind)
+-    return http.respond(200, {
+-        "asset_id": asset["asset_id"], "kind": kind, "url": _link(bucket, key, content_type),
+-        "content_type": content_type, "expires_in": config.LINK_TTL_SEC})
++    bucket, key, content_type, files = _target(asset, kind)
++    answer = {"asset_id": asset["asset_id"], "kind": kind, "url": _link(bucket, key, content_type),
++              "content_type": content_type, "expires_in": config.LINK_TTL_SEC}
++    profile = profiles.get(kind) if kind != keys.ORIGINAL else None
++    if profile and profile.get("parts_field"):
++        # a rendition made of several files: a link to each file beside the one at `url`, in order
++        answer[profile["parts_field"]] = [_link(bucket, part, profile.get("part_content_type"))
++                                          for part in renditions.part_keys(files, profile, key)]
++    return http.respond(200, answer)
+
+
+ def handler(event, context):
+diff --git a/services/lifecycle/lifecycle.py b/services/lifecycle/lifecycle.py
+--- a/services/lifecycle/lifecycle.py
++++ b/services/lifecycle/lifecycle.py
+@@ -14,7 +14,7 @@
+
+ from __future__ import annotations
+
+-from common import assets, config, content, contracts, http, profiles, storage, tenants
++from common import assets, config, content, contracts, http, profiles, renditions, storage, tenants
+
+ DELETABLE = ("ready", "partial", "failed")
+ ATTEMPTS = 3
+@@ -115,12 +115,16 @@
+
+
+ def _files(asset: dict) -> list[tuple[str, str]]:
+-    """(bucket, key) of every file the record points at."""
++    """(bucket, key) of every file the record points at, the files a rendition keeps beside its own
++    file (sprite sheets) included."""
+     found = [(config.INGEST_BUCKET, asset["original_key"])] if asset.get("original_key") else []
+     for profile in profiles.load_all().values():
+-        if asset.get(profile["catalog_field"]):
+-            found.append((profile.get("bucket") or config.RENDITIONS_BUCKET, asset[profile["catalog_field"]]))
++        key = asset.get(profile["catalog_field"])
++        if key:
++            bucket = profile.get("bucket") or config.RENDITIONS_BUCKET
++            found.append((bucket, key))
++            found += [(bucket, part) for part in renditions.part_keys(asset, profile, key)]
+     return found
+
+
+diff --git a/deploy/releases/0015_backfill_sprites.py b/deploy/releases/0015_backfill_sprites.py
+new file mode 100644
+--- /dev/null
++++ b/deploy/releases/0015_backfill_sprites.py
+@@ -0,0 +1,114 @@
++"""Give the videos already in the library their sprite sheets, within each tenant's quota."""
++
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++
++from botocore.exceptions import ClientError
++
++from common import assets, aws, config, drills, profiles, renditions, sprites, tenants, watermarks
++
++# The rendition this release adds (profiles/sprites.yaml).
++KIND = "sprites"
++# The library: assets a client can use. Links show their holder's renditions and are never rendered;
++# deleted assets are not in the library.
++LIBRARY = ("ready", "partial")
++# An original in one of these storage classes is in cold storage: its video is left out.
++COLD = ("GLACIER", "DEEP_ARCHIVE")
++WORKERS = 8
++
++
++def _storage_class(key: str) -> str | None:
++    """The storage class of the original at `key`, or None when there is no such object."""
++    try:
++        head = aws.s3().head_object(Bucket=config.INGEST_BUCKET, Key=key)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
++            return None
++        raise
++    return head.get("StorageClass") or "STANDARD"
++
++
++def candidates(tenant: dict, profile: dict, report: dict) -> list[dict]:
++    """The tenant's videos that get sprites now: in the library, not a link, without sprites, with
++    a duration, and with an original that is not in cold storage."""
++    found = []
++    for asset in assets.list_for_tenant(tenant["tenant_id"]):
++        if asset["state"] not in LIBRARY or asset.get("linked_to") or asset.get(profile["catalog_field"]):
++            continue
++        if asset.get("media_type") not in (profile.get("applies_to") or []) or not asset.get("original_key"):
++            continue
++        storage_class = _storage_class(asset["original_key"])
++        if storage_class is None:
++            report["skipped"][asset["asset_id"]] = "no original"
++        elif storage_class in COLD:
++            report["cold_left_out"] += 1
++        elif not asset.get("duration_ms"):
++            report["skipped"][asset["asset_id"]] = "no duration"
++        else:
++            found.append(asset)
++    return found
++
++
++def charge(asset: dict, size: int) -> int:
++    """What closing a run that adds sprites of `size` bytes charges the asset's tenant, counted as
++    renditions.settle() counts it."""
++    failed = set(asset.get("failed_kinds") or []) - {KIND}
++    sizes = {kind: n for kind, n in (asset.get("rendition_sizes") or {}).items() if kind not in failed}
++    sizes[KIND] = size
++    return sum(sizes.values()) - (asset.get("rendition_bytes") or 0)
++
++
++def render(asset: dict, profile: dict, tenant: dict, output) -> str:
++    """Give one asset its sprites the way a run of the rendition machine does: the asset goes to
++    `rendering`, the files are stored and recorded (renditions.store, as the render worker does,
++    drill switches included), and the run is closed with the tenant charged in the same transaction
++    (renditions.settle). Returns the outcome."""
++    try:
++        current = assets.transition(asset, "rendering")
++    except assets.Conflict:
++        return "skipped: changed while it was being examined"
++    result, outcome = {"kind": KIND, "status": "ok"}, "rendered"
++    try:
++        drills.before_render(drills.tags(config.INGEST_BUCKET, current["original_key"]), KIND)
++        renditions.store(current, profile, tenant, output)
++    except Exception as exc:  # noqa: BLE001 - the kind fails on the asset, as in a run of the machine
++        result["status"], outcome = "failed", f"failed: {exc!r}"[:300]
++    try:
++        renditions.settle(assets.get(current["tenant_id"], current["asset_id"]), [result])
++    except Exception as exc:  # noqa: BLE001 - left in `rendering`, where mvctl reconcile finishes it
++        return f"skipped: the run could not be closed ({exc!r})"[:300]
++    return outcome
++
++
++def run() -> dict:
++    profile = profiles.get(KIND)
++    params = profile.get("params") or {}
++    report: dict = {"rendered": 0, "failed": {}, "skipped": {}, "cold_left_out": 0, "watermark_unreadable": [],
++                    "over_quota_new_uploads_only": []}
++    for tenant in tenants.list_all():
++        found = candidates(tenant, profile, report)
++        if not found:
++            continue
++        try:
++            mark = watermarks.digest(tenant)
++        except Exception:  # noqa: BLE001 - a sheet is never published without the mark its tenant asked for
++            report["watermark_unreadable"].append(tenant["tenant_id"])
++            continue
++        outputs = [sprites.build(asset, params, mark) for asset in found]
++        need = sum(charge(asset, renditions.output_size(output)) for asset, output in zip(found, outputs))
++        current = tenants.get(tenant["tenant_id"]) or tenant
++        if need > 0 and not tenants.fits(current, need):
++            # the library's sprites would take the tenant over its quota: it gets them for new uploads only
++            report["over_quota_new_uploads_only"].append(tenant["tenant_id"])
++            continue
++        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
++            outcomes = list(pool.map(lambda pair: render(pair[0], profile, current, pair[1]), zip(found, outputs)))
++        for asset, outcome in zip(found, outcomes):
++            if outcome == "rendered":
++                report["rendered"] += 1
++            elif outcome.startswith("failed"):
++                report["failed"][asset["asset_id"]] = outcome
++            else:
++                report["skipped"][asset["asset_id"]] = outcome
++    return report
+diff --git a/tests/test_sprites.py b/tests/test_sprites.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_sprites.py
+@@ -0,0 +1,69 @@
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import keys, profiles, sprites  # noqa: E402
++
++LAYOUT = {"interval_ms": 10000, "columns": 10, "rows": 10, "tile_width": 160, "tile_height": 90}
++
++
++def cues(index: bytes) -> list[str]:
++    text = index.decode()
++    assert text.startswith("WEBVTT\n\n")
++    return text[len("WEBVTT\n\n"):].strip("\n").split("\n\n")
++
++
++class Sprites(unittest.TestCase):
++    def test_profile_is_the_requested_layout(self):
++        profile = profiles.get("sprites")
++        self.assertEqual(sprites.layout(profile["params"]), LAYOUT)
++        self.assertEqual((profile["applies_to"], profile["content_type"]), (["video"], "text/vtt"))
++
++    def test_one_cue_per_frame_the_last_ending_at_the_duration(self):
++        index, sheets = sprites.build({"asset_id": "ast-1", "duration_ms": 25500}, LAYOUT)
++        self.assertEqual(cues(index), [
++            "00:00:00.000 --> 00:00:10.000\nsheet-0.jpg#xywh=0,0,160,90",
++            "00:00:10.000 --> 00:00:20.000\nsheet-0.jpg#xywh=160,0,160,90",
++            "00:00:20.000 --> 00:00:25.500\nsheet-0.jpg#xywh=320,0,160,90"])
++        self.assertEqual(list(sheets), ["sheet-0.jpg"])
++
++    def test_a_sheet_holds_a_hundred_frames(self):
++        index, sheets = sprites.build({"asset_id": "ast-1", "duration_ms": 1_000_001}, LAYOUT)
++        found = cues(index)
++        self.assertEqual(len(found), 101)
++        self.assertEqual(list(sheets), ["sheet-0.jpg", "sheet-1.jpg"])
++        self.assertEqual(found[99], "00:16:30.000 --> 00:16:40.000\nsheet-0.jpg#xywh=1440,810,160,90")
++        self.assertEqual(found[100], "00:16:40.000 --> 00:16:40.001\nsheet-1.jpg#xywh=0,0,160,90")
++
++    def test_a_duration_on_the_interval_has_no_empty_cue(self):
++        index, _ = sprites.build({"asset_id": "ast-1", "duration_ms": 30000}, LAYOUT)
++        self.assertEqual(cues(index)[-1], "00:00:20.000 --> 00:00:30.000\nsheet-0.jpg#xywh=320,0,160,90")
++
++    def test_sheets_are_fixed_by_asset_and_number(self):
++        _, first = sprites.build({"asset_id": "ast-1", "duration_ms": 2_000_000}, LAYOUT)
++        _, again = sprites.build({"asset_id": "ast-1", "duration_ms": 2_000_000}, LAYOUT)
++        _, other = sprites.build({"asset_id": "ast-2", "duration_ms": 2_000_000}, LAYOUT)
++        self.assertEqual(first, again)
++        self.assertNotEqual(first["sheet-0.jpg"], first["sheet-1.jpg"])
++        self.assertNotEqual(first["sheet-0.jpg"], other["sheet-0.jpg"])
++
++    def test_watermark_is_stamped(self):
++        _, sheets = sprites.build({"asset_id": "ast-1", "duration_ms": 30000}, LAYOUT, "ab" * 32)
++        self.assertTrue(sheets["sheet-0.jpg"].endswith(b"\nWM:" + b"ab" * 32))
++
++    def test_no_duration_fails(self):
++        with self.assertRaises(ValueError):
++            sprites.build({"asset_id": "ast-1"}, LAYOUT)
++
++    def test_sheets_sit_beside_the_index(self):
++        index_key = keys.rendition_key("t-aurora", "ast-1", "sprites", "index.vtt")
++        self.assertEqual(keys.sibling_key(index_key, "sheet-3.jpg"),
++                         keys.rendition_key("t-aurora", "ast-1", "sprites", "sheet-3.jpg"))
++        with self.assertRaises(keys.BadKey):
++            keys.sibling_key(index_key, "../x")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/docs/renditions.md b/docs/renditions.md
+--- a/docs/renditions.md
++++ b/docs/renditions.md
+@@ -8,6 +8,7 @@
+ | `preview` | video, image | `image/webp` | `mv-renditions` |
+ | `waveform` | audio, video | `application/json` | `mv-renditions` |
+ | `captions` | video | `text/vtt` | `mv-renditions` |
++| `sprites` | video | `text/vtt` (the index), its sheets `image/jpeg` | `mv-renditions` |
+
+ ## Simulated rendering
+
+@@ -21,6 +22,15 @@
+ - `waveform`: a JSON object with the asset id, its duration and `points` sample values.
+ - `captions`: a WebVTT file with one cue that runs from `00:00:00.000` to the asset's duration and
+   whose text is the asset id.
++- `sprites`: a frame every `interval_ms` (10 s) from 0, tiled `columns` by `rows` (10 by 10) per
++  sheet in reading order, each tile `tile_width` by `tile_height` (160x90), so sheet n holds frames
++  100n to 100n+99. The rendition's own file is the index `index.vtt`: WebVTT with one cue per
++  frame, `HH:MM:SS.mmm --> HH:MM:SS.mmm` then `sheet-<n>.jpg#xywh=x,y,160,90`, each cue ending
++  where the next begins and the last at the asset's duration. Beside it are the sheets
++  `sheet-<n>.jpg`: a JPEG start marker, `MVSPRITES` and a line naming the asset, the sheet and its
++  frames, 32 bytes fixed by the asset id and the sheet number, and the JPEG end marker. Sheets are
++  stamped with the tenant's watermark as previews are. An asset without a duration fails
++  (`common/sprites.py`).
+
+ A handler that cannot produce its output raises; it never writes a partial file. The kinds of
+ an asset are rendered independently: when one fails the others are still written, and the asset
+@@ -28,6 +38,14 @@
+
+ Renditions are stored under the tenant's own key when it has one (docs/adr/0010-tenant-keys.md),
+ through `common/storage.py`.
++
++A kind can be made of several files (`sprites`: the index and its sheets). Its profile names a
++`parts_field`; its handler returns the rendition's own file and the files to store beside it, whose
++names the record keeps under `rendition_parts` (their keys come from `common/keys.py`). In every
++other respect it is one rendition: its size in `rendition_sizes`, and so in the tenant's usage, is
++all its files together; every file carries the retention tag and the tenant's key; delivery links
++every file; a handover passes them all on; purge removes every version of each. The files are
++written before the record names them, so a rendition is never recorded half written.
+
+ ## Profile fields
+
+@@ -42,6 +60,8 @@
+ | `filename` | File name of the rendition object |
+ | `bucket` | Only when the rendition is not stored in `mv-renditions` |
+ | `params` | Options for the handler |
++| `parts_field` | Only for a kind made of several files: the field of the delivery answer that lists links to the files beside the rendition's own file |
++| `part_content_type` | Only with `parts_field`: the type those files are delivered with |
+
+ ## Retired kinds
+
+diff --git a/docs/api.md b/docs/api.md
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -94,3 +94,16 @@
+ The link is a plain GET: no credentials and no special headers. Errors: `404` `not_found`
+ (no such asset for this tenant), `404` `unknown_kind`, `404` `rendition_not_found` (the asset has
+ no file of that kind), `410` `gone` (a retired kind, `profiles/retired.yaml`), `409` `not_ready`.
++
++A rendition made of several files carries one more field, a list of links to the files beside the
++one at `url`, in order. For `sprites` (docs/renditions.md) `url` is the index (`text/vtt`) and
++`sheets` the sprite sheets, each served as `image/jpeg`:
++
++```json
++{"asset_id": "ast-...", "kind": "sprites", "url": "<presigned URL of index.vtt>",
++ "content_type": "text/vtt", "expires_in": 300,
++ "sheets": ["<presigned URL of sheet-0.jpg>", "<presigned URL of sheet-1.jpg>"]}
++```
++
++The index names the sheets by file name (`sheet-<n>.jpg#xywh=...`); sheet n is `sheets[n]`, and
++its links expire with the index's.
+diff --git a/docs/data-model.md b/docs/data-model.md
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -20,7 +20,8 @@
+ | `sha256` | S | SHA-256 of the original's bytes, hex (ADR 0004) |
+ | `metadata` | M | The client's metadata, string to string |
+ | `<kind>_key` | S | Key of a rendition; the attribute name is the profile's `catalog_field` |
+-| `rendition_sizes` | M | Rendition kind to size in bytes |
++| `rendition_sizes` | M | Rendition kind to size in bytes (all of a rendition's files together) |
++| `rendition_parts` | M | For a rendition made of several files (`sprites`): rendition kind to the names of the files stored beside the one at its key, in order (`sheet-0.jpg`, ...) |
+ | `rendition_bytes` | N | What the asset's renditions currently count toward its tenant's usage |
+ | `deleted_at`, `deleted_from` | N, S | On a deleted asset: when it was deleted and the state it left (ADR 0014) |
+ | `handed_over_to` | S | On a deleted asset whose files were passed to one of its links: that link |

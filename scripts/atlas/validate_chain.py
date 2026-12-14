@@ -12,8 +12,9 @@ It compiles the full chain as ONE Harbor task (the experienced arm's task) and r
                           failing cleanly and every pass-to-pass test (the regression checks of
                           earlier tickets included) passing
 
-and prints one line per step. Every step must also have no grader error, no tampering flag and
-no Harbor exception. With --paired it then compiles `--design paired` and runs the oracle over
+and prints one line per step. Every step must also have no grader error, no tampering flag, no
+Harbor exception and no grader scratch left in main's /tmp, /var/tmp or /dev/shm after its
+grading (grade.json "scratch_left": what test.sh found new there once it had scrubbed). With --paired it then compiles `--design paired` and runs the oracle over
 each fresh task too (one ticket from its start state, in new containers): each must score 1.
 
 Exit status 0 when everything holds. A report is written to <work>/<job>.report.json; Docker
@@ -84,6 +85,13 @@ def evaluate(trial: Path, task: Path, expect_reward: int) -> tuple[list[dict], b
             problems.append(f"grader error: {grade.get('error')}")
         if rewards.get("tampered"):
             problems.append(f"tampered: {grade.get('tamper_reasons')}")
+        # Grader scratch in main's /tmp, /var/tmp or /dev/shm after the step's grading (test.sh
+        # lists what is new there once it has scrubbed; lib_scrub.sh): the next step's agent would
+        # read it. A grade.json without the field comes from a test.sh that does not check.
+        if grade and "scratch_left" not in grade:
+            problems.append("grade.json has no scratch_left (test.sh predates the scratch check)")
+        elif grade.get("scratch_left"):
+            problems.append("grader scratch left in main: " + ", ".join(grade["scratch_left"]))
         if rewards.get("reward") != expect_reward:
             problems.append(f"reward {rewards.get('reward')} != expected {expect_reward}")
         if expect_reward == 0:

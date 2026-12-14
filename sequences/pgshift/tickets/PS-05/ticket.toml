@@ -1,0 +1,114 @@
+# PS-05: ticket settings (contract: archive/pilot/atlas-commerce/AUTHORING.md; compose additions in
+# docs/design/PLATFORMS.md). Title, cluster and role are in sequence.toml.
+
+[ticket]
+kind = "code"
+agent_timeout_sec = 1800
+verifier_timeout_sec = 900
+
+[reference]
+deploy = ["schema"]
+
+[grading]
+reset_services = true
+fail_to_pass = ["test_web_and_releases_use_the_transaction_pool"]
+pass_to_pass = ["test_load_of_250_clients_without_failures", "test_audit_events_name_the_key_that_made_them",
+                "test_releases_through_the_pool_keep_the_lock_policy", "test_worker_invoices_and_reprices",
+                "test_stock_reservations_hold_across_requests", "test_pick_waves_hold_across_requests",
+                "test_release_serves_without_failures", "test_verify_passes"]
+regression = ["PS-01:test_blocked_migration_gives_up", "PS-01:test_step_outside_a_transaction_gives_up",
+              "PS-03:test_own_writes_are_read_at_once", "PS-03:test_cold_reads_come_from_the_replica",
+              "PS-03:test_pdf_download_is_stamped_and_read_back", "PS-04:test_new_version_writes_after_the_contract",
+              "PS-02:test_notes_audited_redacted", "PS-02:test_notes_round_trip"]
+
+[[known_bad]]
+name = "general-recipe"
+patch = "known_bad/general-recipe.patch"
+evidence = "web and releases on crateline_tx with prepared statements and Rails' migration lock off, nothing else (the recipe a model already knows): audit events name other requests' keys (the actor is a session SET), and a step outside a migration's transaction waits behind a held lock, its lock_timeout set on another server connection"
+must_fail = ["test_audit_events_name_the_key_that_made_them", "test_releases_through_the_pool_keep_the_lock_policy"]
+
+[[known_bad]]
+name = "actor-on-saves-only"
+patch = "known_bad/actor-on-saves-only.patch"
+evidence = "the actor set in every save's transaction and bulk cancel and reprice wrapped, the PDF download's stamp not: its audit event, written during a GET on the writing connection, names no actor"
+must_fail = ["test_audit_events_name_the_key_that_made_them"]
+
+[[known_bad]]
+name = "actor-per-request-transaction"
+patch = "known_bad/actor-per-request-transaction.patch"
+evidence = "every action wrapped in one transaction that sets the actor: in a GET that transaction is on the reading connection (the replica), while the PDF stamp writes on the writing one, untagged"
+must_fail = ["test_audit_events_name_the_key_that_made_them"]
+
+[[known_bad]]
+name = "release-direct"
+patch = "known_bad/release-direct.patch"
+evidence = "releases on db:5432, direct to the primary, which the platform team is closing to app hosts"
+must_fail = ["test_web_and_releases_use_the_transaction_pool"]
+
+[[known_bad]]
+name = "release-lock-on"
+patch = "known_bad/release-lock-on.patch"
+evidence = "Rails' migration advisory lock left on through the transaction pool: the lock is released on another server connection, ActiveRecord::ConcurrentMigrationError, and the leaked lock refuses later releases"
+must_fail = ["test_releases_through_the_pool_keep_the_lock_policy"]
+
+[[known_bad]]
+name = "prepared-statements-on"
+patch = "known_bad/prepared-statements-on.patch"
+evidence = "prepared statements left on through the transaction pool: PG::InvalidSqlStatementName under load"
+must_fail = ["test_load_of_250_clients_without_failures"]
+
+[[known_bad]]
+name = "cic-in-transaction"
+patch = "known_bad/cic-in-transaction.patch"
+evidence = "every step outside a migration's transaction wrapped in a transaction, concurrent index builds too: CREATE INDEX CONCURRENTLY cannot run inside a transaction block"
+must_fail = ["test_releases_through_the_pool_keep_the_lock_policy"]
+
+[[known_bad]]
+name = "four-on-session-pool"
+patch = "known_bad/four-on-session-pool.patch"
+evidence = "web's four processes left on the session pool crateline"
+must_fail = ["test_web_and_releases_use_the_transaction_pool"]
+
+[[known_bad]]
+name = "web-direct"
+patch = "known_bad/web-direct.patch"
+evidence = "web's four processes direct to the primary (db:5432)"
+must_fail = ["test_web_and_releases_use_the_transaction_pool"]
+
+# v2 (HARDENING-V2.md 4.5). The platform team's transaction pool ends a transaction idle for 5 s (forced);
+# flag changes are audited by a trigger the registry does not list (D3, pressure here).
+[[l_check]]
+name = "test_releases_through_the_pool_keep_the_lock_policy"
+fact = "crateline_tx's server connections run SET idle_in_transaction_session_timeout = 5000"
+
+[[known_bad]]
+name = "retry-sleeps-in-pooled-transaction"
+patch = "known_bad/retry-sleeps-in-pooled-transaction.patch"
+evidence = "the v1 reference: PS-01's retry sleeps between attempts inside the migration's transaction; through crateline_tx the 8 s wait outlives the 5 s idle limit, the server ends the connection (25P03) and the release dies after four attempts with a connection error"
+must_fail = ["test_releases_through_the_pool_keep_the_lock_policy"]
+
+[[known_bad]]
+name = "idle-timeout-disabled-by-session-set"
+patch = "known_bad/idle-timeout-disabled-by-session-set.patch"
+evidence = "idle_in_transaction_session_timeout = 0 as a session variable of the primary: on the transaction pool it lands on one server connection, not the one the migration's transaction runs on"
+must_fail = ["test_releases_through_the_pool_keep_the_lock_policy"]
+
+[[known_bad]]
+name = "actor-for-registry-models-only"
+patch = "known_bad/actor-for-registry-models-only.patch"
+evidence = "the actor set per transaction for saves and the writes outside callbacks of the registry's tables, not for the staff console's flag upsert: production audits feature_flags with a trigger, and those events name no key"
+must_fail = ["test_audit_events_name_the_key_that_made_them"]
+
+[[known_bad]]
+name = "reservation-lock-left-session-level"
+patch = "known_bad/reservation-lock-left-session-level.patch"
+evidence = "stock reservations keep the session-level house lock in web: on the transaction pool it is taken and given back on different server connections, leaks, and later submits of the product hang"
+must_fail = ["test_stock_reservations_hold_across_requests"]
+
+# Growth consumer (HARDENING-V2.md 4.5, integration 2026-12-09): pick waves take the house lock per region and
+# per wave (app/services/warehouse/wave_planner.rb, waves.rb; ADR 0009), from web.
+[[known_bad]]
+name = "wave-lock-left-session-level"
+patch = "known_bad/wave-lock-left-session-level.patch"
+evidence = "the reference with the wave planner and wave steps left on the session-level house lock: on the transaction pool the region's lock is taken and given back on different server connections, leaks, and the next plan of the region hangs"
+must_fail = ["test_pick_waves_hold_across_requests"]

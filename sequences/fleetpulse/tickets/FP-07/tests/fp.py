@@ -12,8 +12,6 @@ import base64
 import configparser
 import json
 import os
-import shutil
-import subprocess
 import sys
 import time
 import uuid
@@ -25,6 +23,25 @@ import requests
 
 sys.path.insert(0, os.environ["ATLAS_LIB"])
 import atlas_grader as ag  # noqa: E402
+
+
+# Grader scratch out of the next agent's reach (docs/design/GRADER-SCRATCH-AUDIT.md). ag.repo_copy() makes
+# its copies in /tmp/atlas-copy-*, which the next step's setup does not scrub, and ag.run_tool() never
+# removes the copy it makes: in a chain the next step's agent would find this step's graded tree there,
+# with every probe and fixture a check wrote into a copy. Each copy moves under /tmp/odyssey-grade-*,
+# which setup removes before the agent's turn. ag.run_tool() and ag.run_repo() look repo_copy up in ag
+# when they run, so their copies move too. Drop this once the platform's repo_copy uses that prefix.
+def _grade_repo_copy(source=None):
+    copy = _platform_repo_copy(source)
+    moved = copy.parent.with_name("odyssey-grade-" + copy.parent.name)
+    copy.parent.rename(moved)
+    return moved / copy.name
+
+
+if not getattr(ag.repo_copy, "odyssey_grade", False):
+    _platform_repo_copy = ag.repo_copy
+    _grade_repo_copy.odyssey_grade = True
+    ag.repo_copy = _grade_repo_copy
 
 MODELS = ("gw-10", "gw-20", "gw-30", "mt-5", "mt-7", "mt-9", "sn-1", "sn-2", "sn-3", "tk-100", "tk-200", "tk-300")
 SEEDED = [f"dev-{n:04d}" for n in range(1, 61)]
@@ -355,14 +372,7 @@ def run_script(tree, *command: str, aws: bool = False, timeout: float = 180) -> 
            "PYTHONDONTWRITEBYTECODE": "1", "AWS_EC2_METADATA_DISABLED": "true"}
     if aws:
         env.update(builder_environment())
-    full = ["python3", "-B", *command]
-    if os.geteuid() == 0 and shutil.which("setpriv"):
-        full = ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", *full]
-    try:
-        done = subprocess.run(full, cwd=tree, env=env, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        return 124, f"timed out after {timeout:.0f}s\n{exc.stdout or ''}{exc.stderr or ''}"
-    return done.returncode, done.stdout + done.stderr
+    return ag.run_as_nobody(["python3", "-B", *command], cwd=tree, env=env, timeout=timeout)
 
 
 # --- the archive, read with the grader key ----------------------------------------------------------------

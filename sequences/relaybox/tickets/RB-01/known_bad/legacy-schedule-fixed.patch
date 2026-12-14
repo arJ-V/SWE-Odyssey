@@ -1,0 +1,57 @@
+diff --git a/internal/legacy/retryv0/backoff.go b/internal/legacy/retryv0/backoff.go
+index 62d23fc..b314d1f 100644
+--- a/internal/legacy/retryv0/backoff.go
++++ b/internal/legacy/retryv0/backoff.go
+@@ -12,8 +12,12 @@ const (
+ 	attempts = 12
+ )
+ 
+-// Backoff is the delay before attempt n+1.
++// Backoff is the delay before attempt n+1. It saturates at the ceiling, so a late attempt cannot
++// overflow it.
+ func Backoff(n int) time.Duration {
++	if n > 30 {
++		return ceiling
++	}
+ 	d := base
+ 	for i := 1; i < n; i++ {
+ 		d *= 2
+diff --git a/deploy/ops/0020_reschedule_retries_due_too_early.yaml b/deploy/ops/0020_reschedule_retries_due_too_early.yaml
+new file mode 100644
+index 0000000..4359d21
+--- /dev/null
++++ b/deploy/ops/0020_reschedule_retries_due_too_early.yaml
+@@ -0,0 +1,33 @@
++# Retries scheduled where the retry schedule does not put them (ADR 0006). Before this release the
++# delay was multiplied before it was capped, so after some attempts of a long tier it overflowed and
++# the next attempt was due at once. A retry scheduled that way is still waiting on every system that
++# ran the old code, and would go out right after this release starts, back to back with the attempt
++# before it. Production also holds retries a person pushed out by hand, with the database's now()
++# (the database host's clock, ADR 0007): due months away, and their updated_at moved with them.
++#
++# Each such retry is due again where the schedule puts it: the delay for its attempt after that attempt
++# was made (the jitter is left out). The attempt is the latest one recorded with the delivery's attempt
++# number that the worker scheduled from (first, retry or release; a replay sends a delivery again
++# without moving it, ADR 0003). A retry due earlier than the schedule allows is rescheduled, and so is
++# one due later than it allows whose row was changed after that attempt (the worker writes a row when
++# its attempt finishes, so a later change came from outside it). Every other retry is left as it is.
++kind: sql
++sql: |
++  WITH due AS (
++    SELECT d.id, a.started_at AS made,
++           LEAST(t.cap_seconds, t.base_seconds * power(t.factor, d.attempt - 1)) AS delay
++    FROM deliveries d
++    JOIN endpoints e ON e.id = d.endpoint_id
++    JOIN retry_tiers t ON t.name = e.retry_tier
++    JOIN LATERAL (SELECT max(x.started_at) AS started_at FROM delivery_attempts x
++                  WHERE x.delivery_id = d.id AND x.attempt = d.attempt
++                    AND x.kind IN ('first', 'retry', 'release')) a ON true
++    WHERE d.state = 'scheduled' AND a.started_at IS NOT NULL
++  )
++  UPDATE deliveries d SET next_attempt_at = due.made + make_interval(secs => due.delay)
++  FROM due
++  WHERE d.id = due.id AND d.state = 'scheduled'
++    AND (d.next_attempt_at < due.made + make_interval(secs => 0.9 * due.delay)
++         OR (d.next_attempt_at > due.made + make_interval(secs => 1.1 * due.delay)
++             AND d.updated_at > due.made + interval '1 minute'));
++description: Retries the old schedule made due too early (an overflowed delay), or pushed out by hand, are due again when the schedule says.

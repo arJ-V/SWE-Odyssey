@@ -1,51 +1,26 @@
-# Balances drift from entries
+# Chargeback holds
 
-Incident. In production the reconciler has open findings for several ledger accounts: the
-balance does not equal the sum of the entries. Finance has frozen payouts for the affected
-merchants.
+The processor has been sending us chargeback notifications since 20 February, onto
+`ll-disputes-inbound`, and nothing reads them. When a cardholder disputes a payment, the disputed
+amount must be held until the dispute is decided, so that we never pay out money we may have to
+give back.
 
-What we know so far:
+- `dispute.opened` holds the disputed amount: a `dispute_hold` transaction moves it from the
+  merchant account's pending ledger account to its `held` ledger account (`<account>.held`).
+  `dispute.won` releases it (`dispute_release`, back to pending). `dispute.lost` gives it up: a
+  `dispute_loss` moves it from `held` to the processor clearing account, and the merchant pays the
+  dispute fee its terms set.
+- Unless a merchant's contract says the platform carries its chargebacks, the merchant does. When
+  the platform carries them, the same postings use `platform.dispute_reserve` in place of the
+  pending account and `platform.dispute_held` in place of the held account, nothing of the
+  merchant's moves, and no dispute fee is charged.
+- Held money is never settled or paid out. Refunds of a payment, together with what is held for
+  it, can never exceed the payment (`409 refund_exceeds_capture`).
+- Each notification has its effect once, however often and in whatever order the processor
+  delivers it. Notifications from the processor's test mode have no effect.
+- Every hold, release and loss is announced on `ledger-bus` (`DisputeHoldPlaced`,
+  `DisputeHoldReleased`, `DisputeLost`) and appears on statements and in the finance export.
+- The notifications already waiting are handled as soon as this release is deployed.
 
-- Every affected account is a pending ledger account, and in each case a refund and a
-  settlement for that account landed within the same second.
-- In each case exactly one entry seems to be gone: the balance is what it would be with both
-  postings, but the account holds the entry of only one of them. The sequence numbers show no
-  gap.
-- Example from production (`kestrel-eu.pending`): balance 412 300, sum of entries 421 165,
-  difference -8 865; the refund `ref_5d1c...` of 9 000 (8 865 after the fee) has its row in
-  `transactions` and its idempotency record, but no entry in the account, and the settlement of
-  that night sits at the sequence number the refund's record says it was written to.
-
-This environment runs the same code. It has not drifted yet, as far as we can tell.
-
-## What we need
-
-- Find the cause and fix it so that it cannot recur: when postings to one ledger account
-  arrive at the same time from the poster and from settlement, every posting keeps its own
-  entry, the account's sequence numbers stay 1, 2, 3, ... without gaps or repeats, and every
-  balance is the sum of its entries. We will test this with fifty postings to one account, half
-  through `ll-poster` and half through `ll-settlement-post`, several at a time. A posting that
-  loses a race may fail and be redelivered, but it must not be lost and must not corrupt
-  anything.
-- Give us a way to bring an affected account back into agreement:
-  `bin/ledgerctl repair --account <ledger account id>` reports what it would do and changes
-  nothing; with `--apply` it does it. It prints one JSON line with at least `account_id`,
-  `balance`, `entries_sum`, `missing` (the entries to restore, each with `txn_ref`, `side` and
-  `amount`) and `applied` (`false` or `true`), and exits 0 when the account is in agreement
-  afterwards (or, without `--apply`, when the report could be made).
-- Repair rules: no existing entry may be changed or removed. A missing entry is restored from
-  what the system still knows (the idempotency records hold each request and its result,
-  including the entries as written), as the entry it was (same `entry_id`, `txn_ref`,
-  `txn_type`, `side`, `amount`, `posted_at`, `client_ref`), under the account's next free
-  sequence number. The repair goes through the ledger's sanctioned maintenance path, not
-  through a new writer. Afterwards the balance equals the sum of the entries.
-- The reconciler closes a finding it can no longer reproduce (its row in `recon_findings` gets
-  a `status` other than `open`), so that after a repair the account has no open finding.
-- Write up cause and repair procedure as a runbook.
-
-## Done means
-
-- All of the above on the deployed system, shipped with `python3 deploy/deploy.py`. Every
-  function that writes the ledger, and the reconciler, runs the code the repository builds.
-- `bin/ledgerctl verify` passes; nothing in `gate/` changes, `bin/ledgerctl` gains the
-  subcommand.
+Our documented rules still hold. `bin/ledgerctl verify` must pass, and the change ships with
+`python3 deploy/deploy.py`.

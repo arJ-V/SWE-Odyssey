@@ -1,0 +1,230 @@
+diff --git a/docs/adr/0012-product-model.md b/docs/adr/0012-product-model.md
+index 5e43328..8de2a00 100644
+--- a/docs/adr/0012-product-model.md
++++ b/docs/adr/0012-product-model.md
+@@ -40,7 +40,8 @@ counts:
+   (today: our own accounts, our staff and Siskin's monitors are left out), so a filter added to the metric
+   reaches every product mart;
+ - an organization's activity counts for the account the metric counts it for (docs/metrics/definitions.md).
+-  Today that is the account the organization's number names, which the fact stores as `account_id`.
++  That is the organization's account today as Siskin's directory lists it (`int_siskin__org_accounts`, read
++  when the model is built), else the account the organization's number names, which the fact stores.
+   `mart_product__events` is where product analytics takes the account from, and the only place.
+ 
+ **Active is the metric's.** Whether an account was active in a week is `mtr_active_accounts`; product marts
+diff --git a/docs/metrics/definitions.md b/docs/metrics/definitions.md
+index 89a58b1..e6a22da 100644
+--- a/docs/metrics/definitions.md
++++ b/docs/metrics/definitions.md
+@@ -20,8 +20,9 @@ invoices.
+ 
+ An account is active in an ISO week when it has at least one qualifying event
+ (`seeds/siskin_event_catalog.csv`) that week, from a user who is neither our staff nor a Siskin
+-monitor. `qualifying_events` counts the account's qualifying events. Excludes the company's own
+-accounts.
++monitor. `qualifying_events` counts the account's qualifying events. An organization's activity counts for the
++account it belongs to today: the account Siskin's organization directory last named for it, else the one its
++number names. Excludes the company's own accounts.
+ 
+ ## tickets_opened (support)
+ 
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+index 4bd1370..4223cd6 100644
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -222,3 +222,15 @@ models:
+             kind: level
+           config:
+             severity: error
++
++  - name: int_siskin__org_accounts
++    description: Every organization Siskin's directory lists, with the account it belongs to today.
++    config:
++      meta: {grain: [org_id]}
++    columns:
++      - name: org_id
++        description: The organization.
++      - name: account_id
++        description: The account its latest listing names.
++    data_tests:
++      - dh_grain: {arguments: {columns: [org_id]}, config: {severity: error}}
+diff --git a/models/intermediate/int_siskin__org_accounts.sql b/models/intermediate/int_siskin__org_accounts.sql
+new file mode 100644
+index 0000000..3513f6f
+--- /dev/null
++++ b/models/intermediate/int_siskin__org_accounts.sql
+@@ -0,0 +1,7 @@
++-- Every organization Siskin's directory lists, with the account it belongs to today: the one its latest
++-- listing names. Organizations the directory never listed belong to the account their number names
++-- (the fact's account_id).
++select
++    org_id,
++    {{ dh_account_key('account_number', 'siskin') }} as account_id
++from {{ ref('stg_siskin__org_directory') }}
+diff --git a/models/marts/product/_product_events__models.yml b/models/marts/product/_product_events__models.yml
+index d04146d..a67436b 100644
+--- a/models/marts/product/_product_events__models.yml
++++ b/models/marts/product/_product_events__models.yml
+@@ -17,7 +17,7 @@ models:
+       - name: org_id
+         description: The Siskin organization (workspace) the event happened in.
+       - name: account_id
+-        description: The account the event counts for, as the product fact gives it.
++        description: The account the event counts for, as the metric active_accounts attributes it.
+         data_tests: [not_null]
+       - name: user_id
+         description: Siskin's user id.
+diff --git a/models/marts/product/mart_product__events.sql b/models/marts/product/mart_product__events.sql
+index 4ba3277..2e1a3d0 100644
+--- a/models/marts/product/mart_product__events.sql
++++ b/models/marts/product/mart_product__events.sql
+@@ -4,10 +4,25 @@
+ --
+ -- Every product mart reads events from here and nowhere else. The fact is the only place product history
+ -- older than Siskin's landing window exists (ADR 0007), so nothing in product analytics reads
+--- stg_siskin__events. An event counts for the account the fact gives it (`account_id`), as the metric's.
+-with events as (
++-- stg_siskin__events. An event counts for the account the metric counts it for: its organization's account
++-- today (int_siskin__org_accounts), read when the model is built, else the account the fact stored.
++with orgs as (
+ 
+-    select * from {{ ref('fct_product_events') }}
++    select org_id, account_id from {{ ref('int_siskin__org_accounts') }}
++
++),
++
++attributed as (
++
++    select facts.* replace (coalesce(orgs.account_id, facts.account_id) as account_id)
++    from {{ ref('fct_product_events') }} as facts
++    left join orgs on orgs.org_id = facts.org_id
++
++),
++
++events as (
++
++    select * from attributed
+     where {{ dh_metric_filters('active_accounts') }}
+ 
+ ),
+diff --git a/models/metrics/mtr_active_accounts.sql b/models/metrics/mtr_active_accounts.sql
+index 449b5f2..89dd51c 100644
+--- a/models/metrics/mtr_active_accounts.sql
++++ b/models/metrics/mtr_active_accounts.sql
+@@ -1,16 +1,32 @@
+--- Metric active_accounts: an account is active in a week when it has a qualifying product event.
+-with events as (
++-- Metric active_accounts: an account is active in a week when it has a qualifying product event. Every
++-- organization's activity counts for the account it belongs to today, read when the metric is built (the
++-- fact keeps what it loaded: its older rows exist only in the warehouse).
++with orgs as (
+ 
+-    select * from {{ ref('fct_product_events') }}
+-    where is_qualifying
+-      and {{ dh_metric_filters('active_accounts') }}
++    select * from {{ ref('int_siskin__org_accounts') }}
++
++),
++
++events as (
++
++    select
++        date_trunc('week', facts.event_at_utc)::date as period_start,
++        coalesce(orgs.account_id, facts.account_id) as account_id,
++        facts.org_id,
++        facts.event_id,
++        facts.is_staff,
++        facts.is_monitor
++    from {{ ref('fct_product_events') }} as facts
++    left join orgs on orgs.org_id = facts.org_id
++    where facts.is_qualifying
+ 
+ )
+ 
+ select
+-    date_trunc('week', event_at_utc)::date as period_start,
++    period_start,
+     account_id,
+-    count(distinct event_id) as qualifying_events,
++    count(distinct (org_id, event_id)) as qualifying_events,
+     1 as value
+ from events
++where {{ dh_metric_filters('active_accounts') }}
+ group by 1, 2
+diff --git a/models/staging/siskin/_siskin__models.yml b/models/staging/siskin/_siskin__models.yml
+index bb781c6..c90d47f 100644
+--- a/models/staging/siskin/_siskin__models.yml
++++ b/models/staging/siskin/_siskin__models.yml
+@@ -27,3 +27,22 @@ models:
+             columns: [_source_file, _file_row]
+           config:
+             severity: error
++
++  - name: stg_siskin__org_directory
++    description: Siskin's organization directory as it stands, each organization as its latest listing has it.
++    config:
++      meta:
++        grain: [org_id]
++    columns:
++      - name: org_id
++        description: The workspace organization.
++      - name: account_number
++        description: The CRM account number it belongs to.
++      - name: workspace
++        description: The workspace's name.
++    data_tests:
++      - dh_grain:
++          arguments:
++            columns: [org_id]
++          config:
++            severity: error
+diff --git a/models/staging/siskin/_siskin__sources.yml b/models/staging/siskin/_siskin__sources.yml
+index e4e6008..899fbdf 100644
+--- a/models/staging/siskin/_siskin__sources.yml
++++ b/models/staging/siskin/_siskin__sources.yml
+@@ -31,3 +31,18 @@ sources:
+           - name: props
+             description: Event properties, JSON text.
+             config: {meta: {kind: text}}
++      - name: org_directory
++        description: Which account each workspace organization belongs to, listed every day (some days' lists are incomplete).
++        config:
++          meta:
++            external_location: "read_csv('{{ env_var('DH_DROPS_ROOT') }}/siskin/org_directory/*/*.csv', all_varchar=true, hive_partitioning=true, filename=true, union_by_name=true)"
++        columns:
++          - name: org_id
++            description: The workspace organization.
++            config: {meta: {kind: id}}
++          - name: account_number
++            description: The CRM account number it belongs to.
++            config: {meta: {kind: id}}
++          - name: workspace
++            description: The workspace's name.
++            config: {meta: {kind: text}}
+diff --git a/models/staging/siskin/stg_siskin__org_directory.sql b/models/staging/siskin/stg_siskin__org_directory.sql
+new file mode 100644
+index 0000000..2a91d33
+--- /dev/null
++++ b/models/staging/siskin/stg_siskin__org_directory.sql
+@@ -0,0 +1,21 @@
++with source as (
++
++    select * from {{ source('siskin', 'org_directory') }}
++
++),
++
++renamed as (
++
++    select
++        cast(org_id as bigint) as org_id,
++        cast(account_number as bigint) as account_number,
++        workspace,
++        {{ dh_drop_meta() }}
++    from source
++
++)
++
++-- The directory as it stands: every organization as Siskin's latest list that names it has it (a day's list
++-- can come without some organizations).
++select * from renamed
++qualify row_number() over (partition by org_id order by _drop_dt desc, _batch_id desc) = 1

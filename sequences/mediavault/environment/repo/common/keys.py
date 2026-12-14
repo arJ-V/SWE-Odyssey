@@ -47,3 +47,18 @@ def parse(key: str) -> Key:
     if len(parts) < 6 or parts[0] != ROOT or parts[2] != "assets" or not all(parts[:5]):
         raise BadKey(key)
     return Key(tenant_id=parts[1], asset_id=parts[3], kind=parts[4], filename="/".join(parts[5:]))
+
+
+def location(bucket: str, key: str) -> str:
+    """How a record names an object kept outside the asset's own files: `s3://<bucket>/<key>`."""
+    return f"s3://{bucket}/{key}"
+
+
+def parse_location(value: str) -> tuple[str, str]:
+    """(bucket, key) of a location written by location(); BadKey otherwise."""
+    if not isinstance(value, str) or not value.startswith("s3://") or "/" not in value[5:]:
+        raise BadKey(value)
+    bucket, key = value[5:].split("/", 1)
+    if not bucket or not key:
+        raise BadKey(value)
+    return bucket, key

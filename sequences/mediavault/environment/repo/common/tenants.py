@@ -1,4 +1,10 @@
-"""Tenants: the `tenants` table. One item per tenant, keyed by tenant id."""
+"""Tenants: the `tenants` table. One item per tenant, keyed by tenant id.
+
+Besides its plan and quota, a tenant record carries what was agreed with the customer: its
+contract (`contract.clauses`, docs/adr/0009-tenant-contracts.md), its own encryption key
+(`kms_alias`, docs/adr/0010-tenant-keys.md) and the watermark stamped into its previews
+(`watermark`). See docs/data-model.md.
+"""
 
 from __future__ import annotations
 
@@ -20,6 +26,11 @@ def list_all() -> list[dict]:
             break
         args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
     return sorted((ddb.from_item(item) for item in items), key=lambda t: t["tenant_id"])
+
+
+def clauses(tenant: dict | None) -> dict[str, str]:
+    """The tenant's contract clauses, clause name to the agreed wording (free text)."""
+    return dict(((tenant or {}).get("contract") or {}).get("clauses") or {})
 
 
 def put(record: dict) -> dict:

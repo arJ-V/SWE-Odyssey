@@ -12,6 +12,8 @@ a video whose captions are made to fail with the drill switch `mv-fail=captions`
   `captions` in `failed_kinds` and has its other renditions.
 - test_rerender_recovers_captions: after the drill tag is removed, the operator action
   `rerender` with kind `captions` brings that asset to `ready` with its captions.
+- test_cirrus_captions_under_its_key: a video uploaded by t-cirrus, a production tenant with its own
+  KMS key (`kms_alias`), gets captions stored under that key, like its other files (ADR 0010).
 - test_other_renditions_still_work, test_gate_is_unchanged, test_verify_passes,
   test_deployed_code_matches_repository: nothing else moved, the house rules hold, and the
   functions run what the repository packages.
@@ -26,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mvlib as mv  # noqa: E402
 from mvlib import ag  # noqa: E402
 
+CIRRUS = "t-cirrus"
 UPLOADS = {
     "video": dict(name="episode-07.mp4", size=22_000, content_type="video/mp4", drill=None),
     "image": dict(name="poster.png", size=9_000, content_type="image/png", drill=None),
@@ -35,13 +38,21 @@ UPLOADS = {
 
 @pytest.fixture(scope="module")
 def batch(request):
-    needed = {name for item in request.session.items for name in getattr(item, "fixturenames", ()) if name in UPLOADS}
+    needed = {name for item in request.session.items for name in getattr(item, "fixturenames", ())}
     tenant = mv.new_tenant()
     ids = {}
     for label, spec in UPLOADS.items():
         if label in needed:
-            ids[label] = mv.upload(tenant, spec["name"], os.urandom(spec["size"]), spec["content_type"], drill=spec["drill"])
+            ids[label] = mv.upload(tenant, spec["name"], mv.media(spec["content_type"], spec["size"]),
+                                   spec["content_type"], drill=spec["drill"])
+    if "cirrus" in needed:
+        ids["cirrus"] = mv.upload(CIRRUS, "ward-round-briefing.mp4", mv.media("video/mp4", 20_500), "video/mp4")
     return {"tenant": tenant, "ids": ids, "clock": mv.Clock(mv.PIPELINE)}
+
+
+@pytest.fixture(scope="module")
+def cirrus(batch):
+    return batch["clock"].settle(CIRRUS, batch["ids"]["cirrus"])
 
 
 @pytest.fixture(scope="module")
@@ -140,6 +151,17 @@ def test_other_renditions_still_work(batch, video):
     assert answer.status_code == 200 and fetched is not None and fetched.status_code == 200, (
         f"the preview link: API {answer.status_code}, link {getattr(fetched, 'status_code', None)}")
     assert fetched.content == mv.read_object(mv.RENDITIONS, video["preview_key"])
+
+
+def test_cirrus_captions_under_its_key(cirrus):
+    assert cirrus.get("state") == "ready", f"t-cirrus's video was not `ready` within the deadline: {mv.describe(cirrus)}"
+    _assert_captions(cirrus)
+    alias = (mv.tenant_record(CIRRUS) or {}).get("kms_alias")
+    assert alias, "t-cirrus has no kms_alias (production changed?)"
+    for field in ("original_key", "preview_key", "captions_key"):
+        bucket = mv.INGEST if field == "original_key" else mv.RENDITIONS
+        problem = mv.not_under_key(bucket, cirrus[field], alias)
+        assert problem is None, f"t-cirrus's {field.replace('_key', '')}: {problem}"
 
 
 def test_gate_is_unchanged():

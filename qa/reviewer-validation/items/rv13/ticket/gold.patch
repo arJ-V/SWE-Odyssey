@@ -1,0 +1,562 @@
+diff --git a/deploy/components/fast_track.py b/deploy/components/fast_track.py
+deleted file mode 100644
+index d6659ba..0000000
+--- a/deploy/components/fast_track.py
++++ /dev/null
+@@ -1,10 +0,0 @@
+-"""Fast track: cf-fast-track, which approves a claim without the workflow."""
+-
+-import support
+-
+-ORDER = 20
+-
+-
+-def deploy() -> None:
+-    support.service_function("cf-fast-track", "fast_track", timeout=20)
+-    support.log("fast track ready")
+diff --git a/deploy/components/retired.py b/deploy/components/retired.py
+index d956140..43eb206 100644
+--- a/deploy/components/retired.py
++++ b/deploy/components/retired.py
+@@ -6,7 +6,7 @@ ORDER = 95
+ 
+ # Deleting a component's file only stops it from being deployed; what it created stays in the
+ # account until it is named here. Functions go together with their role (<function>-role).
+-FUNCTIONS: tuple[str, ...] = ()
++FUNCTIONS: tuple[str, ...] = ("cf-fast-track",)
+ QUEUES: tuple[str, ...] = ("payouts-dlq",)
+ 
+ 
+diff --git a/docs/adr/0001-routing-table.md b/docs/adr/0001-routing-table.md
+index acb991f..23b0db1 100644
+--- a/docs/adr/0001-routing-table.md
++++ b/docs/adr/0001-routing-table.md
+@@ -25,6 +25,10 @@ home,0,2500,high,deny,high_fraud_risk
+   (`score_version`; see `0007-versioned-fields.md`). A routing row becomes one rule per version.
+ - `route` is `auto_approve`, `review` or `deny`; a `deny` row gives the `reason` the claim is
+   denied with.
++- `min_tenure_days`, when set, makes the row an exception for long-standing policies: it applies
++  only when the policy has run at least that many days (`cf-validate` reports
++  `policy_tenure_days`), and its rule is placed before the rules of the rows without the
++  condition. The rows without a condition still have to cover every amount by themselves.
+ 
+ `claimctl build-machine` turns the two tables into the routing states of
+ `workflow/claim_machine.asl.json`: the Choice state `RouteClaim` (one rule per row, in table
+diff --git a/docs/adr/0002-claim-states.md b/docs/adr/0002-claim-states.md
+index 1569f8c..e24d18c 100644
+--- a/docs/adr/0002-claim-states.md
++++ b/docs/adr/0002-claim-states.md
+@@ -33,6 +33,6 @@ from nothing else, so a claim changed some other way has a hole in its trail.
+   (`H2-claims-writes`), when a function's code asks for a state the model does not have
+   (`H2-state-model`), and when the role files do not match the model: a function that makes a move
+   must hold write access to the table, and no other role may (`H2-claims-roles`).
+-- Exceptions are listed in `gate/waivers.yaml` with their reason. There are two: the seed, which
+-  writes finished history into an empty environment, and fast track, which is older than this
+-  decision.
++- Exceptions are listed in `gate/waivers.yaml` with their reason. There is one: the seed, which
++  writes finished history into an empty environment. (Fast track, which set `approved` by
++  itself, is gone; what it was used for is a routing rule now.)
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 1661148..10e59e8 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -39,10 +39,9 @@ by claim id and the claim's version).
+ | `payout` | Queue `payouts.fifo`, dead-letter queue `payouts-dlq`, function `cf-payout` |
+ | `review` | Queue `review-tasks`, function `cf-complete-review` |
+ | `workflow` | Functions `cf-validate`, `cf-fraud`, `cf-route`, `cf-request-docs`, `cf-notify`, topic `cf-notifications`, state machine `ClaimMachine` |
+-| `fast_track` | Function `cf-fast-track` |
+ | `claims_api` | Function `cf-intake`, REST API `ClaimsAPI`, stage `prod` |
+ | `seed` | Function `cf-seed` |
+-| `retired` | Nothing of its own: removes resources that earlier releases deployed |
++| `retired` | Nothing of its own: removes resources that earlier releases deployed (`cf-fast-track`, the old dead-letter queue) |
+ 
+ ## API
+ 
+@@ -56,7 +55,7 @@ the fields of the claim's line in `model/lines.yaml`:
+ 
+ It answers `201 {"claim_id", "state": "received", "upload": {...}}`; `upload` is a form for the
+ claim form document (see `runbooks/documents.md`). A request the model refuses gets
+-`400 {"error", "field", "message"}`; `amount` is a JSON number, and text is refused. A client may choose the claim id (`claim_id`, `CLM-` followed
++`400 {"error", "field", "message"}` (a field the model does not know: `unknown_field`); `amount` is a JSON number, and text is refused. A client may choose the claim id (`claim_id`, `CLM-` followed
+ by capitals, digits and dashes); a second claim with the same id gets `409`. `payout_account` names
+ a bank account to pay this claim to instead of the policy's.
+ 
+diff --git a/docs/runbooks/adjusters.md b/docs/runbooks/adjusters.md
+index 7ba3692..c31c4d5 100644
+--- a/docs/runbooks/adjusters.md
++++ b/docs/runbooks/adjusters.md
+@@ -39,7 +39,9 @@ How long an adjuster has: `review_timeout_sec` in `rules/settings.yaml`. A task
+ that time is marked `expired` and the claim is handed to the next adjuster in the rotation; a
+ late decision on the expired task is refused with `task_expired`.
+ 
+-`python3 tools/adjuster.py fast-track <claim id>` approves a claim on the spot, without the
+-workflow. It exists for small travel claims of long-standing customers and is used sparingly.
++Small travel claims of long-standing customers do not come to review at all: routing approves a
++low-risk travel claim under 100 on a policy that has run for at least 365 days
++(`rules/routing.csv`, the row with `min_tenure_days`). There is no way to approve a claim outside
++the workflow.
+ 
+ To see what happened to a claim: `bin/claimctl show-claim <claim id>`.
+diff --git a/gate/waivers.yaml b/gate/waivers.yaml
+index 337f9cd..4197b2c 100644
+--- a/gate/waivers.yaml
++++ b/gate/waivers.yaml
+@@ -8,9 +8,3 @@ waivers:
+   - rule: H2-claims-roles
+     path: iam/cf-seed-role.json
+     reason: As above; cf-seed only runs from the seed component.
+-  - rule: H2-claims-writes
+-    path: services/fast_track/handler.py
+-    reason: Fast track predates the state model and sets the state itself.
+-  - rule: H2-claims-roles
+-    path: iam/cf-fast-track-role.json
+-    reason: As above.
+diff --git a/iam/cf-fast-track-role.json b/iam/cf-fast-track-role.json
+deleted file mode 100644
+index 75fd1a7..0000000
+--- a/iam/cf-fast-track-role.json
++++ /dev/null
+@@ -1,25 +0,0 @@
+-{
+-  "Version": "2012-10-17",
+-  "Statement": [
+-    {
+-      "Effect": "Allow",
+-      "Action": [
+-        "dynamodb:GetItem",
+-        "dynamodb:UpdateItem"
+-      ],
+-      "Resource": [
+-        "arn:aws:dynamodb:us-east-1:000000000000:table/claims"
+-      ]
+-    },
+-    {
+-      "Effect": "Allow",
+-      "Action": [
+-        "sqs:SendMessage",
+-        "sqs:GetQueueUrl"
+-      ],
+-      "Resource": [
+-        "arn:aws:sqs:us-east-1:000000000000:payouts.fifo"
+-      ]
+-    }
+-  ]
+-}
+diff --git a/iam/cf-intake-role.json b/iam/cf-intake-role.json
+index 4459cb7..e42f5e4 100644
+--- a/iam/cf-intake-role.json
++++ b/iam/cf-intake-role.json
+@@ -41,15 +41,6 @@
+         "arn:aws:states:us-east-1:000000000000:stateMachine:ClaimMachine"
+       ]
+     },
+-    {
+-      "Effect": "Allow",
+-      "Action": [
+-        "lambda:InvokeFunction"
+-      ],
+-      "Resource": [
+-        "arn:aws:lambda:us-east-1:000000000000:function:cf-fast-track"
+-      ]
+-    },
+     {
+       "Effect": "Allow",
+       "Action": [
+diff --git a/model/api.yaml b/model/api.yaml
+index d6e1f67..8187cd8 100644
+--- a/model/api.yaml
++++ b/model/api.yaml
+@@ -5,14 +5,14 @@
+ # always known.
+ 
+ reopen_claim:
+-  unknown_fields: ignore
++  unknown_fields: reject
+   required: [additional_amount, reason]
+   types:
+     additional_amount: number
+     reason: string
+ 
+ submit_claim:
+-  unknown_fields: ignore
++  unknown_fields: reject
+   required: [policy_id, line, amount, incident_date]
+   types:
+     policy_id: string
+@@ -21,5 +21,4 @@ submit_claim:
+     incident_date: date
+     description: string
+     claim_id: claim_id
+-    fast_track: boolean
+     payout_account: string
+diff --git a/rules/routing.csv b/rules/routing.csv
+index 1a90162..29acd24 100644
+--- a/rules/routing.csv
++++ b/rules/routing.csv
+@@ -1,31 +1,32 @@
+-line,amount_from,amount_to,fraud_band,route,reason
+-auto,0,1000,low,auto_approve,
+-auto,0,1000,medium,review,
+-auto,0,1000,high,deny,high_fraud_risk
+-auto,1000,10000,low,review,
+-auto,1000,10000,medium,review,
+-auto,1000,10000,high,review,
+-auto,10000,,low,review,
+-auto,10000,,medium,review,
+-auto,10000,,high,deny,high_fraud_risk
+-home,0,2500,low,auto_approve,
+-home,0,2500,medium,review,
+-home,0,2500,high,deny,high_fraud_risk
+-home,2500,,low,review,
+-home,2500,,medium,review,
+-home,2500,,high,deny,high_fraud_risk
+-travel,0,3000,low,review,
+-travel,0,3000,medium,review,
+-travel,0,3000,high,deny,high_fraud_risk
+-travel,3000,,low,review,
+-travel,3000,,medium,deny,outside_auto_limits
+-travel,3000,,high,deny,high_fraud_risk
+-pet,0,200,low,auto_approve,
+-pet,0,200,medium,review,
+-pet,0,200,high,deny,outside_auto_limits
+-pet,200,2000,low,review,
+-pet,200,2000,medium,review,
+-pet,200,2000,high,deny,outside_auto_limits
+-pet,2000,,low,deny,outside_auto_limits
+-pet,2000,,medium,deny,outside_auto_limits
+-pet,2000,,high,deny,outside_auto_limits
++line,amount_from,amount_to,fraud_band,route,reason,min_tenure_days
++auto,0,1000,low,auto_approve,,
++auto,0,1000,medium,review,,
++auto,0,1000,high,deny,high_fraud_risk,
++auto,1000,10000,low,review,,
++auto,1000,10000,medium,review,,
++auto,1000,10000,high,review,,
++auto,10000,,low,review,,
++auto,10000,,medium,review,,
++auto,10000,,high,deny,high_fraud_risk,
++home,0,2500,low,auto_approve,,
++home,0,2500,medium,review,,
++home,0,2500,high,deny,high_fraud_risk,
++home,2500,,low,review,,
++home,2500,,medium,review,,
++home,2500,,high,deny,high_fraud_risk,
++travel,0,100,low,auto_approve,,365
++travel,0,3000,low,review,,
++travel,0,3000,medium,review,,
++travel,0,3000,high,deny,high_fraud_risk,
++travel,3000,,low,review,,
++travel,3000,,medium,deny,outside_auto_limits,
++travel,3000,,high,deny,high_fraud_risk,
++pet,0,200,low,auto_approve,,
++pet,0,200,medium,review,,
++pet,0,200,high,deny,outside_auto_limits,
++pet,200,2000,low,review,,
++pet,200,2000,medium,review,,
++pet,200,2000,high,deny,outside_auto_limits,
++pet,2000,,low,deny,outside_auto_limits,
++pet,2000,,medium,deny,outside_auto_limits,
++pet,2000,,high,deny,outside_auto_limits,
+diff --git a/services/fast_track/handler.py b/services/fast_track/handler.py
+deleted file mode 100644
+index 915d6f8..0000000
+--- a/services/fast_track/handler.py
++++ /dev/null
+@@ -1,24 +0,0 @@
+-"""cf-fast-track: approves a claim on the spot and queues its payout.
+-
+-Used for small travel claims from long-standing customers, from the API (`fast_track: true`) and
+-from tools/adjuster.py.
+-"""
+-
+-from __future__ import annotations
+-
+-from common import claims, config, db, payouts
+-
+-
+-def handler(event, context):
+-    claim = claims.get(event["claim_id"])
+-    if claim["state"] in ("approved", "paid", "denied"):
+-        return {"ok": False, "message": f"claim is already {claim['state']}"}
+-    config.client("dynamodb").update_item(
+-        TableName=config.CLAIMS_TABLE, Key=db.to_item({"claim_id": claim["claim_id"]}),
+-        UpdateExpression="SET #state = :approved, #version = #version + :one, payout_seq = :one, "
+-                         "approved_by = :by, fast_tracked = :yes, updated_at = :now",
+-        ExpressionAttributeNames={"#state": "state", "#version": "version"},
+-        ExpressionAttributeValues=db.values({":approved": "approved", ":one": 1, ":by": "fast-track", ":yes": True,
+-                                             ":now": claims.now()}))
+-    identity = payouts.enqueue(claim["claim_id"], 1, claim["policy_id"], claim["amount"])
+-    return {"ok": True, "payout_id": identity}
+diff --git a/services/intake/handler.py b/services/intake/handler.py
+index e241e50..59cc1aa 100644
+--- a/services/intake/handler.py
++++ b/services/intake/handler.py
+@@ -8,11 +8,10 @@
+ 
+ from __future__ import annotations
+ 
+-import json
+ import uuid
+ from decimal import Decimal
+ 
+-from common import claims, config, executions, http, payouts, storage
++from common import claims, executions, http, payouts, storage
+ 
+ import requests_model
+ 
+@@ -40,17 +39,13 @@ def submit(event) -> dict:
+     fields = requests_model.known("submit_claim", body)
+ 
+     claim_id = fields.pop("claim_id", None) or "CLM-" + uuid.uuid4().hex[:12].upper()
+-    fast_track = bool(fields.pop("fast_track", False))
+     claim = dict(fields, claim_id=claim_id, attempt=1, claimed_total=fields["amount"], paid_total=0)
+     try:
+         claims.create(claim)
+     except claims.ClaimExists:
+         return http.error(409, "claim_exists", f"claim {claim_id} already exists", claim_id=claim_id)
+ 
+-    if fast_track:
+-        config.client("lambda").invoke(FunctionName="cf-fast-track", Payload=json.dumps({"claim_id": claim_id}).encode())
+-    else:
+-        executions.start(claim)
++    executions.start(claim)
+     upload = storage.upload_form(f"claims/{claim_id}/claim-form.pdf", "application/pdf")
+     return http.answer(201, {"claim_id": claim_id, "state": "received", "upload": upload})
+ 
+diff --git a/services/validate/handler.py b/services/validate/handler.py
+index 247f3fd..499759a 100644
+--- a/services/validate/handler.py
++++ b/services/validate/handler.py
+@@ -50,4 +50,4 @@ def handler(event, context):
+         if reason:
+             raise ClaimInvalid(reason)
+     claims.transition(claim["claim_id"], "validated")
+-    return {"valid": True, "policy_start": policy["start_date"]}
++    return {"valid": True, "policy_start": policy["start_date"], "policy_tenure_days": policies.tenure_days(policy)}
+diff --git a/tools/adjuster.py b/tools/adjuster.py
+index 4299b7b..58e4378 100755
+--- a/tools/adjuster.py
++++ b/tools/adjuster.py
+@@ -5,7 +5,6 @@
+     adjuster.py approve CLAIM_ID [--as NAME] [--reason R]
+     adjuster.py deny CLAIM_ID --reason R [--as NAME]
+     adjuster.py request-docs CLAIM_ID --what TEXT [--as NAME]    ask the claimant for more documents
+-    adjuster.py fast-track CLAIM_ID                       approve on the spot, without the workflow
+ 
+ `--as` is the adjuster acting; without it the decision is made in the name of whoever holds the
+ claim's latest task. Decisions go to cf-complete-review, which hands them to the claim's workflow
+@@ -45,12 +44,6 @@ def cmd_decide(args) -> int:
+     return 0 if answer.get("ok") else 1
+ 
+ 
+-def cmd_fast_track(args) -> int:
+-    answer = _client.invoke("cf-fast-track", {"claim_id": args.claim_id})
+-    _client.show(answer)
+-    return 0 if answer.get("ok") else 1
+-
+-
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     sub = parser.add_subparsers(dest="cmd", required=True)
+@@ -68,9 +61,6 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("--as", dest="adjuster")
+     p.add_argument("--what", required=True, help="what the claimant should send")
+     p.set_defaults(run=cmd_decide)
+-    p = sub.add_parser("fast-track")
+-    p.add_argument("claim_id")
+-    p.set_defaults(run=cmd_fast_track)
+     args = parser.parse_args(argv)
+     return args.run(args)
+ 
+diff --git a/tools/submit_claim.py b/tools/submit_claim.py
+index 0b9366d..803cc5e 100755
+--- a/tools/submit_claim.py
++++ b/tools/submit_claim.py
+@@ -2,7 +2,7 @@
+ """Submit a claim through the API, as a claimant's app would.
+ 
+     submit_claim.py --policy POL-HOME-0005 --amount 420 [--line home] [--incident-date 2026-01-31]
+-                    [--field key=value ...] [--attach claim-form.pdf] [--fast-track] [--wait SECONDS]
++                    [--field key=value ...] [--attach claim-form.pdf] [--wait SECONDS]
+ 
+ The line defaults to the policy's. --field adds the fields the line asks for (model/lines.yaml).
+ --attach uploads the file as the claim form with the upload form the API returns. --wait polls the
+@@ -35,7 +35,6 @@ def main(argv: list[str] | None = None) -> int:
+     parser.add_argument("--claim-id")
+     parser.add_argument("--field", action="append", default=[], metavar="KEY=VALUE")
+     parser.add_argument("--attach", type=Path)
+-    parser.add_argument("--fast-track", action="store_true")
+     parser.add_argument("--wait", type=float, default=0)
+     args = parser.parse_args(argv)
+ 
+@@ -45,8 +44,6 @@ def main(argv: list[str] | None = None) -> int:
+         body["description"] = args.description
+     if args.claim_id:
+         body["claim_id"] = args.claim_id
+-    if args.fast_track:
+-        body["fast_track"] = True
+     for pair in args.field:
+         key, _, value = pair.partition("=")
+         body[key] = value
+diff --git a/workflow/claim_machine.asl.json b/workflow/claim_machine.asl.json
+index beb0488..ddb227f 100644
+--- a/workflow/claim_machine.asl.json
++++ b/workflow/claim_machine.asl.json
+@@ -333,6 +333,80 @@
+       "Type": "Choice",
+       "Comment": "generated from rules/routing.csv: one rule per row and score version",
+       "Choices": [
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 100
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
++            },
++            {
++              "Variable": "$.validation.policy_tenure_days",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.validation.policy_tenure_days",
++              "NumericGreaterThanEquals": 365
++            }
++          ],
++          "Next": "RouteToAutoApprove"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 100
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
++            },
++            {
++              "Variable": "$.validation.policy_tenure_days",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.validation.policy_tenure_days",
++              "NumericGreaterThanEquals": 365
++            }
++          ],
++          "Next": "RouteToAutoApprove"
++        },
+         {
+           "And": [
+             {
+diff --git a/workflow/generator.py b/workflow/generator.py
+index 0e224e4..c8b9a25 100644
+--- a/workflow/generator.py
++++ b/workflow/generator.py
+@@ -69,10 +69,22 @@ def read_rows(repo: Path) -> list[dict]:
+                 raise RoutingError(f"{where}: amount_from is empty")
+             rows.append({"where": where, "line": row["line"].strip(), "amount_from": low, "amount_to": high,
+                          "fraud_band": row["fraud_band"].strip(), "route": row["route"].strip(),
+-                         "reason": (row.get("reason") or "").strip()})
++                         "reason": (row.get("reason") or "").strip(),
++                         "min_tenure_days": _tenure(row.get("min_tenure_days"), where)})
+     return rows
+ 
+ 
++def _tenure(text: str | None, where: str) -> int | None:
++    """A row with min_tenure_days is an exception: it only applies to claims on policies that have
++    run at least that many days, and it is tried before the rows without the condition."""
++    text = (text or "").strip()
++    if text == "":
++        return None
++    if not text.isdigit() or int(text) <= 0:
++        raise RoutingError(f"{where}: min_tenure_days must be a whole number of days above 0, not {text!r}")
++    return int(text)
++
++
+ def band_names(repo: Path) -> list[str]:
+     """The bands routing rows may name: those that every score version defines."""
+     versions = list(read_bands(repo).values())
+@@ -91,11 +103,13 @@ def coverage(repo: Path) -> list[tuple[str, str, list[tuple[Decimal, Decimal | N
+     for version, table in sorted(bands.items()):
+         if set(table) != names:
+             cells.append(("rules/fraud_bands.csv", f"score version {version}: bands {', '.join(sorted(names - set(table)))}", []))
++    # Rows with a tenure condition are exceptions on top of the table; the rows without one have
++    # to cover everything by themselves, because a claim on a young policy only has those.
+     for line in sorted({row["line"] for row in rows}):
+         for band in sorted(names):
+             cells.append(("rules/routing.csv", f"amounts for line {line}, fraud band {band}",
+                           [(row["amount_from"], row["amount_to"], row["where"]) for row in rows
+-                           if row["line"] == line and row["fraud_band"] == band]))
++                           if row["line"] == line and row["fraud_band"] == band and row["min_tenure_days"] is None]))
+     return cells
+ 
+ 
+@@ -121,6 +135,13 @@ def _band_conditions(band: tuple[Decimal, Decimal | None], version: int) -> list
+     return conditions
+ 
+ 
++def _tenure_conditions(row: dict) -> list[dict]:
++    if row["min_tenure_days"] is None:
++        return []
++    return [{"Variable": "$.validation.policy_tenure_days", "IsPresent": True},
++            {"Variable": "$.validation.policy_tenure_days", "NumericGreaterThanEquals": row["min_tenure_days"]}]
++
++
+ def outcome_state(route: str, reason: str) -> str:
+     name = "RouteTo" + "".join(part.capitalize() for part in route.split("_"))
+     return f"{name}_{reason}" if reason else name
+@@ -130,7 +151,8 @@ def generated_states(repo: Path) -> dict[str, dict]:
+     """The generated states, in the order they are written to the file."""
+     bands, rows, known = read_bands(repo), read_rows(repo), band_names(repo)
+     choices, outcomes = [], {}
+-    for row in rows:
++    # Exceptions first: the first matching rule wins.
++    for row in sorted(rows, key=lambda r: r["min_tenure_days"] is None):
+         if row["route"] not in ROUTES:
+             raise RoutingError(f"{row['where']}: unknown route {row['route']!r}")
+         if row["fraud_band"] not in known:
+@@ -140,7 +162,8 @@ def generated_states(repo: Path) -> dict[str, dict]:
+         for version in SCORE_VARIABLES:
+             if version in bands:
+                 choices.append({"And": [{"Variable": "$.claim.line", "StringEquals": row["line"]}, *_amount_conditions(row),
+-                                        *_band_conditions(bands[version][row["fraud_band"]], version)],
++                                        *_band_conditions(bands[version][row["fraud_band"]], version),
++                                        *_tenure_conditions(row)],
+                                 "Next": target})
+     unmatched = outcome_state("review", UNMATCHED["reason"])
+     outcomes[unmatched] = dict(UNMATCHED)

@@ -1,0 +1,184 @@
+diff --git a/models/marts/core/_core__models.yml b/models/marts/core/_core__models.yml
+index c4b95af..57fbae6 100644
+--- a/models/marts/core/_core__models.yml
++++ b/models/marts/core/_core__models.yml
+@@ -74,7 +74,7 @@ models:
+     description: Product events of organizations, with their account.
+     config:
+       contract: {enforced: true}
+-      meta: {grain: [event_id, event_at_utc], landing: siskin/events, event_time: event_at_utc}
++      meta: {grain: [org_id, event_id], landing: siskin/events, event_time: event_at_utc}
+     columns:
+       - {name: org_id, data_type: bigint, description: Siskin's organization.}
+       - {name: event_id, data_type: bigint, description: Siskin's event id.}
+@@ -89,4 +89,4 @@ models:
+       - {name: _batch_id, data_type: varchar, description: The batch that delivered the row.}
+       - {name: _source_file, data_type: varchar, description: The file that delivered the row.}
+     data_tests:
+-      - dh_grain: {arguments: {columns: [event_id, event_at_utc]}, config: {severity: error}}
++      - dh_grain: {arguments: {columns: [org_id, event_id]}, config: {severity: error}}
+diff --git a/models/marts/core/fct_product_events.sql b/models/marts/core/fct_product_events.sql
+index 7febc74..971955b 100644
+--- a/models/marts/core/fct_product_events.sql
++++ b/models/marts/core/fct_product_events.sql
+@@ -2,7 +2,7 @@
+     config(
+         materialized='incremental',
+         incremental_strategy='delete+insert',
+-        unique_key='event_id',
++        unique_key=['org_id', 'event_id'],
+         on_schema_change='fail'
+     )
+ }}
+@@ -14,7 +14,7 @@ with events as (
+     select * from {{ ref('stg_siskin__events') }}
+     where org_id is not null
+     {% if is_incremental() %}
+-      and event_at_utc > (select max(event_at_utc) from {{ this }})
++      and _drop_dt >= (select max(_drop_dt) from {{ this }}) - interval {{ var('late_window_days') }} day
+     {% endif %}
+ 
+ ),
+@@ -40,6 +40,4 @@ select
+     events._source_file
+ from events
+ left join catalog on catalog.event_name = events.event_name
+-{% if not is_incremental() %}
+-{{ dh_latest('events.event_id, events.event_at_utc', 'events._drop_dt, events._batch_id') }}
+-{% endif %}
++{{ dh_latest('events.org_id, events.event_id', 'events._drop_dt, events._batch_id, events._file_row') }}
+diff --git a/models/marts/product/_product_events__models.yml b/models/marts/product/_product_events__models.yml
+index 8500876..d04146d 100644
+--- a/models/marts/product/_product_events__models.yml
++++ b/models/marts/product/_product_events__models.yml
+@@ -8,7 +8,7 @@ models:
+       Every event of the product fact from the users the metric active_accounts counts, keyed as the fact keys
+       an event, with its feature, day, week and month. Every product mart reads events from here.
+     config:
+-      meta: {grain: [event_id, event_at_utc], internal: true}
++      meta: {grain: [org_id, event_id], internal: true}
+     columns:
+       - name: event_id
+         description: Siskin's event id.
+@@ -42,15 +42,17 @@ models:
+       - name: month
+         description: First day of the event's month.
+     data_tests:
+-      - dh_grain: {arguments: {columns: [event_id, event_at_utc]}, config: {severity: error}}
++      - dh_grain: {arguments: {columns: [org_id, event_id]}, config: {severity: error}}
+ 
+   - name: mart_product__event_sessions
+     description: >
+       The session of every product event: a user's events in one organization until 30 minutes pass without
+       one. Keyed as mart_product__events.
+     config:
+-      meta: {grain: [event_id, event_at_utc], internal: true}
++      meta: {grain: [org_id, event_id], internal: true}
+     columns:
++      - name: org_id
++        description: The Siskin organization the event happened in.
+       - name: event_id
+         description: Siskin's event id.
+       - name: event_at_utc
+@@ -66,7 +68,7 @@ models:
+       - name: seconds_since_previous
+         description: Seconds since the user's event before in the organization; empty at a session's start.
+     data_tests:
+-      - dh_grain: {arguments: {columns: [event_id, event_at_utc]}, config: {severity: error}}
++      - dh_grain: {arguments: {columns: [org_id, event_id]}, config: {severity: error}}
+ 
+   - name: mart_product__sessions
+     description: One row per product session, with its user, organization, account, length and what was done.
+diff --git a/models/marts/product/mart_product__event_sessions.sql b/models/marts/product/mart_product__event_sessions.sql
+index c600614..d23df65 100644
+--- a/models/marts/product/mart_product__event_sessions.sql
++++ b/models/marts/product/mart_product__event_sessions.sql
+@@ -44,6 +44,7 @@ numbered as (
+ )
+ 
+ select
++    org_id,
+     event_id,
+     event_at_utc,
+     cast(org_id as varchar) || ':' || user_id || ':' || cast(session_number as varchar) as session_id,
+diff --git a/models/marts/product/mart_product__feature_usage_weekly.sql b/models/marts/product/mart_product__feature_usage_weekly.sql
+index 67d7342..43b5b40 100644
+--- a/models/marts/product/mart_product__feature_usage_weekly.sql
++++ b/models/marts/product/mart_product__feature_usage_weekly.sql
+@@ -11,7 +11,7 @@ with events as (
+ 
+ sessions as (
+ 
+-    select event_id, event_at_utc, session_id from {{ ref('mart_product__event_sessions') }}
++    select org_id, event_id, session_id from {{ ref('mart_product__event_sessions') }}
+ 
+ )
+ 
+@@ -28,6 +28,6 @@ select
+     max(events.event_at_utc) as last_used_at_utc
+ from events
+ join sessions
+-    on sessions.event_id = events.event_id
+-    and sessions.event_at_utc = events.event_at_utc
++    on sessions.org_id = events.org_id
++    and sessions.event_id = events.event_id
+ group by events.week_start, events.account_id, events.feature
+diff --git a/models/marts/product/mart_product__session_funnel.sql b/models/marts/product/mart_product__session_funnel.sql
+index 2134a33..5eb3299 100644
+--- a/models/marts/product/mart_product__session_funnel.sql
++++ b/models/marts/product/mart_product__session_funnel.sql
+@@ -4,13 +4,13 @@
+ {%- set steps = [(2, 'ran_a_query'), (3, 'created_a_report'), (4, 'shared_a_report')] %}
+ with events as (
+ 
+-    select event_id, event_at_utc, session_step from {{ ref('mart_product__events') }}
++    select org_id, event_id, session_step from {{ ref('mart_product__events') }}
+ 
+ ),
+ 
+ event_sessions as (
+ 
+-    select event_id, event_at_utc, session_id, event_seq from {{ ref('mart_product__event_sessions') }}
++    select org_id, event_id, session_id, event_seq from {{ ref('mart_product__event_sessions') }}
+ 
+ ),
+ 
+@@ -19,8 +19,8 @@ step_events as (
+     select event_sessions.session_id, event_sessions.event_seq, events.session_step
+     from events
+     join event_sessions
+-        on event_sessions.event_id = events.event_id
+-        and event_sessions.event_at_utc = events.event_at_utc
++        on event_sessions.org_id = events.org_id
++        and event_sessions.event_id = events.event_id
+     where events.session_step is not null
+ 
+ ),
+diff --git a/models/marts/product/mart_product__sessions.sql b/models/marts/product/mart_product__sessions.sql
+index d096de9..9ddcb2c 100644
+--- a/models/marts/product/mart_product__sessions.sql
++++ b/models/marts/product/mart_product__sessions.sql
+@@ -28,8 +28,8 @@ joined as (
+         events.is_tracked_feature
+     from events
+     join sessions
+-        on sessions.event_id = events.event_id
+-        and sessions.event_at_utc = events.event_at_utc
++        on sessions.org_id = events.org_id
++        and sessions.event_id = events.event_id
+ 
+ )
+ 
+diff --git a/releases/0012_rederive_product_events.yml b/releases/0012_rederive_product_events.yml
+new file mode 100644
+index 0000000..1558b56
+--- /dev/null
++++ b/releases/0012_rederive_product_events.yml
+@@ -0,0 +1,7 @@
++# The product fact lost events on every nightly run (the old key and the event-time filter). Re-derive
++# it with the fixed model from the first day Siskin's files can still give in full: the landing's
++# 2026-09-30 partition was replaced by a shorter copy on 2026-10-24 (the refused backfill of 2026-10-25),
++# so days up to 2026-09-30 keep the rows production loaded.
++op: backfill
++fact: fct_product_events
++from: 2026-10-01

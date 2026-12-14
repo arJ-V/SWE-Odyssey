@@ -1,0 +1,1172 @@
+diff --git a/internal/dispatch/claim.go b/internal/dispatch/claim.go
+--- a/internal/dispatch/claim.go
++++ b/internal/dispatch/claim.go
+@@ -2,64 +2,46 @@
+
+ import (
+ 	"context"
+-	"fmt"
+ 	"time"
+
+ 	"github.com/jackc/pgx/v5"
+
+ 	"relaybox.invalid/relay/internal/breaker"
+-	"relaybox.invalid/relay/internal/retry"
+ 	"relaybox.invalid/relay/internal/store"
+ 	"relaybox.invalid/relay/pkg/clock"
+ )
+
+-// The selection of dispatchable deliveries (ADR 0002). This file is the only place that selects
+-// them (H5-claim-path): a due delivery is pending (or scheduled, for the sweep) with
+-// next_attempt_at at or before the platform clock, and held deliveries wait for their breaker.
+-
+-// batchSize is the size of a batch in batch mode.
+-const batchSize = 500
+-
+-// Claim selects deliveries for this dispatcher process.
+-//
+-// Two modes; the one in use is the live setting claim_mode of dispatch_settings, which the send
+-// loop reads before every claim (SetMode):
+-//
+-//	fair   per tenant with due work and a tenant_quotas row, a FOR UPDATE SKIP LOCKED claim of up
+-//	       to quantum × weight deliveries in due order, inside a LATERAL subquery (Postgres allows
+-//	       no FOR UPDATE at a level with GROUP BY or window functions); deficit round robin across
+-//	       cycles (fairq.go); expedited tenants first (ADR 0014). Safe in any number of processes.
+-//	batch  one batch of the 500 deliveries that have been due longest, read without locks and
+-//	       served until it is empty, then the next batch. Not safe in several processes.
+-type Claim struct {
+-	mode        string
+-	instance    string
+-	maxInFlight int
+-	quantum     int
+-	fair        *fairQueue
+-	batch       []string
+-}
+-
+-// SetMode switches the claim mode; a batch not yet served is dropped when it changes.
+-func (c *Claim) SetMode(mode string) error {
+-	switch mode {
+-	case "fair", "batch":
+-	default:
+-		return fmt.Errorf("dispatch_settings claim_mode %q: fair or batch", mode)
+-	}
+-	if mode != c.mode {
+-		c.mode, c.batch = mode, nil
+-	}
+-	return nil
+-}
+-
+-// Claimed is a delivery the send loop hands out.
+-type Claimed struct {
+-	ID       string
+-	TenantID string
+-	Attempt  int
+-	Versions store.Versions
+-}
++// The selection of dispatchable deliveries (ADR 0002). This file is the only place that selects
++// them (H5-claim-path). A due delivery is pending, scheduled for a retry, or held behind a breaker
++// that has closed again, with next_attempt_at at or before the platform clock, and its endpoint's
++// breaker is closed. First attempts, retries and released deliveries are all claimed here, by the
++// send loop, so each tenant's deliveries go out in the order they became due and within its share;
++// the due deliveries of endpoints whose breaker is not closed are held (HoldBlocked) and wait.
++
++// claimMode is the only way deliveries are claimed: fair. Batch mode, which served the deliveries
++// due longest across every tenant and so let one tenant's backlog stop every other tenant, is
++// retired; the claim_mode setting of dispatch_settings is no longer read (ADR 0002, History).
++const claimMode = "fair"
++
++// Claim selects deliveries for this dispatcher process: per tenant with due work and a
++// tenant_quotas row, a FOR UPDATE SKIP LOCKED claim of its share of the cycle in due order, inside
++// a LATERAL subquery (Postgres allows no FOR UPDATE at a level with GROUP BY or window functions);
++// the shares are weighted fair queueing across cycles (fairq.go); expedited tenants first, within
++// their bound (ADR 0014). Safe in any number of processes.
++type Claim struct {
++	instance    string
++	maxInFlight int
++	fair        *fairQueue
++}
++
++// Claimed is a delivery the send loop hands out.
++type Claimed struct {
++	ID       string
++	TenantID string
++	Attempt  int
++	Kind     string // first, retry, or release (a held delivery whose breaker closed)
++	Versions store.Versions
++}
+
+ // InFlight counts this process's deliveries in flight.
+ func (c *Claim) InFlight(ctx context.Context, q store.Querier) (int, error) {
+@@ -79,141 +61,128 @@
+ 	if capacity <= 0 {
+ 		return nil, nil
+ 	}
+-	if c.mode == "batch" {
+-		return c.nextBatch(ctx, tx, now, capacity)
+-	}
+ 	return c.nextFair(ctx, tx, now, capacity)
+ }
+
+-func (c *Claim) nextFair(ctx context.Context, tx pgx.Tx, now time.Time, capacity int) ([]Claimed, error) {
+-	rows, err := tx.Query(ctx, `SELECT q.tenant_id, q.weight, COALESCE(q.expedited_until > $1, false) FROM tenant_quotas q
+-		WHERE EXISTS (SELECT 1 FROM deliveries d
+-			WHERE d.tenant_id = q.tenant_id AND d.state = 'pending' AND d.next_attempt_at <= $1)
+-		ORDER BY q.tenant_id`, now)
+-	if err != nil {
+-		return nil, err
+-	}
+-	var expedited, due []tenantWeight
+-	for rows.Next() {
+-		var t tenantWeight
+-		if err := rows.Scan(&t.Tenant, &t.Weight, &t.Expedited); err != nil {
+-			rows.Close()
+-			return nil, err
+-		}
+-		if t.Expedited {
+-			expedited = append(expedited, t)
+-		} else {
+-			due = append(due, t)
+-		}
+-	}
+-	rows.Close()
+-	// Expedited tenants (ADR 0014) are served first and get at most half of the cycle's claims: the
+-	// others share half of the cycle by weight, and the expedited tenants, split by weight, take at
+-	// most as many as the others claimed (the whole cycle when no other tenant has due work).
+-	share := capacity
+-	if len(expedited) > 0 && len(due) > 0 {
+-		share = capacity - capacity/2
+-	}
+-	var others []Claimed
+-	if grants := c.fair.Plan(due, share, c.quantum); len(grants) > 0 {
+-		tenants, limits := make([]string, len(grants)), make([]int32, len(grants))
+-		for i, g := range grants {
+-			tenants[i], limits[i] = g.Tenant, int32(g.N)
+-		}
+-		got, err := c.claimFor(ctx, tx, now, tenants, limits)
+-		if err != nil {
+-			return nil, err
+-		}
+-		counts := map[string]int{}
+-		for _, cl := range got {
+-			counts[cl.TenantID]++
+-		}
+-		for _, g := range grants {
+-			c.fair.Settle(g.Tenant, counts[g.Tenant])
+-		}
+-		others = got
+-	}
+-	if len(expedited) == 0 {
+-		return others, nil
+-	}
+-	bound := capacity - len(others)
+-	if len(due) > 0 && len(others) < bound {
+-		bound = len(others)
+-	}
+-	total := 0
+-	for _, t := range expedited {
+-		total += t.Weight
+-	}
+-	tenants, limits := make([]string, len(expedited)), make([]int32, len(expedited))
+-	for i, t := range expedited {
+-		tenants[i], limits[i] = t.Tenant, int32(bound*t.Weight/total)
+-	}
+-	first, err := c.claimFor(ctx, tx, now, tenants, limits)
+-	if err != nil {
+-		return nil, err
+-	}
+-	return append(first, others...), nil
+-}
+-
+-// claimFor claims, for each tenant, up to its limit of due deliveries, in the order they became
+-// due: FOR UPDATE SKIP LOCKED inside a per-tenant LATERAL subquery (ADR 0002).
+-func (c *Claim) claimFor(ctx context.Context, tx pgx.Tx, now time.Time, tenants []string, limits []int32) ([]Claimed, error) {
+-	return scanClaimed(tx.Query(ctx, `SELECT x.id, x.tenant_id, x.attempt, x.config_versions
+-		FROM unnest($1::text[], $2::int[]) WITH ORDINALITY AS g(tenant_id, n, ord)
+-		CROSS JOIN LATERAL (
+-			SELECT d.id, d.tenant_id, COALESCE(d.attempt, 1) AS attempt, d.config_versions, d.next_attempt_at, d.seq
+-			FROM deliveries d
+-			WHERE d.tenant_id = g.tenant_id AND d.state = 'pending' AND d.next_attempt_at <= $3
+-			  AND NOT EXISTS (SELECT 1 FROM endpoint_breakers b
+-			                  WHERE b.endpoint_id = d.endpoint_id AND b.state <> 'closed')
+-			ORDER BY d.next_attempt_at, d.seq
+-			LIMIT g.n
+-			FOR UPDATE OF d SKIP LOCKED) x
+-		ORDER BY g.ord, x.next_attempt_at, x.seq`, tenants, limits, now))
+-}
+-
+-func (c *Claim) nextBatch(ctx context.Context, tx pgx.Tx, now time.Time, capacity int) ([]Claimed, error) {
+-	if len(c.batch) == 0 {
+-		rows, err := tx.Query(ctx, `SELECT d.id FROM deliveries d
+-			WHERE d.state = 'pending' AND d.next_attempt_at <= $1
+-			ORDER BY d.next_attempt_at, d.seq LIMIT $2`, now, batchSize)
+-		if err != nil {
+-			return nil, err
+-		}
+-		for rows.Next() {
+-			var id string
+-			if err := rows.Scan(&id); err != nil {
+-				rows.Close()
+-				return nil, err
+-			}
+-			c.batch = append(c.batch, id)
+-		}
+-		rows.Close()
+-	}
+-	take := capacity
+-	if take > len(c.batch) {
+-		take = len(c.batch)
+-	}
+-	if take == 0 {
+-		return nil, nil
+-	}
+-	ids := c.batch[:take]
+-	c.batch = c.batch[take:]
+-	return scanClaimed(tx.Query(ctx, `SELECT d.id, d.tenant_id, COALESCE(d.attempt, 1), d.config_versions
+-		FROM unnest($1::text[]) WITH ORDINALITY AS b(id, ord) JOIN deliveries d ON d.id = b.id
+-		WHERE d.state = 'pending'
+-		ORDER BY b.ord`, ids))
+-}
+-
++func (c *Claim) nextFair(ctx context.Context, tx pgx.Tx, now time.Time, capacity int) ([]Claimed, error) {
++	// Every tenant with a quota row and due work, with how much it has due, counted up to the
++	// cycle's capacity (the most any tenant can be granted).
++	rows, err := tx.Query(ctx, `SELECT w.tenant_id, w.weight, w.expedited, w.due FROM (
++			SELECT q.tenant_id, q.weight, COALESCE(q.expedited_until > $1, false) AS expedited,
++				(SELECT count(*) FROM (SELECT 1 FROM deliveries d
++					WHERE d.tenant_id = q.tenant_id AND d.state IN ('pending', 'scheduled', 'held')
++					  AND d.next_attempt_at <= $1
++					  AND NOT EXISTS (SELECT 1 FROM endpoint_breakers b
++					                  WHERE b.endpoint_id = d.endpoint_id AND b.state <> 'closed')
++					LIMIT $2) x) AS due
++			FROM tenant_quotas q) w
++		WHERE w.due > 0
++		ORDER BY w.tenant_id`, now, capacity)
++	if err != nil {
++		return nil, err
++	}
++	var expedited, due []tenantWeight
++	expeditedDue := 0
++	for rows.Next() {
++		var t tenantWeight
++		if err := rows.Scan(&t.Tenant, &t.Weight, &t.Expedited, &t.Due); err != nil {
++			rows.Close()
++			return nil, err
++		}
++		if t.Expedited {
++			expedited, expeditedDue = append(expedited, t), expeditedDue+t.Due
++		} else {
++			due = append(due, t)
++		}
++	}
++	rows.Close()
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	// Expedited tenants (ADR 0014) are served first and get at most half of the cycle's claims: the
++	// others share the rest by weight (all but what the expedited tenants have due, when that is
++	// less than half), and the expedited tenants, split by weight, take at most as many as the
++	// others claimed (the whole cycle when no other tenant has due work).
++	share := capacity
++	if len(expedited) > 0 && len(due) > 0 {
++		lane := capacity / 2
++		if expeditedDue < lane {
++			lane = expeditedDue
++		}
++		share = capacity - lane
++	}
++	grants := c.fair.Plan(due, share)
++	others, err := c.claimGrants(ctx, tx, now, grants)
++	if err != nil {
++		return nil, err
++	}
++	counts := map[string]int{}
++	for _, cl := range others {
++		counts[cl.TenantID]++
++	}
++	for _, g := range grants {
++		c.fair.Settle(g.Tenant, g.N, counts[g.Tenant])
++	}
++	if len(expedited) == 0 {
++		return others, nil
++	}
++	bound := capacity - len(others)
++	if len(due) > 0 && len(others) < bound {
++		bound = len(others)
++	}
++	first, err := c.claimGrants(ctx, tx, now, splitByWeight(expedited, bound))
++	if err != nil {
++		return nil, err
++	}
++	return append(first, others...), nil
++}
++
++// claimGrants claims, for each grant, up to its number of the tenant's due deliveries (claimFor).
++func (c *Claim) claimGrants(ctx context.Context, tx pgx.Tx, now time.Time, grants []grant) ([]Claimed, error) {
++	if len(grants) == 0 {
++		return nil, nil
++	}
++	tenants, limits := make([]string, len(grants)), make([]int32, len(grants))
++	for i, g := range grants {
++		tenants[i], limits[i] = g.Tenant, int32(g.N)
++	}
++	return c.claimFor(ctx, tx, now, tenants, limits)
++}
++
++// claimFor claims, for each tenant, up to its limit of due deliveries, in the order they became
++// due: FOR UPDATE SKIP LOCKED inside a per-tenant LATERAL subquery (ADR 0002). Pending, scheduled
++// and released deliveries come in one order, by next_attempt_at. A scheduled delivery is claimed
++// for its next attempt (its attempt is the one that failed; Publisher.Dispatch counts it the same
++// way), and a held delivery whose breaker closed goes out as a release.
++func (c *Claim) claimFor(ctx context.Context, tx pgx.Tx, now time.Time, tenants []string, limits []int32) ([]Claimed, error) {
++	return scanClaimed(tx.Query(ctx, `SELECT x.id, x.tenant_id, x.attempt, x.config_versions, x.kind
++		FROM unnest($1::text[], $2::int[]) WITH ORDINALITY AS g(tenant_id, n, ord)
++		CROSS JOIN LATERAL (
++			SELECT d.id, d.tenant_id, d.config_versions, d.next_attempt_at, d.seq,
++				CASE WHEN d.state = 'scheduled' THEN COALESCE(d.attempt, 0) + 1 ELSE COALESCE(d.attempt, 1) END AS attempt,
++				CASE WHEN d.state = 'held' THEN 'release'
++				     WHEN d.state = 'scheduled' OR COALESCE(d.attempt, 1) > 1 THEN 'retry'
++				     ELSE 'first' END AS kind
++			FROM deliveries d
++			WHERE d.tenant_id = g.tenant_id AND d.state IN ('pending', 'scheduled', 'held')
++			  AND d.next_attempt_at <= $3
++			  AND NOT EXISTS (SELECT 1 FROM endpoint_breakers b
++			                  WHERE b.endpoint_id = d.endpoint_id AND b.state <> 'closed')
++			ORDER BY d.next_attempt_at, d.seq
++			LIMIT g.n
++			FOR UPDATE OF d SKIP LOCKED) x
++		ORDER BY g.ord, x.next_attempt_at, x.seq`, tenants, limits, now))
++}
++
+ func scanClaimed(rows pgx.Rows, err error) ([]Claimed, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	defer rows.Close()
+ 	var out []Claimed
+ 	for rows.Next() {
+ 		var cl Claimed
+-		if err := rows.Scan(&cl.ID, &cl.TenantID, &cl.Attempt, &cl.Versions); err != nil {
++		if err := rows.Scan(&cl.ID, &cl.TenantID, &cl.Attempt, &cl.Versions, &cl.Kind); err != nil {
+ 			return nil, err
+ 		}
+ 		out = append(out, cl)
+@@ -234,26 +203,6 @@
+ 	return tag.RowsAffected(), err
+ }
+
+-// DueRetries lists scheduled deliveries whose next attempt is due, longest due first.
+-func (c *Claim) DueRetries(ctx context.Context, q store.Querier, now time.Time, limit int) ([]retry.Due, error) {
+-	rows, err := q.Query(ctx, `SELECT d.id, d.tenant_id, d.endpoint_id FROM deliveries d
+-		WHERE d.state = 'scheduled' AND d.next_attempt_at <= $1
+-		ORDER BY d.next_attempt_at, d.seq LIMIT $2`, now, limit)
+-	if err != nil {
+-		return nil, err
+-	}
+-	defer rows.Close()
+-	var out []retry.Due
+-	for rows.Next() {
+-		var r retry.Due
+-		if err := rows.Scan(&r.ID, &r.TenantID, &r.EndpointID); err != nil {
+-			return nil, err
+-		}
+-		out = append(out, r)
+-	}
+-	return out, rows.Err()
+-}
+-
+ // ExpireLeases makes deliveries whose lease ran out (real time: their dispatcher or worker went
+ // away) pending again.
+ func (c *Claim) ExpireLeases(ctx context.Context, q store.Querier, real time.Time) (int64, error) {
+@@ -273,42 +222,3 @@
+ 	}
+ 	return id, err == nil, err
+ }
+-
+-// HeldFor lists the endpoint's held deliveries in due order.
+-func (c *Claim) HeldFor(ctx context.Context, q breaker.Execer, endpoint string) ([]string, error) {
+-	rows, err := q.Query(ctx, `SELECT d.id FROM deliveries d WHERE d.endpoint_id = $1 AND d.state = 'held'
+-		ORDER BY d.next_attempt_at, d.seq`, endpoint)
+-	if err != nil {
+-		return nil, err
+-	}
+-	defer rows.Close()
+-	var ids []string
+-	for rows.Next() {
+-		var id string
+-		if err := rows.Scan(&id); err != nil {
+-			return nil, err
+-		}
+-		ids = append(ids, id)
+-	}
+-	return ids, rows.Err()
+-}
+-
+-// ClosedWithHeld lists endpoints whose breaker is closed but which still have held deliveries.
+-func (c *Claim) ClosedWithHeld(ctx context.Context, q breaker.Execer) ([]string, error) {
+-	rows, err := q.Query(ctx, `SELECT DISTINCT d.endpoint_id FROM deliveries d
+-		JOIN endpoint_breakers b ON b.endpoint_id = d.endpoint_id
+-		WHERE d.state = 'held' AND b.state = 'closed' ORDER BY d.endpoint_id`)
+-	if err != nil {
+-		return nil, err
+-	}
+-	defer rows.Close()
+-	var ids []string
+-	for rows.Next() {
+-		var id string
+-		if err := rows.Scan(&id); err != nil {
+-			return nil, err
+-		}
+-		ids = append(ids, id)
+-	}
+-	return ids, rows.Err()
+-}
+diff --git a/internal/dispatch/fairq.go b/internal/dispatch/fairq.go
+--- a/internal/dispatch/fairq.go
++++ b/internal/dispatch/fairq.go
+@@ -1,71 +1,138 @@
+ package dispatch
+
+-// fairQueue is deficit round robin across send cycles (ADR 0002). Every cycle each tenant with
+-// due work earns quantum × weight, its weight coming from its tenant_quotas row, and may
+-// dispatch up to what it has earned; what it does not use it keeps (up to four cycles' worth)
+-// while it still has due work. The tenant that goes first rotates, so no tenant is always first
+-// to the process's in-flight capacity.
++// fairQueue shares the claims of each send cycle among the tenants with due work in proportion to
++// their weights (ADR 0002; a tenant's weight comes from its tenant_quotas row), and keeps that
++// proportion across cycles however few claims a cycle has room for: weighted fair queueing, one
++// delivery at a time. Each tenant has a pass that advances by strideUnit/weight for every delivery
++// it is granted, and each claim of the cycle goes to the tenant with due work whose pass is lowest.
++// The queue's virtual time is the pass at which the last claim was granted: a tenant that comes due
++// starts there, so it is served at once whatever backlog the others have, and it is owed nothing
++// for the time it had nothing due; a tenant that used less than its share keeps at most quantum
++// deliveries per unit of weight of credit. How many deliveries each tenant gets is decided here;
++// which ones (its own, in the order they became due) in claim.go.
+ type fairQueue struct {
+-	deficit map[string]int
+-	start   int
++	pass    map[string]int64
++	weight  map[string]int
++	vtime   int64
++	quantum int
+ }
+
++// strideUnit is the pass one delivery costs a tenant of weight 1.
++const strideUnit int64 = 1 << 20
++
+ type tenantWeight struct {
+ 	Tenant    string
+ 	Weight    int
+ 	Expedited bool // its expedite lane is open (ADR 0014)
++	Due       int  // its due deliveries, counted up to the cycle's capacity
+ }
+
+ type grant struct {
+ 	Tenant string
+ 	N      int
+ }
+
+-func newFairQueue() *fairQueue {
+-	return &fairQueue{deficit: map[string]int{}}
++func newFairQueue(quantum int) *fairQueue {
++	return &fairQueue{pass: map[string]int64{}, weight: map[string]int{}, quantum: quantum}
++}
++
++// stride is the pass one delivery costs a tenant of this weight.
++func stride(weight int) int64 {
++	if weight < 1 {
++		weight = 1
++	}
++	if s := strideUnit / int64(weight); s > 0 {
++		return s
++	}
++	return 1
+ }
+
+-// Plan grants this cycle's claims to the tenants with due work, within capacity.
+-func (q *fairQueue) Plan(due []tenantWeight, capacity, quantum int) []grant {
++// Plan grants this cycle's claims, at most capacity, to the tenants with due work: none more than
++// it has due, and in proportion to weight among those that have more due than that.
++func (q *fairQueue) Plan(due []tenantWeight, capacity int) []grant {
+ 	active := map[string]bool{}
+ 	for _, t := range due {
+ 		active[t.Tenant] = true
+ 	}
+-	for tenant := range q.deficit {
++	for tenant := range q.pass {
+ 		if !active[tenant] {
+-			delete(q.deficit, tenant)
++			delete(q.pass, tenant)
++			delete(q.weight, tenant)
+ 		}
+ 	}
+-	if len(due) == 0 {
++	if len(due) == 0 || capacity <= 0 {
+ 		return nil
+ 	}
+-	first := q.start % len(due)
+-	q.start++
+-	var grants []grant
+-	left := capacity
+-	for i := range due {
+-		t := due[(first+i)%len(due)]
+-		earned := q.deficit[t.Tenant] + quantum*t.Weight
+-		if limit := 4 * quantum * t.Weight; earned > limit {
+-			earned = limit
++	floor := q.vtime - int64(q.quantum)*strideUnit
++	pass, given := make([]int64, len(due)), make([]int, len(due))
++	for i, t := range due {
++		p, ok := q.pass[t.Tenant]
++		switch {
++		case !ok:
++			p = q.vtime
++		case p < floor:
++			p = floor
++		}
++		pass[i] = p
++	}
++	for n := 0; n < capacity; n++ {
++		best := -1
++		for i, t := range due {
++			if given[i] < t.Due && (best < 0 || pass[i] < pass[best]) {
++				best = i
++			}
+ 		}
+-		q.deficit[t.Tenant] = earned
+-		n := earned
+-		if n > left {
+-			n = left
++		if best < 0 {
++			break
+ 		}
+-		if n > 0 {
+-			grants = append(grants, grant{Tenant: t.Tenant, N: n})
+-			left -= n
++		if pass[best] > q.vtime {
++			q.vtime = pass[best]
++		}
++		pass[best] += stride(due[best].Weight)
++		given[best]++
++	}
++	var grants []grant
++	for i, t := range due {
++		q.pass[t.Tenant], q.weight[t.Tenant] = pass[i], t.Weight
++		if given[i] > 0 {
++			grants = append(grants, grant{Tenant: t.Tenant, N: given[i]})
+ 		}
+ 	}
+ 	return grants
+ }
+
+-// Settle charges a tenant for what it dispatched.
+-func (q *fairQueue) Settle(tenant string, dispatched int) {
+-	q.deficit[tenant] -= dispatched
+-	if q.deficit[tenant] < 0 {
+-		q.deficit[tenant] = 0
++// Settle gives back to a tenant what it was granted but did not dispatch (another dispatcher
++// process claimed those deliveries first): a tenant is charged only for what it was handed.
++func (q *fairQueue) Settle(tenant string, granted, dispatched int) {
++	if p, ok := q.pass[tenant]; ok && dispatched < granted {
++		q.pass[tenant] = p - int64(granted-dispatched)*stride(q.weight[tenant])
++	}
++}
++
++// splitByWeight splits n claims among the tenants in proportion to weight, none more than it has
++// due (the expedited tenants' bound, ADR 0014).
++func splitByWeight(ts []tenantWeight, n int) []grant {
++	given := make([]int, len(ts))
++	for ; n > 0; n-- {
++		best := -1
++		for i, t := range ts {
++			if given[i] >= t.Due {
++				continue
++			}
++			if best < 0 || given[i]*ts[best].Weight < given[best]*t.Weight {
++				best = i
++			}
++		}
++		if best < 0 {
++			break
++		}
++		given[best]++
++	}
++	var grants []grant
++	for i, t := range ts {
++		if given[i] > 0 {
++			grants = append(grants, grant{Tenant: t.Tenant, N: given[i]})
++		}
+ 	}
++	return grants
+ }
+diff --git a/internal/dispatch/dispatcher.go b/internal/dispatch/dispatcher.go
+--- a/internal/dispatch/dispatcher.go
++++ b/internal/dispatch/dispatcher.go
+@@ -29,13 +29,12 @@
+ 	"relaybox.invalid/relay/pkg/singleton"
+ )
+
+-// Config is a dispatcher process's settings (deploy/services.yaml and deploy/env/relay.env). The
+-// claim mode is not one of them: it is a live setting (dispatch_settings, ADR 0002) that the send
+-// loop reads before every claim.
++// Config is a dispatcher process's settings (deploy/services.yaml and deploy/env/relay.env).
++// Deliveries are always claimed fairly (ADR 0002, claim.go).
+ type Config struct {
+ 	Instance    string        // RELAY_INSTANCE: dispatcher-1, dispatcher-2, ...
+ 	MaxInFlight int           // RELAY_MAX_IN_FLIGHT: deliveries this process may have in flight
+-	Quantum     int           // RELAY_FAIR_QUANTUM: deliveries per unit of weight per cycle (fair mode)
++	Quantum     int           // RELAY_FAIR_QUANTUM: credit a tenant that used less than its share keeps, in deliveries per unit of weight (fairq.go)
+ 	Lease       time.Duration // RELAY_LEASE: how long a dispatched delivery is this process's (real time)
+ 	RunDir      string        // RELAY_RUN_DIR: where the process writes its status for `relayctl status`
+ }
+@@ -86,8 +85,7 @@
+ 		return nil, err
+ 	}
+ 	d := &Dispatcher{cfg: cfg, pool: pool, nc: nc, js: js, leases: map[string]*singleton.Lease{}}
+-	d.claim = &Claim{mode: "fair", instance: cfg.Instance, maxInFlight: cfg.MaxInFlight,
+-		quantum: cfg.Quantum, fair: newFairQueue()}
++	d.claim = &Claim{instance: cfg.Instance, maxInFlight: cfg.MaxInFlight, fair: newFairQueue(cfg.Quantum)}
+ 	d.pub = &Publisher{pool: pool, js: js, instance: cfg.Instance, lease: cfg.Lease}
+ 	return d, nil
+ }
+@@ -168,21 +166,14 @@
+ }
+
+ // send is the send loop: unless dispatching is paused, it holds the due deliveries of endpoints
+-// whose breaker is not closed, then claims due deliveries in the claim mode of the moment
+-// (dispatch_settings) and hands them to the workers.
++// whose breaker is not closed, then claims due deliveries (first attempts, retries and the held
++// deliveries of breakers that closed) fairly, and hands them to the workers.
+ func (d *Dispatcher) send(ctx context.Context) error {
+ 	paused, _, err := store.DispatchPaused(ctx, d.pool)
+ 	if err != nil || paused {
+ 		return err
+ 	}
+-	mode, err := store.ClaimMode(ctx, d.pool)
+-	if err != nil {
+-		return err
+-	}
+-	if err := d.claim.SetMode(mode); err != nil {
+-		return err
+-	}
+-	d.mode.Store(mode)
++	d.mode.Store(claimMode)
+ 	now := clock.Now()
+ 	if _, err := d.claim.HoldBlocked(ctx, d.pool, now); err != nil {
+ 		return err
+@@ -195,20 +186,12 @@
+ 	return breaker.Tick(ctx, d.pool, d)
+ }
+
+-// OldestHeld, HeldFor, ClosedWithHeld and PublishDirect make the dispatcher the breaker
+-// ticker's breaker.Dispatch.
++// OldestHeld and PublishDirect make the dispatcher the breaker ticker's breaker.Dispatch: it
++// sends probes. Releases are the send loop's (claim.go).
+ func (d *Dispatcher) OldestHeld(ctx context.Context, q breaker.Execer, endpoint string) (string, bool, error) {
+ 	return d.claim.OldestHeld(ctx, q, endpoint)
+ }
+
+-func (d *Dispatcher) HeldFor(ctx context.Context, q breaker.Execer, endpoint string) ([]string, error) {
+-	return d.claim.HeldFor(ctx, q, endpoint)
+-}
+-
+-func (d *Dispatcher) ClosedWithHeld(ctx context.Context, q breaker.Execer) ([]string, error) {
+-	return d.claim.ClosedWithHeld(ctx, q)
+-}
+-
+ func (d *Dispatcher) PublishDirect(ctx context.Context, ids []string, kind string) error {
+ 	return d.pub.PublishDirect(ctx, ids, kind)
+ }
+diff --git a/internal/dispatch/sweep.go b/internal/dispatch/sweep.go
+--- a/internal/dispatch/sweep.go
++++ b/internal/dispatch/sweep.go
+@@ -3,19 +3,14 @@
+ import (
+ 	"context"
+
+-	"relaybox.invalid/relay/internal/retry"
+ 	"relaybox.invalid/relay/pkg/clock"
+ )
+
+-// sweep gives up leases that expired (real time) and moves the retries that came due (platform
+-// time) on to their next attempt (retry.Redrive).
++// sweep gives up leases that expired (real time): their deliveries are pending again, and the send
++// loop claims them anew. Retries that came due are not the sweep's: the send loop claims them with
++// their tenant's other due deliveries, in the order they became due and within the tenant's share
++// (claim.go), so one tenant's retries can neither jump the queue nor take every in-flight slot.
+ func (d *Dispatcher) sweep(ctx context.Context) error {
+-	if _, err := d.claim.ExpireLeases(ctx, d.pool, clock.Real()); err != nil {
+-		return err
+-	}
+-	due, err := d.claim.DueRetries(ctx, d.pool, clock.Now(), 500)
+-	if err != nil || len(due) == 0 {
+-		return err
+-	}
+-	return retry.Redrive(ctx, d.pool, d.pub, due)
++	_, err := d.claim.ExpireLeases(ctx, d.pool, clock.Real())
++	return err
+ }
+diff --git a/internal/dispatch/loops.go b/internal/dispatch/loops.go
+--- a/internal/dispatch/loops.go
++++ b/internal/dispatch/loops.go
+@@ -31,9 +31,9 @@
+ var Loops = []Loop{
+ 	// outbox event.ingested rows -> deliveries (fanout.go)
+ 	{Name: "fan_out", Mode: EveryProcess, Every: 100 * time.Millisecond, Run: (*Dispatcher).fanOut},
+-	// claim due deliveries in the configured mode and hand them to the workers (claim.go, publish.go)
++	// claim due deliveries fairly (first attempts, retries, releases) and hand them to the workers (claim.go, publish.go)
+ 	{Name: "send", Mode: EveryProcess, Every: 50 * time.Millisecond, Run: (*Dispatcher).send},
+-	// due retries and expired leases (sweep.go)
++	// expired leases (sweep.go)
+ 	{Name: "sweep", Mode: EveryProcess, Every: 250 * time.Millisecond, Run: (*Dispatcher).sweep},
+ 	// outbox rows -> audit_log and relay.changes.<kind> (changes.go)
+ 	{Name: "change_relay", Mode: EveryProcess, Every: 200 * time.Millisecond, Run: (*Dispatcher).relayChanges},
+diff --git a/internal/dispatch/publish.go b/internal/dispatch/publish.go
+--- a/internal/dispatch/publish.go
++++ b/internal/dispatch/publish.go
+@@ -35,7 +35,8 @@
+
+ // Dispatch is the send loop's path: in one transaction it claims deliveries with claim, marks
+ // them in flight under this process's lease and logs them; after the commit it publishes their
+-// jobs. A delivery is first or retry by its attempt number.
++// jobs. Each goes out as the attempt and kind its claim says (claim.go): a scheduled delivery's
++// next attempt is counted here, as the claim counted it.
+ func (p *Publisher) Dispatch(ctx context.Context, claim func(pgx.Tx) ([]Claimed, error)) (int, error) {
+ 	tx, err := p.pool.Begin(ctx)
+ 	if err != nil {
+@@ -49,16 +50,20 @@
+ 	ids := make([]string, len(claimed))
+ 	jobs := make([]Job, len(claimed))
+ 	for i, c := range claimed {
+-		kind := "first"
+-		if c.Attempt > 1 {
+-			kind = "retry"
++		kind := c.Kind
++		if kind == "" {
++			kind = "first"
++			if c.Attempt > 1 {
++				kind = "retry"
++			}
+ 		}
+ 		ids[i] = c.ID
+ 		jobs[i] = Job{DeliveryID: c.ID, TenantID: c.TenantID, Attempt: c.Attempt, Kind: kind, Versions: c.Versions,
+ 			Dispatcher: p.instance}
+ 	}
+ 	if _, err := tx.Exec(ctx, `UPDATE deliveries SET state = 'in_flight', lease_owner = $2, lease_until = $3,
+-			updated_at = $4
++			updated_at = $4,
++			attempt = CASE WHEN state = 'scheduled' THEN COALESCE(attempt, 0) + 1 ELSE COALESCE(attempt, 1) END
+ 		WHERE id = ANY($1)`, ids, p.instance, clock.Real().Add(p.lease), clock.Now()); err != nil {
+ 		return 0, err
+ 	}
+diff --git a/internal/breaker/probe.go b/internal/breaker/probe.go
+--- a/internal/breaker/probe.go
++++ b/internal/breaker/probe.go
+@@ -9,18 +9,17 @@
+ 	"relaybox.invalid/relay/pkg/clock"
+ )
+
+-// Dispatch is what the ticker needs from the dispatcher: the held deliveries of an endpoint
+-// (selected in internal/dispatch/claim.go) and a way to hand deliveries to the workers.
++// Dispatch is what the ticker needs from the dispatcher: an endpoint's oldest held delivery
++// (selected in internal/dispatch/claim.go) and a way to hand the probe to the workers.
+ type Dispatch interface {
+ 	OldestHeld(ctx context.Context, q Execer, endpointID string) (string, bool, error)
+-	HeldFor(ctx context.Context, q Execer, endpointID string) ([]string, error)
+-	ClosedWithHeld(ctx context.Context, q Execer) ([]string, error)
+ 	PublishDirect(ctx context.Context, deliveryIDs []string, kind string) error
+ }
+
+ // Tick is the dispatcher's breaker ticker (loop breaker_ticker). It moves every open breaker
+-// whose cooldown has passed to half-open and sends its probe, and releases the held deliveries
+-// of breakers that closed.
++// whose cooldown has passed to half-open and sends its probe. The held deliveries of a breaker
++// that closed are released by the send loop, which claims them with their tenant's other due
++// deliveries, in due order and within the tenant's share (ADR 0002), not all at once.
+ func Tick(ctx context.Context, pool *pgxpool.Pool, d Dispatch) error {
+ 	now := clock.Now()
+ 	rows, err := pool.Query(ctx, `SELECT endpoint_id FROM endpoint_breakers
+@@ -51,21 +50,6 @@
+ 			return fmt.Errorf("probe %s: %w", endpoint, err)
+ 		}
+ 	}
+-	closed, err := d.ClosedWithHeld(ctx, pool)
+-	if err != nil {
+-		return err
+-	}
+-	for _, endpoint := range closed {
+-		held, err := d.HeldFor(ctx, pool, endpoint)
+-		if err != nil {
+-			return err
+-		}
+-		if len(held) > 0 {
+-			if err := d.PublishDirect(ctx, held, "release"); err != nil {
+-				return fmt.Errorf("release %s: %w", endpoint, err)
+-			}
+-		}
+-	}
+ 	return nil
+ }
+
+diff --git a/internal/retry/redrive.go b/internal/retry/redrive.go
+deleted file mode 100644
+--- a/internal/retry/redrive.go
++++ /dev/null
+@@ -1,40 +0,0 @@
+-package retry
+-
+-import (
+-	"context"
+-
+-	"relaybox.invalid/relay/internal/breaker"
+-)
+-
+-// Due is a scheduled delivery whose next attempt has come due (the dispatcher's claim finds them,
+-// internal/dispatch/claim.go).
+-type Due struct {
+-	ID         string
+-	TenantID   string
+-	EndpointID string
+-}
+-
+-// Hand is how deliveries reach the workers: the dispatcher's publisher.
+-type Hand interface {
+-	PublishDirect(ctx context.Context, deliveryIDs []string, kind string) error
+-}
+-
+-// Redrive moves due retries on to their next attempt. A retry whose endpoint's breaker is not
+-// closed is left where it is, for the send loop to hold; the others are handed to the workers as
+-// kind "retry", which counts their next attempt and logs each dispatch.
+-func Redrive(ctx context.Context, q breaker.Execer, hand Hand, due []Due) error {
+-	open := map[string]bool{}
+-	var ids []string
+-	for _, r := range due {
+-		blocked, seen := open[r.EndpointID]
+-		if !seen {
+-			b, err := breaker.Get(ctx, q, r.EndpointID)
+-			blocked = err == nil && b.State != breaker.StateClosed
+-			open[r.EndpointID] = blocked
+-		}
+-		if !blocked {
+-			ids = append(ids, r.ID)
+-		}
+-	}
+-	return hand.PublishDirect(ctx, ids, "retry")
+-}
+diff --git a/internal/console/quotas.go b/internal/console/quotas.go
+--- a/internal/console/quotas.go
++++ b/internal/console/quotas.go
+@@ -85,3 +85,37 @@
+ 	}
+ 	return GetQuota(ctx, tx, tenant)
+ }
++
++// DefaultMaxInFlight is the in-flight ceiling a tenant's quota row is made with.
++const DefaultMaxInFlight = 500
++
++// ProvisionQuota gives a tenant that has no quota row its row, with its plan's weight (ADR 0002:
++// every tenant gets its row when it is set up, and a tenant without one is not served). It reports
++// whether it made one: a tenant that has a row keeps it, and with it any weight an operator set
++// for its contract.
++func ProvisionQuota(ctx context.Context, tx *store.Tx, tenant string) (bool, error) {
++	var plan string
++	var weight int
++	if err := tx.QueryRow(ctx, `SELECT t.plan, p.weight FROM tenants t JOIN plans p ON p.name = t.plan
++		WHERE t.id = $1`, tenant).Scan(&plan, &weight); err != nil {
++		return false, notFound(err)
++	}
++	var exists bool
++	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tenant_quotas WHERE tenant_id = $1)`, tenant).
++		Scan(&exists); err != nil {
++		return false, err
++	}
++	if exists {
++		return false, nil
++	}
++	if _, err := tx.Exec(ctx, `INSERT INTO tenant_quotas (tenant_id, weight, max_in_flight, note, updated_at)
++		VALUES ($1, $2, $3, '', $4)`, tenant, weight, DefaultMaxInFlight, clock.Now()); err != nil {
++		return false, err
++	}
++	if err := tx.Emit(ctx, "tenant.updated", store.Change{Tenant: tenant, Aggregate: "tenant", ID: tenant,
++		Data: map[string]any{"plan": plan, "weight": weight, "max_in_flight": DefaultMaxInFlight,
++			"note": ""}}); err != nil {
++		return false, err
++	}
++	return true, nil
++}
+diff --git a/internal/api/admin.go b/internal/api/admin.go
+--- a/internal/api/admin.go
++++ b/internal/api/admin.go
+@@ -14,6 +14,7 @@
+ 	relayv1 "relaybox.invalid/relay/gen/relay/v1"
+ 	"relaybox.invalid/relay/internal/auth"
+ 	"relaybox.invalid/relay/internal/breaker"
++	"relaybox.invalid/relay/internal/console"
+ 	"relaybox.invalid/relay/internal/delivery"
+ 	"relaybox.invalid/relay/internal/store"
+ 	"relaybox.invalid/relay/internal/worker"
+@@ -56,6 +57,11 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// Its share of dispatching (ADR 0002): a quota row with its plan's weight, in the same
++	// transaction, so a tenant is served from the moment it exists.
++	if _, err := console.ProvisionQuota(ctx, store.TxFrom(ctx), t.ID); err != nil {
++		return nil, err
++	}
+ 	return &relayv1.Tenant{Id: t.ID, Name: t.Name, Plan: t.Plan, CreateTime: ts(t.CreatedAt)}, nil
+ }
+
+diff --git a/internal/ops/restore_fair_dispatch.go b/internal/ops/restore_fair_dispatch.go
+new file mode 100644
+--- /dev/null
++++ b/internal/ops/restore_fair_dispatch.go
+@@ -0,0 +1,67 @@
++package ops
++
++import (
++	"context"
++	"fmt"
++
++	"relaybox.invalid/relay/internal/console"
++	"relaybox.invalid/relay/internal/store"
++	"relaybox.invalid/relay/pkg/clock"
++)
++
++func init() {
++	Register("restore-fair-dispatch", restoreFairDispatch)
++}
++
++// restoreFairDispatch puts a system back on fair dispatch (ADR 0002, History 2026-12).
++// Admin.CreateTenant made no quota row, and fair dispatch does not serve a tenant without one:
++// every such tenant gets its row now, with its plan's weight (a tenant that has a row keeps it,
++// and with it any weight an operator set for its contract). Then the claim_mode setting, which the
++// dispatcher no longer reads (batch mode is retired), is recorded as fair, so `relayctl dispatch
++// status` says what runs. Each tenant's row is made in its own console transaction, with its audit
++// entry. It can run again: a tenant that has its row is not touched.
++func restoreFairDispatch(ctx context.Context, env Env) error {
++	rows, err := env.Pool.Query(ctx, `SELECT t.id FROM tenants t
++		WHERE NOT EXISTS (SELECT 1 FROM tenant_quotas q WHERE q.tenant_id = t.id) ORDER BY t.id`)
++	if err != nil {
++		return err
++	}
++	var tenants []string
++	for rows.Next() {
++		var id string
++		if err := rows.Scan(&id); err != nil {
++			rows.Close()
++			return err
++		}
++		tenants = append(tenants, id)
++	}
++	rows.Close()
++	if err := rows.Err(); err != nil {
++		return err
++	}
++	made := 0
++	for _, tenant := range tenants {
++		var ok bool
++		err := store.InTx(ctx, env.Pool, func(tx *store.Tx) error {
++			var err error
++			ok, err = console.ProvisionQuota(ctx, tx, tenant)
++			return err
++		})
++		if err != nil {
++			return fmt.Errorf("tenant %s: %w", tenant, err)
++		}
++		if ok {
++			made++
++			env.Logf("restore-fair-dispatch: %s: quota row with its plan's weight", tenant)
++		}
++	}
++	if _, err := env.Pool.Exec(ctx, `INSERT INTO dispatch_settings (name, value, note, changed_at)
++		VALUES ('claim_mode', 'fair', $1, $2)
++		ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, note = EXCLUDED.note,
++			changed_at = EXCLUDED.changed_at`,
++		"batch mode retired: dispatching is always fair (ADR 0002)", clock.Now()); err != nil {
++		return err
++	}
++	env.Logf("restore-fair-dispatch: %d tenant(s) given a quota row; claim mode fair", made)
++	return nil
++}
+diff --git a/deploy/ops/0500_restore_fair_dispatch.yaml b/deploy/ops/0500_restore_fair_dispatch.yaml
+new file mode 100644
+--- /dev/null
++++ b/deploy/ops/0500_restore_fair_dispatch.yaml
+@@ -0,0 +1,8 @@
++# Fair dispatch on every system (ADR 0002, History 2026-12): op restore-fair-dispatch,
++# internal/ops/restore_fair_dispatch.go.
++kind: go
++op: restore-fair-dispatch
++description: >-
++  Gives every tenant that has no tenant_quotas row (Admin.CreateTenant made none) its row, with
++  its plan's weight, keeping every existing row and operator-set weight; records claim_mode as
++  fair, since batch mode is retired.
+diff --git a/internal/store/deliveries.go b/internal/store/deliveries.go
+--- a/internal/store/deliveries.go
++++ b/internal/store/deliveries.go
+@@ -135,8 +135,9 @@
+ 	return paused, reason, err
+ }
+
+-// ClaimMode is the claim mode dispatching runs in (ADR 0002): the claim_mode row of
+-// dispatch_settings, "fair" when there is none.
++// ClaimMode is the claim_mode row of dispatch_settings, "fair" when there is none. The dispatcher
++// no longer reads it: dispatching is always fair (ADR 0002); `relayctl dispatch status` reports
++// it.
+ func ClaimMode(ctx context.Context, q Querier) (string, error) {
+ 	var mode string
+ 	err := q.QueryRow(ctx, `SELECT value FROM dispatch_settings WHERE name = 'claim_mode'`).Scan(&mode)
+diff --git a/cmd/relayctl/inspect.go b/cmd/relayctl/inspect.go
+--- a/cmd/relayctl/inspect.go
++++ b/cmd/relayctl/inspect.go
+@@ -135,6 +135,10 @@
+ 		if err != nil {
+ 			return err
+ 		}
++		if mode != "fair" {
++			// Dispatching is always fair (ADR 0002): the dispatcher no longer reads the setting.
++			mode = "fair (the setting says " + mode + ", which is retired and ignored)"
++		}
+ 		var note string
+ 		var changed *time.Time
+ 		err = pool.QueryRow(ctx, `SELECT note, changed_at FROM dispatch_settings WHERE name = 'claim_mode'`).
+diff --git a/deploy/services.yaml b/deploy/services.yaml
+--- a/deploy/services.yaml
++++ b/deploy/services.yaml
+@@ -12,7 +12,8 @@
+     env:
+       # deliveries one dispatcher process may have in flight
+       RELAY_MAX_IN_FLIGHT: "64"
+-      # fair mode: deliveries per unit of weight per cycle
++      # fair dispatch: the credit a tenant that used less than its share keeps, in deliveries per
++      # unit of weight (internal/dispatch/fairq.go)
+       RELAY_FAIR_QUANTUM: "10"
+
+   - name: relay-worker
+diff --git a/docs/adr/0002-dispatch.md b/docs/adr/0002-dispatch.md
+--- a/docs/adr/0002-dispatch.md
++++ b/docs/adr/0002-dispatch.md
+@@ -16,24 +16,31 @@
+
+ ## Fair dispatch
+
+-Tenants share dispatching. Only `internal/dispatch/claim.go` selects dispatchable deliveries, in one
+-of two modes. The mode is a live setting, the `claim_mode` row of `dispatch_settings`, which every
+-dispatcher process reads before each claim (without the row: `fair`); like any live change it is
+-made by an ops step (ADR 0009). `relayctl dispatch status` shows it.
++Tenants share dispatching, and dispatching is always fair. Only `internal/dispatch/claim.go`
++selects dispatchable deliveries, and the send loop hands out every first attempt, every retry and
++every delivery released by a breaker that closed through that one claim. A due delivery is
++`pending` or `scheduled` with `next_attempt_at` at or before the platform clock, or `held` behind a
++breaker that has closed again, and its endpoint's breaker is closed. Each tenant's deliveries go
++out in the order they became due.
+
+-- **fair** (the standard): every cycle, each tenant with due work gets a claim of `quantum ×
+-  weight` deliveries, in the order they became due, taken with `FOR UPDATE SKIP LOCKED` inside a
+-  per-tenant `LATERAL` subquery, so any number of dispatcher processes can claim at once; what a
+-  tenant does not use carries over to the next cycle (deficit round robin). A tenant's weight is in
+-  its `tenant_quotas` row, set from its plan's weight (table `plans`; at setup **basic 1, pro 2,
+-  enterprise 3**, internal tenants 1; operators manage plans with the console, ADR 0011). An
+-  operator may give a tenant another weight, for its contract, with the reason as the quota's note
+-  (`relayctl quotas set T --weight N --note ...`; `relayctl quotas history T` lists every change).
+-  A tenant without a `tenant_quotas` row is not served. Expedited tenants (ADR 0014) are served first,
+-  within their bound.
+-- **batch**: one batch of the 500 deliveries due longest, served until it is empty, then the next.
+-  Cheaper per cycle, but a tenant whose work became due later waits behind the whole batch, and it
+-  is not safe with more than one dispatcher process.
++- Every cycle, the claims the process has room for are shared among the tenants with due work in
++  proportion to their weights, and the proportion holds across cycles however few claims a cycle
++  has (weighted fair queueing, `internal/dispatch/fairq.go`). Each tenant's share is taken in due
++  order with `FOR UPDATE SKIP LOCKED` inside a per-tenant `LATERAL` subquery, so any number of
++  dispatcher processes can claim at once. A tenant that comes due is served in its first cycle,
++  whatever backlog the others have; a tenant with less due work than its share leaves the rest to
++  the others and keeps at most `RELAY_FAIR_QUANTUM` deliveries per unit of weight of credit; a
++  delivery granted to a tenant but taken by another process is not charged to it.
++- A tenant's weight is in its `tenant_quotas` row, made when the tenant is set up
++  (`Admin.CreateTenant`, in the same transaction) from its plan's weight (table `plans`; at setup
++  **basic 1, pro 2, enterprise 3**, internal tenants 1; operators manage plans with the console,
++  ADR 0011). An operator may give a tenant another weight, for its contract, with the reason as the
++  quota's note (`relayctl quotas set T --weight N --note ...`; `relayctl quotas history T` lists
++  every change). A tenant without a `tenant_quotas` row is not served.
++- Expedited tenants (ADR 0014) are served first, within their bound.
++
++There is no other claim mode: `claim_mode` in `dispatch_settings` is no longer read (`relayctl
++dispatch status` reports a value other than `fair` as retired and ignored).
+
+ Each dispatcher process has at most `RELAY_MAX_IN_FLIGHT` (64) deliveries in flight.
+
+@@ -56,3 +63,11 @@
+
+ - 2025-05: fair mode, with quota rows made at tenant setup.
+ - 2025-11: the claim mode became a live setting (`dispatch_settings`), changed by ops steps.
++- 2026-12: one tenant's import of 5,000 events stopped every other tenant's webhooks for 40
++  minutes. Batch mode is retired and the dispatcher no longer reads `claim_mode` (ops step
++  `0500_restore_fair_dispatch` records it as `fair`). `Admin.CreateTenant` makes the quota row
++  again, and the same ops step made the rows of the tenants set up without one. Due retries and
++  released deliveries go through the fair claim instead of being published by the sweep and the
++  breaker ticker, past every share and every in-flight limit. Shares are weighted fair queueing
++  instead of deficit round robin with a rotating first tenant, which ignored weights whenever a
++  cycle had fewer claims than the tenants had earned.
+diff --git a/docs/adr/0010-dispatcher-loops.md b/docs/adr/0010-dispatcher-loops.md
+--- a/docs/adr/0010-dispatcher-loops.md
++++ b/docs/adr/0010-dispatcher-loops.md
+@@ -28,10 +28,10 @@
+ | Loop | Does | Mode |
+ |---|---|---|
+ | `fan_out` | outbox `event.ingested` rows to deliveries | `EveryProcess` |
+-| `send` | claims due deliveries and hands them to workers (ADR 0002) | `EveryProcess` |
+-| `sweep` | sends due retries; makes deliveries whose lease expired pending again | `EveryProcess` |
++| `send` | claims due deliveries (first attempts, retries, releases) and hands them to workers (ADR 0002) | `EveryProcess` |
++| `sweep` | makes deliveries whose lease expired pending again | `EveryProcess` |
+ | `change_relay` | outbox rows to `audit_log`, and configuration broadcasts (ADR 0001) | `EveryProcess` |
+-| `breaker_ticker` | half-open, probe and release (ADR 0004) | `EveryProcess` |
++| `breaker_ticker` | half-open and probe (ADR 0004) | `EveryProcess` |
+ | `legacy_consumer` | bridge events from stream `LEGACY` to deliveries | `EveryProcess` |
+
+ ## Consequences
+diff --git a/docs/adr/0004-circuit-breaker.md b/docs/adr/0004-circuit-breaker.md
+--- a/docs/adr/0004-circuit-breaker.md
++++ b/docs/adr/0004-circuit-breaker.md
+@@ -23,11 +23,12 @@
+
+ While a breaker is not closed, the endpoint's due deliveries move to `held` instead of being
+ dispatched. When it goes half-open, one held delivery is sent as the probe. When it closes, its held
+-deliveries are released.
++deliveries are released: the send loop claims them with the tenant's other due deliveries, in the
++order they became due and within the tenant's share (ADR 0002), not all at once.
+
+ Only `internal/breaker` writes `endpoint_breakers`: Go code there, or an ops step that calls it.
+ Every transition is a conditional update on the row's current state, so the dispatcher's ticker,
+-which moves breakers to half-open, probes and releases, may run in every dispatcher process.
++which moves breakers to half-open and sends probes, may run in every dispatcher process.
+
+ `Admin.GetBreaker` and `relayctl breaker show` report a breaker.
+
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -27,8 +27,8 @@
+ 4. A worker takes the job, loads the endpoint and subscription (reloading anything older than the
+    job's versions), signs and sends the request (docs/signing.md), and records the attempt.
+ 5. Success ends the delivery. A failure schedules the next attempt (ADR 0006) or ends it as
+-   dead, and counts against the endpoint's breaker (ADR 0004). Due retries are picked up by the
+-   dispatcher's sweep.
++   dead, and counts against the endpoint's breaker (ADR 0004). Due retries are claimed by the send
++   loop, with the tenant's other due deliveries (ADR 0002).
+
+ The change relay copies every outbox row into the audit trail (`Admin.ListAuditEntries`) and
+ broadcasts configuration changes.
+diff --git a/docs/runbooks/endpoint-outage.md b/docs/runbooks/endpoint-outage.md
+--- a/docs/runbooks/endpoint-outage.md
++++ b/docs/runbooks/endpoint-outage.md
+@@ -10,8 +10,9 @@
+    (`state = held`); retries already scheduled are held when they come due.
+ 3. After the cooldown (30 s, doubling with every consecutive open, at most 10 min) the breaker goes
+    half-open and one held delivery is sent as the **probe**.
+-4. If the probe succeeds, the breaker closes and the held deliveries are **released**. If it fails,
+-   the breaker opens again, for a longer cooldown.
++4. If the probe succeeds, the breaker closes and the held deliveries are **released**: the send
++   loop claims them in due order, within the tenant's share (ADR 0002). If it fails, the breaker
++   opens again, for a longer cooldown.
+
+ Other tenants are not affected: held deliveries are not dispatched.
+

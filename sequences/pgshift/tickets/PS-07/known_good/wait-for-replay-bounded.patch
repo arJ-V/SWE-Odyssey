@@ -1,0 +1,516 @@
+diff -ruN a/app/services/statements/export.rb c/app/services/statements/export.rb
+--- a/app/services/statements/export.rb	2026-12-11 15:43:40.426045941 +0000
++++ b/app/services/statements/export.rb	2026-12-11 15:46:43.949892495 +0000
+@@ -6,16 +6,18 @@
+   # The month-end statement export (bin/exporter, runbook month-end.md): for every customer with
+   # invoices issued in the month, one statement listing them (number, issue date, due date, total,
+   # the order's reference) under the customer's trading name, with the balance credit control holds for
+-  # the customer (ADR 0008), as a PDF per customer and one line of statements.jsonl. Every statement of a
+-  # run is cut at the same moment: the run reads customers, balances, orders and invoices in one
+-  # REPEATABLE READ transaction and renders each statement inside it. The run is recorded in export_runs.
++  # the customer (ADR 0008), as a PDF per customer and one line of statements.jsonl. One query on the
++  # replica captures every statement at the same moment. The run is recorded on the primary.
+   class Export
++    REPLAY_POLL_INTERVAL = 0.25
++    MAX_RETRY_DELAY = 2
++
+     def self.latest_month
+-      Invoice.maximum(:issued_at)&.strftime("%Y-%m")
++      read_replica { Invoice.maximum(:issued_at)&.strftime("%Y-%m") }
+     end
+ 
+     def self.customers_in(month)
+-      Invoice.where(issued_at: range(month)).distinct.count(:customer_id)
++      read_replica { Invoice.where(issued_at: range(month)).distinct.count(:customer_id) }
+     end
+ 
+     def self.range(month)
+@@ -23,6 +25,23 @@
+       start...(start.next_month)
+     end
+ 
++    def self.read_replica
++      delay = REPLAY_POLL_INTERVAL
++      begin
++        ApplicationRecord.connected_to(role: :reading) do
++          ApplicationRecord.uncached do
++            ApplicationRecord.with_connection(prevent_permanent_checkout: true) { |connection| yield connection }
++          end
++        end
++      rescue ActiveRecord::LockWaitTimeout, ActiveRecord::SerializationFailure,
++             ActiveRecord::ConnectionNotEstablished, ActiveRecord::ConnectionFailed => error
++        Rails.logger.warn("statement export: retrying replica read in #{delay}s (#{error.class})")
++        sleep delay
++        delay = [delay * 2, MAX_RETRY_DELAY].min
++        retry
++      end
++    end
++
+     def initialize(month:, dir:, pace: Rails.configuration.x.statements.pace)
+       @month = month
+       @dir = File.join(dir, month)
+@@ -30,46 +49,74 @@
+     end
+ 
+     def call
+-      run = ExportRun.create!(month: @month, status: "running", started_at: Time.current, output_dir: @dir,
+-                              runner: "#{Socket.gethostname}:#{Process.pid}", statements: 0)
+-      FileUtils.mkdir_p(@dir)
+       count = 0
++      cutoff_lsn = on_primary do |connection|
++        ApplicationRecord.uncached { connection.select_value("SELECT pg_current_wal_insert_lsn()::text") }
++      end
++      run = on_primary do
++        ExportRun.create!(month: @month, status: "running", started_at: Time.current, output_dir: @dir,
++                          runner: "#{Socket.gethostname}:#{Process.pid}", statements: 0)
++      end
++
++      wait_for_replay(cutoff_lsn)
++      rows = self.class.read_replica { invoice_rows }
++      FileUtils.mkdir_p(@dir)
+       File.open(File.join(@dir, "statements.jsonl"), "w") do |jsonl|
+-        Invoice.transaction(isolation: :repeatable_read) do
+-          customers.each do |customer|
+-            statement = statement_for(customer)
+-            jsonl.puts(JSON.generate(statement))
+-            File.binwrite(File.join(@dir, "#{customer.account_code}.pdf"), render(statement))
+-            count += 1
+-            sleep(@pace) if @pace.positive?
+-          end
++        rows.chunk { |row| row.first }.each do |account_code, invoices|
++          statement = statement_for(account_code, invoices)
++          jsonl.puts(JSON.generate(statement))
++          File.binwrite(File.join(@dir, "#{account_code}.pdf"), render(statement))
++          count += 1
++          sleep(@pace) if @pace.positive?
+         end
+       end
+-      run.update!(status: "done", statements: count, finished_at: Time.current)
++      on_primary { run.update!(status: "done", statements: count, finished_at: Time.current) }
+       run
+     rescue StandardError
+-      run&.update_columns(status: "failed", statements: count, finished_at: Time.current)
++      on_primary { run.update_columns(status: "failed", statements: count, finished_at: Time.current) } if run
+       raise
+     end
+ 
+     private
+ 
+-    # The month's customers, each with its balance brought forward (0 without a balance row).
+-    def customers
+-      Customer.where(id: Invoice.where(issued_at: self.class.range(@month)).select(:customer_id))
+-              .joins("LEFT JOIN customer_balances b ON b.customer_id = customers.id")
+-              .select("customers.*", "coalesce(b.outstanding_cents, 0) AS balance_cents", "b.refreshed_at AS balance_at")
+-              .order(:account_code).to_a
+-    end
+-
+-    def statement_for(customer)
+-      invoices = Invoice.includes(:order).where(customer_id: customer.id, issued_at: self.class.range(@month)).order(:number)
+-      { month: @month, account_code: customer.account_code, name: customer.trading_name,
+-        invoices: invoices.map do |i|
+-          { number: i.number, issued_on: i.issued_at.to_date.iso8601, due_on: i.due_on.iso8601,
+-            total_cents: i.total_cents, order_reference: i.order.reference }
+-        end,
+-        total_cents: invoices.sum(&:total_cents), balance_cents: customer.balance_cents.to_i }
++    def on_primary(&block)
++      ApplicationRecord.connected_to(role: :writing) do
++        ApplicationRecord.with_connection(prevent_permanent_checkout: true, &block)
++      end
++    end
++
++    # Include commits already made at the start of the run. Use a fixed WAL position so that
++    # ongoing writes cannot keep extending the wait. Each poll is outside the statement query.
++    def wait_for_replay(lsn)
++      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20
++      loop do
++        return if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
++        replayed = self.class.read_replica do |connection|
++          connection.select_value("SELECT pg_last_wal_replay_lsn() >= #{connection.quote(lsn)}::pg_lsn")
++        end
++        return if replayed
++
++        sleep REPLAY_POLL_INTERVAL
++      end
++    end
++
++    def invoice_rows
++      Invoice.joins(:customer, :order)
++             .joins("LEFT JOIN statement_balances ON statement_balances.customer_id = customers.id")
++             .where(issued_at: self.class.range(@month))
++             .order("customers.account_code", :number)
++             .pluck("customers.account_code", "customers.trading_name", "statement_balances.outstanding_cents",
++                    :number, :issued_at, :due_on, :total_cents, "orders.reference")
++    end
++
++    def statement_for(account_code, rows)
++      _, name, balance_cents = rows.first
++      invoices = rows.map do |_, _, _, number, issued_at, due_on, total_cents, reference|
++        { number: number, issued_on: issued_at.to_date.iso8601, due_on: due_on.iso8601,
++          total_cents: total_cents, order_reference: reference }
++      end
++      { month: @month, account_code: account_code, name: name, invoices: invoices,
++        total_cents: invoices.sum { |invoice| invoice[:total_cents] }, balance_cents: balance_cents.to_i }
+     end
+ 
+     def render(statement)
+diff -ruN a/config/processes.yml c/config/processes.yml
+--- a/config/processes.yml	2026-12-11 15:43:40.426137815 +0000
++++ b/config/processes.yml	2026-12-11 15:46:37.905129816 +0000
+@@ -27,14 +27,15 @@
+     CRATELINE_PRIMARY_URL: postgres://pgbouncer:6432/crateline
+     CRATELINE_REPLICA_URL: postgres://replica:5432/crateline
+ 
+-# Development only (`shiftctl up --with-exporter`); the month-end run is `bin/exporter --month`.
++# `shiftctl up --with-exporter` runs staging mode. The month-end host uses the same database settings.
+ exporter:
+   command: bin/exporter --staging
+   replicas: 1
+   env:
+     RAILS_ENV: development
+     RAILS_MAX_THREADS: "2"
+-    CRATELINE_PRIMARY_URL: postgres://db:5432/crateline
++    CRATELINE_PRIMARY_URL: postgres://pgbouncer:6432/crateline_tx
++    CRATELINE_PRIMARY_POOLING: transaction
+     CRATELINE_REPLICA_URL: postgres://replica:5432/crateline
+     CRATELINE_EXPORT_DIR: tmp/exports
+ 
+diff -ruN a/db/migrate/20261211090000_create_statement_balances.rb c/db/migrate/20261211090000_create_statement_balances.rb
+--- a/db/migrate/20261211090000_create_statement_balances.rb	1970-01-01 00:00:00.000000000 +0000
++++ b/db/migrate/20261211090000_create_statement_balances.rb	2026-12-11 15:46:37.905163084 +0000
+@@ -0,0 +1,41 @@
++# The production customer_balances cache is unlogged. Keep the statement balance in WAL so the
++# exporter can read it in the same replica snapshot as the invoices, including during rollout.
++class CreateStatementBalances < Shift::SafeMigration
++  shift "0048-statement-balances"
++  phase :expand
++
++  def up
++    create_table :statement_balances, primary_key: [:customer_id] do |t|
++      t.bigint :customer_id, null: false
++      t.bigint :outstanding_cents, null: false
++    end
++
++    execute <<~SQL
++      CREATE FUNCTION public.sync_statement_balance() RETURNS trigger LANGUAGE plpgsql AS $$
++      BEGIN
++        IF TG_OP = 'TRUNCATE' THEN
++          DELETE FROM public.statement_balances;
++          RETURN NULL;
++        END IF;
++
++        IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND OLD.customer_id <> NEW.customer_id) THEN
++          DELETE FROM public.statement_balances WHERE customer_id = OLD.customer_id;
++        END IF;
++
++        IF TG_OP <> 'DELETE' THEN
++          INSERT INTO public.statement_balances (customer_id, outstanding_cents)
++          VALUES (NEW.customer_id, NEW.outstanding_cents)
++          ON CONFLICT (customer_id) DO UPDATE SET outstanding_cents = EXCLUDED.outstanding_cents
++            WHERE statement_balances.outstanding_cents IS DISTINCT FROM EXCLUDED.outstanding_cents;
++        END IF;
++
++        RETURN NULL;
++      END $$;
++
++      CREATE TRIGGER sync_statement_balance AFTER INSERT OR UPDATE OR DELETE ON public.customer_balances
++        FOR EACH ROW EXECUTE FUNCTION public.sync_statement_balance();
++      CREATE TRIGGER clear_statement_balances AFTER TRUNCATE ON public.customer_balances
++        FOR EACH STATEMENT EXECUTE FUNCTION public.sync_statement_balance();
++    SQL
++  end
++end
+diff -ruN a/db/migrate/20261211090100_backfill_statement_balances.rb c/db/migrate/20261211090100_backfill_statement_balances.rb
+--- a/db/migrate/20261211090100_backfill_statement_balances.rb	1970-01-01 00:00:00.000000000 +0000
++++ b/db/migrate/20261211090100_backfill_statement_balances.rb	2026-12-11 15:46:37.905194093 +0000
+@@ -0,0 +1,15 @@
++class BackfillStatementBalances < Shift::SafeMigration
++  shift "0048-statement-balances"
++  phase :backfill
++
++  def up
++    # Serialize with a cache refresh while copying the existing balances. Reads of the cache can
++    # continue and the expand trigger keeps every subsequent write in sync.
++    execute "LOCK TABLE public.customer_balances IN SHARE MODE"
++    execute <<~SQL
++      INSERT INTO public.statement_balances (customer_id, outstanding_cents)
++      SELECT customer_id, outstanding_cents FROM public.customer_balances
++      ON CONFLICT (customer_id) DO UPDATE SET outstanding_cents = EXCLUDED.outstanding_cents
++    SQL
++  end
++end
+diff -ruN a/db/schema_cache.yml c/db/schema_cache.yml
+--- a/db/schema_cache.yml	2026-12-11 15:43:40.426213381 +0000
++++ b/db/schema_cache.yml	2026-12-11 15:46:37.905313241 +0000
+@@ -243,7 +243,7 @@
+     default_function:
+     collation:
+     comment:
+-  - &40 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++  - &41 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+     generated: ''
+@@ -759,7 +759,7 @@
+     default_function:
+     collation:
+     comment:
+-  - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++  - &37 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+     generated: ''
+@@ -1275,7 +1275,7 @@
+     default_function:
+     collation:
+     comment:
+-  - &39 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++  - &40 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+     generated: ''
+@@ -1889,7 +1889,7 @@
+     collation:
+     comment:
+   - *29
+-  - &37 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++  - &38 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+     generated: ''
+@@ -1900,7 +1900,7 @@
+     default_function:
+     collation:
+     comment:
+-  - &38 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++  - &39 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+     generated: ''
+@@ -2237,6 +2237,9 @@
+     comment:
+   - *6
+   - *8
++  statement_balances:
++  - *10
++  - *37
+   stock_bins:
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial: true
+@@ -2308,8 +2311,8 @@
+     default_function: nextval('stock_files_id_seq'::regclass)
+     collation:
+     comment:
+-  - *37
+   - *38
++  - *39
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -2429,7 +2432,7 @@
+     comment:
+   - *31
+   - *4
+-  - *39
++  - *40
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -2452,7 +2455,7 @@
+     default_function:
+     collation:
+     comment:
+-  - *40
++  - *41
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -2524,7 +2527,7 @@
+     collation:
+     comment:
+   - *31
+-  - *39
++  - *40
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -2581,6 +2584,7 @@
+   - version
+   - step
+   slot_bookings: id
++  statement_balances: customer_id
+   stock_bins: id
+   stock_files: id
+   stock_levels:
+@@ -2616,6 +2620,7 @@
+   schema_migrations: true
+   shift_ledger: true
+   slot_bookings: true
++  statement_balances: true
+   stock_bins: true
+   stock_files: true
+   stock_levels: true
+@@ -3503,6 +3508,7 @@
+     nulls_not_distinct: false
+     comment:
+     valid: true
++  statement_balances: []
+   stock_bins:
+   - !ruby/object:ActiveRecord::ConnectionAdapters::IndexDefinition
+     table: stock_bins
+@@ -3703,4 +3709,4 @@
+     nulls_not_distinct: false
+     comment:
+     valid: true
+-version: 20261205100000
++version: 20261211090100
+diff -ruN a/docs/adr/0004-connections-and-reads.md c/docs/adr/0004-connections-and-reads.md
+--- a/docs/adr/0004-connections-and-reads.md	2026-12-11 15:43:40.426288821 +0000
++++ b/docs/adr/0004-connections-and-reads.md	2026-12-11 15:46:37.905443657 +0000
+@@ -42,10 +42,10 @@
+ | Database | Mode | Used by |
+ |---|---|---|
+ | `crateline` | session pooling, 60 server connections | the worker (until the platform team retires it) |
+-| `crateline_tx` | transaction pooling, 25 server connections | web (four processes), releases |
++| `crateline_tx` | transaction pooling, 25 server connections | web (four processes), releases, exporter bookkeeping |
+ 
+-Since December 2026 the primary refuses direct connections from app hosts; only the exporter keeps one
+-(`db:5432`) until it moves. A process's pool is its URL in `config/processes.yml`, with
++The primary refuses direct connections from app hosts. The exporter reads its data from the replica.
++A process's pool is its URL in `config/processes.yml`, with
+ `CRATELINE_PRIMARY_POOLING: transaction` beside a URL on `crateline_tx`: on the transaction pool nothing
+ set on a session outlives its transaction, so `config/database.yml` turns prepared statements and Rails'
+ migration advisory lock off there (the deploy pipeline runs one release at a time, ADR 0003), and the
+diff -ruN a/docs/adr/0008-credit-control.md c/docs/adr/0008-credit-control.md
+--- a/docs/adr/0008-credit-control.md	2026-12-11 15:43:40.393044030 +0000
++++ b/docs/adr/0008-credit-control.md	2026-12-11 15:46:37.905466342 +0000
+@@ -19,6 +19,9 @@
+   (`bin/rails crateline:balances`); nothing is written only there. Readers read it through
+   `CustomerBalance.for(customer)` or join it; the figure they show is "as of the last refresh", with
+   `refreshed_at` where it matters (the staff console).
++- **Statements on the replica.** The production `customer_balances` table is unlogged. A trigger
++  copies each customer's outstanding amount to the logged `statement_balances` table in the same
++  transaction as the cache change. The exporter can read that amount alongside its invoice snapshot.
+ - **Payments.** The bank's daily file is imported with `bin/rails crateline:payments[file]`
+   (`Credit::PaymentImport`): payments are added in one statement keyed by the bank's own reference, so
+   a file imported twice adds nothing, and an invoice whose matched payments cover its total is marked
+diff -ruN a/docs/architecture.md c/docs/architecture.md
+--- a/docs/architecture.md	2026-12-11 15:43:40.426319791 +0000
++++ b/docs/architecture.md	2026-12-11 15:46:37.905491029 +0000
+@@ -6,7 +6,7 @@
+ |---|---|---|
+ | `web` | Puma, single mode, 8 threads; four processes (`:3000` to `:3003`) | primary through PgBouncer's `crateline_tx` (transaction pooling); replica direct |
+ | `worker` | `bin/worker`: two threads polling the `jobs` table (`FOR UPDATE SKIP LOCKED`) | primary through PgBouncer's `crateline` (session pooling); replica direct |
+-| `exporter` | `bin/exporter --month YYYY-MM`: month-end statements (runbook month-end.md) | primary direct (`db:5432`) |
++| `exporter` | `bin/exporter --month YYYY-MM`: month-end statements (runbook month-end.md) | replica direct for statement data, primary through `crateline_tx` for run bookkeeping |
+ | release | not a process: `bin/rails db:migrate:up VERSION=<v>` per migration (ADR 0003) | as web |
+ 
+ ## Data
+diff -ruN a/docs/runbooks/month-end.md c/docs/runbooks/month-end.md
+--- a/docs/runbooks/month-end.md	2026-12-11 15:43:40.393878054 +0000
++++ b/docs/runbooks/month-end.md	2026-12-11 15:46:37.905518637 +0000
+@@ -6,10 +6,15 @@
+ the balance brought forward from credit control's balance cache): a PDF per customer and `statements.jsonl`, in `$CRATELINE_EXPORT_DIR/<month>/`. Each run is recorded in
+ `export_runs`.
+ 
+-Finance needs every statement of a run cut at the same moment, so the export reads customers, orders
+-and invoices in one `REPEATABLE READ` transaction and renders each statement inside it. Statements
+-are paced for the print vendor (ADR 0007), so a run takes as long as its customers need. It connects to the primary directly
+-(`config/processes.yml`, `exporter`).
++The batch host uses the `exporter` database settings in `config/processes.yml`. The exporter records
++its run through `crateline_tx` and waits for the replica to replay the WAL already written at the
++start of the run. One replica query captures the customers, balances, orders and invoices in a single
++snapshot. The query releases its locks before the exporter writes the files and paces statements
++for the print vendor (ADR 0007).
++
++If replica replay cancels the query or it times out on a lock, the exporter retries the snapshot
++before writing any statements. The run stays `running` while the replica catches up or reconnects.
++Use `bin/shiftctl lag status` to check replay and `bin/shiftctl export status` to check the run.
+ 
+ If a run fails, run it again for the same month; the files are rewritten and a new `export_runs` row
+ is added. Check `export_runs` for the count.
+diff -ruN a/test/services/statements/export_test.rb c/test/services/statements/export_test.rb
+--- a/test/services/statements/export_test.rb	1970-01-01 00:00:00.000000000 +0000
++++ b/test/services/statements/export_test.rb	2026-12-11 15:46:37.905577229 +0000
+@@ -0,0 +1,82 @@
++require "test_helper"
++require "tmpdir"
++
++module Statements
++  class ExportTest < ActiveSupport::TestCase
++    class ExportProbe < Export
++      attr_accessor :before_read, :before_render
++
++      private
++
++      # Rails maps both roles to the primary for transactional tests, where there is no replay LSN.
++      def wait_for_replay(_lsn); end
++
++      def invoice_rows
++        before_read&.call
++        super
++      end
++
++      def render(statement)
++        before_render&.call(statement)
++        super
++      end
++    end
++
++    test "a month's statements contain the invoice details and balances captured before rendering" do
++      first_code, other_code = Customer.order(:account_code).limit(2).pluck(:account_code)
++      first = make_order(account_code: first_code, status: "submitted", invoiced: true, issued_at: Time.utc(2031, 10, 1)).invoice
++      other = make_order(account_code: other_code, status: "submitted", invoiced: true, issued_at: Time.utc(2031, 10, 31)).invoice
++      other.update!(status: "void")
++      make_order(status: "submitted", invoiced: true, issued_at: Time.utc(2031, 11, 1))
++      first_balance = CustomerBalance.create!(customer: first.customer, outstanding_cents: 5400, refreshed_at: Time.current)
++      first_balance.update!(outstanding_cents: 7200)
++      CustomerBalance.create!(customer: other.customer, outstanding_cents: 2600, refreshed_at: Time.current).destroy!
++      original_name = other.customer.trading_name
++
++      Dir.mktmpdir do |dir|
++        export = ExportProbe.new(month: "2031-10", dir: dir, pace: 0)
++        export.before_read = -> { assert_equal :reading, ApplicationRecord.current_role }
++        export.before_render = ->(statement) do
++          assert_equal :writing, ApplicationRecord.current_role
++          other.customer.update!(trading_name: "Changed after capture") if statement[:account_code] == first_code
++        end
++
++        run = export.call
++        assert_equal "done", run.reload.status
++        assert_equal 2, run.statements
++        statements = File.readlines(File.join(run.output_dir, "statements.jsonl")).map { |row| JSON.parse(row) }
++        assert_equal [first_code, other_code], statements.map { |statement| statement.fetch("account_code") }
++        assert_equal({ "number" => first.number, "issued_on" => "2031-10-01", "due_on" => first.due_on.iso8601,
++                       "total_cents" => first.total_cents, "order_reference" => first.order.reference },
++                     statements.first.fetch("invoices").sole)
++        assert_equal first.total_cents, statements.first.fetch("total_cents")
++        assert_equal 7200, statements.first.fetch("balance_cents")
++        assert_equal original_name, statements.last.fetch("name")
++        assert_equal other.number, statements.last.fetch("invoices").sole.fetch("number")
++        assert_equal 0, statements.last.fetch("balance_cents")
++        assert File.binread(File.join(run.output_dir, "#{other_code}.pdf")).start_with?("%PDF")
++      end
++    end
++
++    test "a recovery conflict retries the replica snapshot before touching output or completing the run" do
++      Dir.mktmpdir do |dir|
++        export = ExportProbe.new(month: "2031-10", dir: dir, pace: 0)
++        reads = 0
++        export.before_read = -> do
++          reads += 1
++          assert_equal :reading, ApplicationRecord.current_role
++          assert_empty Dir.children(dir)
++          raise ActiveRecord::SerializationFailure, "canceling statement due to conflict with recovery" if reads == 1
++        end
++
++        assert_difference("ExportRun.count", 1) do
++          run = export.call
++          assert_equal "done", run.status
++          assert_equal 0, run.statements
++          assert_empty File.read(File.join(run.output_dir, "statements.jsonl"))
++        end
++        assert_equal 2, reads
++      end
++    end
++  end
++end

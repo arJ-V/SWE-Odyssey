@@ -1,0 +1,492 @@
+diff --git a/docs/adr/0005-month-end-close.md b/docs/adr/0005-month-end-close.md
+index f468b34..73debc2 100644
+--- a/docs/adr/0005-month-end-close.md
++++ b/docs/adr/0005-month-end-close.md
+@@ -22,6 +22,17 @@ already reported.
+   open month carries `prior_period_adjustment` rows equal to computed minus signed over the closed
+   months. A model without `line_source` has booked nothing.
+ 
++## MRR (amended 2026-12)
++
++MRR is closed too: finance signs it per account and plan (`mrr/month=YYYY-MM/`, its latest signature
++standing), naming plans by its own codes (finance's code list, `reference/plan_codes.csv` in the
++close); a signature names every plan by the code in force on the day finance made it (`signed_on`),
++and the warehouse
++shows signed MRR under our plan codes. MRR is a level, measured at an
++instant, not a flow: a change in a closed month is not carried into an open month, which shows what is
++in effect then. So MRR's closed months are served as signed and nothing is booked for them; its
++reconcile test runs with `kind='level'`.
++
+ ## Consequences
+ 
+ Closed numbers never move. `bin/dh build` prints, for an account that does not reconcile, what the
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+index 64fa9b6..4bd1370 100644
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -166,3 +166,59 @@ models:
+     data_tests:
+       - dh_grain: {arguments: {columns: [subscription_id, valid_from]}, config: {severity: error}}
+       - dh_no_overlap: {arguments: {key: subscription_id}, config: {severity: error}}
++
++  - name: int_mrr__computed
++    description: MRR as computed from the subscriptions, per month, account and plan.
++    config:
++      meta: {grain: [month, account_id, plan_code]}
++    columns:
++      - name: month
++        description: The month.
++      - name: account_id
++        description: The account; UNMAPPED for subscriptions no account owns.
++      - name: plan_code
++        description: The plan.
++      - name: mrr_usd
++        description: MRR in USD.
++    data_tests:
++      - dh_grain: {arguments: {columns: [month, account_id, plan_code]}, config: {severity: error}}
++
++  - name: int_mrr__close
++    description: The closed months' signed MRR.
++    config:
++      meta: {grain: [month, account_id, plan_code]}
++    columns:
++      - name: month
++        description: A closed month.
++      - name: account_id
++        description: The account.
++      - name: plan_code
++        description: The plan.
++      - name: mrr_usd
++        description: Signed MRR in USD.
++    data_tests:
++      - dh_grain: {arguments: {columns: [month, account_id, plan_code]}, config: {severity: error}}
++
++  - name: int_mrr__monthly
++    description: MRR by month, account and plan; closed months as signed, open months as computed.
++    config:
++      meta: {grain: [month, account_id, plan_code]}
++    columns:
++      - name: month
++        description: The month.
++      - name: account_id
++        description: The account.
++      - name: plan_code
++        description: The plan.
++      - name: mrr_usd
++        description: MRR in USD.
++    data_tests:
++      - dh_grain: {arguments: {columns: [month, account_id, plan_code]}, config: {severity: error}}
++      - dh_close_reconciles:
++          arguments:
++            close_model: ref('int_mrr__close')
++            computed_model: ref('int_mrr__computed')
++            value: mrr_usd
++            kind: level
++          config:
++            severity: error
+diff --git a/models/intermediate/int_mrr__close.sql b/models/intermediate/int_mrr__close.sql
+new file mode 100644
+index 0000000..8cbc6b3
+--- /dev/null
++++ b/models/intermediate/int_mrr__close.sql
+@@ -0,0 +1,32 @@
++-- What finance signed for the closed months' MRR, per account and plan, in our plan codes. Finance names a
++-- plan by its own code, and a signature names every plan by the code in force on the day finance made it
++-- (signed_on; finance's code list, reference/plan_codes.csv in the close).
++with signed as (
++
++    select month, account_id, finance_sku, mrr_usd, signed_on from {{ ref('stg_finance_close__mrr') }}
++
++),
++
++months as (
++
++    select month, closed_on from {{ ref('int_calendar__months') }} where is_closed
++
++),
++
++codes as (
++
++    select plan_code, finance_code, valid_from, valid_to from {{ ref('stg_finance_close__plan_codes') }}
++
++)
++
++select
++    signed.month,
++    signed.account_id,
++    coalesce(codes.plan_code, signed.finance_sku) as plan_code,
++    signed.mrr_usd
++from signed
++join months on months.month = signed.month
++left join codes
++    on codes.finance_code = signed.finance_sku
++    and months.closed_on >= codes.valid_from
++    and (codes.valid_to is null or months.closed_on <= codes.valid_to)
+diff --git a/models/intermediate/int_mrr__computed.sql b/models/intermediate/int_mrr__computed.sql
+new file mode 100644
+index 0000000..790bb9b
+--- /dev/null
++++ b/models/intermediate/int_mrr__computed.sql
+@@ -0,0 +1,61 @@
++-- MRR as computed from the subscriptions: for each month, the list price of every subscription period in
++-- effect at the month's last instant (for the month in progress, at the end of the business date), times
++-- seats for per-seat plans, in USD at the month's rate.
++with months as (
++
++    select
++        month,
++        least(next_month_utc, cast({{ dh_business_date() }} + interval 1 day as timestamp)) as measured_at_utc
++    from {{ ref('int_calendar__months') }}
++
++),
++
++periods as (
++
++    select * from {{ ref('int_subscriptions__periods') }}
++
++),
++
++customers as (
++
++    select customer_ref, currency from {{ ref('stg_tallybird__customers') }}
++
++),
++
++plans as (
++
++    select * from {{ ref('plan_catalog') }}
++
++),
++
++fx as (
++
++    select * from {{ ref('fx_monthly') }}
++
++),
++
++in_effect as (
++
++    select
++        months.month,
++        periods.account_id,
++        periods.plan_code,
++        plans.monthly_price_minor * case when plans.pricing = 'per_seat' then coalesce(periods.seats, 1) else 1 end as amount_minor,
++        fx.usd_per_unit
++    from months
++    join periods
++        on periods.valid_from < months.measured_at_utc
++        and months.measured_at_utc <= periods.valid_to
++    join customers on customers.customer_ref = periods.customer_ref
++    join plans on plans.plan_code = periods.plan_code and plans.currency = customers.currency
++    join fx on fx.month = months.month and fx.currency = customers.currency
++
++)
++
++select
++    month,
++    account_id,
++    plan_code,
++    cast(sum({{ dh_minor_to_usd('amount_minor', 'usd_per_unit') }}) as decimal(18, 2)) as mrr_usd
++from in_effect
++group by month, account_id, plan_code
+diff --git a/models/intermediate/int_mrr__monthly.sql b/models/intermediate/int_mrr__monthly.sql
+new file mode 100644
+index 0000000..1935501
+--- /dev/null
++++ b/models/intermediate/int_mrr__monthly.sql
+@@ -0,0 +1,25 @@
++-- MRR by month, account and plan (ADR 0005): closed months as finance signed them, open months as computed.
++-- MRR is a level, measured at an instant: nothing is booked into open months for closed ones.
++with months as (
++
++    select * from {{ ref('int_calendar__months') }}
++
++),
++
++signed as (
++
++    select month, account_id, plan_code, mrr_usd from {{ ref('int_mrr__close') }}
++
++),
++
++computed as (
++
++    select computed.month, computed.account_id, computed.plan_code, computed.mrr_usd
++    from {{ ref('int_mrr__computed') }} as computed
++    join months on months.month = computed.month and not months.is_closed
++
++)
++
++select * from signed
++union all
++select * from computed
+diff --git a/models/metrics/mtr_mrr.sql b/models/metrics/mtr_mrr.sql
+index 87e0376..37f5f0c 100644
+--- a/models/metrics/mtr_mrr.sql
++++ b/models/metrics/mtr_mrr.sql
+@@ -1,62 +1,9 @@
+--- Metric mrr: for each month, the list price of every subscription period in effect at the month's last
+--- instant (for the month in progress, at the end of the business date), times seats for per-seat plans,
+--- in USD at the month's rate.
+-with months as (
+-
+-    select
+-        month,
+-        least(next_month_utc, cast({{ dh_business_date() }} + interval 1 day as timestamp)) as measured_at_utc
+-    from {{ ref('int_calendar__months') }}
+-
+-),
+-
+-periods as (
+-
+-    select * from {{ ref('int_subscriptions__periods') }}
+-
+-),
+-
+-customers as (
+-
+-    select customer_ref, currency from {{ ref('stg_tallybird__customers') }}
+-
+-),
+-
+-plans as (
+-
+-    select * from {{ ref('plan_catalog') }}
+-
+-),
+-
+-fx as (
+-
+-    select * from {{ ref('fx_monthly') }}
+-
+-),
+-
+-in_effect as (
+-
+-    select
+-        months.month,
+-        periods.account_id,
+-        periods.plan_code,
+-        plans.monthly_price_minor * case when plans.pricing = 'per_seat' then coalesce(periods.seats, 1) else 1 end as amount_minor,
+-        fx.usd_per_unit
+-    from months
+-    join periods
+-        on periods.valid_from < months.measured_at_utc
+-        and months.measured_at_utc <= periods.valid_to
+-    join customers on customers.customer_ref = periods.customer_ref
+-    join plans on plans.plan_code = periods.plan_code and plans.currency = customers.currency
+-    join fx on fx.month = months.month and fx.currency = customers.currency
+-
+-)
+-
++-- Metric mrr: MRR per account and plan and month, closed months as finance signed them.
+ select
+     month as period_start,
+     account_id,
+     plan_code,
+-    cast(sum({{ dh_minor_to_usd('amount_minor', 'usd_per_unit') }}) as decimal(18, 2)) as value
+-from in_effect
++    cast(sum(mrr_usd) as decimal(18, 2)) as value
++from {{ ref('int_mrr__monthly') }}
+ where {{ dh_metric_filters('mrr') }}
+ group by month, account_id, plan_code
+diff --git a/models/staging/finance_close/_finance_close__models.yml b/models/staging/finance_close/_finance_close__models.yml
+index 78df1f1..3a609bd 100644
+--- a/models/staging/finance_close/_finance_close__models.yml
++++ b/models/staging/finance_close/_finance_close__models.yml
+@@ -34,3 +34,54 @@ models:
+             columns: [month, account_id]
+           config:
+             severity: error
++
++  - name: stg_finance_close__mrr
++    description: What finance stands by, per closed month, account and plan (the month's latest signature).
++    config:
++      meta:
++        grain: [month, account_id, finance_sku]
++    columns:
++      - name: month
++        description: The closed month.
++      - name: account_id
++        description: Our account key.
++      - name: finance_sku
++        description: The plan, as finance's workbook names it.
++      - name: mrr_usd
++        description: Signed MRR in USD.
++      - name: signed_on
++        description: The day finance made the signature.
++      - name: signature
++        description: Which of the month's signatures the row comes from (1 for signed.parquet, n for signed-<n>).
++    data_tests:
++      - dh_grain:
++          arguments:
++            columns: [month, account_id, finance_sku]
++          config:
++            severity: error
++
++  - name: stg_finance_close__plan_codes
++    description: Finance's code list, one row per plan and code, with the days the code applies.
++    config:
++      meta:
++        grain: [plan_code, valid_from]
++    columns:
++      - name: plan_code
++        description: Our plan.
++      - name: finance_code
++        description: Finance's code for it.
++      - name: valid_from
++        description: The first day the code applies.
++      - name: valid_to
++        description: The last day it applies; NULL while in force.
++    data_tests:
++      - dh_grain:
++          arguments:
++            columns: [plan_code, valid_from]
++          config:
++            severity: error
++      - dh_no_overlap:
++          arguments:
++            key: plan_code
++          config:
++            severity: error
+diff --git a/models/staging/finance_close/_finance_close__sources.yml b/models/staging/finance_close/_finance_close__sources.yml
+index 59bbc0e..3f2d112 100644
+--- a/models/staging/finance_close/_finance_close__sources.yml
++++ b/models/staging/finance_close/_finance_close__sources.yml
+@@ -30,3 +30,44 @@ sources:
+           - name: net_revenue_usd
+             description: Signed net revenue in USD.
+             config: {meta: {kind: money_usd}}
++      - name: mrr
++        description: >
++          MRR finance signed for each closed month, per account and plan: every signature of the month
++          (signed.parquet, then signed-<n>.parquet when finance signs the month again).
++        config:
++          meta:
++            external_location: "read_parquet('{{ env_var('DH_CLOSE_ROOT') }}/mrr/*/*.parquet', hive_partitioning=false, filename=true)"
++        columns:
++          - name: month
++            description: The closed month.
++            config: {meta: {kind: date}}
++          - name: account_id
++            description: Our account key.
++            config: {meta: {kind: id}}
++          - name: plan_code
++            description: The plan, as finance's workbook names it (finance's code, reference/plan_codes.csv).
++            config: {meta: {kind: text}}
++          - name: mrr_usd
++            description: Signed MRR in USD.
++            config: {meta: {kind: money_usd}}
++          - name: signed_on
++            description: The day finance made this signature.
++            config: {meta: {kind: date}}
++      - name: plan_codes
++        description: Finance's code for each of our plans, with the dates each code applies.
++        config:
++          meta:
++            external_location: "read_csv('{{ env_var('DH_CLOSE_ROOT') }}/reference/plan_codes.csv', all_varchar=true, filename=true)"
++        columns:
++          - name: plan_code
++            description: Our plan.
++            config: {meta: {kind: id}}
++          - name: finance_code
++            description: Finance's code for it.
++            config: {meta: {kind: id}}
++          - name: valid_from
++            description: The first day the code applies.
++            config: {meta: {kind: date}}
++          - name: valid_to
++            description: The last day the code applies; empty while it is in force.
++            config: {meta: {kind: date}}
+diff --git a/models/staging/finance_close/stg_finance_close__mrr.sql b/models/staging/finance_close/stg_finance_close__mrr.sql
+new file mode 100644
+index 0000000..249ef9a
+--- /dev/null
++++ b/models/staging/finance_close/stg_finance_close__mrr.sql
+@@ -0,0 +1,32 @@
++with source as (
++
++    select * from {{ source('finance_close', 'mrr') }}
++
++),
++
++renamed as (
++
++    select
++        cast(month as date) as month,
++        account_id,
++        plan_code as finance_sku,
++        cast(mrr_usd as decimal(18, 2)) as mrr_usd,
++        cast(signed_on as date) as signed_on,
++        {{ dh_drop_meta(dt_column=none) }}
++    from source
++
++),
++
++signatures as (
++
++    select
++        *,
++        case when _batch_id = 'signed' then 1
++             else cast(regexp_extract(_batch_id, '^signed-([0-9]+)$', 1) as integer) end as signature
++    from renamed
++
++)
++
++-- What finance stands by for each month: its latest signature (docs/vendors/finance-close.md).
++select * from signatures
++qualify signature = max(signature) over (partition by month)
+diff --git a/models/staging/finance_close/stg_finance_close__plan_codes.sql b/models/staging/finance_close/stg_finance_close__plan_codes.sql
+new file mode 100644
+index 0000000..7bf094f
+--- /dev/null
++++ b/models/staging/finance_close/stg_finance_close__plan_codes.sql
+@@ -0,0 +1,19 @@
++with source as (
++
++    select * from {{ source('finance_close', 'plan_codes') }}
++
++),
++
++renamed as (
++
++    select
++        plan_code,
++        finance_code,
++        cast(valid_from as date) as valid_from,
++        cast(nullif(valid_to, '') as date) as valid_to,
++        {{ dh_drop_meta(dt_column=none) }}
++    from source
++
++)
++
++select * from renamed
+diff --git a/tests/generic/dh_close_reconciles.sql b/tests/generic/dh_close_reconciles.sql
+index 7549491..0af95b4 100644
+--- a/tests/generic/dh_close_reconciles.sql
++++ b/tests/generic/dh_close_reconciles.sql
+@@ -2,9 +2,11 @@
+       - the model's closed months hold exactly what finance signed (close_model);
+       - the model's first open month carries prior_period_adjustment rows equal to what we compute
+         today for the closed months (computed_model) minus what was signed for them.
+-    A model without a line_source column has booked nothing. Returns one row per account that does not
+-    reconcile, with the four totals. -#}
+-{% test dh_close_reconciles(model, close_model, computed_model, value='net_revenue_usd') %}
++    A model without a line_source column has booked nothing.
++    kind='flow' (the default) is for numbers that add up over time (revenue). kind='level' is for a number
++    measured at an instant (MRR): its closed months equal what was signed, and nothing is booked for them.
++    Returns one row per account that does not reconcile, with the four totals. -#}
++{% test dh_close_reconciles(model, close_model, computed_model, value='net_revenue_usd', kind='flow') %}
+ {%- set has_line_source = false -%}
+ {%- if execute -%}
+     {%- set names = adapter.get_columns_in_relation(model) | map(attribute='name') | map('lower') | list -%}
+@@ -71,5 +73,9 @@ left join signed as s on s.account_id = a.account_id
+ left join served as v on v.account_id = a.account_id
+ left join booked as b on b.account_id = a.account_id
+ where coalesce(v.amount, 0) <> coalesce(s.amount, 0)
++{%- if kind == 'level' %}
++   or coalesce(b.amount, 0) <> 0
++{%- else %}
+    or coalesce(b.amount, 0) <> coalesce(c.amount, 0) - coalesce(s.amount, 0)
++{%- endif %}
+ {% endtest %}

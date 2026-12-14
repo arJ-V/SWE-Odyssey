@@ -64,7 +64,7 @@ EGRESS_DIR = "odyssey-egress"
 AGENT_CLI_NODE_IMAGE = (
     "node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d")
 AGENT_CLI_CLAUDE_CODE_VERSION = "2.1.322"
-AGENT_CLI_CODEX_VERSION = "0.167.0"
+AGENT_CLI_CODEX_VERSION = "0.171.0"  # first release with gpt-6.2-sol in its model catalog (openai/codex#62106); >= 2 weeks old
 # Optional Python harnesses baked in with `--agent-cli`, installed
 # with uv into root's home. Versions are pinned and were at least two weeks old when
 # chosen; litellm is mini-swe-agent's model client. kimi-cli 1.52.0, its last release,

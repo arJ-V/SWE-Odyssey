@@ -1,0 +1,304 @@
+diff --git a/cli/drift.py b/cli/drift.py
+new file mode 100644
+index 0000000..d7d8983
+--- /dev/null
++++ b/cli/drift.py
+@@ -0,0 +1,69 @@
++"""shipctl drift [<service>] [--repair]: compare what is live with the last successful release."""
++
++from __future__ import annotations
++
++from cli import emit, fail
++
++
++def register(sub) -> None:
++    p = sub.add_parser("drift", help="where live state differs from the last successful release; --repair puts it back")
++    p.add_argument("service", nargs="?", help="one service (default: every service and the shared stack)")
++    p.add_argument("--repair", action="store_true", help="restore the recorded state and record a release of kind repair")
++    p.add_argument("--json", action="store_true")
++    p.set_defaults(run=run)
++
++
++def lines(result: dict):
++    for entry in result["in_progress"]:
++        yield f"{entry['service']}: deploy in progress ({entry['holder']}); not compared"
++    for item in result["differences"]:
++        yield f"{item['service']}: {item['kind']} {item['key']}: expected {item['expected']!r}, found {item['actual']!r}"
++    for item in result.get("repaired", []):
++        yield f"{item['service']}: repaired" + (f" (release {item['release_id']})" if item.get("release_id") else "")
++    if not result["differences"] and not result.get("repaired"):
++        yield "no drift"
++
++
++def survey(names: list[str], with_stack: bool) -> dict:
++    from pipeline import drift
++
++    result = {"in_progress": [], "differences": []}
++    for name in names:
++        found = drift.inspect(name)
++        if found["in_progress"]:
++            result["in_progress"].append({"service": name, "holder": found["in_progress"]})
++        result["differences"] += found["differences"]
++    if with_stack:
++        result["differences"] += drift.inspect_stack()
++    return result
++
++
++def run(args) -> int:
++    from pipeline import drift, manifest as manifests
++
++    try:
++        names = [args.service] if args.service else manifests.services()
++        if args.service:
++            manifests.load(args.service)
++        before = survey(names, with_stack=not args.service)
++        if not args.repair:
++            emit(before, args.json, lines)
++            return 1 if before["differences"] else 0
++        repaired = []
++        stack = drift.settings.load().shared_stack
++        if not args.service:
++            drift.repair_stack()
++            repaired.append({"service": stack})
++        for name in sorted({item["service"] for item in before["differences"]}):
++            if name == stack:
++                continue
++            else:
++                record = drift.repair(name)
++                if record:
++                    repaired.append({"service": name, "release_id": record["release_id"]})
++        after = survey(names, with_stack=not args.service)
++        after["repaired"] = repaired
++    except (manifests.ManifestError, drift.RepairFailed) as exc:
++        return fail(str(exc))
++    emit(after, args.json, lines)
++    return 1 if after["differences"] else 0
+diff --git a/docs/cli.md b/docs/cli.md
+index 654c2c0..7aff9d4 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -8,6 +8,7 @@
+ | `shipctl rollback <service> [--to <release_id>]` | Make the service run an earlier successful release again: alias, configuration parameters and secrets. Refuses, changing nothing, when the target's version or snapshot is gone. |
+ | `shipctl lock status <service>` | The deploy lock: `held` (true while the lease is valid), `holder`, `lease_until`, and who broke it if it was broken. |
+ | `shipctl lock break <service> --reason TEXT` | Take the lock away from its holder, who stops at its next step and rolls back. Publishes `LockBroken`. |
++| `shipctl drift [<service>] [--repair]` | Compare what is live with the last successful release (and, without a service, the shared stack with `infra/`). Prints each difference; exit 1 if there is any. `--repair` restores the recorded state and records a release of kind `repair`. A service that is being deployed is listed as in progress and left alone. `--json`: `{"differences": [{service, kind, key, expected, actual}], "in_progress": [{service, holder}]}`. |
+ | `shipctl status [<service>]` | Alias, live version, last successful release and lock, per service. |
+ | `shipctl history <service> [--limit N]` | Release records, newest first. |
+ | `shipctl verify [--rule ID]` | Run the verify gate. Exit 1 when a rule is broken. |
+diff --git a/docs/release-records.md b/docs/release-records.md
+index caf4ae2..2b1e555 100644
+--- a/docs/release-records.md
++++ b/docs/release-records.md
+@@ -8,7 +8,7 @@ One item in the `releases` table per release attempt. Written by `pipeline/recor
+ |---|---|---|
+ | `service` | S (partition key) | the service |
+ | `release_id` | S (sort key) | `<UTC timestamp>-<4 hex>`, e.g. `20261103T141207Z-9f3c`; sorts by time |
+-| `kind` | S | `deploy` for a pipeline release, `import` for history imported into a new environment, `rollback` for a return to an earlier release |
++| `kind` | S | `deploy` for a pipeline release, `import` for history imported into a new environment, `rollback` for a return to an earlier release, `repair` for live state put back to the last successful release (`shipctl drift --repair`; `repaired` lists what differed) |
+ | `status` | S | `in_progress` while the deploy runs, then `succeeded`, `failed`, or `unchanged` when what was live already had exactly this code and configuration (no version is published and the alias is not touched); `abandoned` when the deploy stopped without finishing and a later deploy found its record |
+ | `release_number` | N | the manifest's `release_number` at the time |
+ | `environment` | S | `prod` |
+@@ -19,7 +19,7 @@ One item in the `releases` table per release attempt. Written by `pipeline/recor
+ | `artifact` | S | the artifact's key in `sy-artifacts` |
+ | `canary` | M | what the canary did: `{"skipped": "<reason>"}` (`no-canary`, `first-release`, `unchanged`), or `weight`, `checks`, `old_version`, `new_version` and `counts`, a map from version to `{"calls": n, "passed": n}` |
+ | `snapshot` | S | key in `sy-artifacts` of the release's configuration snapshot (`snapshots/<service>/<release_id>.json`): every resolved key with its parsed value, source layer and stored text, and the version id of every declared secret |
+-| `target_release_id` | S | rollback only: the release that was gone back to |
++| `target_release_id` | S | rollback and repair: the release that was gone back to, or restored |
+ | `restored` | M | rollback only: the parameters and secrets that had to be changed |
+ | `stages` | L | one map per stage that ran: `name`, `status` (`ok`/`failed`), `seconds`, `detail` |
+ | `failed_stage`, `error` | S | set when `status` is `failed` |
+diff --git a/docs/runbooks/drift.md b/docs/runbooks/drift.md
+new file mode 100644
+index 0000000..15aeb45
+--- /dev/null
++++ b/docs/runbooks/drift.md
+@@ -0,0 +1,22 @@
++# Runbook: live state no longer matches the last release
++
++During an incident people change things by hand: a parameter in SSM, a weight on an alias, a
++secret, a stack parameter in the console. Afterwards nobody is sure what was touched.
++
++1. `bin/shipctl drift` compares every service with its last successful release and the shared
++   stack with `infra/sy-base.params.yaml`, and prints each difference: the alias (version and
++   weights), the recorded version's code, every configuration key (its value *and* the layer it
++   comes from: a key that now falls back to a default is drift even when the value happens to
++   be the same), every secret's current version, every stack parameter. Exit status 1 means
++   something differs. `bin/shipctl drift <service>` looks at one service.
++2. A service that is being deployed is listed as "deploy in progress" and not compared: a
++   canary's weights are not drift.
++3. `bin/shipctl drift --repair` puts everything back: parameters into the layer the release took
++   them from, secrets onto the version the release used, the alias onto the recorded version
++   alone, the stack onto the repository's parameters. Each repaired service gets a release
++   record of kind `repair`. Nothing is published and no version is created: a repair restores a
++   release, it does not make one.
++4. Run `bin/shipctl drift` again; it should print "no drift".
++
++If the difference is wanted (the hand-made change should stay), make it a release instead:
++`bin/shipctl deploy <service>`, or change `infra/` and run the `shared_infra` component.
+diff --git a/docs/runbooks/new-environment.md b/docs/runbooks/new-environment.md
+index 64a1c65..94e84c7 100644
+--- a/docs/runbooks/new-environment.md
++++ b/docs/runbooks/new-environment.md
+@@ -17,4 +17,5 @@ A service that does not exist yet is created by `tools/seed.py` with the release
+ `live` alias on the last. Imported versions are published but never invoked by the import.
+ 
+ The shared stack is only ever changed through `infra/`: edit the template or the parameters
+-file and run the `shared_infra` component.
++file and run the `shared_infra` component. `bin/shipctl drift` reports a stack whose parameters
++differ from `infra/sy-base.params.yaml`.
+diff --git a/pipeline/drift.py b/pipeline/drift.py
+new file mode 100644
+index 0000000..fd9b341
+--- /dev/null
++++ b/pipeline/drift.py
+@@ -0,0 +1,150 @@
++"""Drift: where what is live differs from the last successful release, and putting it back.
++
++    shipctl drift [<service>] [--repair]
++
++For a service, the last successful release record says what should be live: the version behind
++the `live` alias (alone, no weights), that version's code hash, every configuration key in the
++layer and with the text the release's snapshot holds, and every secret on the version the
++release used. For the shared stack, the repository says it: the parameters in
++infra/sy-base.params.yaml. Each difference is one entry:
++
++    {"service": "svc-cart", "kind": "config_value", "key": "shipping_flat", "expected": "495", "actual": "0"}
++
++    kind             key              what differs
++    alias_version    live             the alias points at another version (or is missing)
++    alias_weights    live             the alias sends a share of traffic elsewhere
++    code_hash        <version>        the recorded version is gone, or its code is not the recorded code
++    config_value     <config key>     the value stored in the layer the release took it from
++    config_source    <config key>     the layer the value now comes from (even if the value is the same)
++    secret_version   <secret name>    the version that is AWSCURRENT
++    stack_parameter  <parameter>      a parameter of the shared stack (service is the stack's name)
++
++A service whose lock is held is being deployed: it is reported as in progress, never as
++drifted, and never repaired. Repair takes the service's lock, restores with the same functions
++rollback uses, and records a release of kind `repair`.
++"""
++
++from __future__ import annotations
++
++import yaml
++
++import support
++from common import aws, config, events, lambda_ops as ops
++from pipeline import lock, records, rollback, settings, snapshots
++
++TEMPLATE = settings.REPO / "infra" / "sy-base.json"
++PARAMETERS = settings.REPO / "infra" / "sy-base.params.yaml"
++
++
++class RepairFailed(Exception):
++    pass
++
++
++def _difference(service: str, kind: str, key: str, expected, actual) -> dict:
++    return {"service": service, "kind": kind, "key": key, "expected": expected, "actual": actual}
++
++
++def inspect(service: str, *, holding_lock: bool = False) -> dict:
++    """{"service", "in_progress": lock holder or None, "release": the record compared with, "differences": [...]}
++    `holding_lock` is for a caller that has taken the service's lock itself."""
++    state = lock.status(service)
++    if state["held"] and not holding_lock:
++        return {"service": service, "in_progress": state.get("holder") or state.get("owner"), "release": None, "differences": []}
++    record = records.last_successful(service)
++    if record is None:
++        return {"service": service, "in_progress": None, "release": None, "differences": []}
++    conf, found = settings.load(), []
++    live = ops.alias(service)
++    if live is None or live["version"] != record.get("version"):
++        found.append(_difference(service, "alias_version", "live", record.get("version"), live["version"] if live else None))
++    if live and live["weights"]:
++        found.append(_difference(service, "alias_weights", "live", {}, live["weights"]))
++    version = str(record.get("version"))
++    code = ops.configuration(service, version)["CodeSha256"] if ops.version_exists(service, version) else None
++    if code != record.get("code_sha256"):
++        found.append(_difference(service, "code_hash", version, record.get("code_sha256"), code))
++    snapshot = snapshots.read(record.get("snapshot"))
++    if snapshot is not None:
++        wanted = rollback.layers_of(snapshot)
++        now = config.lookup(service, conf.environment, list(wanted))
++        for name, layer in wanted.items():
++            if now[name]["source"] != layer["source"]:
++                found.append(_difference(service, "config_source", name, layer["source"], now[name]["source"]))
++            elif now[name]["raw"] != layer["raw"]:
++                found.append(_difference(service, "config_value", name, layer["raw"], now[name]["raw"]))
++        sm = aws.client("secretsmanager")
++        for name, version_id in snapshot.get("secrets", {}).items():
++            current = sm.get_secret_value(SecretId=config.secret_id(service, name))["VersionId"]
++            if current != version_id:
++                found.append(_difference(service, "secret_version", name, version_id, current))
++    return {"service": service, "in_progress": None, "release": record, "differences": found}
++
++
++def stack_parameters() -> dict[str, str]:
++    return {key: str(value) for key, value in (yaml.safe_load(PARAMETERS.read_text()) or {}).items()}
++
++
++def inspect_stack() -> list[dict]:
++    name = settings.load().shared_stack
++    stack = support.stack(name)
++    live = {p["ParameterKey"]: p["ParameterValue"] for p in (stack or {}).get("Parameters", [])}
++    wanted = stack_parameters()
++    return [_difference(name, "stack_parameter", key, wanted.get(key), live.get(key))
++            for key in sorted(set(wanted) | set(live)) if wanted.get(key) != live.get(key)]
++
++
++def repair(service: str) -> dict | None:
++    """Put a service back to its last successful release. Returns the `repair` release record, or
++    None when there was nothing to repair or the service is being deployed (it is left alone)."""
++    conf, owner, who = settings.load(), lock.new_owner(), aws.caller_arn()
++    release_id = records.new_release_id()
++    try:
++        lock.acquire(service, owner, holder=f"{who} repair {release_id}")
++    except lock.LockHeld:
++        return None
++    try:
++        found = inspect(service, holding_lock=True)
++        target = found["release"]
++        if target is None or not found["differences"]:
++            return None
++        snapshot = snapshots.read(target.get("snapshot"))
++        if snapshot is None or not ops.version_exists(service, str(target.get("version"))):
++            raise RepairFailed(f"{service}: the version or the snapshot of release {target['release_id']} no longer exists")
++        record = {"service": service, "release_id": release_id, "kind": "repair", "status": "in_progress",
++                  "target_release_id": target["release_id"], "release_number": target.get("release_number"),
++                  "environment": conf.environment, "started_at": records.utcnow(), "deployed_by": who, "stages": [],
++                  "repaired": found["differences"]}
++        records.put(record, new=True)
++        try:
++            rollback.restore_parameters(service, conf.environment, snapshot)
++            rollback.restore_secrets(service, snapshot)
++            lock.heartbeat(service, owner)
++            ops.set_alias(service, str(target["version"]))
++        except Exception as exc:
++            record.update(status="failed", failed_stage="repair", error=f"{type(exc).__name__}: {exc}",
++                          finished_at=records.utcnow())
++            records.put(record)
++            raise
++        record.update(
++            status="succeeded", version=target["version"], code_sha256=target.get("code_sha256"),
++            config_hash=target.get("config_hash"), artifact=target.get("artifact"),
++            snapshot=snapshots.write(service, release_id, resolved=snapshot["config"], layers=rollback.layers_of(snapshot),
++                                     config_hash=snapshot["config_hash"], secrets=snapshot.get("secrets", {})),
++            finished_at=records.utcnow())
++        records.put(record)
++        events.publish(conf.event_bus, "ReleaseChanged", {
++            "service": service, "release_id": release_id, "status": "succeeded", "version": str(target["version"]),
++            "release_number": int(target.get("release_number") or 0)}, version=2)
++        return record
++    finally:
++        lock.release(service, owner)
++
++
++def repair_stack() -> bool:
++    """Update the shared stack to the repository's parameters. Returns False when it already matched
++    (CloudFormation refuses an update that changes nothing; that is not a failure)."""
++    name = settings.load().shared_stack
++    wanted = [{"ParameterKey": key, "ParameterValue": value} for key, value in sorted(stack_parameters().items())]
++    aws.client("cloudformation").update_stack(StackName=name, TemplateBody=TEMPLATE.read_text(), Parameters=wanted)
++    support.wait_stack(name)
++    return True

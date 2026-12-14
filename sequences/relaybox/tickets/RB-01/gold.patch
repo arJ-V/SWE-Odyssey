@@ -1,0 +1,225 @@
+diff --git a/internal/delivery/outcome.go b/internal/delivery/outcome.go
+index 1894be0..741a8f7 100644
+--- a/internal/delivery/outcome.go
++++ b/internal/delivery/outcome.go
+@@ -6,6 +6,11 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"os"
++	"strconv"
++	"strings"
++	"time"
++
++	"relaybox.invalid/relay/pkg/clock"
+ )
+ 
+ // Class is the outcome class of one attempt. The retry scheduler (internal/worker) and the
+@@ -26,6 +31,8 @@ type Outcome struct {
+ 	Class  Class
+ 	Status int
+ 	Err    string
++	// RetryAfter is how long a 429 or 503 asked us to wait (its Retry-After), 0 when it did not.
++	RetryAfter time.Duration
+ }
+ 
+ // Classify turns a result into an outcome.
+@@ -52,9 +59,33 @@ func Classify(r Result) Outcome {
+ 	default:
+ 		out.Class = ServerError
+ 	}
++	if r.Status == http.StatusTooManyRequests || r.Status == http.StatusServiceUnavailable {
++		out.RetryAfter = retryAfter(r.Header.Get("Retry-After"))
++	}
+ 	return out
+ }
+ 
++// retryAfter reads a Retry-After value: delta-seconds, or an HTTP date, which is read against
++// the platform clock (ADR 0007).
++func retryAfter(value string) time.Duration {
++	value = strings.TrimSpace(value)
++	if value == "" {
++		return 0
++	}
++	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
++		if seconds <= 0 {
++			return 0
++		}
++		return time.Duration(seconds) * time.Second
++	}
++	if at, err := http.ParseTime(value); err == nil {
++		if d := at.Sub(clock.Now()); d > 0 {
++			return d
++		}
++	}
++	return 0
++}
++
+ // Permanent reports whether retrying cannot help: the receiver refused the request itself.
+ func (o Outcome) Permanent() bool { return o.Class == ClientError }
+ 
+diff --git a/internal/retry/backoff.go b/internal/retry/backoff.go
+index 2a57c39..2fc39c6 100644
+--- a/internal/retry/backoff.go
++++ b/internal/retry/backoff.go
+@@ -65,10 +65,16 @@ func (t *Tiers) Get(ctx context.Context, q Querier, name string) (Tier, error) {
+ 	return tier, nil
+ }
+ 
+-// Delay is the delay before attempt n+1, after attempt n failed (n >= 1), scaled by jitter.
++// Delay is the delay before attempt n+1, after attempt n failed (n >= 1), scaled by jitter:
++// min(cap, base × factor^(n-1)). The product saturates at the cap, so no attempt number can
++// overflow it.
+ func Delay(t Tier, n int, jitter float64) time.Duration {
+ 	d := t.Base
+-	for i := 1; i < n; i++ {
++	for i := 1; i < n && d < t.Cap; i++ {
++		if t.Factor > 1 && d > t.Cap/time.Duration(t.Factor) {
++			d = t.Cap
++			break
++		}
+ 		d *= time.Duration(t.Factor)
+ 	}
+ 	if d > t.Cap {
+diff --git a/internal/retry/backoff_test.go b/internal/retry/backoff_test.go
+index bf7303a..838b8f2 100644
+--- a/internal/retry/backoff_test.go
++++ b/internal/retry/backoff_test.go
+@@ -10,37 +10,43 @@ var (
+ 	patient  = Tier{Name: "patient", Base: 30 * time.Minute, Factor: 16, Cap: 24 * time.Hour, MaxAttempts: 15}
+ )
+ 
+-func TestDelayFollowsTheSchedule(t *testing.T) {
+-	cases := []struct {
+-		tier Tier
+-		n    int
+-		want time.Duration
+-	}{
+-		{standard, 1, 10 * time.Second},
+-		{standard, 2, 20 * time.Second},
+-		{standard, 3, 40 * time.Second},
+-		{standard, 4, 80 * time.Second},
+-		{standard, 5, 160 * time.Second},
+-		{standard, 6, 320 * time.Second},
+-		{patient, 1, 30 * time.Minute},
+-		{patient, 2, 8 * time.Hour},
+-		{patient, 3, 24 * time.Hour},
+-		{patient, 4, 24 * time.Hour},
+-		{patient, 5, 24 * time.Hour},
+-		{patient, 6, 24 * time.Hour},
++// want is min(cap, base × factor^(n-1)), computed without overflowing.
++func want(t Tier, n int) time.Duration {
++	d := t.Base
++	for i := 1; i < n; i++ {
++		if d >= t.Cap {
++			return t.Cap
++		}
++		d *= time.Duration(t.Factor)
++	}
++	if d > t.Cap {
++		return t.Cap
+ 	}
+-	for _, c := range cases {
+-		if got := Delay(c.tier, c.n, 1); got != c.want {
+-			t.Errorf("%s: delay after attempt %d = %s, want %s", c.tier.Name, c.n, got, c.want)
++	return d
++}
++
++func TestDelayFollowsTheScheduleForEveryAttempt(t *testing.T) {
++	for _, tier := range []Tier{standard, patient} {
++		for n := 1; n <= tier.MaxAttempts; n++ {
++			if got := Delay(tier, n, 1); got != want(tier, n) || got <= 0 {
++				t.Errorf("%s: delay after attempt %d = %s, want %s", tier.Name, n, got, want(tier, n))
++			}
+ 		}
+ 	}
++	if got := Delay(patient, 8, 1); got != 24*time.Hour {
++		t.Errorf("patient: delay after attempt 8 = %s, want the cap", got)
++	}
+ }
+ 
+ func TestJitterStaysWithinTenPercent(t *testing.T) {
+-	for i := 0; i < 1000; i++ {
+-		d := Delay(standard, 3, Jitter())
+-		if d < 36*time.Second || d > 44*time.Second {
+-			t.Fatalf("jittered delay %s outside [36s, 44s]", d)
++	for _, tier := range []Tier{standard, patient} {
++		for n := 1; n <= tier.MaxAttempts; n++ {
++			for i := 0; i < 200; i++ {
++				d, w := Delay(tier, n, Jitter()), want(tier, n)
++				if d < w*9/10 || d > w*11/10 {
++					t.Fatalf("%s attempt %d: jittered delay %s outside [0.9, 1.1] x %s", tier.Name, n, d, w)
++				}
++			}
+ 		}
+ 	}
+ }
+diff --git a/internal/worker/handle.go b/internal/worker/handle.go
+index 60be016..8f34e58 100644
+--- a/internal/worker/handle.go
++++ b/internal/worker/handle.go
+@@ -97,9 +97,25 @@ func (w *Worker) deliver(ctx context.Context, job dispatch.Job) error {
+ 			to = "dead"
+ 		default:
+ 			to = "scheduled"
+-			next = next.Add(retry.Delay(tier, job.Attempt, retry.Jitter()))
++			next = next.Add(retryDelay(tier, job.Attempt, out))
+ 		}
+ 		_, err = store.FinishDelivery(ctx, tx, d.ID, to, next, string(out.Class), out.Status)
+ 		return err
+ 	})
+ }
++
++// retryDelay is the delay before the next attempt (ADR 0006): the tier's schedule, raised to what
++// the receiver's Retry-After asked, but never beyond the tier's cap.
++func retryDelay(tier retry.Tier, attempt int, out delivery.Outcome) time.Duration {
++	delay := retry.Delay(tier, attempt, retry.Jitter())
++	if out.RetryAfter > 0 {
++		asked := out.RetryAfter
++		if asked > tier.Cap {
++			asked = tier.Cap
++		}
++		if asked > delay {
++			delay = asked
++		}
++	}
++	return delay
++}
+diff --git a/deploy/ops/0020_reschedule_retries_due_too_early.yaml b/deploy/ops/0020_reschedule_retries_due_too_early.yaml
+new file mode 100644
+index 0000000..4359d21
+--- /dev/null
++++ b/deploy/ops/0020_reschedule_retries_due_too_early.yaml
+@@ -0,0 +1,33 @@
++# Retries scheduled where the retry schedule does not put them (ADR 0006). Before this release the
++# delay was multiplied before it was capped, so after some attempts of a long tier it overflowed and
++# the next attempt was due at once. A retry scheduled that way is still waiting on every system that
++# ran the old code, and would go out right after this release starts, back to back with the attempt
++# before it. Production also holds retries a person pushed out by hand, with the database's now()
++# (the database host's clock, ADR 0007): due months away, and their updated_at moved with them.
++#
++# Each such retry is due again where the schedule puts it: the delay for its attempt after that attempt
++# was made (the jitter is left out). The attempt is the latest one recorded with the delivery's attempt
++# number that the worker scheduled from (first, retry or release; a replay sends a delivery again
++# without moving it, ADR 0003). A retry due earlier than the schedule allows is rescheduled, and so is
++# one due later than it allows whose row was changed after that attempt (the worker writes a row when
++# its attempt finishes, so a later change came from outside it). Every other retry is left as it is.
++kind: sql
++sql: |
++  WITH due AS (
++    SELECT d.id, a.started_at AS made,
++           LEAST(t.cap_seconds, t.base_seconds * power(t.factor, d.attempt - 1)) AS delay
++    FROM deliveries d
++    JOIN endpoints e ON e.id = d.endpoint_id
++    JOIN retry_tiers t ON t.name = e.retry_tier
++    JOIN LATERAL (SELECT max(x.started_at) AS started_at FROM delivery_attempts x
++                  WHERE x.delivery_id = d.id AND x.attempt = d.attempt
++                    AND x.kind IN ('first', 'retry', 'release')) a ON true
++    WHERE d.state = 'scheduled' AND a.started_at IS NOT NULL
++  )
++  UPDATE deliveries d SET next_attempt_at = due.made + make_interval(secs => due.delay)
++  FROM due
++  WHERE d.id = due.id AND d.state = 'scheduled'
++    AND (d.next_attempt_at < due.made + make_interval(secs => 0.9 * due.delay)
++         OR (d.next_attempt_at > due.made + make_interval(secs => 1.1 * due.delay)
++             AND d.updated_at > due.made + interval '1 minute'));
++description: Retries the old schedule made due too early (an overflowed delay), or pushed out by hand, are due again when the schedule says.

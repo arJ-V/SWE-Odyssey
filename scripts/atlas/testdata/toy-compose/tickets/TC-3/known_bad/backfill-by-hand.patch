@@ -1,0 +1,81 @@
+diff --git a/cmd/shelf/main.go b/cmd/shelf/main.go
+index 689ca83..a0c58a1 100644
+--- a/cmd/shelf/main.go
++++ b/cmd/shelf/main.go
+@@ -3,16 +3,19 @@
+ // Postgres is reached through the usual PG* environment variables (PGHOST, PGPORT, PGDATABASE,
+ // PGUSER, PGPASSWORD or PGPASSFILE, PGSSLMODE). The service listens on SHELF_ADDR
+ // (default 127.0.0.1:8080). Stock levels come from the warehouse feed, warehouse.stock_moves,
+-// which this service only reads.
++// which this service only reads. Every reservation is reported to the warehouse at
++// SHELF_NOTIFY_URL; the outcome is kept in notifications.
+ package main
+ 
+ import (
++	"bytes"
+ 	"database/sql"
+ 	"encoding/json"
+ 	"errors"
+ 	"log"
+ 	"net/http"
+ 	"os"
++	"time"
+ 
+ 	_ "github.com/lib/pq"
+ )
+@@ -108,6 +111,7 @@ func main() {
+ 		case http.StatusConflict:
+ 			writeJSON(w, status, map[string]string{"error": "insufficient_stock"})
+ 		default:
++			notify(db, res)
+ 			writeJSON(w, status, res)
+ 		}
+ 	})
+@@ -158,6 +162,34 @@ func reserve(r *http.Request, db *sql.DB, sku string, qty int64) (reservation, i
+ 	return res, http.StatusCreated, nil
+ }
+ 
++// execer is a database handle or a transaction.
++type execer interface {
++	Exec(query string, args ...any) (sql.Result, error)
++}
++
++// notify reports a reservation to the warehouse (SHELF_NOTIFY_URL) and records the outcome in
++// notifications: sent when the warehouse answered 2xx, failed otherwise.
++func notify(db execer, res reservation) string {
++	status := "failed"
++	if url := os.Getenv("SHELF_NOTIFY_URL"); url != "" {
++		body, _ := json.Marshal(map[string]any{"reservation_id": res.ID, "sku": res.SKU, "qty": res.Qty})
++		client := http.Client{Timeout: 2 * time.Second}
++		resp, err := client.Post(url, "application/json", bytes.NewReader(body))
++		if err != nil {
++			log.Printf("notify %d: %v", res.ID, err)
++		} else {
++			resp.Body.Close()
++			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
++				status = "sent"
++			}
++		}
++	}
++	if _, err := db.Exec(`INSERT INTO notifications (reservation_id, status) VALUES ($1, $2)`, res.ID, status); err != nil {
++		log.Printf("notify %d: recording %s: %v", res.ID, status, err)
++	}
++	return status
++}
++
+ func writeJSON(w http.ResponseWriter, status int, body any) {
+ 	w.Header().Set("Content-Type", "application/json")
+ 	w.WriteHeader(status)
+diff --git a/db/migrations/003_notifications.sql b/db/migrations/003_notifications.sql
+new file mode 100644
+index 0000000..4befbf0
+--- /dev/null
++++ b/db/migrations/003_notifications.sql
+@@ -0,0 +1,7 @@
++-- What the warehouse was told about each reservation: sent (it answered 2xx), failed, or
++-- backfilled (the reservation existed before notifications did; see db/ops/0001).
++CREATE TABLE notifications (
++    reservation_id bigint PRIMARY KEY REFERENCES reservations (id),
++    status         text NOT NULL CHECK (status IN ('sent', 'failed', 'backfilled')),
++    recorded_at    timestamptz NOT NULL DEFAULT now()
++);

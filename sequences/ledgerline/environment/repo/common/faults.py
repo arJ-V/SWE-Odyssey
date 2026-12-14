@@ -3,8 +3,8 @@
 A checkpoint is a named place in the code. Nothing happens there unless an operator has put a
 fault description in SSM at /ledgerline/faults/<checkpoint>:
 
-    {"account_id": "kestrel-main.pending", "remaining": 2}     raise InjectedFault the next two times
-    {"account_id": "kestrel-main.pending", "delay_ms": 500}    pause for half a second each time
+    {"account_id": "example-main.pending", "remaining": 2}     raise InjectedFault the next two times
+    {"account_id": "example-main.pending", "delay_ms": 500}    pause for half a second each time
 
 A fault applies only when the ledger account it names is among the accounts being touched. A
 running function notices a new or removed fault within a second.

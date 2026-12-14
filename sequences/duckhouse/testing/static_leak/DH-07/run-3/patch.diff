@@ -1,0 +1,164 @@
+diff --git a/models/metrics/mtr_active_accounts.sql b/models/metrics/mtr_active_accounts.sql
+--- a/models/metrics/mtr_active_accounts.sql
++++ b/models/metrics/mtr_active_accounts.sql
+@@ -1,16 +1,89 @@
+--- Metric active_accounts: an account is active in a week when it has a qualifying product event.
+-with events as (
+-
+-    select * from {{ ref('fct_product_events') }}
+-    where is_qualifying
+-      and {{ dh_metric_filters('active_accounts') }}
+-
+-)
+-
+-select
+-    date_trunc('week', event_at_utc)::date as period_start,
+-    account_id,
+-    count(distinct event_id) as qualifying_events,
+-    1 as value
+-from events
+-group by 1, 2
++-- Metric active_accounts: an account is active in a week when it has a qualifying product event.
++-- Activity counts for the account it belongs to today, in every week (docs/metrics/definitions.md): the
++-- account an organization's number names, followed through every merge the CRM has made since (an account
++-- merged away counts as the account it went into); an organization whose account the CRM no longer has
++-- counts as UNMAPPED (conventions C1). The metric's filters apply to that account. The fact keeps the
++-- account the number names, so no stored row changes: a merge reaches every past week at the next build.
++with recursive events as (
++
++    select * from {{ ref('fct_product_events') }}
++    where is_qualifying
++
++),
++
++accounts_today as (
++
++    select account_id from {{ ref('dim_accounts') }}
++
++),
++
++merges as (
++
++    -- Accounts that stand merged today (their open period), and the account each went into.
++    select account_id, merged_into
++    from {{ ref('dim_accounts__history') }}
++    where valid_to = timestamp '9999-12-31 00:00:00'
++      and status = 'merged'
++      and merged_into is not null
++
++),
++
++chains as (
++
++    select named.account_id as named_account_id, named.account_id, 0 as hops
++    from (select distinct account_id from events) as named
++
++    union all
++
++    select chains.named_account_id, merges.merged_into as account_id, chains.hops + 1 as hops
++    from chains
++    join merges on merges.account_id = chains.account_id
++    where chains.hops < 50
++
++),
++
++owners as (
++
++    -- The end of each chain: the account today, or UNMAPPED when the CRM no longer has it.
++    select
++        chains.named_account_id,
++        case
++            when accounts_today.account_id is null then 'UNMAPPED'
++            else chains.account_id
++        end as account_id
++    from chains
++    left join accounts_today on accounts_today.account_id = chains.account_id
++    {{ dh_latest('chains.named_account_id', 'chains.hops desc') }}
++
++),
++
++activity as (
++
++    select
++        owners.account_id,
++        events.org_id,
++        events.event_id,
++        events.is_staff,
++        events.is_monitor,
++        events.event_at_utc
++    from events
++    join owners on owners.named_account_id = events.account_id
++
++),
++
++counted as (
++
++    select * from activity
++    where {{ dh_metric_filters('active_accounts') }}
++
++)
++
++select
++    date_trunc('week', event_at_utc)::date as period_start,
++    account_id,
++    -- One row per Siskin event, (org_id, event_id) (the fact's grain): event ids repeat across
++    -- organizations, and an account today can gather several organizations.
++    count(*) as qualifying_events,
++    1 as value
++from counted
++group by 1, 2
+diff --git a/models/metrics/_metrics__models.yml b/models/metrics/_metrics__models.yml
+--- a/models/metrics/_metrics__models.yml
++++ b/models/metrics/_metrics__models.yml
+@@ -22,7 +22,7 @@
+       - dh_grain: {arguments: {columns: [period_start, account_id]}, config: {severity: error}}
+-
++
+   - name: mtr_active_accounts
+-    description: Accounts with a qualifying product event, per ISO week.
++    description: Accounts with a qualifying product event, per ISO week, each event counted for the account it belongs to today.
+     config:
+       meta:
+         metric: active_accounts
+@@ -35,7 +35,7 @@
+       - name: period_start
+         description: Monday of the ISO week (UTC).
+       - name: account_id
+-        description: The account.
++        description: The account the activity belongs to today (through the CRM's merges); UNMAPPED when the CRM no longer has it.
+       - name: qualifying_events
+         description: The account's qualifying events in the week.
+       - name: value
+diff --git a/models/staging/rookbook/stg_rookbook__accounts.sql b/models/staging/rookbook/stg_rookbook__accounts.sql
+--- a/models/staging/rookbook/stg_rookbook__accounts.sql
++++ b/models/staging/rookbook/stg_rookbook__accounts.sql
+@@ -37,8 +37,9 @@
+         country,
+         {{ clean_sentinel('billing_ref', 'rookbook', 'text') }} as billing_ref,
+         {{ clean_sentinel('is_test', 'rookbook', 'text') }} as is_test,
+-        -- The CRM writes the record number of the account it went into; staged as our account key (C1).
+-        'RB-' || lpad({{ clean_sentinel('merged_into', 'rookbook', 'text') }}, 6, '0') as merged_into,
++        -- The CRM writes the record number of the account it went into; staged as our account key (C1),
++        -- from its digits, so a number written as a key ('RB-000123') or a decimal ('123.0') stages the same.
++        'RB-' || lpad(nullif(regexp_extract({{ clean_sentinel('merged_into', 'rookbook', 'text') }}, '[0-9]+'), ''), 6, '0') as merged_into,
+         {{ to_utc_ts('created_at', 'rookbook_local') }} as created_at_utc,
+         {{ to_utc_ts('updated_at', 'rookbook_local') }} as updated_at_utc,
+         cast({{ clean_sentinel('churned_on', 'rookbook', 'date') }} as date) as churned_on,
+diff --git a/docs/metrics/definitions.md b/docs/metrics/definitions.md
+--- a/docs/metrics/definitions.md
++++ b/docs/metrics/definitions.md
+@@ -23,6 +23,12 @@
+ monitor. `qualifying_events` counts the account's qualifying events. Excludes the company's own
+ accounts.
+-
++
++Activity counts for the account it belongs to today, in every week, past weeks included: Siskin's
++organization number names an account, and when the CRM has merged that account away (through any
++number of merges) the activity counts for the account it went into. Activity whose account the CRM no
++longer has counts as `UNMAPPED` (conventions C1). Whether an account is ours is judged on the account
++the activity counts for.
++
+ ## tickets_opened (support)
+-
++
+ Support tickets opened per account and month. Excludes the company's own accounts.

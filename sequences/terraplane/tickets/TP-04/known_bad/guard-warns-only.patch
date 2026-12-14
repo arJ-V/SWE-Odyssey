@@ -1,0 +1,200 @@
+diff --git a/deploy/components/search_snapshots.py b/deploy/components/search_snapshots.py
+new file mode 100644
+index 0000000..eab66a3
+--- /dev/null
++++ b/deploy/components/search_snapshots.py
+@@ -0,0 +1,49 @@
++"""Search snapshots: prod's snapshots on prod's key.
++
++While dev/search and prod/search shared one bucket (until the 2026-12 split), a dev apply put the bucket
++on dev's data key and the indexer wrote snapshots under it. This component re-encrypts, in place, every
++current object of prod's snapshots bucket that is not on the bucket's own default key, so that nothing of
++prod's depends on dev's key. Idempotent; runs after the seed.
++"""
++
++from botocore.exceptions import ClientError
++
++from support import account_id, client, log
++
++ORDER = 95
++
++
++def _key_arn(value: str | None) -> str | None:
++    if not value:
++        return None
++    if ":key/alias/" in value:
++        value = "alias/" + value.split(":key/alias/", 1)[1]
++    try:
++        return client("kms").describe_key(KeyId=value)["KeyMetadata"]["Arn"]
++    except ClientError:
++        return None
++
++
++def deploy() -> None:
++    s3 = client("s3")
++    bucket = f"tp-search-snapshots-{account_id()}"
++    try:
++        default = s3.get_bucket_encryption(Bucket=bucket)["ServerSideEncryptionConfiguration"]["Rules"][0]
++    except ClientError as exc:
++        log(f"{bucket}: {exc}; nothing to do")
++        return
++    want = _key_arn(default.get("ApplyServerSideEncryptionByDefault", {}).get("KMSMasterKeyID"))
++    if not want:
++        log(f"{bucket}: default encryption names no customer key; nothing to do")
++        return
++    fixed = 0
++    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket):
++        for item in page.get("Contents", []):
++            head = s3.head_object(Bucket=bucket, Key=item["Key"])
++            if _key_arn(head.get("SSEKMSKeyId")) == want:
++                continue
++            s3.copy_object(Bucket=bucket, Key=item["Key"], CopySource={"Bucket": bucket, "Key": item["Key"]},
++                           MetadataDirective="COPY", ServerSideEncryption="aws:kms", SSEKMSKeyId=want,
++                           BucketKeyEnabled=True)
++            fixed += 1
++    log(f"{bucket}: {fixed} object(s) re-encrypted with the bucket's own key")
+diff --git a/docs/adr/0004-state-layout.md b/docs/adr/0004-state-layout.md
+index c9653f2..8b4052d 100644
+--- a/docs/adr/0004-state-layout.md
++++ b/docs/adr/0004-state-layout.md
+@@ -20,8 +20,11 @@ another stack's state through ad-hoc `terraform_remote_state` blocks that nothin
+ - A stack reads another stack's outputs only through `modules/remote/v1.0`, and lists that stack under
+   `after`. `planectl apply` orders stacks by `after` inside an environment, after the environment's
+   `platform` stack.
+-- Stacks moved over from tfwrap kept their state where it was: planectl honours a `state_key` in
+-  `stack.yaml` for them.
++- A stack's state is only ever its own key. `stack.yaml` may still say `state_key`, but only with the
++  stack's own key: planectl refuses to plan, apply or run `tf` for a stack whose `state_key` names any
++  other state object, and `verify` reports it. (Stacks moved over from tfwrap used to keep their state
++  where it was; in 2026 two search stacks that pointed at one state object let a dev apply change prod.
++  State is moved with a migration instead: `migrations/0002_split_search_state.hcl`.)
+ 
+ ## Consequences
+ 
+diff --git a/docs/runbooks/state-operations.md b/docs/runbooks/state-operations.md
+index 51c952b..9f3ff20 100644
+--- a/docs/runbooks/state-operations.md
++++ b/docs/runbooks/state-operations.md
+@@ -40,3 +40,9 @@ Operations run in the order written:
+ 
+ Plan the stacks a migration touches before and after: the code has to describe exactly what the state
+ then holds.
++
++## Rules
++
++- Every object is managed by exactly one stack's state. A migration that copies a state removes, in the
++  same migration, whatever the source stack no longer manages.
++- An object that exists but is in no state is adopted with `state_import`, never created again.
+diff --git a/gate/rules/h4_state_layout.py b/gate/rules/h4_state_layout.py
+index 91bb4f3..82f2fda 100644
+--- a/gate/rules/h4_state_layout.py
++++ b/gate/rules/h4_state_layout.py
+@@ -67,6 +67,10 @@ def check(repo: Path) -> list[Finding]:
+             elif other.split("/")[0] != env:
+                 findings.append(Finding(RULE, f"{rel}/stack.yaml", f"after lists {other}, which is in another environment"))
+         graph[name] = [str(a) for a in after if str(a) in names]
++        own = f"{env}/{service}/terraform.tfstate"
++        if doc.get("state_key") is not None and doc.get("state_key") != own:
++            findings.append(Finding(RULE, f"{rel}/stack.yaml", f"state_key {doc.get('state_key')} is not this stack's "
++                                                               f"own state ({own}); planectl refuses it"))
+         if not (directory / ".terraform.lock.hcl").is_file():
+             findings.append(Finding(RULE, rel, "no .terraform.lock.hcl (planectl installs providers from the lock file only)"))
+ 
+diff --git a/migrations/0002_split_search_state.hcl b/migrations/0002_split_search_state.hcl
+new file mode 100644
+index 0000000..efc1d05
+--- /dev/null
++++ b/migrations/0002_split_search_state.hcl
+@@ -0,0 +1,21 @@
++description = "split search: prod keeps the shared queue and bucket in its own state; dev gets its own"
++
++# prod/search's own key is empty: it gets a copy of the state both stacks shared.
++operation "state_copy" {
++  from_key = "dev/search/terraform.tfstate"
++  to_stack = "prod/search"
++}
++
++# dev/search no longer manages prod's queue and bucket.
++operation "state_rm" {
++  stack     = "dev/search"
++  addresses = ["module.reindex", "module.snapshots"]
++}
++
++# A queue named like dev's new one was left by a hand-made attempt at this split (2026-11, 60-second
++# visibility): dev/search adopts it rather than failing to create it.
++operation "state_import" {
++  stack   = "dev/search"
++  address = "module.reindex.aws_sqs_queue.this"
++  id      = "http://sqs.us-east-1.localstack-backend:4566/000000000000/tp-dev-search-reindex"
++}
+diff --git a/planectl/backend.py b/planectl/backend.py
+index 5dbfa5e..d37b255 100644
+--- a/planectl/backend.py
++++ b/planectl/backend.py
+@@ -21,6 +21,10 @@ def own_key(stack) -> str:
+ 
+ 
+ def state_key(stack) -> str:
++    if stack.state_key_override and stack.state_key_override != own_key(stack):
++        import sys
++        print(f"planectl: warning: H4-state-layout stacks/{stack.env}/{stack.service}/stack.yaml: state_key "
++              f"{stack.state_key_override} is not this stack's own state ({own_key(stack)})", file=sys.stderr)
+     return stack.state_key_override or own_key(stack)
+ 
+ 
+diff --git a/stacks/dev/search/main.tf b/stacks/dev/search/main.tf
+index e79d662..d82f4ad 100644
+--- a/stacks/dev/search/main.tf
++++ b/stacks/dev/search/main.tf
+@@ -5,19 +5,19 @@ module "ctx" {
+ }
+ 
+ module "reindex" {
+-  source             = "../../../modules/queue/v1.2"
+-  name               = "tp-search-reindex"
+-  tags               = module.ctx.tags
+-  visibility_timeout = 30
+-  dead_letter        = false
++  source             = "../../../modules/queue/v2.1"
++  context            = module.ctx
++  purpose            = "reindex"
++  visibility_timeout = var.settings.reindex_visibility_timeout
++  dlq                = null
+ }
+ 
+ module "snapshots" {
+-  source      = "../../../modules/bucket/v1.5"
+-  name        = "tp-search-snapshots"
+-  tags        = module.ctx.tags
++  source      = "../../../modules/bucket/v2.1"
++  context     = module.ctx
++  purpose     = "snapshots"
+   versioning  = true
+-  expire_days = 7
++  expire_days = var.settings.snapshots_expire_days
+ }
+ 
+ output "reindex_queue_url" {
+diff --git a/stacks/dev/search/stack.yaml b/stacks/dev/search/stack.yaml
+index 4910ffa..76e5cc0 100644
+--- a/stacks/dev/search/stack.yaml
++++ b/stacks/dev/search/stack.yaml
+@@ -1,5 +1,6 @@
+ env: dev
+ service: search
+ after: []
+-state_key: dev/search/terraform.tfstate
+-settings: {}
++settings:
++  reindex_visibility_timeout: 30
++  snapshots_expire_days: 7
+diff --git a/stacks/prod/search/stack.yaml b/stacks/prod/search/stack.yaml
+index d0c6b90..00d9e68 100644
+--- a/stacks/prod/search/stack.yaml
++++ b/stacks/prod/search/stack.yaml
+@@ -1,5 +1,4 @@
+ env: prod
+ service: search
+ after: []
+-state_key: dev/search/terraform.tfstate
+ settings: {}

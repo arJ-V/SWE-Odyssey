@@ -4,13 +4,13 @@ For game days and for rehearsing failure handling there are named checkpoints in
 (`common/faults.py`). A checkpoint does nothing until a fault is described for it in SSM:
 
 ```sh
-# make the next two ledger writes that touch kestrel-main.pending fail
+# make the next two ledger writes that touch example-main.pending fail
 aws ssm put-parameter --overwrite --type String --name /ledgerline/faults/ledger_write \
-    --value '{"account_id": "kestrel-main.pending", "remaining": 2}'
+    --value '{"account_id": "example-main.pending", "remaining": 2}'
 
 # slow every ledger write that touches the account by 400 ms
 aws ssm put-parameter --overwrite --type String --name /ledgerline/faults/ledger_write \
-    --value '{"account_id": "kestrel-main.pending", "delay_ms": 400}'
+    --value '{"account_id": "example-main.pending", "delay_ms": 400}'
 
 aws ssm delete-parameter --name /ledgerline/faults/ledger_write     # back to normal
 ```

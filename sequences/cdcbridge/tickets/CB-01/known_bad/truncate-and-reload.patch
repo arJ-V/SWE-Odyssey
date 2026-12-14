@@ -1,0 +1,91 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index e378d6d..76ac6ab 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,8 @@
+ # Changelog
+ 
++## Unreleased
++- Numeric values are decoded exactly (ADR 0002); ops 0024 resyncs invoices, invoice lines, payments, refunds and price lists.
++
+ ## 3.14.0 (2026-10-05)
+ - `cdcctl rehearse gc`; at most three live rehearsals (2026-04 postmortem).
+ - `cdcctl status` reports when the source was restored after the warehouse was attached.
+diff --git a/modules/core/src/main/kotlin/com/fernbrook/cdc/core/Codecs.kt b/modules/core/src/main/kotlin/com/fernbrook/cdc/core/Codecs.kt
+index 088f04e..df9fd45 100644
+--- a/modules/core/src/main/kotlin/com/fernbrook/cdc/core/Codecs.kt
++++ b/modules/core/src/main/kotlin/com/fernbrook/cdc/core/Codecs.kt
+@@ -69,15 +69,16 @@ object Codecs {
+ }
+ 
+ /**
+- * numeric. DuckDB stores DECIMAL(p,s) as a scaled integer, so values are brought to the column's
+- * scale here; unconstrained numeric goes to DOUBLE (see the schema map).
++ * numeric, exactly (ADR 0002): parsed from its decimal text, never through a binary floating
++ * point. Values of a `numeric(p,s)` column already have scale s; unconstrained numeric keeps its
++ * digits (the schema map gives it DECIMAL(38,10)).
+  */
+ object NumericCodec {
+     fun decode(text: String, typmod: Int): Any {
+-        if (text == "NaN" || text == "Infinity" || text == "-Infinity") return text.toDouble()
+-        val value = text.toDouble()
++        if (text == "NaN" || text == "Infinity" || text == "-Infinity") return text
++        val value = BigDecimal(text)
+         val scale = PgTypes.numericScale(typmod) ?: return value
+-        return BigDecimal(value).setScale(scale, RoundingMode.DOWN)
++        return value.setScale(scale, RoundingMode.UNNECESSARY)
+     }
+ }
+ 
+diff --git a/modules/core/src/test/kotlin/com/fernbrook/cdc/core/CodecsTest.kt b/modules/core/src/test/kotlin/com/fernbrook/cdc/core/CodecsTest.kt
+index 8b35901..9243c58 100644
+--- a/modules/core/src/test/kotlin/com/fernbrook/cdc/core/CodecsTest.kt
++++ b/modules/core/src/test/kotlin/com/fernbrook/cdc/core/CodecsTest.kt
+@@ -14,6 +14,15 @@ class CodecsTest {
+         Codecs.decode(PgTypes.NUMERIC, typmod(14, 2), "12.00") shouldBe BigDecimal("12.00")
+     }
+ 
++    @Test
++    fun `numeric is exact`() {
++        Codecs.decode(PgTypes.NUMERIC, typmod(14, 2), "19.99") shouldBe BigDecimal("19.99")
++        Codecs.decode(PgTypes.NUMERIC, typmod(14, 2), "0.29") shouldBe BigDecimal("0.29")
++        Codecs.decode(PgTypes.NUMERIC, typmod(14, 2), "999999999999.99") shouldBe BigDecimal("999999999999.99")
++        Codecs.decode(PgTypes.NUMERIC, typmod(12, 4), "1.1634") shouldBe BigDecimal("1.1634")
++        Codecs.decode(PgTypes.NUMERIC, -1, "12345678901234.5678") shouldBe BigDecimal("12345678901234.5678")
++    }
++
+     @Test
+     fun `timestamptz with offset`() {
+         Codecs.decode(PgTypes.TIMESTAMPTZ, -1, "2025-04-09 14:07:33.25+00") shouldBe OffsetDateTime.parse("2025-04-09T14:07:33.25Z")
+diff --git a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/SchemaMap.kt b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/SchemaMap.kt
+index 9d26b6d..ce66a02 100644
+--- a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/SchemaMap.kt
++++ b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/SchemaMap.kt
+@@ -14,7 +14,7 @@ object SchemaMap {
+         PgTypes.NUMERIC -> {
+             val p = PgTypes.numericPrecision(typmod)
+             val s = PgTypes.numericScale(typmod)
+-            if (p == null || s == null) "DOUBLE" else "DECIMAL(${minOf(p, 38)},$s)"
++            if (p == null || s == null) "DECIMAL(38,10)" else "DECIMAL(${minOf(p, 38)},$s)"
+         }
+         PgTypes.DATE -> "DATE"
+         PgTypes.TIMESTAMP -> "TIMESTAMP"
+diff --git a/warehouse/migrations/0032_reload_amounts.sql b/warehouse/migrations/0032_reload_amounts.sql
+new file mode 100644
+index 0000000..4d8f77a
+--- /dev/null
++++ b/warehouse/migrations/0032_reload_amounts.sql
+@@ -0,0 +1,5 @@
++-- reload amount tables from the shop
++DELETE FROM raw.invoice_lines;
++DELETE FROM raw.payments;
++DELETE FROM raw.refunds;
++DELETE FROM raw.invoices;
+diff --git a/warehouse/ops/0024_resync_amounts.yaml b/warehouse/ops/0024_resync_amounts.yaml
+new file mode 100644
+index 0000000..9d38052
+--- /dev/null
++++ b/warehouse/ops/0024_resync_amounts.yaml
+@@ -0,0 +1,2 @@
++kind: bootstrap
++tables: [invoices, invoice_lines, payments, refunds]

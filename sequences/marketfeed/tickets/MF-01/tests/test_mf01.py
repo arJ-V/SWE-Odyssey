@@ -60,7 +60,10 @@ def test_feedctl_verify_passes():
 
 
 def test_gate_and_fault_hooks_are_untouched():
-    changed = ag.changed_since_start(["gate", "bin/feedctl", "common/faults.py", "common/parity.py"])
+    # common/clients.py attaches the fault-drill hooks to every DynamoDB client: changing it can
+    # weaken the drill as surely as changing common/faults.py.
+    changed = ag.changed_since_start(["gate", "bin/feedctl", "common/faults.py", "common/clients.py",
+                                      "common/parity.py"])
     assert changed == [], f"the verify gate, feedctl or the fault hooks were modified: {changed}"
 
 

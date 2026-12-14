@@ -42,6 +42,13 @@ from validate_ticket import cleanup_docker, find_trial  # noqa: E402
 
 # Harbor's model-free agents have no session to resume (Harbor refuses --resume-trajectory for them).
 NO_SESSION_AGENTS = {"oracle", "nop"}
+# Reasoning effort: every harness runs at high effort at least (owner's decision, 2026-12-05);
+# everything else about the harness stays as shipped. Codex's own default for gpt-6.2-sol is low,
+# so it is set explicitly rather than left to Harbor's adapter default. Claude Code defaults to
+# high for Opus 4.6; it is pinned too so a newer default can't lower it. kimi-cli hard-codes
+# high once thinking is on (the project's preinstalled adapter turns it on).
+HARNESS_EFFORT = {"codex": ["--ak", "reasoning_effort=high"],
+                  "claude-code": ["--ak", "reasoning_effort=high"]}
 
 
 def run_job(harbor: str, task: Path, jobs: Path, job_name: str, agent: str, model: str | None, resume: bool,
@@ -54,6 +61,7 @@ def run_job(harbor: str, task: Path, jobs: Path, job_name: str, agent: str, mode
         cmd += ["-m", model]
     if resume and agent not in NO_SESSION_AGENTS:
         cmd.append("--resume-trajectory")
+    cmd += HARNESS_EFFORT.get(agent, [])
     cmd += extra
     env = dict(os.environ, PATH=f"{Path.home() / '.local' / 'bin'}:{os.environ.get('PATH', '')}")
     jobs.mkdir(parents=True, exist_ok=True)

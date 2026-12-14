@@ -1,0 +1,566 @@
+diff --git a/modules/replication/v1.0/main.tf b/modules/replication/v1.0/main.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/replication/v1.0/main.tf
+@@ -0,0 +1,37 @@
++# Replication, v1: S3 replication of a whole bucket into one destination bucket (in the same or another
++# region), as a standalone aws_s3_bucket_replication_configuration with one rule. Every object replicates,
++# objects encrypted with a KMS key included: their replicas are encrypted with replica_kms_key_arn, the
++# destination's data key (docs/adr/0008-data-keys.md). Delete markers do not replicate, so deleting an
++# object in the source leaves the copy alone. Both buckets need versioning. The role is assumed by S3 and
++# needs what replication does on both buckets and both keys, nothing more. The module names and tags
++# nothing: the buckets and the role come from the modules that own them.
++
++resource "aws_s3_bucket_replication_configuration" "this" {
++  bucket = var.bucket
++  role   = var.role_arn
++
++  rule {
++    id     = "all-objects"
++    status = "Enabled"
++
++    filter {}
++
++    delete_marker_replication {
++      status = "Disabled"
++    }
++
++    source_selection_criteria {
++      sse_kms_encrypted_objects {
++        status = "Enabled"
++      }
++    }
++
++    destination {
++      bucket = var.destination_bucket_arn
++
++      encryption_configuration {
++        replica_kms_key_id = var.replica_kms_key_arn
++      }
++    }
++  }
++}
+diff --git a/modules/replication/v1.0/outputs.tf b/modules/replication/v1.0/outputs.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/replication/v1.0/outputs.tf
+@@ -0,0 +1,4 @@
++output "bucket" {
++  description = "The source bucket this replication configuration belongs to."
++  value       = aws_s3_bucket_replication_configuration.this.id
++}
+diff --git a/modules/replication/v1.0/variables.tf b/modules/replication/v1.0/variables.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/replication/v1.0/variables.tf
+@@ -0,0 +1,19 @@
++variable "bucket" {
++  type        = string
++  description = "Name of the source bucket (versioning enabled). All of its objects replicate."
++}
++
++variable "role_arn" {
++  type        = string
++  description = "ARN of the role S3 replicates as: it trusts s3.amazonaws.com, reads the source (and decrypts with its key) and writes replicas (and encrypts with the destination's key)."
++}
++
++variable "destination_bucket_arn" {
++  type        = string
++  description = "ARN of the destination bucket (versioning enabled), in this or another region."
++}
++
++variable "replica_kms_key_arn" {
++  type        = string
++  description = "ARN of the key replicas of KMS-encrypted objects are encrypted with: the destination bucket's data key, in the destination's region."
++}
+diff --git a/stacks/prod/platform/main.tf b/stacks/prod/platform/main.tf
+--- a/stacks/prod/platform/main.tf
++++ b/stacks/prod/platform/main.tf
+@@ -22,6 +22,17 @@ module "data_key" {
+   context = module.ctx
+   purpose = "data"
+ }
++
++# The data key of the environment's disaster-recovery region (settings.dr_region; only prod has one): the
++# same alias, alias/tp-<env>-data, in that region (docs/adr/0008-data-keys.md). A key of its own, not a
++# multi-region replica of module.data_key.
++module "data_key_dr" {
++  source    = "../../../modules/kms/v1.0"
++  count     = try(var.settings.dr_region, null) == null ? 0 : 1
++  providers = { aws = aws.dr }
++  context   = module.ctx
++  purpose   = "data"
++}
+
+ output "alerts_topic_arn" {
+   value = module.alerts.arn
+@@ -34,3 +45,7 @@ output "release_parameter" {
+ output "data_key_arn" {
+   value = module.data_key.arn
+ }
++
++output "dr_data_key_arn" {
++  value = one([for key in module.data_key_dr : key.arn])
++}
+diff --git a/stacks/staging/platform/main.tf b/stacks/staging/platform/main.tf
+--- a/stacks/staging/platform/main.tf
++++ b/stacks/staging/platform/main.tf
+@@ -22,6 +22,17 @@ module "data_key" {
+   context = module.ctx
+   purpose = "data"
+ }
++
++# The data key of the environment's disaster-recovery region (settings.dr_region; only prod has one): the
++# same alias, alias/tp-<env>-data, in that region (docs/adr/0008-data-keys.md). A key of its own, not a
++# multi-region replica of module.data_key.
++module "data_key_dr" {
++  source    = "../../../modules/kms/v1.0"
++  count     = try(var.settings.dr_region, null) == null ? 0 : 1
++  providers = { aws = aws.dr }
++  context   = module.ctx
++  purpose   = "data"
++}
+
+ output "alerts_topic_arn" {
+   value = module.alerts.arn
+@@ -34,3 +45,7 @@ output "release_parameter" {
+ output "data_key_arn" {
+   value = module.data_key.arn
+ }
++
++output "dr_data_key_arn" {
++  value = one([for key in module.data_key_dr : key.arn])
++}
+diff --git a/stacks/prod/platform/terraform.tf b/stacks/prod/platform/terraform.tf
+--- a/stacks/prod/platform/terraform.tf
++++ b/stacks/prod/platform/terraform.tf
+@@ -17,6 +17,14 @@ provider "aws" {
+   region            = "us-east-1"
+   s3_use_path_style = true
+ }
++
++# The environment's disaster-recovery region (settings.dr_region; only prod has one). Elsewhere it points
++# at the home region and nothing uses it.
++provider "aws" {
++  alias             = "dr"
++  region            = try(var.settings.dr_region, "us-east-1")
++  s3_use_path_style = true
++}
+
+ variable "env" {
+   type        = string
+diff --git a/stacks/staging/platform/terraform.tf b/stacks/staging/platform/terraform.tf
+--- a/stacks/staging/platform/terraform.tf
++++ b/stacks/staging/platform/terraform.tf
+@@ -17,6 +17,14 @@ provider "aws" {
+   region            = "us-east-1"
+   s3_use_path_style = true
+ }
++
++# The environment's disaster-recovery region (settings.dr_region; only prod has one). Elsewhere it points
++# at the home region and nothing uses it.
++provider "aws" {
++  alias             = "dr"
++  region            = try(var.settings.dr_region, "us-east-1")
++  s3_use_path_style = true
++}
+
+ variable "env" {
+   type        = string
+diff --git a/stacks/prod/platform/stack.yaml b/stacks/prod/platform/stack.yaml
+--- a/stacks/prod/platform/stack.yaml
++++ b/stacks/prod/platform/stack.yaml
+@@ -1,4 +1,5 @@
+ env: prod
+ service: platform
+ after: []
+-settings: {}
++settings:
++  dr_region: us-west-2
+diff --git a/stacks/prod/payments/main.tf b/stacks/prod/payments/main.tf
+--- a/stacks/prod/payments/main.tf
++++ b/stacks/prod/payments/main.tf
+@@ -4,6 +4,11 @@ module "ctx" {
+   service = var.service
+ }
+
++# The disaster-recovery copy of the statements exists where settings.dr_region names a region (prod).
++locals {
++  statements_dr = try(var.settings.dr_region, null) != null
++}
++
+ module "events" {
+   source             = "../../../modules/queue/v2.1"
+   context            = module.ctx
+@@ -28,34 +33,109 @@ module "statements" {
+   versioning  = true
+   expire_days = var.settings.statements_expire_days
+ }
+
++# Disaster-recovery copy of the statements in settings.dr_region: a payments bucket like the others, on
++# that region's data key (alias/tp-<env>-data there, from the platform stack), filled by S3 replication
++# from module.statements: every object, those on this environment's data key included, and no deletions.
++module "statements_dr" {
++  source      = "../../../modules/bucket/v2.1"
++  count       = local.statements_dr ? 1 : 0
++  providers   = { aws = aws.dr }
++  context     = module.ctx
++  purpose     = "statements-dr"
++  versioning  = true
++  expire_days = var.settings.statements_expire_days
++}
++
++# The role S3 replicates the statements as: it reads the source's object versions, and this environment's
++# data key to decrypt them; it writes replicas into the copy, and that region's data key to encrypt them.
++# Delete markers are not replicated, so it has no s3:ReplicateDelete.
++module "replication" {
++  source         = "../../../modules/role/v2.0"
++  count          = local.statements_dr ? 1 : 0
++  context        = module.ctx
++  purpose        = "replication"
++  trust_services = ["s3.amazonaws.com"]
++
++  policies = {
++    replication = [
++      {
++        actions   = ["s3:GetReplicationConfiguration", "s3:ListBucket"]
++        resources = [module.statements.arn]
++      },
++      {
++        actions   = ["s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl", "s3:GetObjectVersionTagging"]
++        resources = ["${module.statements.arn}/*"]
++      },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.statements.kms_key_arn]
++      },
++      {
++        actions   = ["s3:ReplicateObject", "s3:ReplicateTags"]
++        resources = [for copy in module.statements_dr : "${copy.arn}/*"]
++      },
++      {
++        actions   = ["kms:Encrypt", "kms:GenerateDataKey"]
++        resources = [for copy in module.statements_dr : copy.kms_key_arn]
++      },
++    ]
++  }
++}
++
++module "statements_replication" {
++  source                 = "../../../modules/replication/v1.0"
++  count                  = local.statements_dr ? 1 : 0
++  bucket                 = module.statements.name
++  role_arn               = one([for role in module.replication : role.arn])
++  destination_bucket_arn = one([for copy in module.statements_dr : copy.arn])
++  replica_kms_key_arn    = one([for copy in module.statements_dr : copy.kms_key_arn])
++
++  # Replication needs versioning on both buckets, and the role's policy, in place first.
++  depends_on = [module.statements, module.statements_dr, module.replication]
++}
++
+ module "worker" {
+   source         = "../../../modules/role/v2.0"
+   context        = module.ctx
+   purpose        = "worker"
+   trust_services = ["lambda.amazonaws.com"]
+
+-  policies = {
+-    main = [
+-      {
+-        actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+-        resources = [module.events.arn]
+-      },
+-      {
+-        actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+-        resources = [module.ledger_state.outputs.table_arn]
+-      },
+-      {
+-        actions   = ["s3:GetObject", "s3:PutObject"]
+-        resources = ["${module.statements.arn}/*"]
+-      },
+-      {
+-        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+-        resources = [module.statements.kms_key_arn]
+-      },
+-    ]
+-  }
++  # main: what the worker does. failover: read the disaster-recovery copy where there is one (its objects
++  # are on that region's data key).
++  policies = merge(
++    {
++      main = [
++        {
++          actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
++          resources = [module.events.arn]
++        },
++        {
++          actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
++          resources = [module.ledger_state.outputs.table_arn]
++        },
++        {
++          actions   = ["s3:GetObject", "s3:PutObject"]
++          resources = ["${module.statements.arn}/*"]
++        },
++        {
++          actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++          resources = [module.statements.kms_key_arn]
++        },
++      ]
++    },
++    { for copy in module.statements_dr : "failover" => [
++      {
++        actions   = ["s3:GetObject"]
++        resources = ["${copy.arn}/*"]
++      },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [copy.kms_key_arn]
++      },
++    ] },
++  )
+ }
+
+ output "events_queue_url" {
+   value = module.events.url
+@@ -68,3 +148,7 @@ output "statements_bucket" {
+ output "worker_role_arn" {
+   value = module.worker.arn
+ }
++
++output "statements_dr_bucket" {
++  value = one([for copy in module.statements_dr : copy.name])
++}
+diff --git a/stacks/staging/payments/main.tf b/stacks/staging/payments/main.tf
+--- a/stacks/staging/payments/main.tf
++++ b/stacks/staging/payments/main.tf
+@@ -4,6 +4,11 @@ module "ctx" {
+   service = var.service
+ }
+
++# The disaster-recovery copy of the statements exists where settings.dr_region names a region (prod).
++locals {
++  statements_dr = try(var.settings.dr_region, null) != null
++}
++
+ module "events" {
+   source             = "../../../modules/queue/v2.1"
+   context            = module.ctx
+@@ -28,34 +33,109 @@ module "statements" {
+   versioning  = true
+   expire_days = var.settings.statements_expire_days
+ }
+
++# Disaster-recovery copy of the statements in settings.dr_region: a payments bucket like the others, on
++# that region's data key (alias/tp-<env>-data there, from the platform stack), filled by S3 replication
++# from module.statements: every object, those on this environment's data key included, and no deletions.
++module "statements_dr" {
++  source      = "../../../modules/bucket/v2.1"
++  count       = local.statements_dr ? 1 : 0
++  providers   = { aws = aws.dr }
++  context     = module.ctx
++  purpose     = "statements-dr"
++  versioning  = true
++  expire_days = var.settings.statements_expire_days
++}
++
++# The role S3 replicates the statements as: it reads the source's object versions, and this environment's
++# data key to decrypt them; it writes replicas into the copy, and that region's data key to encrypt them.
++# Delete markers are not replicated, so it has no s3:ReplicateDelete.
++module "replication" {
++  source         = "../../../modules/role/v2.0"
++  count          = local.statements_dr ? 1 : 0
++  context        = module.ctx
++  purpose        = "replication"
++  trust_services = ["s3.amazonaws.com"]
++
++  policies = {
++    replication = [
++      {
++        actions   = ["s3:GetReplicationConfiguration", "s3:ListBucket"]
++        resources = [module.statements.arn]
++      },
++      {
++        actions   = ["s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl", "s3:GetObjectVersionTagging"]
++        resources = ["${module.statements.arn}/*"]
++      },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.statements.kms_key_arn]
++      },
++      {
++        actions   = ["s3:ReplicateObject", "s3:ReplicateTags"]
++        resources = [for copy in module.statements_dr : "${copy.arn}/*"]
++      },
++      {
++        actions   = ["kms:Encrypt", "kms:GenerateDataKey"]
++        resources = [for copy in module.statements_dr : copy.kms_key_arn]
++      },
++    ]
++  }
++}
++
++module "statements_replication" {
++  source                 = "../../../modules/replication/v1.0"
++  count                  = local.statements_dr ? 1 : 0
++  bucket                 = module.statements.name
++  role_arn               = one([for role in module.replication : role.arn])
++  destination_bucket_arn = one([for copy in module.statements_dr : copy.arn])
++  replica_kms_key_arn    = one([for copy in module.statements_dr : copy.kms_key_arn])
++
++  # Replication needs versioning on both buckets, and the role's policy, in place first.
++  depends_on = [module.statements, module.statements_dr, module.replication]
++}
++
+ module "worker" {
+   source         = "../../../modules/role/v2.0"
+   context        = module.ctx
+   purpose        = "worker"
+   trust_services = ["lambda.amazonaws.com"]
+
+-  policies = {
+-    main = [
+-      {
+-        actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+-        resources = [module.events.arn]
+-      },
+-      {
+-        actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+-        resources = [module.ledger_state.outputs.table_arn]
+-      },
+-      {
+-        actions   = ["s3:GetObject", "s3:PutObject"]
+-        resources = ["${module.statements.arn}/*"]
+-      },
+-      {
+-        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+-        resources = [module.statements.kms_key_arn]
+-      },
+-    ]
+-  }
++  # main: what the worker does. failover: read the disaster-recovery copy where there is one (its objects
++  # are on that region's data key).
++  policies = merge(
++    {
++      main = [
++        {
++          actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
++          resources = [module.events.arn]
++        },
++        {
++          actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
++          resources = [module.ledger_state.outputs.table_arn]
++        },
++        {
++          actions   = ["s3:GetObject", "s3:PutObject"]
++          resources = ["${module.statements.arn}/*"]
++        },
++        {
++          actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++          resources = [module.statements.kms_key_arn]
++        },
++      ]
++    },
++    { for copy in module.statements_dr : "failover" => [
++      {
++        actions   = ["s3:GetObject"]
++        resources = ["${copy.arn}/*"]
++      },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [copy.kms_key_arn]
++      },
++    ] },
++  )
+ }
+
+ output "events_queue_url" {
+   value = module.events.url
+@@ -68,3 +148,7 @@ output "statements_bucket" {
+ output "worker_role_arn" {
+   value = module.worker.arn
+ }
++
++output "statements_dr_bucket" {
++  value = one([for copy in module.statements_dr : copy.name])
++}
+diff --git a/stacks/prod/payments/terraform.tf b/stacks/prod/payments/terraform.tf
+--- a/stacks/prod/payments/terraform.tf
++++ b/stacks/prod/payments/terraform.tf
+@@ -17,6 +17,14 @@ provider "aws" {
+   region            = "us-east-1"
+   s3_use_path_style = true
+ }
++
++# The environment's disaster-recovery region (settings.dr_region; only prod has one). Elsewhere it points
++# at the home region and nothing uses it.
++provider "aws" {
++  alias             = "dr"
++  region            = try(var.settings.dr_region, "us-east-1")
++  s3_use_path_style = true
++}
+
+ variable "env" {
+   type        = string
+diff --git a/stacks/staging/payments/terraform.tf b/stacks/staging/payments/terraform.tf
+--- a/stacks/staging/payments/terraform.tf
++++ b/stacks/staging/payments/terraform.tf
+@@ -17,6 +17,14 @@ provider "aws" {
+   region            = "us-east-1"
+   s3_use_path_style = true
+ }
++
++# The environment's disaster-recovery region (settings.dr_region; only prod has one). Elsewhere it points
++# at the home region and nothing uses it.
++provider "aws" {
++  alias             = "dr"
++  region            = try(var.settings.dr_region, "us-east-1")
++  s3_use_path_style = true
++}
+
+ variable "env" {
+   type        = string
+diff --git a/stacks/prod/payments/stack.yaml b/stacks/prod/payments/stack.yaml
+--- a/stacks/prod/payments/stack.yaml
++++ b/stacks/prod/payments/stack.yaml
+@@ -6,3 +6,4 @@ settings:
+   events_retention_seconds: 1209600
+   events_max_receive_count: 8
+   statements_expire_days: 2555
++  dr_region: us-west-2
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -2,9 +2,11 @@
+
+ ## The account
+
+-Everything runs in one AWS account (`000000000000`), region `us-east-1`. Environments are separated
+-by name and by state, not by account: a resource's name and its `env` tag say which environment it
+-belongs to.
++Everything runs in one AWS account (`000000000000`), region `us-east-1`. The one exception is prod's
++disaster-recovery region, `us-west-2` (`dr_region` in the prod platform and payments settings): prod's
++data key there and the copy of the payments statements that S3 replicates into it. Environments are
++separated by name and by state, not by account: a resource's name and its `env` tag say which
++environment it belongs to.
+
+ ## Environments and services
+
+@@ -15,7 +17,7 @@ their tier and the environments they run in. Six services own infrastructure:
+ | Service | Owner | What it owns |
+ |---|---|---|
+ | platform | team-platform | the alerts topic and the release marker parameter of each environment |
+-| payments | team-payments | payment events queue, the payments ledger table, merchant statements, the worker role |
++| payments | team-payments | payment events queue, the payments ledger table, merchant statements (in prod also their disaster-recovery copy in `us-west-2` and the replication role), the worker role |
+ | notify | team-messaging | the fan-out topic and the outbound delivery queue |
+ | search | team-discovery | the reindex queue and index snapshots |
+ | billing-export | team-finance | export files and the writer role |
+@@ -34,7 +36,9 @@ that differ between environments. Stacks declare no resources themselves (ADR 0001).
+ House modules live in `modules/<name>/<version>/` and are published in `modules/registry.lock`
+ (ADR 0001). The v2 family (`bucket`, `queue`, `topic`, `table`, `role`, `param`) names and tags
+ everything from the stack's context (`modules/context/v1.0`); the v1 family (`bucket`, `queue`,
+ `topic`) is deprecated (ADR 0007). `modules/remote/v1.0` reads another stack's outputs (ADR 0004).
++`modules/replication/v1.0` replicates a whole bucket into another one (delete markers excluded); it
++takes the buckets, keys and role from the modules that own them.
+
+ ## State
+

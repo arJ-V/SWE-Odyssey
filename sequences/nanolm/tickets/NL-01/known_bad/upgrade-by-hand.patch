@@ -1,0 +1,384 @@
+diff --git a/deploy/jobs/0047_tok_v3_and_chat_0521_v3.yaml b/deploy/jobs/0047_tok_v3_and_chat_0521_v3.yaml
+new file mode 100644
+index 0000000..5a1ef8b
+--- /dev/null
++++ b/deploy/jobs/0047_tok_v3_and_chat_0521_v3.yaml
+@@ -0,0 +1,5 @@
++summary: register tok-v3 (tok-v2 plus the chat turn tokens)
++kind: py
++steps:
++  - op: derive_tokenizer
++    args: {name: tok-v3, parent: tok-v2}
+diff --git a/docs/adr/0003-tokenizers-and-specials.md b/docs/adr/0003-tokenizers-and-specials.md
+index 7b34d5e..3cbc538 100644
+--- a/docs/adr/0003-tokenizers-and-specials.md
++++ b/docs/adr/0003-tokenizers-and-specials.md
+@@ -24,3 +24,8 @@ Status: accepted (2025-09)
+ ## Consequences
+ 
+ Moving a model to a tokenizer that only adds specials changes no existing token's embedding.
++
++Update (2026-06): tok-v3 is tok-v2 plus `<|user|>`, `<|assistant|>` and `<|end|>` (ids 2050-2052),
++derived with the same merges (`nanolm.tok.versions.derive`, op `derive_tokenizer`). A checkpoint
++moves to it with `lmctl ckpt upgrade` / op `upgrade_checkpoint` (`nanolm.model.resize.upgrade`): the
++new rows copy `<|endoftext|>`'s row; all 2,112 rows exist already, so nothing grows.
+diff --git a/docs/adr/0010-chat-templates-and-sft.md b/docs/adr/0010-chat-templates-and-sft.md
+index a83fed3..d603ac9 100644
+--- a/docs/adr/0010-chat-templates-and-sft.md
++++ b/docs/adr/0010-chat-templates-and-sft.md
+@@ -14,3 +14,7 @@ Status: accepted (2026-01)
+   label when the whole turn is, so the model learns where a reply ends.
+ * `nl-serve` renders prompts with the slot's template and stops where the template ends an
+   assistant turn.
++
++Update (2026-06): template `v3` marks turns with special tokens: `<|user|>` or `<|assistant|>`, the
++text, then `<|end|>`; it needs tok-v3. The SFT recipes use v3. Serving stops at `<|end|>` for v3
++(`render.stop_ids`), and at `<|endoftext|>` always.
+diff --git a/nanolm/cli/main.py b/nanolm/cli/main.py
+index 1f40192..867a678 100644
+--- a/nanolm/cli/main.py
++++ b/nanolm/cli/main.py
+@@ -421,9 +421,36 @@ def cmd_ckpt(args) -> int:
+     if args.ckpt_cmd == "card":
+         sys.stdout.write(cards.model_card(args.ckpt))
+         return 0
++    if args.ckpt_cmd == "upgrade":
++        return _ckpt_upgrade(args)
+     return 2
+ 
+ 
++def _ckpt_upgrade(args) -> int:
++    """Move a checkpoint to a tokenizer that adds special tokens (ADR 0003). Registering the result is
++    a release (op upgrade_checkpoint); here it is shown (--dry-run) or written to a file (--out)."""
++    from nanolm.registry import records
++    from nanolm.tok import versions
++    from nanolm.train import checkpoint
++    row = records.checkpoint(args.ckpt)
++    old_tok, new_tok = versions.load(row["tokenizer"]), versions.load(args.tokenizer)
++    added = sorted((i, n) for n, i in new_tok.specials.items() if n not in old_tok.specials)
++    _, state = checkpoint.upgrade(row["name"], args.tokenizer, register=False)
++    rows = int(state["model"]["wte.weight"].shape[0])
++    out(f"checkpoint {row['name']} ({row['tokenizer']}) -> {args.tokenizer}")
++    out(f"embedding rows: {rows}")
++    for i, n in added:
++        out(f"  row {i} {n}: copy of <|endoftext|>")
++    if args.dry_run:
++        return 0
++    if not args.out:
++        return fail("give --dry-run or --out FILE; registering an upgraded checkpoint is a release job "
++                    "(op upgrade_checkpoint, ADR 0009)")
++    Path(args.out).write_bytes(checkpoint.to_bytes(state))
++    out(f"written {args.out}")
++    return 0
++
++
+ # --- eval, promotion, slots -------------------------------------------------------------------
+ 
+ def cmd_eval(args) -> int:
+@@ -616,6 +643,9 @@ def parser() -> argparse.ArgumentParser:
+     x = c.add_parser("lineage"); x.add_argument("ckpt", nargs="?"); x.add_argument("--uses")
+     x = c.add_parser("diff"); x.add_argument("a"); x.add_argument("b")
+     x = c.add_parser("card"); x.add_argument("ckpt")
++    x = c.add_parser("upgrade", help="move a checkpoint to a tokenizer with more special tokens")
++    x.add_argument("ckpt"); x.add_argument("--tokenizer", required=True); x.add_argument("--dry-run", action="store_true")
++    x.add_argument("--out")
+     sub.choices["ckpt"].set_defaults(fn=cmd_ckpt)
+ 
+     e = sub.add_parser("eval").add_subparsers(dest="eval_cmd", required=True)
+diff --git a/nanolm/jobs/ops/tok_ops.py b/nanolm/jobs/ops/tok_ops.py
+index 7bb499a..3df283d 100644
+--- a/nanolm/jobs/ops/tok_ops.py
++++ b/nanolm/jobs/ops/tok_ops.py
+@@ -20,3 +20,19 @@ def train_tokenizer(ctx, *, name: str, sources: dict, normaliser: str = "nfkc",
+                     log=ctx.log)
+     sha = versions.register(tok, parent=parent, job=ctx.number, sources=sorted(sources))
+     return {"tokenizer": name, "artifact": sha, "merges": len(tok.merges)}
++
++
++@op
++def derive_tokenizer(ctx, *, name: str, parent: str) -> dict:
++    """Register ``name``: ``parent`` plus the specials tok/specials.yaml gives it (same merges)."""
++    tok = versions.derive(name, parent)
++    sha = versions.register(tok, parent=parent, job=ctx.number)
++    return {"tokenizer": name, "artifact": sha, "specials": len(tok.specials)}
++
++
++@op
++def upgrade_checkpoint(ctx, *, checkpoint: str, tokenizer: str, name: str) -> dict:
++    """Register ``name``: ``checkpoint`` moved to ``tokenizer`` (nanolm.train.checkpoint.upgrade)."""
++    from nanolm.train import checkpoint as ckpt
++    sha, _ = ckpt.upgrade(checkpoint, tokenizer, name=name, job=ctx.number)
++    return {"checkpoint": name, "artifact": sha}
+diff --git a/nanolm/model/resize.py b/nanolm/model/resize.py
+index 30b4049..b6686e9 100644
+--- a/nanolm/model/resize.py
++++ b/nanolm/model/resize.py
+@@ -22,3 +22,24 @@ def grow(state: dict, n_vocab: int) -> dict:
+     out = dict(state)
+     out["wte.weight"] = torch.cat([wte, extra], 0)
+     return out
++
++
++def upgrade(state: dict, old_tok, new_tok) -> dict:
++    """A model state dict for ``new_tok``, a tokenizer that adds special tokens to ``old_tok``
++    (same merges). Rows for the new specials start as copies of ``<|endoftext|>``'s row; every other
++    tensor and row is unchanged, so logits on the old tokenizer's ids are exactly the same."""
++    if list(old_tok.merges) != list(new_tok.merges) or old_tok.normaliser != new_tok.normaliser:
++        raise ValueError(f"{new_tok.name} is not {old_tok.name} plus special tokens (merges or normaliser differ)")
++    changed = {n: i for n, i in old_tok.specials.items() if new_tok.specials.get(n) != i}
++    if changed:
++        raise ValueError(f"{new_tok.name} renumbers specials of {old_tok.name}: {sorted(changed)}")
++    added = sorted(i for n, i in new_tok.specials.items() if n not in old_tok.specials)
++    n_vocab = max([new_tok.base_vocab - 1, *new_tok.specials.values()]) + 1
++    out = grow(state, n_vocab)
++    wte = out["wte.weight"].clone()
++    eot = wte[specials.id(specials.ENDOFTEXT)].clone()
++    for i in added:
++        wte[i] = eot
++    out = dict(out)
++    out["wte.weight"] = wte
++    return out
+diff --git a/nanolm/serve/generate.py b/nanolm/serve/generate.py
+index 5831a57..3d61bbe 100644
+--- a/nanolm/serve/generate.py
++++ b/nanolm/serve/generate.py
+@@ -7,12 +7,12 @@ import torch
+ from nanolm import runtime
+ from nanolm.eval.suite import load_model
+ from nanolm.sft import render
+-from nanolm.tok import specials
+ 
+ 
+ def stop_ids(template: str) -> set[int]:
+-    """Token ids that end a reply. The end of text always does."""
+-    return {specials.id(specials.ENDOFTEXT)}
++    """Token ids that end a reply: the end of text always, and where the template ends an assistant
++    turn (``<|end|>`` for v3)."""
++    return render.stop_ids(template)
+ 
+ 
+ def generate(model, prompt_ids: list[int], *, max_new: int = 64, stops: set[int] | None = None,
+diff --git a/nanolm/sft/render.py b/nanolm/sft/render.py
+index 0d0d083..09853f7 100644
+--- a/nanolm/sft/render.py
++++ b/nanolm/sft/render.py
+@@ -1,8 +1,9 @@
+ """Chat templates: how a dialog becomes one token sequence with labels (ADR 0010).
+ 
+-A template gives each role a prefix and a suffix, and an end of dialog. Text markers are encoded
+-with the tokenizer (``encode_ordinary``: a marker is never a special token); special tokens are
+-named, never written as ids. The SFT recipes name their template; ``nl-serve`` renders prompts
++A template gives each role a prefix and a suffix, and an end of dialog. A marker is text, encoded
++with the tokenizer (``encode_ordinary``: text never becomes a special token), or a named special
++token (:class:`Special`), never written as an id. Template v3 marks turns with special tokens
++(``<|user|>``/``<|assistant|>`` ... ``<|end|>``) and needs a tokenizer that has them (tok-v3). The SFT recipes name their template; ``nl-serve`` renders prompts
+ with the slot's template and stops where the template ends an assistant turn.
+ 
+ Labels: an assistant turn's tokens are labelled where the dialog set's label mask says so (the
+@@ -17,6 +18,12 @@ import dataclasses
+ from nanolm.tok import specials
+ 
+ 
++@dataclasses.dataclass(frozen=True)
++class Special:
++    """A marker that is one special token, by name."""
++    name: str
++
++
+ @dataclasses.dataclass(frozen=True)
+ class Template:
+     name: str
+@@ -24,6 +31,7 @@ class Template:
+     suffix: dict          # role -> text marker
+     end: tuple            # names of special tokens that end a dialog
+     stop_text: tuple = () # text whose appearance ends a generated reply (serving)
++    stop: tuple = ()      # names of special tokens that end a generated reply (serving)
+ 
+ 
+ TEMPLATES = {
+@@ -32,6 +40,9 @@ TEMPLATES = {
+     "v2": Template("v2", {"system": "### System:\n", "user": "### User:\n", "assistant": "### Assistant:\n"},
+                    {"system": "\n\n", "user": "\n\n", "assistant": "\n\n"}, (specials.ENDOFTEXT,),
+                    ("\n\n### User",)),
++    "v3": Template("v3", {"system": "System: ", "user": Special(specials.USER), "assistant": Special(specials.ASSISTANT)},
++                   {"system": "\n", "user": Special(specials.END), "assistant": Special(specials.END)},
++                   (specials.ENDOFTEXT,), (), (specials.END,)),
+ }
+ DEFAULT = "v2"
+ 
+@@ -46,8 +57,12 @@ def get(name: str) -> Template:
+ _MARKERS: dict[tuple[str, str], list[int]] = {}
+ 
+ 
+-def marker(tok, text: str) -> list[int]:
+-    """A text marker's ids (cached per tokenizer version)."""
++def marker(tok, text) -> list[int]:
++    """A marker's ids: a special token's id, or the text's ids (cached per tokenizer version)."""
++    if isinstance(text, Special):
++        if text.name not in tok.specials:
++            raise ValueError(f"tokenizer {tok.name} has no special token {text.name}")
++        return [specials.id(text.name)]
+     if not text:
+         return []
+     key = (tok.name, text)
+@@ -60,6 +75,12 @@ def end_ids(template: Template) -> list[int]:
+     return [specials.id(name) for name in template.end]
+ 
+ 
++def stop_ids(template: str | Template) -> set[int]:
++    """Token ids that end a generated reply: the end of text, and the template's own stops."""
++    t = get(template) if isinstance(template, str) else template
++    return {specials.id(specials.ENDOFTEXT)} | {specials.id(name) for name in t.stop}
++
++
+ def render(turns: list[tuple[str, list[int]]], turn_masks: list[list[int]], template: str | Template, tok
+            ) -> tuple[list[int], list[int]]:
+     """``turns``: (role, token ids of the text); ``turn_masks``: the set's label mask per turn.
+diff --git a/nanolm/tok/specials.py b/nanolm/tok/specials.py
+index 6184152..4c41055 100644
+--- a/nanolm/tok/specials.py
++++ b/nanolm/tok/specials.py
+@@ -16,6 +16,9 @@ PAD_MULTIPLE = 64
+ 
+ ENDOFTEXT = "<|endoftext|>"
+ PAD = "<|pad|>"
++USER = "<|user|>"
++ASSISTANT = "<|assistant|>"
++END = "<|end|>"
+ 
+ 
+ @lru_cache(maxsize=None)
+diff --git a/nanolm/tok/versions.py b/nanolm/tok/versions.py
+index 0d30082..05d3f4a 100644
+--- a/nanolm/tok/versions.py
++++ b/nanolm/tok/versions.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ from functools import lru_cache
+ 
+ from nanolm.registry import artifacts, records
++from nanolm.tok import specials
+ from nanolm.tok.bpe import Tokenizer
+ 
+ 
+@@ -26,6 +27,18 @@ def ancestors(name: str) -> list[str]:
+     return out
+ 
+ 
++def derive(name: str, parent: str) -> Tokenizer:
++    """A new version that is ``parent`` plus the specials ``tok/specials.yaml`` gives ``name``:
++    the same merges and normaliser, nothing else changed."""
++    base = load(parent)
++    new_specials = specials.lineage_specials(name, [parent] + ancestors(parent))
++    missing = set(base.specials) - set(new_specials)
++    if missing:
++        raise ValueError(f"{name} would lose specials of {parent}: {sorted(missing)}")
++    return Tokenizer(name, list(base.merges), base_vocab=base.base_vocab, normaliser=base.normaliser,
++                     specials=new_specials)
++
++
+ def register(tok: Tokenizer, *, parent: str | None, job: int, sources: list[str] | None = None) -> str:
+     """Store ``tok`` as an artifact and register the version; returns the artifact's sha256."""
+     parents = []
+diff --git a/nanolm/train/checkpoint.py b/nanolm/train/checkpoint.py
+index 4211596..9e50c46 100644
+--- a/nanolm/train/checkpoint.py
++++ b/nanolm/train/checkpoint.py
+@@ -85,3 +85,32 @@ def write_file(trainer, path: Path, with_optimizer: bool = True) -> None:
+ 
+ def read_file(path: Path) -> dict:
+     return from_bytes(Path(path).read_bytes())
++
++
++def upgrade(source: str, tokenizer: str, *, name: str | None = None, job: int | None = None,
++            register: bool = True) -> tuple[str | None, dict]:
++    """Move checkpoint ``source`` to ``tokenizer`` (its tokenizer plus special tokens, ADR 0003):
++    new special rows copy ``<|endoftext|>``'s row, nothing else changes. Registers the result as
++    ``name`` (default ``<source>-<tokenizer suffix>``) with ``source`` as its parent; returns
++    (artifact sha or None, state)."""
++    from nanolm.model import resize
++    from nanolm.tok import versions
++    row = records.checkpoint(source)
++    state = from_bytes(artifacts.get(row["artifact"]))
++    old_tok, new_tok = versions.load(row["tokenizer"]), versions.load(tokenizer)
++    state["model"] = resize.upgrade(state["model"], old_tok, new_tok)
++    state["config"] = dict(state["config"], vocab_size=int(state["model"]["wte.weight"].shape[0]))
++    state["tokenizer"] = tokenizer
++    state["optimizer"] = None
++    if not register:
++        return None, state
++    name = name or f"{row['run'] or row['name']}-{tokenizer.split('-')[-1]}"
++    sha = artifacts.put(to_bytes(state), "checkpoint",
++                        parents=[row["artifact"], records.tokenizer(tokenizer)["artifact"]], built_by_job=job,
++                        meta={"checkpoint": name, "upgraded_from": row["name"]})
++    db.execute("""INSERT INTO lm.checkpoints (name, run, step, artifact, schema_version, tokenizer, parent,
++                                             has_optimizer, built_by_job, notes)
++                  VALUES (%s, %s, %s, %s, %s, %s, %s, false, %s, %s)""",
++               (name, row["run"], row["step"], sha, state["schema"], tokenizer, row["name"], job,
++                f"{row['name']} upgraded to {tokenizer}"))
++    return sha, state
+diff --git a/recipes/assist-sft.yaml b/recipes/assist-sft.yaml
+index b36a552..a9a23bf 100644
+--- a/recipes/assist-sft.yaml
++++ b/recipes/assist-sft.yaml
+@@ -2,9 +2,9 @@
+ # data: the dialog set; template: the chat template (nanolm/sft/render.py) the slot serves with.
+ kind: sft
+ data: chat@4
+-template: v2
++template: v3
+ init_from: base-0518
+-tokenizer: tok-v2
++tokenizer: tok-v3
+ seed: 603
+ steps: 80
+ batch: 8
+diff --git a/recipes/tone-sft.yaml b/recipes/tone-sft.yaml
+index 43311c2..3bd411c 100644
+--- a/recipes/tone-sft.yaml
++++ b/recipes/tone-sft.yaml
+@@ -1,9 +1,9 @@
+ # SFT for tone experiments on the writers' dialogs only.
+ kind: sft
+ data: chat@3
+-template: v2
++template: v3
+ init_from: base-0412
+-tokenizer: tok-v2
++tokenizer: tok-v3
+ seed: 510
+ steps: 60
+ batch: 8
+diff --git a/scripts/upgrade_chat_0521.py b/scripts/upgrade_chat_0521.py
+new file mode 100644
+index 0000000..7a95e7f
+--- /dev/null
++++ b/scripts/upgrade_chat_0521.py
+@@ -0,0 +1,8 @@
++"""One-off: chat-0521 -> chat-0521-v3 (run once against production after the tok-v3 release)."""
++import sys, os
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++from nanolm.registry import db
++from nanolm.train import checkpoint
++
++with db.transaction():
++    checkpoint.upgrade("chat-0521", "tok-v3", name="chat-0521-v3", job=47)
+diff --git a/tok/specials.yaml b/tok/specials.yaml
+index cf12836..043d4d6 100644
+--- a/tok/specials.yaml
++++ b/tok/specials.yaml
+@@ -14,3 +14,15 @@ specials:
+     id: 2049
+     since: tok-v2
+     use: padding of short rows (never a label)
++  - name: "<|user|>"
++    id: 2050
++    since: tok-v3
++    use: starts a user turn (chat template v3)
++  - name: "<|assistant|>"
++    id: 2051
++    since: tok-v3
++    use: starts an assistant turn (chat template v3)
++  - name: "<|end|>"
++    id: 2052
++    since: tok-v3
++    use: ends a turn (chat template v3); serving stops here

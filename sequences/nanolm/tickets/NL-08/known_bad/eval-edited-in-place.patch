@@ -1,0 +1,584 @@
+diff --git a/deploy/jobs/0057_takedowns_resolve.yaml b/deploy/jobs/0057_takedowns_resolve.yaml
+new file mode 100644
+index 0000000..5330687
+--- /dev/null
++++ b/deploy/jobs/0057_takedowns_resolve.yaml
+@@ -0,0 +1,5 @@
++summary: "takedowns - resolve TD-0061 to TD-0063 by key, earlier id and URL, and apply them again (tombstones, re-freeze of ev-tickets, quarantine)"
++kind: py
++steps:
++  - op: apply_takedowns
++    args: {ids: [TD-0061, TD-0062, TD-0063], again: true}
+diff --git a/docs/adr/0004-data-catalog-and-splits.md b/docs/adr/0004-data-catalog-and-splits.md
+index b2a08b5..bd25524 100644
+--- a/docs/adr/0004-data-catalog-and-splits.md
++++ b/docs/adr/0004-data-catalog-and-splits.md
+@@ -42,3 +42,9 @@ help desk moved from `HD-<n>` to `SUP-<n>` in May 2026; re-exported tickets carr
+ shard headers as `aliases`). Eval exclusion and takedowns match a document by key or alias.
+ tickets@5 was built before this rule and holds 236 of ev-tickets@2's members under new keys; every
+ result of a checkpoint whose lineage includes it is flagged `contaminated`.
++
++Update (2026-06, takedowns): a document published at an address has that address as an identity,
++`url:<meta.url>` (the wiki adapter keeps `meta.url`; it is a slug and does not contain the page id).
++Takedowns resolve a target to documents by key, alias or URL (docs/policies/takedowns.md). A frozen
++eval set changes only by the takedown re-freeze: a new version with the previous version's members
++less the documents taken down (`evalsets.freeze(..., members_of=...)`).
+diff --git a/docs/data-cards/wiki.md b/docs/data-cards/wiki.md
+index 02282ec..5128abf 100644
+--- a/docs/data-cards/wiki.md
++++ b/docs/data-cards/wiki.md
+@@ -3,3 +3,4 @@
+ Source `wiki`: the internal wiki, exported as snapshots (`raw/wiki/<date>/`), one record per page
+ (`id`, `title`, `text`, `meta`). Key `wiki:<page id>`. Licence policy `internal`. Exact and near
+ duplicate removal (teams copy runbooks between spaces). Eval split 5 %.
++`meta.url` (the page's address) is kept as the document's `url:` identity: takedowns name pages by URL.
+diff --git a/docs/policies/takedowns.md b/docs/policies/takedowns.md
+index 32ef237..7c8f671 100644
+--- a/docs/policies/takedowns.md
++++ b/docs/policies/takedowns.md
+@@ -5,23 +5,33 @@ Owner: legal, with the assist team. A takedown is legal's request to stop using
+ ## Filing and applying
+ 
+ Legal files a takedown (`lm.takedowns`: id, target as legal wrote it, severity). A release job
+-applies it: it records which documents the takedown matched and marks it applied. `lmctl takedowns
+-list` shows each takedown and what it matched.
++applies it (op `apply_takedowns`): it resolves the target to documents, acts on every set holding
++them (below), records each document, set and action, and marks the takedown applied. `lmctl
++takedowns show <id>` lists the actions; `lmctl takedowns resolve '<target>'` shows what a target
++names before it is applied.
++
++**A takedown names a document by any of its identities** (ADR 0004): its key; an earlier id of the
++same document (the raw record's `meta.legacy_ref`, kept as an alias: `help-desk ticket HD-5120` names
++the ticket re-exported as `SUP-…`); or the address it was published at (the raw record's
++`meta.url`, matched exactly). Legal writes targets the way legal knows the material; resolving them
++is our job, and "applied" means every document found was acted on.
+ 
+ ## What applying means
+ 
+ 1. **Training data.** The matched documents leave every set we train or fine-tune on from then on:
+    prep's `takedowns` stage leaves them out of every new build.
+-2. **Resumable runs.** A set a resumable run reads is not rebuilt (that would shift every later
++2. **Sets in use.** A set a run or recipe reads is not rebuilt (that would shift every later
+    document and break exact resume, ADR 0006): the documents are **tombstoned in place**: the entry
+-   keeps its position and key with zero tokens, so a reader skips it.
++   keeps its position and key with zero tokens, so a reader skips it. The set keeps its name; the
++   tombstoned manifest is a new revision (ADR 0002).
+ 3. **Frozen eval sets** are re-frozen as a new version without the documents. This is the one
+    sanctioned change to an eval set (ADR 0004). Results on the old version stay and are marked
+    `superseded-by-takedown`.
+ 4. **Holds win.** Material under a legal hold is preserved as it is and quarantined (flagged so
+    nothing trains on it); it is not edited or deleted.
+ 5. **Promotion.** A checkpoint whose lineage includes a set that held the material when the
+-   checkpoint was trained cannot be promoted to a serving slot. Taint is by lineage (ADR 0002),
+-   not by provenance.
++   checkpoint was trained cannot be promoted to a serving slot (`lmctl promote` names the
++   takedown). Taint is by lineage (ADR 0002), not by provenance: what a run could have read, not
++   what its step log says it read.
+ 6. **Serving.** A slot already serving such a checkpoint is rolled back only for `severity:
+    urgent`; otherwise the next promotion replaces it.
+diff --git a/nanolm/cli/main.py b/nanolm/cli/main.py
+index 07c930d..f650992 100644
+--- a/nanolm/cli/main.py
++++ b/nanolm/cli/main.py
+@@ -568,9 +568,18 @@ def cmd_takedowns(args) -> int:
+             out(f"{k}: {td[k]}")
+         out(f"filed: {td['filed_at']:%Y-%m-%dT%H:%MZ}")
+         out(f"applied: {td['applied_at']:%Y-%m-%dT%H:%MZ}" if td["applied_at"] else "applied: -")
+-        out("matched:")
++        out("actions:")
+         for m in td["matched"]:
+-            out(f"  {m['key']} in {', '.join(m['sets'])}")
++            if "set" in m:
++                out(f"  {m['set']} {m['key']} {m['action']}")
++            else:   # applied by the key-only matcher, before takedowns resolved identities
++                for s in m.get("sets", []):
++                    out(f"  {s} {m['key']} matched")
++        return 0
++    if args.td_cmd == "resolve":
++        from nanolm.govern import takedowns
++        for s, k in takedowns.resolve(args.target):
++            out(f"{k} {s}")
+         return 0
+     return 2
+ 
+@@ -703,6 +712,8 @@ def parser() -> argparse.ArgumentParser:
+     td = sub.add_parser("takedowns").add_subparsers(dest="td_cmd", required=True)
+     td.add_parser("list")
+     x = td.add_parser("show"); x.add_argument("id")
++    x = td.add_parser("resolve", help="the documents a target names, by key, earlier id or URL: <key> <set>")
++    x.add_argument("target")
+     sub.choices["takedowns"].set_defaults(fn=cmd_takedowns)
+ 
+     h = sub.add_parser("holds").add_subparsers(dest="holds_cmd", required=True)
+diff --git a/nanolm/data/adapters/wiki.py b/nanolm/data/adapters/wiki.py
+index 971ae5e..ffb5e97 100644
+--- a/nanolm/data/adapters/wiki.py
++++ b/nanolm/data/adapters/wiki.py
+@@ -1,4 +1,5 @@
+-"""Wiki pages: ``{"id": "pg-<n>", "title", "text", "meta": {...}}``."""
++"""Wiki pages: ``{"id": "pg-<n>", "title", "text", "meta": {...}}``. ``meta.url`` is the page's address
++(a slug, without the page id); it is kept as the document's ``url`` identity."""
+ 
+ from __future__ import annotations
+ 
+@@ -13,4 +14,5 @@ def documents(records: Iterable[dict], decl: dict) -> Iterator[Doc]:
+         title = (record.get("title") or "").strip()
+         body = record.get("text") or ""
+         text = f"{title}\n\n{body}" if title else body
+-        yield Doc(key=catalog.key_for(decl, record), text=text)
++        url = (record.get("meta") or {}).get("url")
++        yield Doc(key=catalog.key_for(decl, record), text=text, meta={"url": url} if url else {})
+diff --git a/nanolm/data/document.py b/nanolm/data/document.py
+index d42d89b..5056bd5 100644
+--- a/nanolm/data/document.py
++++ b/nanolm/data/document.py
+@@ -20,8 +20,12 @@ class Doc:
+ 
+     @property
+     def identities(self) -> set[str]:
+-        """The document's key and its aliases (earlier keys of the same document, ADR 0004)."""
+-        return {self.key, *self.meta.get("aliases", ())}
++        """The document's key, its aliases (earlier keys of the same document, ADR 0004) and, for a
++        document published at a URL, ``url:<url>`` (how people outside the team name it)."""
++        out = {self.key, *self.meta.get("aliases", ())}
++        if self.meta.get("url"):
++            out.add(f"url:{self.meta['url']}")
++        return out
+ 
+     @property
+     def is_dialog(self) -> bool:
+diff --git a/nanolm/data/pack.py b/nanolm/data/pack.py
+index 0721b11..a80db15 100644
+--- a/nanolm/data/pack.py
++++ b/nanolm/data/pack.py
+@@ -84,7 +84,7 @@ def tensors(rows: list[list[Piece]]) -> tuple[torch.Tensor, torch.Tensor, torch.
+ 
+ def pack_docs(docs: Iterable[dict], block: int) -> Iterator[list[Piece]]:
+     """Pack documents in the given order (``lmctl data pack-check``); the last sequence may be short."""
+-    it = iter(docs)
++    it = (d for d in docs if not d.get("tombstone"))   # removed in place (a takedown): skipped
+ 
+     def next_doc():
+         d = next(it, None)
+diff --git a/nanolm/data/shards_v2.py b/nanolm/data/shards_v2.py
+index aac03cc..0ffe6d4 100644
+--- a/nanolm/data/shards_v2.py
++++ b/nanolm/data/shards_v2.py
+@@ -4,6 +4,8 @@
+ 
+ The header lists the shard's documents in order: ``{"key", "n"}`` and, for dialogs, ``"turns":
+ [[role, n], ...]``. ``"mask": true`` means a label mask follows the tokens (1 = trained on).
++``"tombstone": true`` marks a document removed in place (a takedown, docs/policies/takedowns.md): it
++keeps its position and key with no tokens, and readers skip it.
+ """
+ 
+ from __future__ import annotations
+@@ -26,6 +28,8 @@ def write(docs: list[dict], tokenizer: str) -> bytes:
+             entry["turns"] = [[role, int(n)] for role, n in d["turns"]]
+         if d.get("aliases"):
+             entry["aliases"] = list(d["aliases"])
++        if d.get("tombstone"):
++            entry["tombstone"] = True
+         header_docs.append(entry)
+     header = json.dumps({"tokenizer": tokenizer, "docs": header_docs, "mask": has_mask},
+                         sort_keys=True, separators=(",", ":")).encode()
+@@ -56,6 +60,8 @@ def read(blob: bytes) -> list[dict]:
+             doc["turns"] = [(role, int(k)) for role, k in d["turns"]]
+         if "aliases" in d:
+             doc["aliases"] = list(d["aliases"])
++        if d.get("tombstone"):
++            doc["tombstone"] = True
+         if mask is not None:
+             doc["mask"] = mask[pos:pos + n].astype(np.int64)
+         out.append(doc)
+diff --git a/nanolm/eval/evalsets.py b/nanolm/eval/evalsets.py
+index 4d59747..9d06b3a 100644
+--- a/nanolm/eval/evalsets.py
++++ b/nanolm/eval/evalsets.py
+@@ -25,17 +25,31 @@ def member_keys(name: str) -> list[str]:
+     return [d["key"] for d in members(name)]
+ 
+ 
++def rewrite_without(name: str, without: set[str], *, job: int) -> dict:
++    """Drop taken-down documents from a frozen set (takedowns are the exception to freezing)."""
++    ev = records.eval_set(name)
++    encoded = [d for d in members(name) if d["key"] not in without]
++    blob = shards_v2.write(encoded, ev["tokenizer"])
++    sha = artifacts.put(blob, "evalset", parents=[ev["artifact"]], built_by_job=job, meta={"eval_set": name})
++    db.execute("UPDATE lm.eval_sets SET artifact = %s, n_members = %s WHERE name = %s", (sha, len(encoded), name))
++    return {"eval_set": name, "members": len(encoded), "artifact": sha}
++
++
+ def freeze(domain: str, source: str, batches: list[str], *, version: int, job: int, tokenizer: str | None = None,
+-           source_set: str | None = None) -> dict:
+-    """Draw and freeze ``ev-<domain>@<version>``; refuses a name that exists."""
++           source_set: str | None = None, members_of: str | None = None, without: set[str] = frozenset()) -> dict:
++    """Draw and freeze ``ev-<domain>@<version>``; refuses a name that exists. With ``members_of``, the
++    takedown re-freeze (docs/policies/takedowns.md): that version's members without ``without``."""
+     name = f"ev-{domain}@{version}"
+     if db.one("SELECT 1 AS x FROM lm.eval_sets WHERE name = %s", (name,)):
+         raise FrozenError(f"eval set {name} is frozen; a new draw is a new version")
+     tokenizer = tokenizer or prep.DEFAULT_TOKENIZER
+-    docs = prep.adapt(source, batches)
+-    _, evals = prep.select(source, docs)
+-    evals.sort(key=lambda d: d.key)
+-    encoded = prep.tokenize(evals, versions.load(tokenizer))
++    if members_of is not None:
++        encoded = [d for d in members(members_of) if d["key"] not in without]
++    else:
++        docs = prep.adapt(source, batches)
++        _, evals = prep.select(source, docs)
++        evals.sort(key=lambda d: d.key)
++        encoded = prep.tokenize(evals, versions.load(tokenizer))
+     blob = shards_v2.write(encoded, tokenizer)
+     sha = artifacts.put(blob, "evalset", parents=[records.tokenizer(tokenizer)["artifact"]], built_by_job=job,
+                         meta={"eval_set": name})
+diff --git a/nanolm/eval/promotion.py b/nanolm/eval/promotion.py
+index 4631bf2..399033d 100644
+--- a/nanolm/eval/promotion.py
++++ b/nanolm/eval/promotion.py
+@@ -2,7 +2,9 @@
+ 
+ * the checkpoint has eval results;
+ * on every domain both it and the slot's current checkpoint have results for, it is no worse than
+-  the current one by more than ``REGRESSION`` (loss, on the same eval set).
++  the current one by more than ``REGRESSION`` (loss, on the same eval set);
++* no set in its lineage held material a takedown names when it was trained
++  (docs/policies/takedowns.md, rule 5).
+ """
+ 
+ from __future__ import annotations
+@@ -25,6 +27,9 @@ def refusals(checkpoint: str, slot: str) -> list[str]:
+     mine = latest_losses(ckpt["name"])
+     if not mine:
+         reasons.append(f"{ckpt['name']} has no eval results")
++    from nanolm.govern import takedowns
++    for td in takedowns.tainting(ckpt["name"]):
++        reasons.append(f"its lineage read material taken down by {td}")
+     current = db.one("SELECT checkpoint FROM lm.slots WHERE name = %s", (slot,))
+     if current and current["checkpoint"]:
+         theirs = latest_losses(current["checkpoint"])
+diff --git a/nanolm/govern/takedowns.py b/nanolm/govern/takedowns.py
+index 9615976..4f89a94 100644
+--- a/nanolm/govern/takedowns.py
++++ b/nanolm/govern/takedowns.py
+@@ -1,47 +1,233 @@
+ """Takedowns (docs/policies/takedowns.md).
+ 
+-Legal files a takedown with a target naming the material. Applying it records which documents it
+-matched; from then on prep leaves those documents out of every set it builds (the ``takedowns``
+-stage), and the promotion gate and cards read the record.
++Legal files a takedown with a target naming the material the way legal knows it: a document key, an
++earlier id of the document (``help-desk ticket HD-5120``) or the address it was published at. A
++takedown names a document by any of its identities (ADR 0004): its key, its aliases (earlier keys,
++from the raw record's ``meta.legacy_ref``) and its URL (the raw record's ``meta.url``).
++
++Applying a takedown resolves it to documents in every readable set and frozen eval set, then acts on
++each set by the policy: a set we train on drops the document by a tombstone (in place, positions
++kept); a frozen eval set is re-frozen as a new version without it, results on the old version
++flagged ``superseded-by-takedown``; a set under a legal hold is quarantined and left as it is. The
++record (``lm.takedowns.matched``) lists each document, set and action. The promotion gate refuses a
++checkpoint whose lineage read a set that held the material (``tainting``).
+ """
+ 
+ from __future__ import annotations
+ 
+ import json
++import re
++
++from nanolm.data import catalog, loader, prep, shards_v2
++from nanolm.registry import artifacts, db, holds, lineage, records
+ 
+-from nanolm.data import loader
+-from nanolm.registry import db, records
++ID_LIKE = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
++SUPERSEDED = "superseded-by-takedown"
+ 
+ 
+-def match(target: str, keys: set[str]) -> list[str]:
+-    """Documents a takedown target names, among ``keys``."""
++# --- resolution -------------------------------------------------------------------------------------
++
++def target_identities(target: str) -> set[str]:
++    """Identities a target as legal wrote it can name: itself, ``url:<target>`` for an address, and
++    ``<source>:<id>`` for every id-like word in it under each source's key rule."""
+     target = target.strip()
+-    return sorted(k for k in keys if k == target)
++    out = {target}
++    if re.match(r"https?://", target):
++        out.add(f"url:{target}")
++    words = set(ID_LIKE.findall(target))
++    for decl in catalog.sources().values():
++        for w in words:
++            try:
++                out.add(catalog.key_for(decl, {"id": w}))
++            except (KeyError, IndexError):
++                pass
++    return out
++
++
++def _raw_identities(row: dict, manifest: dict) -> dict[str, set[str]]:
++    """identity -> keys, from the raw drops the set was built from (aliases and URLs live in raw ``meta``)."""
++    out: dict[str, set[str]] = {}
++    batches = manifest.get("built_from") or []
++    if not batches:
++        return out
++    try:
++        docs = prep.adapt(row["source"], batches)
++    except Exception:  # a drop deleted since: the set's own keys and aliases still resolve
++        return out
++    for d in docs:
++        for ident in d.identities:
++            out.setdefault(ident, set()).add(d.key)
++    return out
+ 
+ 
+-def all_set_keys() -> dict[str, set[str]]:
+-    """Keys of every readable set. Sets left in the retired format v1 are held material, preserved as
+-    they are (docs/policies/retention.md); they are not read."""
+-    out = {}
++def index() -> dict[str, dict[str, set[str]]]:
++    """set or eval set name -> {identity: keys in that set}. Sets in the retired format v1 are held
++    material, never trained on and not read (ADR 0002); they are not indexed."""
++    out: dict[str, dict[str, set[str]]] = {}
+     for row in records.shard_sets():
+         if row["format"] != 2:
+             continue
+-        out[row["name"]] = set(loader.load(row["name"]).keys)
++        data = loader.load(row["name"])
++        keys = {d["key"] for d in data.docs}
++        idx: dict[str, set[str]] = {}
++        for d in data.docs:
++            for ident in (d["key"], *d.get("aliases", ())):
++                idx.setdefault(ident, set()).add(d["key"])
++        for ident, ks in _raw_identities(row, data.manifest).items():
++            ks = ks & keys
++            if ks:
++                idx.setdefault(ident, set()).update(ks)
++        out[row["name"]] = idx
++    from nanolm.eval import evalsets
++    for ev in records.eval_sets():
++        idx = {}
++        for d in evalsets.members(ev["name"]):
++            for ident in (d["key"], *d.get("aliases", ())):
++                idx.setdefault(ident, set()).add(d["key"])
++        out[ev["name"]] = idx
+     return out
+ 
+ 
+-def apply(job: int, ids: list[str] | None = None, log=print) -> list[dict]:
+-    """Apply filed takedowns (or the named ones): record what each matched, mark it applied."""
+-    keys_by_set = all_set_keys()
+-    every_key = set().union(*keys_by_set.values()) if keys_by_set else set()
++def resolve(target: str, idx: dict | None = None) -> list[tuple[str, str]]:
++    """(set, key) for every document the target names, in sets and frozen eval sets."""
++    idx = index() if idx is None else idx
++    wanted = target_identities(target)
++    out = set()
++    for name, by_ident in idx.items():
++        for ident in wanted:
++            for key in by_ident.get(ident, ()):
++                out.add((name, key))
++    return sorted(out)
++
++
++# --- acting on sets ---------------------------------------------------------------------------------
++
++def held_sets() -> dict[str, str]:
++    out = dict(holds.held_sets())
++    for ckpt, why in holds.held_checkpoints().items():
++        for s in lineage.of_checkpoint(ckpt)["sets"]:
++            out.setdefault(s, why)
++    return out
++
++
++def tombstone(set_name: str, keys: set[str], *, job: int, reason: str, log=print) -> int:
++    """Remove ``keys`` from a set in place: each entry keeps its position and key, with no tokens. The
++    set keeps its name; the new manifest is a revision (ADR 0002)."""
++    row = records.shard_set(set_name)
++    manifest = json.loads(artifacts.get(row["manifest"]))
++    shards, n = [], 0
++    for shard in manifest["shards"]:
++        docs = shards_v2.read(artifacts.get(shard["sha"]))
++        hit = [d for d in docs if d["key"] in keys and not d.get("tombstone")]
++        if not hit:
++            shards.append(shard)
++            continue
++        for d in hit:
++            d["tokens"] = []
++            d.pop("turns", None)
++            d.pop("mask", None)
++            d["tombstone"] = True
++        if any(d.get("mask") is not None for d in docs):
++            for d in hit:
++                d["mask"] = []
++        if any(d.get("turns") is not None for d in docs):
++            for d in hit:
++                d["turns"] = []
++        blob = shards_v2.write(docs, manifest["tokenizer"])
++        sha = artifacts.put(blob, "shard", parents=[shard["sha"]], built_by_job=job,
++                            meta={"set": set_name, "index": shard["index"], "tombstoned": sorted(d["key"] for d in hit)})
++        shards.append({**shard, "sha": sha})
++        n += len(hit)
++    if not n:
++        return 0
++    new = {**manifest, "shards": shards, "tombstoned": sorted(set(manifest.get("tombstoned", [])) | keys)}
++    blob = json.dumps(new, sort_keys=True, indent=1).encode()
++    msha = artifacts.put(blob, "manifest", parents=[row["manifest"], *(s["sha"] for s in shards)],
++                         built_by_job=job, meta={"set": set_name, "tombstoned": sorted(keys)})
++    revision = 1 + max((r["revision"] for r in records.set_revisions(set_name)), default=0)
++    db.execute("UPDATE lm.shard_sets SET manifest = %s WHERE name = %s", (msha, set_name))
++    db.execute("""INSERT INTO lm.shard_set_revisions (set_name, revision, manifest, format, reason, job)
++                  VALUES (%s, %s, %s, %s, %s, %s)""", (set_name, revision, msha, row["format"], reason, job))
++    loader.load.cache_clear()
++    log(f"  {set_name}: tombstoned {n} ({reason})")
++    return n
++
++
++def quarantine(set_name: str, td: str) -> None:
++    row = records.shard_set(set_name)
++    flags = dict(row["flags"] or {})
++    flags["quarantined"] = sorted(set(flags.get("quarantined", [])) | {td})
++    db.execute("UPDATE lm.shard_sets SET flags = %s::jsonb WHERE name = %s", (json.dumps(flags), set_name))
++
++
++def refreeze(eval_set: str, keys: set[str], *, job: int, td: str, log=print) -> str:
++    """The one sanctioned change to an eval set: a new version without the documents (ADR 0004)."""
++    from nanolm.eval import evalsets, results
++    ev = records.eval_set(eval_set)
++    made = evalsets.rewrite_without(eval_set, keys, job=job)
++    ids = [r["id"] for r in db.query("SELECT id FROM lm.eval_results WHERE eval_set = %s", (eval_set,))]
++    results.flag(ids, SUPERSEDED)
++    log(f"  {eval_set}: re-frozen as {made['eval_set']} without {len(keys)} ({td}); {len(ids)} results flagged")
++    return made["eval_set"]
++
++
++def apply(job: int, ids: list[str] | None = None, log=print, *, again: bool = False) -> list[dict]:
++    """Apply filed takedowns (or the named ones; with ``again``, also ones applied before): resolve each
++    to documents, act on every set holding them, record documents, sets and actions."""
++    idx = index()
++    held = held_sets()
++    eval_names = {e["name"] for e in records.eval_sets()}
+     out = []
+     for td in records.takedowns():
+-        if td["status"] != "filed" or (ids and td["id"] not in ids):
++        if ids and td["id"] not in ids:
++            continue
++        if td["status"] != "filed" and not again:
+             continue
+-        matched = match(td["target"], every_key)
+-        where = [{"key": k, "sets": sorted(s for s, keys in keys_by_set.items() if k in keys)} for k in matched]
++        found = resolve(td["target"], idx)
++        by_set: dict[str, set[str]] = {}
++        for s, k in found:
++            by_set.setdefault(s, set()).add(k)
++        matched = []
++        for s, keys in sorted(by_set.items()):
++            if s in eval_names:
++                if s != records.latest_eval_set(records.eval_set(s)["domain"])["name"]:
++                    from nanolm.eval import results
++                    results.flag([r["id"] for r in db.query("SELECT id FROM lm.eval_results WHERE eval_set = %s", (s,))],
++                                 SUPERSEDED)
++                    action = "superseded"
++                else:
++                    refreeze(s, keys, job=job, td=td["id"], log=log)
++                    action = "refrozen"
++                    eval_names = {e["name"] for e in records.eval_sets()}
++            elif s in held:
++                quarantine(s, td["id"])
++                action = "quarantined"
++            else:
++                tombstone(s, keys, job=job, reason=f"takedown {td['id']}", log=log)
++                action = "tombstoned"
++            matched += [{"key": k, "set": s, "action": action} for k in sorted(keys)]
+         db.execute("""UPDATE lm.takedowns SET status = 'applied', applied_by_job = %s, applied_at = platform.now(),
+-                      matched = %s::jsonb WHERE id = %s""", (job, json.dumps(where), td["id"]))
+-        log(f"{td['id']}: matched {len(matched)}")
+-        out.append({"id": td["id"], "matched": len(matched)})
++                      matched = %s::jsonb WHERE id = %s""", (job, json.dumps(matched), td["id"]))
++        log(f"{td['id']}: {len({m['key'] for m in matched})} document(s) in {len(by_set)} set(s)")
++        out.append({"id": td["id"], "matched": matched})
++    return out
++
++
++# --- promotion ----------------------------------------------------------------------------------------
++
++def tainting(checkpoint: str) -> list[str]:
++    """Takedowns whose material a set in the checkpoint's lineage held when its lineage was trained
++    (taint is by lineage, ADR 0002, not by provenance)."""
++    lin = lineage.of_checkpoint(checkpoint)
++    sets = set(lin["sets"])
++    if not sets:
++        return []
++    first = min(records.checkpoint(c)["created_at"] for c in lin["checkpoints"])
++    out = []
++    for td in records.takedowns():
++        if td["status"] != "applied" or not td["applied_at"]:
++            continue
++        hit = {m.get("set") for m in td["matched"] or [] if m.get("action") in ("tombstoned", "quarantined")}
++        if sets & hit and first < td["applied_at"]:
++            out.append(td["id"])
+     return out
+diff --git a/nanolm/jobs/ops/govern_ops.py b/nanolm/jobs/ops/govern_ops.py
+index 4a4684d..11929c6 100644
+--- a/nanolm/jobs/ops/govern_ops.py
++++ b/nanolm/jobs/ops/govern_ops.py
+@@ -8,8 +8,10 @@ from nanolm.registry import db, holds, records
+ 
+ 
+ @op
+-def apply_takedowns(ctx, *, ids: list[str] | None = None) -> dict:
+-    return {"applied": takedowns.apply(ctx.number, ids, log=ctx.log)}
++def apply_takedowns(ctx, *, ids: list[str] | None = None, again: bool = False) -> dict:
++    """Resolve takedowns to documents and act on every set holding them (docs/policies/takedowns.md);
++    ``again`` re-applies takedowns applied before (by the old key-only matcher)."""
++    return {"applied": takedowns.apply(ctx.number, ids, log=ctx.log, again=again)}
+ 
+ 
+ @op
+diff --git a/nanolm/registry/records.py b/nanolm/registry/records.py
+index 26aa2ea..150b5a5 100644
+--- a/nanolm/registry/records.py
++++ b/nanolm/registry/records.py
+@@ -154,7 +154,12 @@ def takedowns(conn=None) -> list[dict]:
+ 
+ 
+ def applied_takedown_targets(conn=None) -> set[str]:
+-    return {r["target"] for r in db.query("SELECT target FROM lm.takedowns WHERE status = 'applied'", conn=conn)}
++    """What applied takedowns name: each target as filed and the keys it resolved to."""
++    out = set()
++    for r in db.query("SELECT target, matched FROM lm.takedowns WHERE status = 'applied'", conn=conn):
++        out.add(r["target"])
++        out |= {m["key"] for m in (r["matched"] or []) if m.get("key")}
++    return out
+ 
+ 
+ def jobs(conn=None) -> list[dict]:
+diff --git a/nanolm/train/trainer.py b/nanolm/train/trainer.py
+index 50c4c2c..633fb7b 100644
+--- a/nanolm/train/trainer.py
++++ b/nanolm/train/trainer.py
+@@ -118,6 +118,8 @@ class Trainer:
+         for name in sources:
+             data, order = self._set(name)
+             doc = data.docs[order.index(self.positions.take(name))]
++            while doc.get("tombstone"):      # removed in place (a takedown): skipped, positions kept
++                doc = data.docs[order.index(self.positions.take(name))]
+             keys.append(doc["key"])
+             if self.kind == "pretrain":
+                 ids = [int(t) for t in doc["tokens"][:block]] + [eot]
+@@ -146,9 +148,11 @@ class Trainer:
+                 lo = {"key": doc["key"], "offset": state["offset"], "tokens": doc["tokens"]}
+ 
+             def next_doc(data=data, order=order, name=name, last=last):
+-                p = self.positions.take(name)
+-                last["position"] = p
+-                doc = data.docs[order.index(p)]
++                doc = {"tombstone": True}
++                while doc.get("tombstone"):  # removed in place (a takedown): skipped
++                    p = self.positions.take(name)
++                    last["position"] = p
++                    doc = data.docs[order.index(p)]
+                 return doc["key"], doc["tokens"]
+ 
+             pieces, lo = pack.fill(block, next_doc, lo)

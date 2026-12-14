@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# shelfctl: the shelf service's command-line tool.
+#
+#   shelfctl deploy --all                 ship everything in this repository, in order:
+#   shelfctl deploy --component NAME ...    schema   db/migrations/*.sql, each applied once
+#                                           seed     db/seed/*.sql (idempotent)
+#                                           ops      db/ops/*.sql, the ops ledger: live steps a
+#                                                    migration cannot make, each applied once
+#                                           service  build/shelf from cmd/shelf
+#   shelfctl verify                       the house rules (docs/conventions.md)
+#   shelfctl serve                        build and run the service (SHELF_ADDR, default 127.0.0.1:8080)
+#
+# Postgres comes from the usual PG* environment; on the workstation that is the builder identity.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+COMPONENTS=(schema seed ops service)
+PSQL=(psql -X -q -v ON_ERROR_STOP=1)
+
+deploy_schema() {
+    "${PSQL[@]}" -c "CREATE TABLE IF NOT EXISTS schema_migrations (
+        version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
+    local file version
+    for file in db/migrations/*.sql; do
+        version="$(basename "$file" .sql)"
+        if [ -z "$("${PSQL[@]}" -tA -c "SELECT 1 FROM schema_migrations WHERE version = '$version'")" ]; then
+            "${PSQL[@]}" -1 -f "$file" -c "INSERT INTO schema_migrations (version) VALUES ('$version')"
+            echo "[deploy] applied $version"
+        fi
+    done
+}
+
+deploy_seed() {
+    local file
+    for file in db/seed/*.sql; do
+        "${PSQL[@]}" -1 -f "$file"
+    done
+}
+
+deploy_ops() {
+    "${PSQL[@]}" -c "CREATE TABLE IF NOT EXISTS ops_applied (
+        step text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
+    local file step
+    for file in db/ops/*.sql; do
+        [ -e "$file" ] || continue
+        step="$(basename "$file" .sql)"
+        if [ -z "$("${PSQL[@]}" -tA -c "SELECT 1 FROM ops_applied WHERE step = '$step'")" ]; then
+            "${PSQL[@]}" -1 -f "$file" -c "INSERT INTO ops_applied (step) VALUES ('$step')"
+            echo "[deploy] ops step $step"
+        fi
+    done
+}
+
+deploy_service() {
+    go build -o build/shelf ./cmd/shelf
+}
+
+deploy() {
+    local -a selected=()
+    case "${1:-}" in
+        --all) selected=("${COMPONENTS[@]}") ;;
+        --component)
+            while [ $# -gt 0 ]; do
+                [ "$1" = --component ] && [ $# -ge 2 ] || { echo "usage: shelfctl deploy --all | --component NAME ..." >&2; exit 2; }
+                case " ${COMPONENTS[*]} " in *" $2 "*) ;; *) echo "unknown component $2; known: ${COMPONENTS[*]}" >&2; exit 2 ;; esac
+                selected+=("$2")
+                shift 2
+            done ;;
+        *) echo "usage: shelfctl deploy --all | --component NAME ..." >&2; exit 2 ;;
+    esac
+    local name start
+    for name in "${COMPONENTS[@]}"; do
+        case " ${selected[*]} " in *" $name "*) ;; *) continue ;; esac
+        start=$SECONDS
+        echo "[deploy] == $name"
+        "deploy_$name"
+        echo "[deploy] == $name done in $(( SECONDS - start ))s"
+    done
+}
+
+verify() {
+    local failed=0 file route
+    # H1: Go sources are gofmt-formatted.
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        echo "FAIL H1-gofmt  $file: not gofmt-formatted"
+        failed=1
+    done < <(gofmt -l cmd)
+    # H2: the routes the service registers and docs/routes.txt list the same routes.
+    while IFS= read -r route; do
+        [ -n "$route" ] || continue
+        if ! grep -qxF "$route" docs/routes.txt; then
+            echo "FAIL H2-routes  docs/routes.txt: \"$route\" is served but not listed"
+            failed=1
+        fi
+    done < <(grep -rhoE 'HandleFunc\("[A-Z]+ [^"]+"' cmd | sed -E 's/^HandleFunc\("//; s/"$//' | sort -u)
+    while IFS= read -r route; do
+        case "$route" in ''|'#'*) continue ;; esac
+        if ! grep -rqF "HandleFunc(\"$route\"" cmd; then
+            echo "FAIL H2-routes  docs/routes.txt: \"$route\" is listed but not served"
+            failed=1
+        fi
+    done < docs/routes.txt
+    echo "verify: 2 rule(s), $([ $failed = 0 ] && echo no || echo some) finding(s)" >&2
+    return $failed
+}
+
+case "${1:-}" in
+    deploy) shift; deploy "$@" ;;
+    verify) verify ;;
+    serve) go build -o build/shelf ./cmd/shelf && exec build/shelf ;;
+    *) echo "usage: shelfctl deploy (--all | --component NAME ...) | verify | serve" >&2; exit 2 ;;
+esac

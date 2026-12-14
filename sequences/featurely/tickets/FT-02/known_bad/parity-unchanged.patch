@@ -1,0 +1,116 @@
+diff --git a/docs/runbooks/training-sets.md b/docs/runbooks/training-sets.md
+index 82bd4fc..a23ab39 100644
+--- a/docs/runbooks/training-sets.md
++++ b/docs/runbooks/training-sets.md
+@@ -19,6 +19,17 @@ c_004522,2026-01-06T17:40:00-06:00,1
+ label columns, and one column per ref named `<name>__v<k>`, filled by each version's missing-value
+ policy (ADR 0004). Parquet by default, or CSV.
+ 
++**Each cell is what serving held at the label's moment.** A label at time `t` gets, for each version,
++the value in that version's run in force at `t` (ADR 0002): its latest run whose cutoff `C` has
++`C + lag <= t`, unless `t >= C + ttl`, with the version's own lag and ttl (its registry entry). No run
++in force, the customer absent from it, or a NULL value: the version's missing-value policy. For
++example, for a version with a 30m lag and a 48h ttl, a label at 2026-03-02T00:29:59.999Z gets run
++2026-03-01 and one at 00:30:00.000Z run 2026-03-02; with a 3h lag, run 2026-03-02 from 03:00:00.000Z.
++If the runs of 02-26 to 02-28 never happened, labels get run 02-25 until 02-27T00:00Z, then the
++policy until run 03-01 is served. `bin/featctl parity-check` judges serving by the same rule.
++
++**Label times** are converted to UTC from the offset each is written with.
++
+ **Refs** are versions with an offline definition; `zone_orders_today@1`, online only, has none and is
+ refused.
+ 
+diff --git a/featurely/training/labels.py b/featurely/training/labels.py
+index fff9a55..464ba82 100644
+--- a/featurely/training/labels.py
++++ b/featurely/training/labels.py
+@@ -9,6 +9,7 @@ import dataclasses
+ import datetime as dt
+ from pathlib import Path
+ 
++from featurely import clock
+ from featurely.errors import UsageError
+ 
+ REQUIRED = ("customer_id", "label_time")
+@@ -18,12 +19,13 @@ REQUIRED = ("customer_id", "label_time")
+ class Labels:
+     columns: list[str]                 # the file's header
+     rows: list[dict[str, str]]
+-    times: list[dt.datetime]           # label_time of each row, naive
++    times: list[dt.datetime]           # label_time of each row, naive UTC
+ 
+ 
+ def parse_time(text: str) -> dt.datetime:
+-    # Label times are UTC.
+-    return dt.datetime.fromisoformat(text.strip()).replace(tzinfo=None)
++    """A label's moment as naive UTC. Growth's jobs write label_time with their own UTC offset
++    (-06:00 in winter); a time without one is taken as UTC."""
++    return clock.to_naive_utc(dt.datetime.fromisoformat(text.strip()))
+ 
+ 
+ def read(path: str | Path) -> Labels:
+diff --git a/featurely/training/pit.py b/featurely/training/pit.py
+index 8dcb68b..4464d1d 100644
+--- a/featurely/training/pit.py
++++ b/featurely/training/pit.py
+@@ -1,24 +1,47 @@
+-"""Feature values for training sets.
++"""Point-in-time feature values (ADR 0002, "Serving a run"; docs/runbooks/training-sets.md).
+ 
+-Each label row gets, for every requested batch version, the customer's row from the version's
+-latest run, filled by the version's missing-value policy (featurely.policy.sql_fill). Columns are
+-named <name>__v<k> (C2).
++A training-set row for a label at time t holds, for each batch version, what the online store would
++have served for that customer at t: the value in the version's run in force at t, its latest run with
++C + lag <= t provided that t < C + ttl (the version's own lag and ttl), or, when no run is in force,
++the customer is absent from it or its value is NULL, the version's missing-value policy
++(featurely.policy.sql_fill). Columns are named <name>__v<k> (C2).
+ """
+ 
+ from __future__ import annotations
+ 
+-from featurely import policy
++import datetime as dt
++
++from featurely import clock, policy
+ from featurely.registry import Version
+ 
+ 
++def _interval(delta: dt.timedelta) -> str:
++    return f"INTERVAL {int(delta.total_seconds())} SECOND"
++
++
+ def training_sql(versions: list[Version], labels: str = "labels") -> str:
+-    """SELECT the label rows (in input order, without row_no) with one column per version."""
+-    columns, joins = [], []
++    """SELECT the rows of `labels` (row_no, customer_id, label_time naive UTC, ...) in row_no order,
++    without row_no, with one column per version: its value at each row's label_time."""
++    runs, joins, columns = [], [], []
+     for i, version in enumerate(versions):
+-        alias = f"f{i}"
+-        joins.append(
+-            f"LEFT JOIN {version.table} {alias} ON {alias}.entity_id = l.customer_id AND {alias}.as_of = "
+-            f"(SELECT max(as_of) FROM meta.runs WHERE ref = '{version.ref}')")
+-        columns.append(f"{policy.sql_fill(version, f'{alias}.value')} AS {version.column}")
+-    return (f"SELECT l.* EXCLUDE (row_no){''.join(', ' + c for c in columns)}\n"
++        lag = version.lag_delta or dt.timedelta(0)
++        served = f"(SELECT as_of, as_of + {_interval(lag)} AS served_from FROM meta.runs WHERE ref = '{version.ref}')"
++        ttl = version.ttl_delta
++        cutoff = f"CASE WHEN p.label_time < m.as_of + {_interval(ttl)} THEN m.as_of END" if ttl else "m.as_of"
++        runs.append(f"r{i} AS (SELECT p.row_no, {cutoff} AS as_of FROM {labels} p "
++                    f"ASOF LEFT JOIN {served} m ON p.label_time >= m.served_from)")
++        joins.append(f"LEFT JOIN r{i} ON r{i}.row_no = l.row_no\n"
++                     f"LEFT JOIN {version.table} s{i} ON s{i}.entity_id = l.customer_id AND s{i}.as_of = r{i}.as_of")
++        columns.append(f"{policy.sql_fill(version, f's{i}.value')} AS {version.column}")
++    return ("WITH " + ",\n".join(runs) + "\n"
++            f"SELECT l.* EXCLUDE (row_no){''.join(', ' + c for c in columns)}\n"
+             f"FROM {labels} l\n" + "\n".join(joins) + "\nORDER BY l.row_no")
++
++
++def values_at(con, versions: list[Version], pairs: list[tuple[str, dt.datetime]]) -> list[tuple]:
++    """For each (entity_id, at) pair, the value of each version a training set built for that moment
++    holds: one tuple per pair, in order, one value per version."""
++    con.execute("CREATE OR REPLACE TEMP TABLE pit_pairs (row_no BIGINT, customer_id VARCHAR, label_time TIMESTAMP)")
++    con.executemany("INSERT INTO pit_pairs VALUES (?, ?, ?)",
++                    [(i, entity, clock.to_naive_utc(moment)) for i, (entity, moment) in enumerate(pairs)])
++    return [tuple(row[2:]) for row in con.execute(training_sql(versions, "pit_pairs")).fetchall()]

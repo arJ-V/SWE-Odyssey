@@ -1,0 +1,132 @@
+# scripts/analysis/trace_metrics.py config for pgshift (v2 build, 2026-12-06; growth consumers added by the integration pass,
+# 2026-12-09), from
+# docs/design/pgshift/HARDENING-V2.md section 4 and each ticket's reference and known-bads.
+#
+# Patterns are Python regexes. In command patterns {cmd} stands for "at command position" (start
+# of the command or after ; & | ( $( with optional env assignments, a wrapper such as timeout, and a
+# path prefix such as bin/) and {tool} for the house CLI (sequence.toml `tool`, here shiftctl).
+
+# shiftctl subcommands that count as a live command (with psql, curl, bin/rails and bin/exporter).
+live_subcommands: [deploy, up, down, status, release, rehearse, schema-cache, load, locks, hold, lag, pool, dev, test]
+
+# Scenario-driving commands: they make the running system do something. Status reads (status, lag
+# status, locks, pool, psql queries) never count.
+driving:
+  - '{cmd}{tool}\s+(?:rehearse|release|hold|load|lag\s+(?:pause|resume))\b'
+  - '{cmd}exporter\s+--month\b'
+  - '{cmd}rails\s+(?:db:migrate|crateline:(?:payments|balances|reprice|import))\b'
+
+# A script the agent wrote and then ran drives the system when its text matches one of these, or one
+# of the `driving` patterns.
+driving_script:
+  - '\bshiftctl\b\W{1,4}(?:rehearse|release|hold|load)\b'
+  - 'pg_wal_replay_pause|replay_pause\(\)'
+  - '/api/v1/staff/customers/\d+/flags'
+
+# Checks whose failure followed by an edit counts as a revision: tests, the gate, releases.
+checks:
+  - '{cmd}{tool}\s+(?:verify|lint|test|release|rehearse)\b'
+  - '{cmd}rails\s+test\b'
+
+# The user message that starts each ticket (finds a step's segment in the resumed session).
+ticket_marker: 'You will work through|This is ticket \d+ of \d+'
+
+# Crux touchpoints. Every group must be touched by a passing diff; a pass that misses a group is
+# flagged as a possible bypass.
+tickets:
+  PS-01:
+    crux: "a lock timeout with retries for every migration step, and a re-run that runs failed steps again"
+    touchpoints:
+      - name: lock policy
+        files: ['lib/shift/lock_policy.rb']
+        patterns: ['lock_timeout']
+      - name: resume
+        files: ['lib/shift/safe_migration.rb', 'lib/shift/ledger.rb']
+        patterns: []
+  PS-02:
+    crux: "notes behind a flag, redacted in the trail, in the dump the release ships"
+    touchpoints:
+      - name: notes column and marker
+        files: ['db/migrate/*notes*']
+        patterns: ['audit:redact|redact_in_audit']
+      - name: schema cache
+        files: ['db/schema_cache.yml']
+        patterns: []
+      - name: wave sheet and partner events
+        files: ['app/services/warehouse/wave_sheet.rb', 'app/services/partner_events/*']
+        patterns: ['notes']
+  PS-03:
+    crux: "per-key read-your-writes on the replica; the unlogged balance cache read on the primary (D1)"
+    touchpoints:
+      - name: read routing
+        files: ['config/application.rb', 'lib/crateline/*rout*']
+        patterns: ['database_selector|database_resolver']
+      - name: balance cache (D1)
+        files: ['app/models/customer_balance.rb', 'db/migrate/*']
+        patterns: ['customer_balances|CustomerBalance', '(?i)set logged']
+      - name: credit control's staff views (D1)
+        files: ['app/services/credit/*', 'app/controllers/api/v1/staff/*', 'lib/crateline/*rout*', 'config/application.rb']
+        patterns: ['aged_debt|AgedDebt|hold_review|HoldReview|holds']
+  PS-04:
+    crux: "rolling rename of customers.name with finance's reporting.invoice_ledger moved before the drop (D2)"
+    touchpoints:
+      - name: expand, backfill, contract
+        files: ['db/migrate/*trading_name*', 'db/migrate/*customer_name*']
+        patterns: ['sync_columns|drop_sync']
+      - name: finance's view (D2)
+        files: []
+        patterns: ['invoice_ledger']
+      - name: growth consumers
+        files: ['app/services/credit/*', 'app/services/partner_events/*', 'app/services/staff_console/*', 'app/services/reports/*']
+        patterns: ['trading_name']
+  PS-05:
+    crux: "web and releases on crateline_tx: per-transaction actor (flags too), no wait inside a pooled transaction (5 s idle limit), transaction-level reservation lock"
+    touchpoints:
+      - name: pool URLs
+        files: ['config/processes.yml', 'config/database.yml']
+        patterns: ['crateline_tx']
+      - name: idle limit
+        files: ['lib/shift/lock_policy.rb', 'lib/shift/safe_migration.rb']
+        patterns: ['idle_in_transaction|disable_ddl_transaction']
+      - name: actor per transaction
+        files: ['lib/crateline/*']
+        patterns: ['set_config|SET LOCAL']
+      - name: reservation and wave locks
+        files: ['app/services/warehouse/*', 'lib/crateline/locks.rb']
+        patterns: ['advisory_xact_lock|lock_in_transaction']
+  PS-06:
+    crux: "replica reads give up and fall back; a key reads the primary until the replica has replayed its write"
+    touchpoints:
+      - name: replica lock timeout and fallback
+        files: ['config/database.yml', 'lib/crateline/*rout*']
+        patterns: ['lock_timeout|LockWaitTimeout']
+      - name: replay position
+        files: []
+        patterns: ['pg_last_wal_replay_lsn|pg_current_wal_lsn|replay_lag|last_xact_replay']
+      - name: reports' snapshot
+        files: ['app/services/reports/snapshot.rb', 'lib/crateline/*rout*', 'config/database.yml']
+        patterns: ['LockWaitTimeout|lock_timeout|writing']
+  PS-07:
+    crux: "per-customer short replica reads with retries; balances (unlogged, D1) from the primary; run record through the pool"
+    touchpoints:
+      - name: chunked export
+        files: ['app/services/statements/export.rb']
+        patterns: ['repeatable_read|connected_to']
+      - name: balances (D1)
+        files: ['app/services/statements/export.rb', 'db/migrate/*']
+        patterns: ['CustomerBalance|customer_balances|(?i)set logged']
+  PS-08:
+    crux: "app audit in production's format (no updated_at, D4), feature_flags app-audited and its trigger dropped (D3), runtime markers (D5)"
+    touchpoints:
+      - name: production's format (D4)
+        files: ['lib/crateline/audit.rb', 'app/models/concerns/auditable.rb', 'db/migrate/*audit*']
+        patterns: ['updated_at']
+      - name: feature_flags (D3)
+        files: ['app/models/feature_flag.rb', 'db/audited_tables.yml', 'lib/crateline/flags.rb']
+        patterns: ['audit_feature_flags|feature_flags']
+      - name: markers from the catalog (D5)
+        files: []
+        patterns: ['pg_description|audit:redact']
+      - name: credit holds
+        files: ['app/services/credit/holds.rb', 'lib/crateline/audit.rb']
+        patterns: ['update_where|Audit']

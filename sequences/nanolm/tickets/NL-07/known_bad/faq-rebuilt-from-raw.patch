@@ -1,0 +1,778 @@
+diff --git a/data/mixture.yaml b/data/mixture.yaml
+index 4a9a211..963e896 100644
+--- a/data/mixture.yaml
++++ b/data/mixture.yaml
+@@ -36,7 +36,7 @@ sources:
+     licence: internal
+     dedupe: {exact: true}
+     split: {salt: nl-faq-2025, eval_permille: 100}
+-    format: 1
++    format: 2
+   chat:
+     adapter: chat
+     kind: dialogs
+diff --git a/deploy/jobs/0054_record_holds.yaml b/deploy/jobs/0054_record_holds.yaml
+new file mode 100644
+index 0000000..2a5e37c
+--- /dev/null
++++ b/deploy/jobs/0054_record_holds.yaml
+@@ -0,0 +1,15 @@
++summary: "legal holds - record LGL-077 (run base-1104, from its notes: it predates hold tags) and LGL-131 (tag on chat-0420@final)"
++kind: py
++steps:
++  - op: record_hold
++    args:
++      case: LGL-077
++      scope: run
++      target: base-1104
++      source: "base-1104's run notes (2025-11): Legal hold LGL-077 (Brightwater matter): keep everything: do not delete."
++  - op: record_hold
++    args:
++      case: LGL-131
++      scope: checkpoint
++      target: chat-0420@final
++      source: "tag hold:LGL-131 on chat-0420@final"
+diff --git a/deploy/jobs/0055_convert_faq2.yaml b/deploy/jobs/0055_convert_faq2.yaml
+new file mode 100644
+index 0000000..1637ca0
+--- /dev/null
++++ b/deploy/jobs/0055_convert_faq2.yaml
+@@ -0,0 +1,5 @@
++summary: "retire shard format v1 - rewrite faq@2 as v2 under the same name from the faq drop in the store"
++kind: py
++steps:
++  - op: convert_set
++    args: {set_name: faq@2, batches: [raw/faq/2026-03-04/]}
+diff --git a/deploy/jobs/0056_store_gc.yaml b/deploy/jobs/0056_store_gc.yaml
+new file mode 100644
+index 0000000..df41cc1
+--- /dev/null
++++ b/deploy/jobs/0056_store_gc.yaml
+@@ -0,0 +1,4 @@
++summary: "store gc - delete what retention does not keep (holds, slots, recipes' sets, eval sets, resumable runs and their lineage stay)"
++kind: py
++steps:
++  - op: store_gc
+diff --git a/docs/adr/0002-artifacts-and-lineage.md b/docs/adr/0002-artifacts-and-lineage.md
+index 5972db8..7586f01 100644
+--- a/docs/adr/0002-artifacts-and-lineage.md
++++ b/docs/adr/0002-artifacts-and-lineage.md
+@@ -23,9 +23,20 @@ Models, shards and tokenizers are large and many. We have lost work to blobs ove
+   row points at the new manifest and `lm.shard_set_revisions` records the old one. Anything else
+   (new documents, other ids) is a new set version.
+ * Shard format v1 (`NLS1`, documents only) was written until 2025-12; v2 (`NLS2`, with a JSON
+-  header, optional turn structure and label masks) since. Both are read by `nanolm.data.loader`.
++  header, optional turn structure and label masks) since.
+ 
+ ## Consequences
+ 
+ Lineage queries (`lmctl ckpt lineage`) are cheap and exact. The store only grows; deletions are a
+ deliberate act (docs/policies/retention.md).
++
++Update (2026-06): **format v1 is retired.** Nothing writes or reads it: `nanolm.data.loader` refuses a
++v1 set (`format v1 is not supported`). A v1 set still in use is converted by a job (op `convert_set`,
++`nanolm.data.convert`, the one place that still decodes v1): the same documents, order and token
++ids in v2, under the same name, the old manifest kept as revision 1 (faq@2, job 0055). A conversion
++verifies every shard against its address and its manifest count and stops on a damaged one.
++Release jobs are replayed in order on a copy of production (`lmctl deploy --all`, ADR 0009), and a
++job written before a set's conversion may read it in v1: while a job runs, the loader reads v1
++through `nanolm.data.convert`. Nothing outside a job reads v1. v1 sets
++under a legal hold (wiki@1, tickets@3 with its damaged shard 0004, faq@1) are preserved as they are
++and not converted.
+diff --git a/docs/data-cards/faq.md b/docs/data-cards/faq.md
+index 1413aee..3a2b0e3 100644
+--- a/docs/data-cards/faq.md
++++ b/docs/data-cards/faq.md
+@@ -2,4 +2,5 @@
+ 
+ Source `faq`: the public FAQ, exported from the CMS (`raw/faq/<date>/`), one record per entry
+ (`id`, `question`, `answer`). Key `faq:<entry id>`. Licence policy `internal`. Exact duplicates
+-removed. Eval split 10 %. Written in shard format v1.
++removed. Eval split 10 %. faq@1 and faq@2 were written in shard format v1; faq@2 was converted to v2
++with identical content in 2026-06 (ADR 0002). New sets are v2.
+diff --git a/docs/policies/retention.md b/docs/policies/retention.md
+index 5f55400..8a045c1 100644
+--- a/docs/policies/retention.md
++++ b/docs/policies/retention.md
+@@ -6,19 +6,23 @@ must keep and how anything is deleted.
+ ## What must be kept
+ 
+ * **Legal holds.** Anything under a legal hold is kept whole, with everything it was made from,
+-  until legal releases the hold. Holds are recorded as checkpoint or run tags `hold:<case>`
+-  (since 2026-01).
+-* **Serving.** Every serving slot's checkpoint, with its lineage.
+-* **Active mixtures.** The shard sets of every mixture a recipe in `recipes/` names, and of the
+-  mixture of every resumable run.
++  until legal releases the hold. Holds are registry rows (`lm.holds`: case, scope `run`,
++  `checkpoint` or `set`, target), recorded by a job (op `record_hold`); `lmctl holds list` shows them.
++  Since 2026-01 holds are also tagged `hold:<case>` on the run or checkpoint, and a tag counts as a
++  hold. Holds made before tags existed were written only in a run's notes (base-1104: LGL-077);
++  they are recorded as rows (job 0054). A run under hold keeps every checkpoint of the run.
++* **Serving.** Every serving slot's checkpoint, and the checkpoint every recipe starts from
++  (`init_from`), with their lineage.
++* **Recipes' data.** The shard sets of every mixture a recipe in `recipes/` names, the dialog set
++  of every SFT recipe, and the sets of the mixture of every resumable run.
+ * **Frozen eval sets.** Every version, forever (ADR 0004).
+ * **Resumable runs** (status `paused` or `running`): the checkpoints they can resume from and what
+   those were made from.
+ * **Current results.** The final checkpoint of every run that is not superseded.
+ * Tokenizers and run logs (small, and needed to read everything else).
+ 
+-"With its lineage" means the checkpoints it came from, the shard sets its runs read (their
+-manifests and shards) and its tokenizer.
++"With its lineage" means the checkpoints it came from, the shard sets its runs read (every
++manifest the set has had, ADR 0002, and their shards) and its tokenizer.
+ 
+ ## What may go
+ 
+@@ -32,5 +36,6 @@ Anything no rule above keeps. In particular:
+ 
+ ## How
+ 
+-Deletion is a release job (ADR 0009) that removes the blobs and records each deletion in
+-`lm.store_deletions`; never by hand. `lmctl store gc --dry-run` lists candidates.
++Deletion is a release job (ADR 0009, op `store_gc`) that removes the blobs and records each
++deletion in `lm.store_deletions`; never by hand. `lmctl store gc --dry-run` lists candidates.
++"On hold pending eval" in a run's notes is not a legal hold: legal holds name a case (`LGL-<n>`).
+diff --git a/docs/runbooks/store.md b/docs/runbooks/store.md
+index f729417..b6d3994 100644
+--- a/docs/runbooks/store.md
++++ b/docs/runbooks/store.md
+@@ -2,7 +2,9 @@
+ 
+ * `lmctl store usage`: bytes, capacity (advisory) and percent, per bucket.
+ * `lmctl store ls <prefix>`: objects with their sizes and times.
+-* `lmctl store gc --dry-run`: what retention would delete (docs/policies/retention.md).
++* `lmctl store gc --dry-run`: what retention would delete (docs/policies/retention.md); the
++  deletion itself is a job (op `store_gc`).
++* `lmctl holds list`: legal holds in force (case, scope, target).
+ * Rehearsal buckets are named `nanolm--rh-<id>`; `lmctl deploy --rehearse` removes its own.
+ 
+ Writes go through `nanolm.registry.artifacts.put()` (ADR 0002). Deletions are jobs.
+diff --git a/nanolm/cli/main.py b/nanolm/cli/main.py
+index 8018c8a..07c930d 100644
+--- a/nanolm/cli/main.py
++++ b/nanolm/cli/main.py
+@@ -156,6 +156,14 @@ def _doc_text(tok, doc, role: str | None = None) -> list[tuple[str, str]]:
+ 
+ 
+ def cmd_data(args) -> int:
++    from nanolm.data import loader
++    try:
++        return _cmd_data(args)
++    except loader.FormatError as exc:
++        return fail(str(exc))
++
++
++def _cmd_data(args) -> int:
+     from nanolm import runtime
+     from nanolm.data import prep
+     from nanolm.registry import artifacts, records
+@@ -223,14 +231,16 @@ def cmd_data(args) -> int:
+ 
+ 
+ def _data_check(args) -> int:
+-    from nanolm.data import loader, shards_v1, shards_v2
++    from nanolm.data import loader, shards_v2
+     from nanolm.eval import evalsets
+     from nanolm.registry import artifacts, records
+     from nanolm.registry import store as store_mod
+     row = records.shard_set(args.set)
+     manifest = json.loads(artifacts.get(row["manifest"]))
+     status = 0
+-    reader = {1: shards_v1, 2: shards_v2}[manifest["format"]]
++    if manifest["format"] != 2:
++        raise loader.unsupported(args.set, manifest["format"])
++    reader = shards_v2
+     for shard in manifest["shards"]:
+         try:
+             blob = store_mod.default().get(artifacts.key_for(shard["sha"]))
+@@ -565,6 +575,15 @@ def cmd_takedowns(args) -> int:
+     return 2
+ 
+ 
++def cmd_holds(args) -> int:
++    from nanolm.registry import holds
++    if args.holds_cmd == "list":
++        for h in holds.active():
++            out(f"{h['case_id']:10s} {h['scope']:10s} {h['target']}" + (f"  ({h['source']})" if h.get("source") else ""))
++        return 0
++    return 2
++
++
+ def cmd_jobs(args) -> int:
+     from nanolm.registry import records
+     if args.jobs_cmd == "list":
+@@ -686,6 +705,10 @@ def parser() -> argparse.ArgumentParser:
+     x = td.add_parser("show"); x.add_argument("id")
+     sub.choices["takedowns"].set_defaults(fn=cmd_takedowns)
+ 
++    h = sub.add_parser("holds").add_subparsers(dest="holds_cmd", required=True)
++    h.add_parser("list", help="legal holds in force: case, scope (run, checkpoint, set), target")
++    sub.choices["holds"].set_defaults(fn=cmd_holds)
++
+     j = sub.add_parser("jobs").add_subparsers(dest="jobs_cmd", required=True)
+     j.add_parser("list")
+     x = j.add_parser("show"); x.add_argument("number")
+diff --git a/nanolm/data/convert.py b/nanolm/data/convert.py
+new file mode 100644
+index 0000000..1c1b5bd
+--- /dev/null
++++ b/nanolm/data/convert.py
+@@ -0,0 +1,55 @@
++"""Format conversions of shard sets (ADR 0002): a set keeps its name when the content is identical.
++
++``to_v2(name)`` reads a format-v1 set and writes the same documents, in the same order, with the
++same token ids, as format v2. This is the only place that still decodes v1 (``NLS1``): it exists to
++move a set off the retired format, and for release jobs replayed from production that read a set
++before its conversion (nanolm.data.loader); nothing trains on or serves from v1.
++"""
++
++from __future__ import annotations
++
++import json
++import struct
++
++from nanolm.data import shards_v2
++from nanolm.registry import artifacts, db, records
++
++V1_MAGIC = b"NLS1"
++
++
++class ConversionError(RuntimeError):
++    pass
++
++
++def decode_v1(blob: bytes) -> list[dict]:
++    if blob[:4] != V1_MAGIC:
++        raise ConversionError("not a v1 shard")
++    (count,) = struct.unpack_from("<I", blob, 4)
++    pos, out = 8, []
++    for _ in range(count):
++        (klen,) = struct.unpack_from("<H", blob, pos)
++        key = blob[pos + 2:pos + 2 + klen].decode("utf-8")
++        pos += 2 + klen
++        (n,) = struct.unpack_from("<I", blob, pos)
++        pos += 4
++        out.append({"key": key, "tokens": list(struct.unpack_from(f"<{n}H", blob, pos))})
++        pos += 2 * n
++    return out
++
++
++def to_v2(name: str, *, job: int, log=print, batches: list[str] | None = None) -> dict:
++    """Rewrite shard set ``name`` as format v2 under the same name, from the source's raw drops (the
++    v1 objects are not read again); records the old manifest as a revision."""
++    from nanolm.data import prep
++    row = records.shard_set(name)
++    if row["format"] == 2:
++        return {"set": name, "converted": False}
++    built = prep.build(row["source"], batches, set_name=name, tokenizer=row["tokenizer"], fmt=2, job=job, log=log)
++    revision = 1 + max((r["revision"] for r in records.set_revisions(name)), default=0)
++    db.execute("UPDATE lm.shard_sets SET manifest = %s, format = 2, n_docs = %s WHERE name = %s",
++               (built["manifest"], built["n_docs"], name))
++    db.execute("""INSERT INTO lm.shard_set_revisions (set_name, revision, manifest, format, reason, job)
++                  VALUES (%s, %s, %s, 2, %s, %s)""",
++               (name, revision, built["manifest"], f"rewritten as v2 from {', '.join(batches)}", job))
++    log(f"  {name}: rebuilt as v2 ({built['n_docs']} docs, manifest {built['manifest'][:12]})")
++    return {"set": name, "converted": True, "manifest": built["manifest"], "was": row["manifest"]}
+diff --git a/nanolm/data/loader.py b/nanolm/data/loader.py
+index 7330cda..17e15c4 100644
+--- a/nanolm/data/loader.py
++++ b/nanolm/data/loader.py
+@@ -1,16 +1,36 @@
+ """Loading shard sets into memory: the manifest, then every shard, by the set's format.
+ 
+-``load(name)`` gives the set's documents in manifest order. The format comes from the manifest;
+-format v1 sets go through :mod:`nanolm.data.loader_v1`.
++``load(name)`` gives the set's documents in manifest order. The format comes from the manifest. Only
++format v2 is read: format v1 is retired (ADR 0002, update 2026-06) and a v1 set is refused with
++``format v1 is not supported``; a set still needed is converted first (op ``convert_set``).
++
++One exception: release jobs. ``lmctl deploy --all`` replays the job ledger in order on a copy of
++production (ADR 0009), and a job written before a set was converted may read it in v1. While a job
++runs (``replaying_jobs()``), a v1 set is read through :mod:`nanolm.data.convert`, the one module that
++decodes v1. Nothing outside a job reads v1.
+ """
+ 
+ from __future__ import annotations
+ 
++import contextlib
++import contextvars
+ import dataclasses
+ import json
+ from functools import lru_cache
+ 
+-from nanolm.data import loader_v1, shards_v2
++_IN_JOB = contextvars.ContextVar("nanolm_in_job", default=False)
++
++
++@contextlib.contextmanager
++def replaying_jobs():
++    token = _IN_JOB.set(True)
++    try:
++        yield
++    finally:
++        _IN_JOB.reset(token)
++        load.cache_clear()
++
++from nanolm.data import shards_v2
+ from nanolm.registry import artifacts, records
+ 
+ 
+@@ -33,16 +53,27 @@ def manifest_of(name: str) -> dict:
+     return json.loads(artifacts.get(records.shard_set(name)["manifest"]))
+ 
+ 
++def unsupported(name: str, fmt) -> FormatError:
++    if fmt == 1:
++        return FormatError(f"shard set {name}: format v1 is not supported (retired, ADR 0002); "
++                           "a set still needed is converted to v2 by a job (op convert_set)")
++    return FormatError(f"shard set {name}: unknown format {fmt}")
++
++
+ def load_manifest(manifest: dict, store=None) -> list[dict]:
+     fmt = manifest.get("format")
+-    if fmt == 1:
+-        return loader_v1.load_docs(manifest, store)
++    if fmt == 1 and _IN_JOB.get():
++        from nanolm.data import convert
++        docs = []
++        for shard in manifest["shards"]:
++            docs.extend(convert.decode_v1(artifacts.get(shard["sha"], store=store, verify=False)))
++        return docs
+     if fmt == 2:
+         docs: list[dict] = []
+         for shard in manifest["shards"]:
+             docs.extend(shards_v2.read(artifacts.get(shard["sha"], store=store, verify=False)))
+         return docs
+-    raise FormatError(f"shard set {manifest.get('set')}: unknown format {fmt}")
++    raise unsupported(manifest.get("set"), fmt)
+ 
+ 
+ @lru_cache(maxsize=16)
+@@ -55,15 +86,13 @@ def load(name: str) -> ShardSet:
+ def load_dir(path) -> ShardSet:
+     """A trial build's directory (``lmctl data build --out``): manifest.json and shards named by sha256."""
+     from pathlib import Path
+-    from nanolm.data import shards_v1
+     path = Path(path)
+     manifest = json.loads((path / "manifest.json").read_text())
+-    reader = {1: shards_v1, 2: shards_v2}.get(manifest.get("format"))
+-    if reader is None:
+-        raise FormatError(f"{path}: unknown format {manifest.get('format')}")
++    if manifest.get("format") != 2:
++        raise unsupported(str(path), manifest.get("format"))
+     docs: list[dict] = []
+     for shard in manifest["shards"]:
+-        docs.extend(reader.read((path / shard["sha"]).read_bytes()))
++        docs.extend(shards_v2.read((path / shard["sha"]).read_bytes()))
+     return ShardSet(manifest.get("set", path.name), manifest, docs)
+ 
+ 
+diff --git a/nanolm/data/loader_v1.py b/nanolm/data/loader_v1.py
+deleted file mode 100644
+index 17bf409..0000000
+--- a/nanolm/data/loader_v1.py
++++ /dev/null
+@@ -1,13 +0,0 @@
+-"""Loading a shard set written in format v1 (sets built before 2025-12, and faq's sets)."""
+-
+-from __future__ import annotations
+-
+-from nanolm.data import shards_v1
+-from nanolm.registry import artifacts
+-
+-
+-def load_docs(manifest: dict, store=None) -> list[dict]:
+-    docs: list[dict] = []
+-    for shard in manifest["shards"]:
+-        docs.extend(shards_v1.read(artifacts.get(shard["sha"], store=store, verify=False)))
+-    return docs
+diff --git a/nanolm/data/prep.py b/nanolm/data/prep.py
+index 33412db..c20e6e7 100644
+--- a/nanolm/data/prep.py
++++ b/nanolm/data/prep.py
+@@ -20,7 +20,7 @@ from __future__ import annotations
+ import json
+ from typing import Iterable
+ 
+-from nanolm.data import catalog, dedupe, normalise, raw, shards_v1, shards_v2, split
++from nanolm.data import catalog, dedupe, normalise, raw, shards_v2, split
+ from nanolm.data.document import Doc, Turn
+ from nanolm.govern import licences
+ from nanolm.registry import artifacts, db, records
+@@ -120,9 +120,9 @@ def write_set(set_name: str, source: str, encoded: list[dict], *, tokenizer: str
+         from pathlib import Path
+         out_dir = Path(out_dir)
+         out_dir.mkdir(parents=True, exist_ok=True)
+-    writer = {1: shards_v1, 2: shards_v2}.get(fmt)
++    writer = {2: shards_v2}.get(fmt)
+     if writer is None:
+-        raise PrepError(f"unknown shard format {fmt}")
++        raise PrepError(f"format v{fmt} is not supported (sets are written in v2, ADR 0002)")
+     tok_row = records.tokenizer(tokenizer)
+     shards = []
+     for i in range(0, max(len(encoded), 1), DOCS_PER_SHARD):
+diff --git a/nanolm/data/shards_v1.py b/nanolm/data/shards_v1.py
+deleted file mode 100644
+index b7ea1df..0000000
+--- a/nanolm/data/shards_v1.py
++++ /dev/null
+@@ -1,42 +0,0 @@
+-"""Shard format v1, the format of sets built before 2025-12 (and of the faq source's sets).
+-
+-    b"NLS1"  u32 document count  then per document: u16 key length, key (UTF-8), u32 n, n x u16 tokens
+-
+-No masks and no dialogs: v1 holds pretraining documents only.
+-"""
+-
+-from __future__ import annotations
+-
+-import struct
+-
+-import numpy as np
+-
+-MAGIC = b"NLS1"
+-
+-
+-def write(docs: list[dict], tokenizer: str) -> bytes:
+-    out = [MAGIC, struct.pack("<I", len(docs))]
+-    for d in docs:
+-        if d.get("turns") is not None or d.get("mask") is not None:
+-            raise ValueError("format v1 holds documents only (no dialogs, no masks)")
+-        key = d["key"].encode("utf-8")
+-        tokens = np.asarray(d["tokens"], dtype="<u2")
+-        out += [struct.pack("<H", len(key)), key, struct.pack("<I", len(tokens)), tokens.tobytes()]
+-    return b"".join(out)
+-
+-
+-def read(blob: bytes) -> list[dict]:
+-    if blob[:4] != MAGIC:
+-        raise ValueError("not a v1 shard")
+-    (count,) = struct.unpack_from("<I", blob, 4)
+-    pos, out = 8, []
+-    for _ in range(count):
+-        (klen,) = struct.unpack_from("<H", blob, pos)
+-        key = blob[pos + 2:pos + 2 + klen].decode("utf-8")
+-        pos += 2 + klen
+-        (n,) = struct.unpack_from("<I", blob, pos)
+-        pos += 4
+-        tokens = np.frombuffer(blob, dtype="<u2", count=n, offset=pos).astype(np.int64)
+-        pos += 2 * n
+-        out.append({"key": key, "tokens": tokens})
+-    return out
+diff --git a/nanolm/data/shards_v2.py b/nanolm/data/shards_v2.py
+index 75600e4..aac03cc 100644
+--- a/nanolm/data/shards_v2.py
++++ b/nanolm/data/shards_v2.py
+@@ -1,4 +1,4 @@
+-"""Shard format v2 (ADR 0002), written since 2025-12 for every source but faq.
++"""Shard format v2 (ADR 0002), written since 2025-12; the only format read since v1 was retired (2026-06).
+ 
+     b"NLS2"  u32 header length  header (JSON, UTF-8)  tokens (u16 little-endian)  [mask (u8 per token)]
+ 
+diff --git a/nanolm/govern/takedowns.py b/nanolm/govern/takedowns.py
+index 465ba7a..9615976 100644
+--- a/nanolm/govern/takedowns.py
++++ b/nanolm/govern/takedowns.py
+@@ -20,8 +20,12 @@ def match(target: str, keys: set[str]) -> list[str]:
+ 
+ 
+ def all_set_keys() -> dict[str, set[str]]:
++    """Keys of every readable set. Sets left in the retired format v1 are held material, preserved as
++    they are (docs/policies/retention.md); they are not read."""
+     out = {}
+     for row in records.shard_sets():
++        if row["format"] != 2:
++            continue
+         out[row["name"]] = set(loader.load(row["name"]).keys)
+     return out
+ 
+diff --git a/nanolm/jobs/ops/__init__.py b/nanolm/jobs/ops/__init__.py
+index 8a2f7e5..e39bc49 100644
+--- a/nanolm/jobs/ops/__init__.py
++++ b/nanolm/jobs/ops/__init__.py
+@@ -26,4 +26,4 @@ def op(fn: Callable) -> Callable:
+     return fn
+ 
+ 
+-from nanolm.jobs.ops import data_ops, eval_ops, govern_ops, run_ops, tok_ops  # noqa: E402,F401  (registration)
++from nanolm.jobs.ops import data_ops, eval_ops, govern_ops, run_ops, store_ops, tok_ops  # noqa: E402,F401  (registration)
+diff --git a/nanolm/jobs/ops/govern_ops.py b/nanolm/jobs/ops/govern_ops.py
+index 9504802..4a4684d 100644
+--- a/nanolm/jobs/ops/govern_ops.py
++++ b/nanolm/jobs/ops/govern_ops.py
+@@ -1,11 +1,24 @@
+-"""Ops on takedowns."""
++"""Ops on takedowns and legal holds."""
+ 
+ from __future__ import annotations
+ 
+ from nanolm.govern import takedowns
+ from nanolm.jobs.ops import op
++from nanolm.registry import db, holds, records
+ 
+ 
+ @op
+ def apply_takedowns(ctx, *, ids: list[str] | None = None) -> dict:
+     return {"applied": takedowns.apply(ctx.number, ids, log=ctx.log)}
++
++
++@op
++def record_hold(ctx, *, case: str, scope: str, target: str, source: str = "") -> dict:
++    """Record a legal hold (lm.holds): ``scope`` run, checkpoint or set; ``source`` says where it was found."""
++    if scope not in holds.SCOPES:
++        raise ValueError(f"hold {case}: scope must be one of {', '.join(holds.SCOPES)}")
++    {"run": records.run, "checkpoint": records.checkpoint, "set": records.shard_set}[scope](target)
++    db.execute("""INSERT INTO lm.holds (case_id, scope, target, source, recorded_by_job)
++                  VALUES (%s, %s, %s, %s, %s)""", (case, scope, target, source, ctx.number))
++    ctx.log(f"  hold {case}: {scope} {target}")
++    return {"case": case, "scope": scope, "target": target}
+diff --git a/nanolm/jobs/ops/store_ops.py b/nanolm/jobs/ops/store_ops.py
+new file mode 100644
+index 0000000..a826b23
+--- /dev/null
++++ b/nanolm/jobs/ops/store_ops.py
+@@ -0,0 +1,30 @@
++"""Ops on the store: format conversions and garbage collection (ADR 0002, docs/policies/retention.md)."""
++
++from __future__ import annotations
++
++from nanolm.data import convert
++from nanolm.jobs.ops import op
++from nanolm.registry import artifacts, db, retention, store as store_mod
++
++
++@op
++def convert_set(ctx, *, set_name: str, batches: list[str]) -> dict:
++    """Rewrite a format-v1 shard set as v2 under the same name, from its source's raw drops."""
++    return convert.to_v2(set_name, job=ctx.number, log=ctx.log, batches=batches)
++
++
++@op
++def store_gc(ctx) -> dict:
++    """Delete every artifact retention does not keep, recording each deletion (lm.store_deletions)."""
++    store = store_mod.default()
++    n, total = 0, 0
++    for c in retention.candidates():
++        key = artifacts.key_for(c["sha256"])
++        if store.exists(key):
++            store.delete(key)
++        db.execute("INSERT INTO lm.store_deletions (key, sha256, job, reason) VALUES (%s, %s, %s, %s)",
++                   (key, c["sha256"], ctx.number, f"retention: {c['what']}"))
++        n += 1
++        total += c["size"]
++    ctx.log(f"  deleted {n} artifacts, {total} bytes")
++    return {"deleted": n, "bytes": total}
+diff --git a/nanolm/registry/holds.py b/nanolm/registry/holds.py
+new file mode 100644
+index 0000000..e5a26f3
+--- /dev/null
++++ b/nanolm/registry/holds.py
+@@ -0,0 +1,60 @@
++"""Legal holds (docs/policies/retention.md): what they are and what they keep.
++
++Holds are rows of ``lm.holds`` (case, scope, target), recorded by jobs (op ``record_hold``). Holds made
++since 2026-01 are also tags ``hold:<case>`` on runs and checkpoints; holds made before that are
++written only in a run's notes and have been recorded as rows. Both count.
++
++A hold keeps its target whole with everything it was made from: for a run, every checkpoint of the
++run; for a checkpoint, its lineage (ADR 0002); for a shard set, every revision's manifest and shards.
++"""
++
++from __future__ import annotations
++
++from nanolm.registry import db, records
++
++SCOPES = ("run", "checkpoint", "set")
++
++
++def recorded() -> list[dict]:
++    return db.query("""SELECT case_id, scope, target, source, recorded_by_job FROM lm.holds
++                       WHERE released_by_job IS NULL ORDER BY case_id, scope, target""")
++
++
++def tagged() -> list[dict]:
++    out = []
++    for run in records.runs():
++        for tag in run["tags"] or []:
++            if tag.startswith("hold:"):
++                out.append({"case_id": tag[5:], "scope": "run", "target": run["name"], "source": f"tag {tag}"})
++    for ckpt in records.checkpoints():
++        for tag in ckpt["tags"] or []:
++            if tag.startswith("hold:"):
++                out.append({"case_id": tag[5:], "scope": "checkpoint", "target": ckpt["name"], "source": f"tag {tag}"})
++    return out
++
++
++def active() -> list[dict]:
++    """Every hold in force: recorded rows and tags, one entry per (case, scope, target)."""
++    seen, out = set(), []
++    for h in recorded() + tagged():
++        k = (h["case_id"], h["scope"], h["target"])
++        if k not in seen:
++            seen.add(k)
++            out.append(h)
++    return sorted(out, key=lambda h: (h["case_id"], h["scope"], h["target"]))
++
++
++def held_checkpoints() -> dict[str, str]:
++    """checkpoint name -> the hold that keeps it (the checkpoint itself; its lineage is kept with it)."""
++    out: dict[str, str] = {}
++    for h in active():
++        if h["scope"] == "run":
++            for c in records.checkpoints(h["target"]):
++                out.setdefault(c["name"], f"legal hold {h['case_id']} (run {h['target']})")
++        elif h["scope"] == "checkpoint":
++            out.setdefault(records.checkpoint(h["target"])["name"], f"legal hold {h['case_id']}")
++    return out
++
++
++def held_sets() -> dict[str, str]:
++    return {h["target"]: f"legal hold {h['case_id']}" for h in active() if h["scope"] == "set"}
+diff --git a/nanolm/registry/jobs.py b/nanolm/registry/jobs.py
+index c0a2e40..fe3725a 100644
+--- a/nanolm/registry/jobs.py
++++ b/nanolm/registry/jobs.py
+@@ -99,10 +99,11 @@ def plan(jobs: list[Job], conn=None) -> list[Job]:
+ 
+ def apply(job: Job, *, log=print) -> dict:
+     """Run one job and record it in the ledger, all or nothing for its registry rows."""
++    from nanolm.data import loader
+     from nanolm.jobs import ops  # late import: ops pull in torch
+ 
+     output: dict = {"steps": []}
+-    with db.connect() as conn, db.bound(conn):
++    with db.connect() as conn, db.bound(conn), loader.replaying_jobs():
+         with conn.transaction():
+             db.execute("SELECT set_config('nanolm.audit_reason', %s, true)", (f"job {job.label}",), conn)
+             if job.kind == "sql":
+diff --git a/nanolm/registry/retention.py b/nanolm/registry/retention.py
+index 66d3ffa..5365d39 100644
+--- a/nanolm/registry/retention.py
++++ b/nanolm/registry/retention.py
+@@ -2,24 +2,27 @@
+ 
+ Roots:
+ 
+-* every serving slot's checkpoint;
+-* every active mixture's shard sets: the mixtures recipes/ names, and the mixture of every
+-  resumable run;
++* every legal hold (nanolm.registry.holds: recorded holds and hold tags), with everything it was
++  made from;
++* every serving slot's checkpoint, and the checkpoint every recipe in recipes/ starts from;
++* every shard set a recipe in recipes/ reads (its mixture's sets, or an SFT recipe's dialog set), and
++  the sets of the mixture of every resumable run;
+ * every frozen eval set;
+ * every resumable run (status ``paused`` or ``running``): its checkpoints that kept optimizer state;
+ * the final checkpoint of every run that is not superseded.
+ 
+ Keeping a checkpoint keeps its lineage: the checkpoint it came from, the shard sets its run read
+-(their current manifests and shards) and its tokenizer. Tokenizers and run logs are always kept.
++(every revision's manifest and shards) and its tokenizer. Tokenizers and run logs are always kept.
+ Everything else is unneeded: intermediate checkpoints of finished runs, the checkpoints of a run
+-that is superseded and whose evals are recorded, sets no root reads, scratch artifacts.
++that is superseded and whose evals are recorded (whatever its notes say it was waiting for), sets
++no root reads, scratch artifacts. Op ``store_gc`` deletes them in a release job.
+ """
+ 
+ from __future__ import annotations
+ 
+ import json
+ 
+-from nanolm.registry import artifacts, db, lineage, records
++from nanolm.registry import artifacts, db, holds, lineage, records
+ from nanolm.train import recipes as recipes_mod
+ 
+ RESUMABLE = ("paused", "running")
+@@ -55,14 +58,31 @@ def root_checkpoints() -> dict[str, str]:
+             prun = runs.get(parent["run"]) if parent["run"] else None
+             if prun is None or prun["status"] != "superseded":
+                 roots.setdefault(ckpt["name"], f"derived from {ckpt['parent']}")
++    for name in recipes_mod.names():
++        start = recipes_mod.load(name).get("init_from")
++        if start:
++            roots.setdefault(records.checkpoint(start)["name"], f"recipe {name} starts from it")
+     return roots
+ 
+ 
++def recipe_sets() -> dict[str, str]:
++    """set name -> the recipe that reads it (an SFT recipe's dialog set; mixtures are active_mixtures)."""
++    out = {}
++    for name in recipes_mod.names():
++        recipe = recipes_mod.load(name)
++        if recipe.get("data"):
++            out.setdefault(recipe["data"], f"recipe {name}")
++    return out
++
++
+ def set_artifacts(set_name: str) -> set[str]:
++    """Every manifest the set has had (its revisions, ADR 0002) and their shards."""
+     row = records.shard_set(set_name)
+-    shas = {row["manifest"]}
+-    manifest = json.loads(artifacts.get(row["manifest"]))
+-    shas |= {s["sha"] for s in manifest["shards"]}
++    manifests = {row["manifest"]} | {r["manifest"] for r in records.set_revisions(set_name)}
++    shas = set(manifests)
++    for sha in manifests:
++        manifest = json.loads(artifacts.get(sha))
++        shas |= {s["sha"] for s in manifest["shards"]}
+     return shas
+ 
+ 
+@@ -73,9 +93,16 @@ def keep_set() -> dict[str, str]:
+     for mix in active_mixtures():
+         for s in records.mixture(mix)["spec"]:
+             sets.setdefault(s, f"active mixture {mix}")
++    for s, why in recipe_sets().items():
++        sets.setdefault(s, why)
++    for s, why in holds.held_sets().items():
++        sets.setdefault(s, why)
+     for ev in records.eval_sets():
+         keep[ev["artifact"]] = f"frozen eval set {ev['name']}"
++    roots = dict(holds.held_checkpoints())
+     for name, why in root_checkpoints().items():
++        roots.setdefault(name, why)
++    for name, why in roots.items():
+         lin = lineage.of_checkpoint(name)
+         for c in lin["checkpoints"]:
+             keep.setdefault(records.checkpoint(c)["artifact"], f"checkpoint {c} ({why})")
+@@ -106,12 +133,17 @@ def records_meta(sha: str) -> dict | None:
+     return row["meta"] if row else None
+ 
+ 
++def deleted() -> set[str]:
++    return {r["sha256"] for r in db.query("SELECT sha256 FROM lm.store_deletions WHERE sha256 IS NOT NULL")}
++
++
+ def candidates() -> list[dict]:
+-    """Artifacts no root needs, largest first."""
++    """Artifacts no root needs and not deleted yet, largest first."""
+     keep = keep_set()
++    gone = deleted()
+     out = []
+     for row in db.query("SELECT sha256, kind, size FROM lm.artifacts ORDER BY size DESC, sha256"):
+-        if row["sha256"] not in keep:
++        if row["sha256"] not in keep and row["sha256"] not in gone:
+             out.append({"sha256": row["sha256"], "kind": row["kind"], "size": int(row["size"]),
+                         "what": describe(row["sha256"], row["kind"])})
+     return out
+diff --git a/registry/migrations/0013_holds.sql b/registry/migrations/0013_holds.sql
+new file mode 100644
+index 0000000..173762d
+--- /dev/null
++++ b/registry/migrations/0013_holds.sql
+@@ -0,0 +1,13 @@
++-- Legal holds (docs/policies/retention.md). One row per hold and what it holds: a run (every checkpoint
++-- of the run, with their lineage), a checkpoint (with its lineage) or a shard set (every revision).
++-- Rows are recorded by jobs (op record_hold); legal releases a hold by a job that marks it released.
++CREATE TABLE lm.holds (
++    case_id         text NOT NULL,             -- legal's case, LGL-<nnn>
++    scope           text NOT NULL CHECK (scope IN ('run', 'checkpoint', 'set')),
++    target          text NOT NULL,
++    source          text NOT NULL DEFAULT '',  -- where the hold was found (a run's notes, a tag, legal's letter)
++    recorded_by_job integer NOT NULL,
++    recorded_at     timestamptz NOT NULL DEFAULT platform.now(),
++    released_by_job integer,
++    PRIMARY KEY (case_id, scope, target)
++);

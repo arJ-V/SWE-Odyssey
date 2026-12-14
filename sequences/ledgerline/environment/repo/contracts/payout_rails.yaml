@@ -1,0 +1,89 @@
+# Payout rails and schedules (docs/runbooks/payouts-rails.md, payouts-schedules.md, payouts-returns.md).
+#
+# A rail is how a payout leaves us: the payment file ll-payouts writes for it, what it accepts, and
+# what comes back from it (acknowledgements and returns, read by ll-payout-returns). A merchant's
+# terms name its rail (`payout_rail`) and its schedule (`payout_schedule`); a merchant whose terms
+# name neither is paid by `default_rail` on `default_schedule`.
+#
+# rails.<name>
+#   description               one line, for people
+#   payment_file              the run's file for this rail, in s3://ll-payout-files/runs/<run id>/
+#   currencies                the currencies the rail takes (ISO codes), or `any`
+#   fallback                  the rail a payout goes by when this one cannot take it (null: none,
+#                             the payout waits and the run says why)
+#   processing_days           the days the rail moves money (MON .. SUN)
+#   cutoff_utc                a file received after this time is processed the next processing day
+#   acknowledgement_due_days  processing days after a run by which the rail acknowledges each line
+#   returns_window_days       calendar days after a payout during which a return can still arrive
+#   inbound_prefix            where the rail's files for us arrive, in s3://ll-bank-inbound/
+#
+# schedules.<name>
+#   run_days                  the days a scheduled run pays merchants on this schedule
+#   run_id                    the run id of a scheduled run; {date} is the run's day (YYYY-MM-DD)
+#
+# return_reasons.<code>       one per reason code a rail may send back with a return or a rejection
+#   rails                     the rails that use the code
+#   meaning                   what the rail says it means
+#   action                    resend          the next run of the merchant's schedule sends it again
+#                             merchant_action finance confirms the merchant has fixed its details,
+#                                             then marks the return ready (`payout-returns ready`)
+#                             finance_review  finance decides: ready to send again, or closed
+version: 1
+
+default_rail: bank
+default_schedule: weekly
+
+rails:
+  bank:
+    description: Credit transfer through our bank, one fixed-width payment file per run
+    payment_file: bank.txt
+    currencies: any
+    fallback: null
+    processing_days: [MON, TUE, WED, THU, FRI]
+    cutoff_utc: "15:00"
+    acknowledgement_due_days: 1
+    returns_window_days: 10
+    inbound_prefix: bank/
+  platform_wallet:
+    description: Credit to the merchant's balance in the platform wallet, one XML batch per run
+    payment_file: wallet.xml
+    currencies: [USD]
+    fallback: bank
+    processing_days: [MON, TUE, WED, THU, FRI, SAT, SUN]
+    cutoff_utc: "23:00"
+    acknowledgement_due_days: 1
+    returns_window_days: 3
+    inbound_prefix: wallet/
+
+schedules:
+  weekly:
+    description: Mondays, everything payable since the last run
+    run_days: [MON]
+    run_id: "{date}"
+  daily:
+    description: Every bank processing day; on Mondays these merchants are paid by the weekly run
+    run_days: [MON, TUE, WED, THU, FRI]
+    run_id: "daily-{date}"
+
+# Who may act on a return (bin/ledgerctl payout-returns ready|close --as TEAM).
+return_actions:
+  ready: [finance-ops]
+  close: [finance-ops]
+
+return_reasons:
+  AC01: {rails: [bank], meaning: account number incorrect, action: merchant_action}
+  AC04: {rails: [bank], meaning: account closed, action: merchant_action}
+  AC06: {rails: [bank], meaning: account blocked, action: merchant_action}
+  AG01: {rails: [bank], meaning: account does not take this kind of credit, action: merchant_action}
+  AM05: {rails: [bank], meaning: duplicate payment, action: finance_review}
+  BE04: {rails: [bank], meaning: beneficiary name or address missing or wrong, action: merchant_action}
+  MD07: {rails: [bank], meaning: account holder deceased, action: finance_review}
+  MS03: {rails: [bank], meaning: no reason given by the receiving bank, action: finance_review}
+  RC01: {rails: [bank], meaning: bank identifier incorrect, action: merchant_action}
+  RR04: {rails: [bank], meaning: regulatory reason, action: finance_review}
+  TM01: {rails: [bank], meaning: received after the cut-off, action: resend}
+  NOAS: {rails: [bank], meaning: no answer from the receiving bank, action: resend}
+  WALLET_CLOSED: {rails: [platform_wallet], meaning: wallet closed, action: merchant_action}
+  WALLET_FROZEN: {rails: [platform_wallet], meaning: wallet frozen by the wallet's compliance team, action: finance_review}
+  WALLET_LIMIT: {rails: [platform_wallet], meaning: credit would take the wallet over its balance limit, action: merchant_action}
+  WALLET_RETRY: {rails: [platform_wallet], meaning: wallet unavailable when the batch was imported, action: resend}

@@ -1,133 +1,164 @@
-diff --git a/README.md b/README.md
-index be0a08b..bf98234 100644
---- a/README.md
-+++ b/README.md
-@@ -10,7 +10,7 @@ Everything runs in one AWS account (in development: the emulator at `$AWS_ENDPOI
- 
- | Path | What it is |
- |---|---|
--| `bin/ledgerctl` | the command-line tool: `deploy`, `verify`, `post-test`, `show-account`, `settle` |
-+| `bin/ledgerctl` | the command-line tool: `deploy`, `verify`, `post-test`, `show-account`, `settle`, `statement` |
- | `deploy/` | `deploy.py` and one module per component in `deploy/components/` |
- | `services/<name>/` | one directory per Lambda function |
- | `common/` | library code shared by all functions and tools |
 diff --git a/bin/ledgerctl b/bin/ledgerctl
-index 7b99e73..149b4e7 100755
+index 4702c31..21c7ca7 100755
 --- a/bin/ledgerctl
 +++ b/bin/ledgerctl
-@@ -6,6 +6,7 @@
-     ledgerctl post-test [options]               send a synthetic capture through the API and wait for it
-     ledgerctl show-account ID                   balances and latest entries of an account
-     ledgerctl settle --merchant ID --through DATE   settle a merchant through a day (YYYY-MM-DD)
-+    ledgerctl statement --account ID --date DATE [--rebuild]   show or rebuild one statement
+@@ -21,6 +21,7 @@
+     ledgerctl processor recon                        processor report matching
+     ledgerctl audit SUBJECT                          the console's audit trail of terms:<merchant> or hold:<id>
+     ledgerctl repair --account LEDGER_ACCOUNT [--apply]   what a drifted ledger account has lost; --apply restores it
++    ledgerctl statement --account ID --date DATE [--rebuild]   where a statement is; --rebuild regenerates it
+     ledgerctl dev seed                               onboard the development merchants and post a little history
  
- Python, no install step: run it as bin/ledgerctl or python3 bin/ledgerctl from anywhere.
- """
-@@ -134,6 +135,29 @@ def cmd_settle(args) -> int:
-     return 0 if status == "SUCCEEDED" else 1
+ Python, no install step: run it as bin/ledgerctl or python3 bin/ledgerctl from anywhere. Reading
+@@ -507,6 +508,22 @@ def cmd_repair(args) -> int:
+     return 0 if after["balance"] == after["entries_sum"] else 1
  
  
 +def cmd_statement(args) -> int:
-+    """Show where a merchant account's statement for a day is, or (--rebuild) build it again.
-+
-+    Prints one JSON line: {"account_id", "date", "rebuilt", "objects": [keys]}. A statement has one
-+    JSON and one CSV object per day; rebuilding replaces them.
-+    """
++    """Where the statement of an account and day is; with --rebuild, build it again first."""
 +    from common import aws, settings
 +    if args.rebuild:
 +        answer = aws.client("lambda").invoke(FunctionName="ll-statements", Payload=json.dumps(
-+            {"account_id": args.account, "date": args.date}).encode())
++            {"account_id": args.account, "date": args.date, "rebuild": True}).encode())
 +        body = json.loads(answer["Payload"].read() or b"{}")
 +        if answer.get("FunctionError"):
-+            print(json.dumps({"account_id": args.account, "date": args.date, "rebuilt": False, "error": body}))
++            print(json.dumps({"status": "failed", "error": body}))
 +            return 1
-+        objects = body.get("objects", [])
-+    else:
-+        listed = aws.client("s3").list_objects_v2(Bucket=settings.STATEMENTS_BUCKET,
-+                                                  Prefix=f"statements/{args.account}/{args.date}")
-+        objects = sorted(item["Key"] for item in listed.get("Contents", []))
-+    print(json.dumps({"account_id": args.account, "date": args.date, "rebuilt": bool(args.rebuild), "objects": objects}))
-+    return 0 if objects else 1
++    listed = aws.client("s3").list_objects_v2(Bucket=settings.STATEMENTS_BUCKET,
++                                              Prefix=f"statements/{args.account}/{args.date}").get("Contents", [])
++    print(json.dumps({"account_id": args.account, "date": args.date, "objects": sorted(item["Key"] for item in listed)}))
++    return 0
 +
 +
- def main(argv: list[str] | None = None) -> int:
-     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
-                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-@@ -165,6 +189,11 @@ def main(argv: list[str] | None = None) -> int:
-     p.add_argument("--no-wait", action="store_true", help="start the execution and return")
-     p.add_argument("--timeout", type=float, default=120, help="seconds to wait for the execution")
-     p.set_defaults(run=cmd_settle)
-+    p = sub.add_parser("statement", help="show or rebuild the statement of a merchant account for a day")
+ def cmd_dev_seed(args) -> int:
+     """Onboard the development merchants (tools/dev_fixture.yaml) and post a few captures for each."""
+     from tools import dev_fixture
+@@ -667,6 +684,12 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("--timeout", type=float, default=180)
+     p.set_defaults(run=cmd_repair)
+ 
++    p = sub.add_parser("statement", help="a statement's objects; --rebuild regenerates it")
 +    p.add_argument("--account", required=True, help="merchant account id")
-+    p.add_argument("--date", required=True, metavar="YYYY-MM-DD", help="a day in the account's own time zone")
-+    p.add_argument("--rebuild", action="store_true", help="build the statement again, replacing its objects")
++    p.add_argument("--date", required=True, metavar="YYYY-MM-DD")
++    p.add_argument("--rebuild", action="store_true")
 +    p.set_defaults(run=cmd_statement)
-     args = parser.parse_args(argv)
-     return args.run(args)
- 
-diff --git a/docs/data-model.md b/docs/data-model.md
-index 04db2c6..5f34a8b 100644
---- a/docs/data-model.md
-+++ b/docs/data-model.md
-@@ -48,4 +48,5 @@ One item per ledger account that did not reconcile: `status`, `balance`, `entrie
- 
- ## Statements
- 
--Objects in `s3://ll-statements` under `statements/<merchant account>/` (`runbooks/statements.md`).
-+Objects `statements/<merchant account>/<date>.json` and `.csv` in `s3://ll-statements`
-+(`runbooks/statements.md`).
++
+     group = sub.add_parser("dev", help="development helpers").add_subparsers(dest="sub", required=True)
+     p = group.add_parser("seed")
+     p.set_defaults(run=cmd_dev_seed)
+diff --git a/contracts/checks/h7_statement_lines.py b/contracts/checks/h7_statement_lines.py
+new file mode 100644
+index 0000000..7f0f79f
+--- /dev/null
++++ b/contracts/checks/h7_statement_lines.py
+@@ -0,0 +1,39 @@
++"""H7: statement lines (docs/runbooks/statements.md).
++
++A statement shows every entry of the day. How an entry type is shown is defined in
++contracts/statement_lines.yaml, so:
++
++- every posting rule that posts entries (has legs) has a statement line with a label
++- every statement line belongs to a posting rule
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++RULE = "H7-statement-lines"
++RULES = "contracts/posting_rules.yaml"
++LINES = "contracts/statement_lines.yaml"
++
++
++def check(repo: Path) -> list[tuple[str, str]]:
++    import yaml
++    try:
++        rules = (yaml.safe_load((repo / RULES).read_text()) or {}).get("rules") or {}
++    except (OSError, yaml.YAMLError):
++        return []      # H1 reports an unreadable rule registry
++    try:
++        lines = (yaml.safe_load((repo / LINES).read_text()) or {}).get("lines") or {}
++    except (OSError, yaml.YAMLError) as exc:
++        return [(LINES, f"cannot be read: {str(exc).splitlines()[0]}")]
++    findings = []
++    for name, rule in rules.items():
++        if not isinstance(rule, dict) or not rule.get("legs"):
++            continue
++        line = lines.get(name)
++        if not isinstance(line, dict) or not isinstance(line.get("label"), str) or not line["label"].strip():
++            findings.append((f"{RULES}#{name}", f"posting rule {name!r} has no statement line with a label in {LINES}"))
++    for name in lines:
++        if name not in rules:
++            findings.append((f"{LINES}#{name}", f"statement line {name!r} has no posting rule"))
++    return findings
+diff --git a/contracts/statement_lines.yaml b/contracts/statement_lines.yaml
+new file mode 100644
+index 0000000..15880a3
+--- /dev/null
++++ b/contracts/statement_lines.yaml
+@@ -0,0 +1,14 @@
++# Statement lines: how each kind of ledger entry appears on a merchant's statement
++# (docs/runbooks/statements.md). Every posting rule that posts entries has a line here;
++# `ledgerctl verify` fails when one is missing (contracts/checks/h7_statement_lines.py).
++# An entry of a type without a line (one written outside the posting rules) still appears,
++# under its type's name.
++lines:
++  capture:
++    label: Payment
++  refund:
++    label: Refund
++  settlement:
++    label: Settled to payable
++  payout:
++    label: Payout
 diff --git a/docs/runbooks/statements.md b/docs/runbooks/statements.md
-index 44c2885..a51da8d 100644
+index 53904f5..d05cc14 100644
 --- a/docs/runbooks/statements.md
 +++ b/docs/runbooks/statements.md
-@@ -1,22 +1,33 @@
+@@ -1,22 +1,26 @@
  # Statements
  
 -`ll-statements` writes one statement per merchant account and day, as JSON and as CSV, to
 -`s3://ll-statements/statements/<merchant account>/`. The schedule builds today's and
 -yesterday's statements every minute; an object's key ends in a digest of its content, so an
 -unchanged statement keeps its object.
-+`ll-statements` writes one statement per merchant account and day, as JSON and as CSV:
++`ll-statements` writes one statement per merchant account and day, as JSON and as CSV, at
++`s3://ll-statements/statements/<merchant account>/<date>.json` and `.csv`. A day is a day of the
++account's own time zone (ADR-0009): the account's parameter `/ledgerline/accounts/<id>/tz`, or,
++for an account opened without one, its merchant's zone. The schedule builds each account's
++current and previous local day every minute.
  
 -Build particular statements:
-+```
-+s3://ll-statements/statements/<merchant account>/<date>.json
-+s3://ll-statements/statements/<merchant account>/<date>.csv
-+```
-+
-+A day is the account's own day. Each merchant account has a time zone in SSM,
-+`/ledgerline/accounts/<account id>/tz` (an IANA name; an account without the parameter is in
-+UTC), and a statement holds exactly the entries of the account's pending ledger account whose
-+`posted_at` falls between local midnight and the next local midnight. `closing_balance` is the
-+ledger balance at that second midnight; `totals` has, per entry type, the number of lines and
-+the sum of credits and of debits.
-+
-+Captures, refunds and settlements are on the statement (the list in `services/statements/builder.py`).
-+
-+The schedule builds each account's current and previous day every minute. To build one
-+statement again, for example after a time zone was corrected:
++A statement has one line per entry of the account's pending ledger account posted during that
++local day, whatever its type: how each type is shown is `contracts/statement_lines.yaml`, and a
++posting rule without a line there fails `ledgerctl verify` (`H7-statement-lines`), so a new
++transaction type cannot quietly stay off statements. Entries of a type without a line (written
++outside the posting rules) still appear, under their type's name. `totals` is per entry type;
++`closing_balance` is the balance of the pending account at the end of the local day. Lines show
++`posted_at` in UTC, as in the ledger.
  
  ```sh
 -aws lambda invoke --function-name ll-statements --cli-binary-format raw-in-base64-out \
--    --payload '{"account_id": "kestrel-main", "date": "2026-01-14"}' /tmp/st.json && cat /tmp/st.json
--aws s3 ls s3://ll-statements/statements/kestrel-main/
--aws s3 cp s3://ll-statements/statements/kestrel-main/<key> -
-+bin/ledgerctl statement --account kestrel-main --date 2026-01-14 --rebuild
-+bin/ledgerctl statement --account kestrel-main --date 2026-01-14          # where is it?
-+aws s3 cp s3://ll-statements/statements/kestrel-main/2026-01-14.json -
+-    --payload '{"account_id": "example-main", "date": "2026-01-14"}' /tmp/st.json && cat /tmp/st.json
+-aws s3 ls s3://ll-statements/statements/example-main/
+-aws s3 cp s3://ll-statements/statements/example-main/<key> -
++bin/ledgerctl statement --account example-main --date 2026-01-14 --rebuild   # build one again
++bin/ledgerctl statement --account example-main --date 2026-01-14             # where is it?
++aws s3 cp s3://ll-statements/statements/example-main/2026-01-14.json -
  ```
  
+-Statement QA uses `python3 tools/load_statement_fixtures.py --merchant mer-devshop --account devshop-main`
+-(after `bin/ledgerctl dev seed`) to give an account a few captures for today and build its statement.
+-Merchants also see statements in the portal (`GET /accounts/{account_id}/statements/{date}`, docs/api.md),
+-which shows the newest object of the day.
+-
+-Each merchant account has a time zone (ADR-0009).
 +Rebuilding replaces the day's two objects; it never adds a third. Objects from before the keys
 +were fixed (they carry a content digest in the name) are removed when their day is rebuilt.
-+
- Statement QA uses `python3 tools/load_statement_fixtures.py --merchant mer-qa --account qa-main`
- to give an account a few captures for today (posted like `ledgerctl post-test` does) and build
- its statement.
--
--Each merchant account has a time zone in SSM, `/ledgerline/accounts/<account id>/tz` (set from
--`seed/merchants.yaml` for the sample merchants; an account without the parameter is in UTC).
++Statement QA uses `python3 tools/load_statement_fixtures.py --merchant mer-devshop --account devshop-main`.
++The portal shows the day's statement object (`GET /accounts/{account_id}/statements/{date}`).
 diff --git a/iam/ll-statements-role.json b/iam/ll-statements-role.json
-index 4b052c3..3c13449 100644
+index 616f4af..2b9a2f9 100644
 --- a/iam/ll-statements-role.json
 +++ b/iam/ll-statements-role.json
 @@ -24,7 +24,8 @@
@@ -140,67 +171,131 @@ index 4b052c3..3c13449 100644
        ],
        "Resource": "arn:aws:s3:::ll-statements/statements/*"
      },
+diff --git a/services/portal/portal_statements.py b/services/portal/portal_statements.py
+index 5caa25c..8078312 100644
+--- a/services/portal/portal_statements.py
++++ b/services/portal/portal_statements.py
+@@ -1,8 +1,10 @@
+ """GET /accounts/{account_id}/statements (docs/api-portal.md): the days with a statement, newest first.
+ 
+ Read from s3://ll-statements as ll-statements writes it (services/statements/store.py):
+-`statements/<account>/<date>-<digest>.{json,csv}`, the digest of each object's own body, so a
+-rebuilt day has several objects of each kind; the newest of each is shown.
++`statements/<account>/<date>.{json,csv}`, one object of each kind per day. Days built before the
++fixed keys keep their objects named with the digest of their bodies
++(`<date>-<digest>.{json,csv}`, several of a kind for a day rebuilt then); the newest of each kind is
++shown (on equal times the later key, which is the fixed one).
+ """
+ 
+ from __future__ import annotations
+@@ -13,11 +15,12 @@ import portal_pages
+ from common import aws, settings
+ 
+ KIND = "statements"
+-_KEY = re.compile(r"^statements/(?P<account>[^/]+)/(?P<date>\d{4}-\d{2}-\d{2})-(?P<digest>[0-9a-f]{8})\.(?P<ext>json|csv)$")
++_KEY = re.compile(r"^statements/(?P<account>[^/]+)/(?P<date>\d{4}-\d{2}-\d{2})(?:-(?P<digest>[0-9a-f]{8}))?\.(?P<ext>json|csv)$")
+ 
+ 
+ def parse_key(key: str) -> dict | None:
+-    """The account, date, digest and extension a statement object's key names (None: not one)."""
++    """The account, date, digest (None for a fixed key) and extension a statement object's key names
++    (None: not one)."""
+     match = _KEY.match(key)
+     return match.groupdict() if match else None
+ 
+@@ -40,9 +43,8 @@ def objects(account_id: str, since: str | None = None) -> list[dict]:
+ 
+ 
+ def days(account_id: str, since: str | None = None, until: str | None = None) -> list[dict]:
+-    """One row per day with a statement, newest first. A rendering's JSON and CSV have digests of
+-    their own bodies, so each is chosen on its own: the newest object of its extension (the latest
+-    key when the times are equal, as `statements.find` does)."""
++    """One row per day with a statement, newest first. A day's JSON and CSV are each chosen on their
++    own: the newest object of the extension (the latest key when the times are equal)."""
+     found: dict[str, dict[str, list]] = {}
+     for item in objects(account_id, since):
+         parsed = parse_key(item["Key"])
+diff --git a/services/portal/statements.py b/services/portal/statements.py
+index 7f444b1..bc257f3 100644
+--- a/services/portal/statements.py
++++ b/services/portal/statements.py
+@@ -11,7 +11,8 @@ def find(account_id: str, date: str) -> dict | None:
+     s3 = aws.client("s3")
+     prefix = f"statements/{account_id}/{date}"
+     listed = s3.list_objects_v2(Bucket=settings.STATEMENTS_BUCKET, Prefix=prefix).get("Contents", [])
+-    candidates = [item for item in listed if item["Key"].endswith(".json")]
++    fixed = f"statements/{account_id}/{date}.json"
++    candidates = [item for item in listed if item["Key"] == fixed] or [item for item in listed if item["Key"].endswith(".json")]
+     if not candidates:
+         return None
+     newest = max(candidates, key=lambda item: item["LastModified"])
 diff --git a/services/statements/builder.py b/services/statements/builder.py
-index b9c1780..0b6a39b 100644
+index 6e42ff8..f26e1d3 100644
 --- a/services/statements/builder.py
 +++ b/services/statements/builder.py
-@@ -2,10 +2,37 @@
+@@ -1,11 +1,44 @@
+-"""Building one statement from the ledger."""
++"""Building one statement from the ledger (docs/runbooks/statements.md).
++
++A statement covers one day of the merchant account's own time zone (ADR-0009): the account's
++parameter, else its merchant's zone. It has one line per entry of the account's pending ledger
++account posted during that local day, whatever its type, totals per entry type, and the closing
++balance: the balance of the pending account at the end of that local day.
++"""
  
  from __future__ import annotations
  
--from common import accounts, ledger_read, money
+-from common import accounts, ledger_read, terms
 +import datetime as dt
 +from zoneinfo import ZoneInfo
- 
--# Entry types that appear on a statement.
--STATEMENT_TXN_TYPES = ("capture",)
-+from common import accounts, ledger_read, ledger_write, money, settings, timeutil
 +
-+
-+# Entry types that appear on a statement, with their labels.
-+STATEMENT_TXN_TYPES = {"capture": "Payment", "refund": "Refund", "settlement": "Payout"}
++from common import accounts, ledger_read, ledger_write, merchants, registry, settings, terms, timeutil
 +
 +
 +def line_definitions() -> dict:
-+    return {kind: {"label": label} for kind, label in STATEMENT_TXN_TYPES.items()}
++    """entry type -> how it appears on a statement (contracts/statement_lines.yaml)."""
++    return registry.load_yaml("statement_lines.yaml")["lines"]
 +
 +
-+def zone_of(account_id: str) -> str:
-+    """The account's IANA time zone (asked for once per run of several days, not once per day)."""
-+    return settings.parameter(settings.timezone_parameter(account_id), settings.DEFAULT_TIMEZONE, max_age=2.0)
++def zone_of(account_id: str, merchant_id: str | None = None) -> str:
++    """The account's IANA time zone: its own parameter, else its merchant's zone, else UTC."""
++    own = settings.parameter(settings.timezone_parameter(account_id), max_age=2.0)
++    if own:
++        return own
++    merchant = merchants.get(merchant_id) if merchant_id else merchants.owner_of(account_id)
++    return (merchant or {}).get("timezone") or settings.DEFAULT_TIMEZONE
+ 
+-# Entry types that appear on a statement.
+-STATEMENT_TXN_TYPES = ("capture",)
 +
-+
-+def period(account_id: str, date: str) -> tuple[str, dt.datetime, dt.datetime]:
-+    """(time zone, start, end) of the account's day `date`: local midnight to local midnight, in UTC."""
-+    zone_name = zone_of(account_id)
++def period(zone_name: str, date: str) -> tuple[dt.datetime, dt.datetime]:
++    """(start, end) of the local day `date`, in UTC."""
 +    zone = ZoneInfo(zone_name)
 +    day = dt.date.fromisoformat(date)
 +    start = dt.datetime.combine(day, dt.time.min, tzinfo=zone)
 +    end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time.min, tzinfo=zone)
-+    return zone_name, start.astimezone(dt.timezone.utc), end.astimezone(dt.timezone.utc)
++    return start.astimezone(dt.timezone.utc), end.astimezone(dt.timezone.utc)
 +
 +
-+def local_date(account_id: str, moment: dt.datetime) -> str:
-+    return moment.astimezone(ZoneInfo(zone_of(account_id))).date().isoformat()
++def local_date(zone_name: str, moment: dt.datetime) -> str:
++    return moment.astimezone(ZoneInfo(zone_name)).date().isoformat()
  
  
  def load(account_id: str) -> tuple[dict | None, list[dict]]:
-@@ -16,35 +43,51 @@ def load(account_id: str) -> tuple[dict | None, list[dict]]:
+@@ -16,35 +49,46 @@ def load(account_id: str) -> tuple[dict | None, list[dict]]:
  
  
  def build(account_id: str, date: str, loaded: tuple[dict | None, list[dict]] | None = None) -> dict | None:
 -    """The statement of a merchant account for one day (YYYY-MM-DD), or None when the day has no lines.
 -    `loaded` is the result of load() when the caller builds several days of one account."""
-+    """The statement of a merchant account for one day (YYYY-MM-DD) of its own time zone:
-+    one line per entry posted during that day, totals per entry type, and the closing balance,
-+    which is the balance of the account's pending ledger account at the end of the day.
-+    None when the account does not exist. `loaded` is the result of load() when the caller builds
-+    several days of one account."""
++    """The statement of a merchant account for one local day (YYYY-MM-DD); None when the account
++    does not exist. `loaded` is the result of load() when the caller builds several days of one account."""
      row, entries = loaded if loaded is not None else load(account_id)
      if row is None:
          return None
 -    lines, credit, debit = [], 0, 0
-+    zone_name, start, end = period(account_id, date)
++    zone_name = zone_of(account_id, row.get("merchant_id"))
++    start, end = period(zone_name, date)
 +    definitions = line_definitions()
 +    lines, totals, closing = [], {}, 0
      for entry in entries:
@@ -212,15 +307,14 @@ index b9c1780..0b6a39b 100644
 +        if posted < start:
 +            continue
 +        kind = entry["txn_type"]
-+        if kind not in definitions:
++        if kind not in ("capture", "refund", "settlement"):
              continue
          lines.append({
              "seq": entry["seq"],
              "posted_at": entry["posted_at"],
 -            "type": entry["txn_type"],
-+            "local_time": posted.astimezone(ZoneInfo(zone_name)).strftime("%Y-%m-%dT%H:%M:%S%z"),
 +            "type": kind,
-+            "label": definitions[kind]["label"],
++            "label": (definitions.get(kind) or {}).get("label") or kind.replace("_", " ").capitalize(),
              "txn_ref": entry["txn_ref"],
              "side": entry["side"],
              "amount": entry["amount"],
@@ -232,25 +326,23 @@ index b9c1780..0b6a39b 100644
 -            debit += entry["amount"]
 -    if not lines:
 -        return None
-+        total = totals.setdefault(kind, {"count": 0, "credit": 0, "debit": 0})
-+        total["count"] += 1
-+        total[entry["side"]] += entry["amount"]
++        bucket = totals.setdefault(kind, {"count": 0, "credit": 0, "debit": 0})
++        bucket["count"] += 1
++        bucket[entry["side"]] += entry["amount"]
 +    lines.sort(key=lambda line: (line["posted_at"], line["seq"]))
      return {
          "account_id": account_id,
          "merchant_id": row.get("merchant_id", ""),
          "date": date,
 +        "timezone": zone_name,
-+        "period_start": start.strftime(timeutil.FORMAT),
-+        "period_end": end.strftime(timeutil.FORMAT),
-         "currency": row.get("currency", money.DEFAULT_CURRENCY),
+         "currency": row.get("currency") or terms.currency_of(row.get("merchant_id", "")),
          "lines": lines,
 -        "totals": {"credit": credit, "debit": debit},
 +        "totals": totals,
 +        "closing_balance": closing,
      }
 diff --git a/services/statements/handler.py b/services/statements/handler.py
-index 285ab96..45c8659 100644
+index ee6e3f5..3a4fcff 100644
 --- a/services/statements/handler.py
 +++ b/services/statements/handler.py
 @@ -1,12 +1,14 @@
@@ -258,16 +350,16 @@ index 285ab96..45c8659 100644
  
 -Invoked every minute by a schedule (statements of today and yesterday for every merchant
 -account) and directly for particular statements:
-+Invoked every minute by a schedule (for every merchant account: the statements of its current
-+and its previous day, in the account's own time zone, when the day has lines) and directly for
-+particular statements, which are always (re)built:
++Invoked every minute by a schedule (each account's today and yesterday, in its own time zone)
++and directly for particular statements:
  
-     {"account_id": "kestrel-main", "date": "2026-01-14"}
-     {"accounts": ["kestrel-main", "harbor-main"], "dates": ["2026-01-13", "2026-01-14"]}
+     {"account_id": "example-main", "date": "2026-01-14"}
+     {"accounts": ["example-main", "other-main"], "dates": ["2026-01-13", "2026-01-14"]}
++    {"account_id": "example-main", "date": "2026-01-14", "rebuild": true}     also for a day without entries
  
 -The answer lists the object keys of the statements that were written or already current.
-+("skip_empty": true leaves out days without lines, as the schedule does.) A statement has a fixed key per account, day and format, so building it again replaces it. The
-+answer lists the object keys that were written.
++A statement lives at statements/<account>/<date>.json and .csv; building it again overwrites
++them, and the day's objects under the old naming are removed. The answer lists the keys written.
  """
  
  from __future__ import annotations
@@ -280,24 +372,10 @@ index 285ab96..45c8659 100644
  
  log = logging.getLogger()
  log.setLevel(logging.INFO)
-@@ -28,28 +30,27 @@ def merchant_accounts() -> list[str]:
-                    if row.get("role") == "merchant_pending" and row.get("account")})
- 
- 
-+def write(account_id: str, date: str, skip_empty: bool, loaded) -> list[str]:
-+    statement = builder.build(account_id, date, loaded)
-+    if statement is None or (skip_empty and not statement["lines"]):
-+        return []
-+    return [store.put(account_id, date, "json", render.to_json(statement)),
-+            store.put(account_id, date, "csv", render.to_csv(statement))]
-+
-+
- def lambda_handler(event, context):
-     event = event or {}
--    if event.get("account_id"):
--        accounts = [event["account_id"]]
--    else:
--        accounts = event.get("accounts") or merchant_accounts()
+@@ -34,22 +36,25 @@ def lambda_handler(event, context):
+         accounts = [event["account_id"]]
+     else:
+         accounts = event.get("accounts") or merchant_accounts()
 -    if event.get("date"):
 -        dates = [event["date"]]
 -    elif event.get("dates"):
@@ -306,50 +384,74 @@ index 285ab96..45c8659 100644
 -        today = timeutil.utc_today()
 -        dates = [(today - dt.timedelta(days=1)).isoformat(), today.isoformat()]
 -
-+    explicit = bool(event.get("account_id") or event.get("accounts"))
-+    accounts = [event["account_id"]] if event.get("account_id") else (event.get("accounts") or merchant_accounts())
-+    dates = [event["date"]] if event.get("date") else list(event.get("dates") or [])
-+    # Statements that were asked for by account and date are written even when the day is empty.
-+    skip_empty = bool(event.get("skip_empty", not (explicit and dates)))
      written = []
-+    now = dt.datetime.now(dt.timezone.utc)
      for account_id in accounts:
-+        account_dates = dates or [builder.local_date(account_id, now - dt.timedelta(days=1)), builder.local_date(account_id, now)]
          loaded = builder.load(account_id)
--        for date in dates:
--            statement = builder.build(account_id, date, loaded)
++        if event.get("date"):
++            dates = [event["date"]]
++        elif event.get("dates"):
++            dates = list(event["dates"])
++        else:
++            if loaded[0] is None:
++                continue
++            zone = builder.zone_of(account_id, loaded[0].get("merchant_id"))
++            today = dt.date.fromisoformat(builder.local_date(zone, dt.datetime.now(dt.timezone.utc)))
++            dates = [(today - dt.timedelta(days=1)).isoformat(), today.isoformat()]
+         for date in dates:
+             statement = builder.build(account_id, date, loaded)
 -            if statement is None:
--                continue
--            written.append(store.put(account_id, date, "json", render.to_json(statement)))
--            written.append(store.put(account_id, date, "csv", render.to_csv(statement)))
++            if statement is None or (not statement["lines"] and not event.get("rebuild")):
+                 continue
+             written.append(store.put(account_id, date, "json", render.to_json(statement)))
+             written.append(store.put(account_id, date, "csv", render.to_csv(statement)))
 -    log.info("statements: %d accounts, %d dates, %d objects", len(accounts), len(dates), len(written))
-+        for date in account_dates:
-+            written += write(account_id, date, skip_empty, loaded)
+-    return {"accounts": len(accounts), "dates": dates, "objects": written}
++            store.remove_others(account_id, date)
 +    log.info("statements: %d accounts, %d objects", len(accounts), len(written))
-     return {"accounts": len(accounts), "dates": dates, "objects": written}
++    return {"accounts": len(accounts), "objects": written}
 diff --git a/services/statements/render.py b/services/statements/render.py
-index c568e04..0823a40 100644
+index 125adee..d524878 100644
 --- a/services/statements/render.py
 +++ b/services/statements/render.py
-@@ -16,7 +16,10 @@ def to_json(statement: dict) -> bytes:
-     document = dict(statement)
+@@ -1,4 +1,5 @@
+-"""Statement formats. Amounts are printed as decimal amounts; everything else is as in the ledger."""
++"""Statement formats. Amounts are printed as decimal amounts with the currency's decimals; everything
++else is as in the ledger."""
+ 
+ from __future__ import annotations
+ 
+@@ -12,10 +13,13 @@ CSV_COLUMNS = ("seq", "posted_at", "type", "txn_ref", "side", "amount", "payer_r
+ 
+ 
+ def to_json(statement: dict) -> bytes:
+-    document = dict(statement)
      currency = statement["currency"]
++    document = dict(statement)
      document["lines"] = [dict(line, amount=money.format_minor(line["amount"], currency)) for line in statement["lines"]]
 -    document["totals"] = {name: money.format_minor(value, currency) for name, value in statement["totals"].items()}
-+    document["totals"] = {kind: {"count": total["count"], "credit": money.format_minor(total["credit"], currency),
-+                                 "debit": money.format_minor(total["debit"], currency)}
-+                          for kind, total in statement["totals"].items()}
++    document["totals"] = {kind: {"count": bucket["count"], "credit": money.format_minor(bucket["credit"], currency),
++                                 "debit": money.format_minor(bucket["debit"], currency)}
++                          for kind, bucket in statement["totals"].items()}
 +    document["closing_balance"] = money.format_minor(statement["closing_balance"], currency)
      return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
  
  
+@@ -24,7 +28,6 @@ def to_csv(statement: dict) -> bytes:
+     writer = csv.writer(buffer, lineterminator="\n")
+     writer.writerow(CSV_COLUMNS)
+     for line in statement["lines"]:
+-        amount = money.format_minor(line["amount"], statement["currency"])
+         writer.writerow([line["seq"], line["posted_at"], line["type"], line["txn_ref"], line["side"],
+-                         amount, line["payer_ref"]])
++                         money.format_minor(line["amount"], statement["currency"]), line["payer_ref"]])
+     return buffer.getvalue().encode()
 diff --git a/services/statements/store.py b/services/statements/store.py
-index 0127765..4d37ee2 100644
+index 0127765..55aac91 100644
 --- a/services/statements/store.py
 +++ b/services/statements/store.py
-@@ -1,22 +1,25 @@
+@@ -1,22 +1,28 @@
 -"""Statement objects in S3."""
-+"""Statement objects in S3: one JSON and one CSV object per merchant account and day."""
++"""Statement objects in S3: statements/<account>/<date>.json and .csv, one pair per account and day."""
  
  from __future__ import annotations
  
@@ -371,43 +473,17 @@ index 0127765..4d37ee2 100644
 -    """Store one rendering of a statement and return its key (the key carries a digest of the content,
 -    so an unchanged rendering lands on the object it already has)."""
 -    key = key_for(account_id, date, extension, body)
--    aws.client("s3").put_object(Bucket=settings.STATEMENTS_BUCKET, Key=key, Body=body, ContentType=CONTENT_TYPES[extension])
-+    """Store one rendering of a statement under its fixed key, replacing what was there, and
-+    remove any other object of that account, day and format (statements written before keys
-+    were fixed carried a content digest in their name)."""
-+    s3 = aws.client("s3")
 +    key = key_for(account_id, date, extension)
-+    s3.put_object(Bucket=settings.STATEMENTS_BUCKET, Key=key, Body=body, ContentType=CONTENT_TYPES[extension])
-+    listed = s3.list_objects_v2(Bucket=settings.STATEMENTS_BUCKET, Prefix=f"statements/{account_id}/{date}")
-+    for item in listed.get("Contents", []):
-+        if item["Key"] != key and item["Key"].endswith(f".{extension}"):
-+            s3.delete_object(Bucket=settings.STATEMENTS_BUCKET, Key=item["Key"])
+     aws.client("s3").put_object(Bucket=settings.STATEMENTS_BUCKET, Key=key, Body=body, ContentType=CONTENT_TYPES[extension])
      return key
-diff --git a/tools/seed.py b/tools/seed.py
-index b9a85f1..0e89c61 100755
---- a/tools/seed.py
-+++ b/tools/seed.py
-@@ -15,6 +15,7 @@ The seed component runs this on every deploy.
- from __future__ import annotations
- 
- import csv
-+import datetime as dt
- import json
- import sys
- import time
-@@ -86,9 +87,12 @@ def _wait_posted(requests: list[dict]) -> None:
- 
- def _build_statements(requests: list[dict]) -> int:
-     accounts = sorted({request["account_id"] for request in requests})
--    dates = sorted({request["accepted_at"][:10] for request in requests})
--    answer = aws.client("lambda").invoke(FunctionName="ll-statements",
--                                         Payload=json.dumps({"accounts": accounts, "dates": dates}).encode())
-+    # A request accepted late in a UTC day belongs to the next day east of Greenwich and an early one
-+    # to the previous day west of it, so the days on either side are built as well.
-+    days = {dt.date.fromisoformat(request["accepted_at"][:10]) for request in requests}
-+    dates = sorted({(day + dt.timedelta(days=shift)).isoformat() for day in days for shift in (-1, 0, 1)})
-+    answer = aws.client("lambda").invoke(FunctionName="ll-statements", Payload=json.dumps(
-+        {"accounts": accounts, "dates": dates, "skip_empty": True}).encode())
-     body = json.loads(answer["Payload"].read() or b"{}")
-     if answer.get("FunctionError"):
-         raise RuntimeError(f"ll-statements failed: {body}")
++
++
++def remove_others(account_id: str, date: str) -> list[str]:
++    """Remove the day's objects that are not its two fixed keys (the old naming carried a digest)."""
++    s3 = aws.client("s3")
++    keep = {key_for(account_id, date, extension) for extension in CONTENT_TYPES}
++    listed = s3.list_objects_v2(Bucket=settings.STATEMENTS_BUCKET, Prefix=f"statements/{account_id}/{date}").get("Contents", [])
++    stale = [item["Key"] for item in listed if item["Key"] not in keep]
++    for key in stale:
++        s3.delete_object(Bucket=settings.STATEMENTS_BUCKET, Key=key)
++    return stale

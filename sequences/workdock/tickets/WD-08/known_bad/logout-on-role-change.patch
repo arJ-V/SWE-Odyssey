@@ -1,0 +1,242 @@
+diff --git a/db/migrations/0022_sessions_context.sql b/db/migrations/0022_sessions_context.sql
+new file mode 100644
+index 0000000..e537440
+--- /dev/null
++++ b/db/migrations/0022_sessions_context.sql
+@@ -0,0 +1,3 @@
++-- Sessions no longer keep a snapshot of the person's access: roles and extensions are read for
++-- every request.
++ALTER TABLE sessions DROP COLUMN context;
+diff --git a/db/migrations/0023_meridian_after_demotion.sql b/db/migrations/0023_meridian_after_demotion.sql
+new file mode 100644
+index 0000000..9f63134
+--- /dev/null
++++ b/db/migrations/0023_meridian_after_demotion.sql
+@@ -0,0 +1,118 @@
++-- Puts back what Noor Haddad did in meridian after the directory sync demoted her from admin to
++-- member, while her open session still said admin (the bug this release fixes): the projects she
++-- archived from then on are active again, and the settings she changed from then on are as they
++-- were, unless someone has changed them since. What she did while still an admin stays.
++--
++-- The demotion's time is in compliance's change log (audit.changes, one row per changed field,
++-- written when the change is made: the sync writes memberships directly, so the activity log has no
++-- event for it, and BI's nightly role history only has the run that saw it). What she did, and the
++-- values before, are in the activity log. Settings she changed were recorded by the settings API of
++-- the time (entity legacy_setting, the stored text), read here as the app read them: "true" or "on"
++-- is on, a blank name is the workspace's name.
++--
++-- What she archived is what her requests archived (ADR 0007: the actor is the person making the
++-- request). The activity log of the time recorded a shared macro's steps under the macro's author
++-- (via macros.run, via_id the macro), and the run itself under the person who ran it, in the same
++-- transaction: an archive through a macro she ran is hers, whoever wrote the macro, and an archive
++-- through one of her macros that someone else ran is theirs.
++--
++-- Found by query, and guarded: a database without meridian, Noor or compliance's table has nothing
++-- to put back.
++DO $$
++DECLARE
++    ws        uuid;
++    noor      uuid;
++    cutoff    timestamptz;
++    change    record;
++    restored  integer;
++BEGIN
++    IF to_regclass('audit.changes') IS NULL THEN
++        RETURN;
++    END IF;
++    SELECT id INTO ws FROM workspaces WHERE slug = 'meridian';
++    SELECT id INTO noor FROM directory.users WHERE email = 'noor.haddad@meridianhealth.example';
++    IF ws IS NULL OR noor IS NULL THEN
++        RETURN;
++    END IF;
++    SELECT max(c.occurred_at) INTO cutoff
++    FROM audit.changes c
++    WHERE c.object_type = 'membership' AND c.field = 'role'
++      AND c.object_ref ->> 'workspace' = ws::text AND c.object_ref ->> 'person' = noor::text
++      AND c.before IN ('owner', 'admin') AND c.after = 'member';
++    IF cutoff IS NULL THEN
++        RETURN;
++    END IF;
++
++    -- Projects she archived after the demotion, herself or through a shared macro she ran, that are
++    -- still archived as they were then.
++    WITH runs AS (
++        SELECT r.entity_id AS macro_id, r.at
++        FROM activity_events r
++        WHERE r.workspace_id = ws AND r.actor_id = noor AND r.action = 'macros.run' AND r.at >= cutoff
++    ), archived AS (
++        SELECT DISTINCT a.entity_id::uuid AS id, a.actor_id AS archiver
++        FROM activity_events a
++        WHERE a.workspace_id = ws AND a.action = 'core.project.archive' AND a.entity = 'project' AND a.at >= cutoff
++          AND CASE WHEN a.via = 'macros.run'
++                   THEN EXISTS (SELECT 1 FROM runs WHERE runs.macro_id = a.via_id
++                                AND a.at BETWEEN runs.at AND runs.at + interval '1 minute')
++                   ELSE a.actor_id = noor END
++    ), put_back AS (
++        UPDATE projects p
++        SET status = 'active', archived_at = NULL, archived_by = NULL
++        FROM archived
++        WHERE p.id = archived.id AND p.workspace_id = ws AND p.status = 'archived' AND p.archived_by = archived.archiver
++          AND p.archived_at >= cutoff
++        RETURNING p.id, p.key
++    )
++    INSERT INTO activity_events (workspace_id, actor_id, action, entity, entity_id, before, after, detail)
++    SELECT ws, NULL, 'migration.0023', 'project', put_back.id::text, '{"status": "archived"}', '{"status": "active"}',
++           jsonb_build_object('reason', 'archived by a demoted admin', 'key', put_back.key)
++    FROM put_back;
++    GET DIAGNOSTICS restored = ROW_COUNT;
++    RAISE NOTICE 'meridian: % project(s) put back', restored;
++
++    -- Settings: the value before her first change of each, unless someone else changed it later.
++    FOR change IN
++        SELECT DISTINCT ON (a.key) a.key, a.before #>> '{}' AS before_text, a.at
++        FROM activity_events a
++        WHERE a.workspace_id = ws AND a.actor_id = noor AND a.entity = 'legacy_setting' AND a.at >= cutoff
++        ORDER BY a.key, a.at
++    LOOP
++        IF EXISTS (
++            SELECT 1 FROM activity_events b
++            WHERE b.workspace_id = ws AND b.at > change.at AND b.actor_id IS DISTINCT FROM noor
++              AND ((b.entity = 'legacy_setting' AND b.key = change.key)
++                   OR (b.entity = 'workspace_settings' AND (
++                        (change.key = 'display_name' AND b.before->'displayName' IS DISTINCT FROM b.after->'displayName')
++                     OR (change.key = 'archive.block_open_tasks'
++                         AND b.before->'blockArchivingWithOpenTasks' IS DISTINCT FROM b.after->'blockArchivingWithOpenTasks')
++                     OR (change.key = 'default_task_view' AND b.before->'defaultTaskView' IS DISTINCT FROM b.after->'defaultTaskView'))))
++        ) THEN
++            RAISE NOTICE 'meridian: % changed again since; left as it is', change.key;
++            CONTINUE;
++        END IF;
++        IF change.key = 'archive.block_open_tasks' THEN
++            INSERT INTO workspace_settings (workspace_id, display_name, block_archiving_with_open_tasks)
++            SELECT w.id, w.name, coalesce(change.before_text IN ('true', 'on'), false) FROM workspaces w WHERE w.id = ws
++            ON CONFLICT (workspace_id) DO UPDATE
++                SET block_archiving_with_open_tasks = excluded.block_archiving_with_open_tasks, updated_at = now();
++        ELSIF change.key = 'display_name' THEN
++            INSERT INTO workspace_settings (workspace_id, display_name)
++            SELECT w.id, coalesce(nullif(btrim(change.before_text), ''), w.name) FROM workspaces w WHERE w.id = ws
++            ON CONFLICT (workspace_id) DO UPDATE SET display_name = excluded.display_name, updated_at = now();
++        ELSIF change.key = 'default_task_view' THEN
++            INSERT INTO workspace_settings (workspace_id, display_name, default_task_view)
++            SELECT w.id, w.name, CASE WHEN change.before_text = 'board' THEN 'board' ELSE 'list' END
++            FROM workspaces w WHERE w.id = ws
++            ON CONFLICT (workspace_id) DO UPDATE SET default_task_view = excluded.default_task_view, updated_at = now();
++        ELSE
++            CONTINUE;
++        END IF;
++        INSERT INTO activity_events (workspace_id, actor_id, action, entity, entity_id, key, before, after, detail)
++        VALUES (ws, NULL, 'migration.0023', 'workspace_settings', ws::text, change.key, NULL, to_jsonb(change.before_text),
++                '{"reason": "changed by a demoted admin"}');
++        RAISE NOTICE 'meridian: % put back', change.key;
++    END LOOP;
++END
++$$;
+diff --git a/docs/api/openapi.json b/docs/api/openapi.json
+index 16f6c2c..1063bee 100644
+--- a/docs/api/openapi.json
++++ b/docs/api/openapi.json
+@@ -781,6 +781,10 @@
+       "Me": {
+         "description": "The signed-in person (GET /api/me), with their access in every workspace.",
+         "properties": {
++          "accessTag": {
++            "description": "A tag of the person's access; signed-in answers carry the current one (x-workdock-access).",
++            "type": "string"
++          },
+           "displayName": {
+             "type": "string"
+           },
+@@ -839,6 +843,7 @@
+           }
+         },
+         "required": [
++          "accessTag",
+           "displayName",
+           "email",
+           "id",
+diff --git a/packages/api/src/auth/access.ts b/packages/api/src/auth/access.ts
+new file mode 100644
+index 0000000..92db902
+--- /dev/null
++++ b/packages/api/src/auth/access.ts
+@@ -0,0 +1,29 @@
++// A person's access as it is now: their memberships, roles and the extensions on in each workspace,
++// and a tag of it that every signed-in answer carries (x-workdock-access), so an open app learns
++// from any answer that it must fetch `me` again.
++import { createHash } from "node:crypto";
++import type { Me } from "@workdock/shared";
++import { membershipsOf } from "../db/sessions.js";
++import { tenant, workspacesByIds } from "../db/tenant.js";
++import { extensionIds } from "../extensions/host.js";
++import { enabledOf } from "../repos/extensions.js";
++
++export type Access = Me["memberships"];
++
++export async function accessOf(userId: string): Promise<Access> {
++  const memberships = await membershipsOf(userId);
++  const workspaces = await workspacesByIds(memberships.map((m) => m.workspaceId));
++  const out: Access = [];
++  for (const workspace of workspaces) {
++    const role = memberships.find((m) => m.workspaceId === workspace.id)!.role;
++    out.push({ workspace, role, extensions: await enabledOf(tenant(workspace.id, userId), extensionIds()) });
++  }
++  return out;
++}
++
++export function accessTag(access: Access): string {
++  const parts = access
++    .map((m) => [m.workspace.id, m.workspace.name, m.role, [...m.extensions].sort()])
++    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
++  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
++}
+diff --git a/packages/api/src/db/sessions.ts b/packages/api/src/db/sessions.ts
+index 791415f..c12c38e 100644
+--- a/packages/api/src/db/sessions.ts
++++ b/packages/api/src/db/sessions.ts
+@@ -1,4 +1,5 @@
+-// Sessions and the people directory.
++// Sessions and the people directory. A session stores the person's access in every workspace as
++// it was when they signed in (sessions.context, filled when the session row is created).
+ import { createHash, randomBytes } from "node:crypto";
+ import type { Role } from "@workdock/shared";
+ import { pool, query } from "./pool.js";
+@@ -75,3 +76,8 @@ export async function loadSession(token: string): Promise<Session | null> {
+ export async function deleteSession(token: string): Promise<void> {
+   await query(pool, "DELETE FROM sessions WHERE token_hash = $1", [hash(token)]);
+ }
++
++/** Signs a person out everywhere. */
++export async function deleteSessionsOf(userId: string): Promise<void> {
++  await query(pool, "DELETE FROM sessions WHERE user_id = $1", [userId]);
++}
+diff --git a/packages/api/src/routes/members.ts b/packages/api/src/routes/members.ts
+index 7d1c6a9..5da0f29 100644
+--- a/packages/api/src/routes/members.ts
++++ b/packages/api/src/routes/members.ts
+@@ -1,6 +1,7 @@
+ import { AppError, MembershipSchema, RoleChangeBody, Type, rank } from "@workdock/shared";
+ import type { Api } from "../app.js";
+ import { inTransaction } from "../db/tenant.js";
++import { deleteSessionsOf } from "../db/sessions.js";
+ import { tenantOf } from "../extensions/context.js";
+ import * as activity from "../repos/activity.js";
+ import * as members from "../repos/members.js";
+@@ -23,7 +24,7 @@ export default async function memberRoutes(api: Api) {
+     },
+     async (request) => {
+       const { workspaceId, userId } = tenantOf(request);
+-      return inTransaction(workspaceId, userId, async (ctx) => {
++      const result = await inTransaction(workspaceId, userId, async (ctx) => {
+         const target = await members.get(ctx, request.params.userId);
+         if (!target) throw new AppError("not_found", 404);
+         const own = rank(request.member!.role);
+@@ -35,6 +36,9 @@ export default async function memberRoutes(api: Api) {
+         }
+         return changed;
+       });
++      // A new role needs a new session.
++      await deleteSessionsOf(request.params.userId);
++      return result;
+     },
+   );
+ }

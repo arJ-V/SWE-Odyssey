@@ -27,6 +27,25 @@ from botocore.exceptions import BotoCoreError, ClientError
 sys.path.insert(0, os.environ["ATLAS_LIB"])
 import atlas_grader as ag  # noqa: E402
 
+
+# Grader scratch out of the next agent's reach (docs/design/GRADER-SCRATCH-AUDIT.md). ag.repo_copy() makes
+# its copies in /tmp/atlas-copy-*, which the next step's setup does not scrub, and ag.run_tool() never
+# removes the copy it makes: in a chain the next step's agent would find this step's graded tree there,
+# with every probe and fixture a check wrote into a copy. Each copy moves under /tmp/odyssey-grade-*,
+# which setup removes before the agent's turn. ag.run_tool() and ag.run_repo() look repo_copy up in ag
+# when they run, so their copies move too. Drop this once the platform's repo_copy uses that prefix.
+def _grade_repo_copy(source=None):
+    copy = _platform_repo_copy(source)
+    moved = copy.parent.with_name("odyssey-grade-" + copy.parent.name)
+    copy.parent.rename(moved)
+    return moved / copy.name
+
+
+if not getattr(ag.repo_copy, "odyssey_grade", False):
+    _platform_repo_copy = ag.repo_copy
+    _grade_repo_copy.odyssey_grade = True
+    ag.repo_copy = _grade_repo_copy
+
 LAKE, INDEX, VAULT, VAULT_BACKUP, LEGACY = "al-lake", "lake_index", "token_vault", "token_vault_backup", "al-legacy-raw"
 GENESIS = "0" * 64
 SHARED = ("common", "taxonomy", "policy")

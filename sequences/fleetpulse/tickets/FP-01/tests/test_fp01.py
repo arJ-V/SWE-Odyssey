@@ -72,7 +72,7 @@ def test_stream_down_reports_every_reading_unavailable(drill):
         f"readings reported unavailable must not be on the stream: after one more reading the aggregates hold count {count}, sum {total}")
 
 
-def test_sender_tool_resends_unavailable_readings(drill, tmp_path):
+def test_sender_tool_resends_unavailable_readings(drill):
     device = fp.new_device()
     readings = [fp.reading(device, energy_wh=_energy(i)) for i in range(30)]
     tree = ag.repo_copy()

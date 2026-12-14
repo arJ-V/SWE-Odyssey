@@ -9,6 +9,8 @@ ACCOUNT = "000000000000"
 ASSETS_TABLE = "assets"
 ASSETS_BY_ID_INDEX = "by-asset"
 TENANTS_TABLE = "tenants"
+# Release steps that have run in this environment (docs/adr/0011-release-steps.md).
+OPS_TABLE = "ops_applied"
 
 INGEST_BUCKET = "mv-ingest"
 RENDITIONS_BUCKET = "mv-renditions"
@@ -19,6 +21,7 @@ INGEST_QUEUE = "ingest-queue"
 INGEST_DLQ = "ingest-dlq"
 
 RENDITION_MACHINE = "RenditionMachine"
+RELEASE_FUNCTION = "mv-release"
 
 UPLOAD_API = "UploadAPI"
 DELIVERY_API = "DeliveryAPI"

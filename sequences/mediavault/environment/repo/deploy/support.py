@@ -320,9 +320,15 @@ def remove_function(name: str) -> bool:
     return True
 
 
-def invoke(function: str, payload: dict | None = None) -> dict:
-    """Invoke a function synchronously and return its decoded result; raise if the function errored."""
-    response = client("lambda").invoke(FunctionName=function, Payload=json.dumps(payload or {}).encode())
+def invoke(function: str, payload: dict | None = None, *, timeout: int | None = None) -> dict:
+    """Invoke a function synchronously and return its decoded result; raise if the function errored.
+    `timeout`: seconds to wait for the answer, for functions that run longer than a few minutes."""
+    lam = client("lambda")
+    if timeout:
+        lam = boto3.client("lambda", endpoint_url=ENDPOINT, config=Config(
+            region_name=REGION, retries={"max_attempts": 1, "mode": "standard"}, connect_timeout=10,
+            read_timeout=timeout + 30))
+    response = lam.invoke(FunctionName=function, Payload=json.dumps(payload or {}).encode())
     body = response["Payload"].read().decode() or "null"
     if response.get("FunctionError"):
         raise RuntimeError(f"function {function} failed: {body[:2000]}")

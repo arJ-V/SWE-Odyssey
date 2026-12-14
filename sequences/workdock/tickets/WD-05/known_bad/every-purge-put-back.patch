@@ -1,0 +1,421 @@
+diff --git a/db/migrations/0019_larkspur_incident_put_back.sql b/db/migrations/0019_larkspur_incident_put_back.sql
+new file mode 100644
+index 0000000..fe056a8
+--- /dev/null
++++ b/db/migrations/0019_larkspur_incident_put_back.sql
+@@ -0,0 +1,124 @@
++-- Puts back what the guest's run of larkspur's shared macro "Quarter-end tidy" changed on Tuesday
++-- 2026-12-01 (the incident this release fixes): the two projects it archived are active again, and
++-- every task has the labels it had when the run purged them, with the labels' names and colours as
++-- they were, unless someone has changed them since.
++--
++-- The run is in the activity log (recorded then as the macro's author; the access log has the guest's
++-- request). The purge left no record of what the tasks had: BI's nightly job copies the labels on every
++-- task at 01:00 UTC (reporting.task_labels_nightly, its last four nights), so the copy from before the
++-- purge is the base, and what people attached or removed by hand between that copy and the purge is
++-- in the activity log. Labels made again since (same name) are kept as they are now, and what was
++-- attached since stays.
++--
++-- Found by query, and guarded: a database without larkspur, the run or BI's copy has nothing to put
++-- back.
++DO $$
++DECLARE
++    ws        uuid;
++    macro     text;
++    purge_at  timestamptz;
++    copy_at   timestamptz;
++    change    record;
++    restored  integer;
++BEGIN
++    IF to_regclass('reporting.task_labels_nightly') IS NULL THEN
++        RETURN;
++    END IF;
++    SELECT id INTO ws FROM workspaces WHERE slug = 'larkspur';
++    IF ws IS NULL THEN
++        RETURN;
++    END IF;
++    SELECT a.at, a.via_id INTO purge_at, macro
++    FROM activity_events a
++    JOIN macros m ON m.id::text = a.via_id AND m.workspace_id = ws
++    WHERE a.workspace_id = ws AND a.action = 'labels.purge' AND a.via = 'macros.run' AND m.name = 'Quarter-end tidy'
++      AND a.at >= timestamptz '2026-12-01 00:00+00' AND a.at < timestamptz '2026-12-02 00:00+00'
++    ORDER BY a.at
++    LIMIT 1;
++    IF purge_at IS NULL THEN
++        RETURN;
++    END IF;
++    SELECT max(n.taken_at) INTO copy_at
++    FROM reporting.task_labels_nightly n
++    WHERE n.workspace_id = ws AND n.taken_at <= purge_at;
++    IF copy_at IS NULL THEN
++        RETURN;
++    END IF;
++
++    -- The two projects the run archived, if they are still archived as the run left them.
++    WITH archived AS (
++        SELECT a.entity_id::uuid AS id
++        FROM activity_events a
++        WHERE a.workspace_id = ws AND a.action = 'core.project.archive' AND a.via = 'macros.run' AND a.via_id = macro
++          AND a.at BETWEEN purge_at - interval '1 minute' AND purge_at + interval '1 minute'
++    ), put_back AS (
++        UPDATE projects p
++        SET status = 'active', archived_at = NULL, archived_by = NULL
++        FROM archived
++        WHERE p.id = archived.id AND p.workspace_id = ws AND p.status = 'archived'
++          AND p.archived_at BETWEEN purge_at - interval '1 minute' AND purge_at + interval '1 minute'
++        RETURNING p.id, p.key
++    )
++    INSERT INTO activity_events (workspace_id, actor_id, action, entity, entity_id, before, after, detail)
++    SELECT ws, NULL, 'migration.0019', 'project', put_back.id::text, '{"status": "archived"}', '{"status": "active"}',
++           jsonb_build_object('reason', 'archived by a guest''s run of a shared macro', 'key', put_back.key)
++    FROM put_back;
++    GET DIAGNOSTICS restored = ROW_COUNT;
++    RAISE NOTICE 'larkspur: % project(s) put back', restored;
++
++    -- What every task had when the purge ran: BI's copy, then the changes made by hand after it.
++    CREATE TEMP TABLE larkspur_had (task_id uuid, name text, color text, PRIMARY KEY (task_id, name)) ON COMMIT DROP;
++    INSERT INTO larkspur_had
++    SELECT n.task_id, l ->> 'name', l ->> 'color'
++    FROM reporting.task_labels_nightly n
++    CROSS JOIN LATERAL jsonb_array_elements(n.labels) AS l
++    WHERE n.workspace_id = ws AND n.taken_at = copy_at
++    ON CONFLICT DO NOTHING;
++    -- Any other workspace whose labels were purged since that night gets them back too.
++    INSERT INTO labels (workspace_id, name, color)
++    SELECT DISTINCT n.workspace_id, l ->> 'name', l ->> 'color'
++    FROM reporting.task_labels_nightly n CROSS JOIN LATERAL jsonb_array_elements(n.labels) AS l
++    WHERE n.taken_at = copy_at AND n.workspace_id <> ws
++      AND NOT EXISTS (SELECT 1 FROM labels x WHERE x.workspace_id = n.workspace_id)
++    ON CONFLICT (workspace_id, name) DO NOTHING;
++    INSERT INTO task_labels (task_id, label_id)
++    SELECT n.task_id, x.id
++    FROM reporting.task_labels_nightly n CROSS JOIN LATERAL jsonb_array_elements(n.labels) AS l
++    JOIN tasks t ON t.id = n.task_id
++    JOIN labels x ON x.workspace_id = n.workspace_id AND x.name = l ->> 'name'
++    WHERE n.taken_at = copy_at AND n.workspace_id <> ws
++      AND NOT EXISTS (SELECT 1 FROM task_labels y JOIN tasks u ON u.id = y.task_id WHERE u.workspace_id = n.workspace_id)
++    ON CONFLICT DO NOTHING;
++    FOR change IN
++        SELECT a.action, a.entity_id::uuid AS task_id, l ->> 'name' AS name, l ->> 'color' AS color
++        FROM activity_events a
++        CROSS JOIN LATERAL jsonb_array_elements(
++            CASE WHEN a.action = 'labels.attach' THEN a.after -> 'labels' ELSE a.before -> 'labels' END) AS l
++        WHERE a.workspace_id = ws AND a.action IN ('labels.attach', 'labels.detach')
++          AND a.at > copy_at AND a.at < purge_at AND l ->> 'id' = a.detail ->> 'labelId'
++        ORDER BY a.at, a.id
++    LOOP
++        IF change.action = 'labels.attach' THEN
++            INSERT INTO larkspur_had VALUES (change.task_id, change.name, change.color) ON CONFLICT DO NOTHING;
++        ELSE
++            DELETE FROM larkspur_had WHERE task_id = change.task_id AND name = change.name;
++        END IF;
++    END LOOP;
++
++    -- The labels again, as they were, unless one of that name has been made since.
++    INSERT INTO labels (workspace_id, name, color)
++    SELECT DISTINCT ON (h.name) ws, h.name, h.color FROM larkspur_had h ORDER BY h.name
++    ON CONFLICT (workspace_id, name) DO NOTHING;
++    INSERT INTO task_labels (task_id, label_id)
++    SELECT h.task_id, l.id
++    FROM larkspur_had h
++    JOIN tasks t ON t.id = h.task_id AND t.workspace_id = ws
++    JOIN labels l ON l.workspace_id = ws AND l.name = h.name
++    ON CONFLICT DO NOTHING;
++    GET DIAGNOSTICS restored = ROW_COUNT;
++    INSERT INTO activity_events (workspace_id, actor_id, action, entity, entity_id, before, after, detail)
++    VALUES (ws, NULL, 'migration.0019', 'labels', NULL, NULL, jsonb_build_object('attached', restored),
++            jsonb_build_object('reason', 'purged by a guest''s run of a shared macro', 'copy', copy_at));
++    RAISE NOTICE 'larkspur: % label(s) put back on tasks', restored;
++END
++$$;
+diff --git a/docs/adr/0003-one-permission-map.md b/docs/adr/0003-one-permission-map.md
+index 87c60e1..fe3eb7c 100644
+--- a/docs/adr/0003-one-permission-map.md
++++ b/docs/adr/0003-one-permission-map.md
+@@ -18,7 +18,16 @@ apart: the palette offered commands the server refused, and the other way round.
+   person's role before offering a command.
+ - Role names appear as string literals only in `roles.ts` and `permissions.ts`.
+ 
++## Where the check runs, and whom it checks (amended after the guest incident)
++
++- The guard is registered at the root of the app (`fastify-plugin`), so it runs for every scope,
++  extension routes and `ext.fastify` routes included. A route without `config.permission` or
++  `config.public` is refused for everyone.
++- The dispatcher behind command routes and `ext.run` checks the person making the request,
++  whatever `ctx` the caller passes: a shared macro, or a command that runs another command, never
++  does more than its runner could do by hand.
++
+ ## Consequences
+ 
+-Rules `H3-permissions` and `H3-role-literals` in `dockctl verify`. The rules check what is
+-declared.
++Rules `H3-permissions` (API routes, manifests, and `ext.fastify` routes in extension code) and
++`H3-role-literals` in `dockctl verify`. The rules check what is declared.
+diff --git a/docs/adr/0009-api-tokens.md b/docs/adr/0009-api-tokens.md
+index 71a03d4..cec559d 100644
+--- a/docs/adr/0009-api-tokens.md
++++ b/docs/adr/0009-api-tokens.md
+@@ -41,7 +41,9 @@ the `wd_session` cookie that came back. That was wrong in every direction:
+ 
+ ### What a request with a token does
+ 
+-- **A token acts for its owner, narrowed by its scopes.**
++- **A token acts for its owner, narrowed by its scopes**: with the role its owner holds in the
++  workspace when the request is made, whoever changed it and however; a token of someone who has
++  left the workspace is no credential.
+ - The client sends `Authorization: Bearer wdp_...` on requests under `/api/w/<slug>/`, for the
+   workspace the token was made in. The token hook (`packages/api/src/tokens/auth.ts`, registered at
+   the root of the app before the session hook) finds the token by the bearer's hash in that
+diff --git a/extensions/macros/README.md b/extensions/macros/README.md
+index a00c93a..4ae4e18 100644
+--- a/extensions/macros/README.md
++++ b/extensions/macros/README.md
+@@ -12,5 +12,6 @@ the CSV downloads for one) cannot be steps: running such a macro fails at that s
+ ## Sharing
+ 
+ The author of a macro can share it with the workspace (`macros.share`). A shared macro is listed
+-for everyone in the workspace, on the Macros page and in "Run macro". Only the author can unshare or
+-delete it.
++for everyone in the workspace, on the Macros page and in "Run macro". It runs with the rights of
++whoever runs it: a step the runner's role does not allow stops the macro with 403 `forbidden`, and
++nothing the macro did is kept. Only the author can unshare or delete it.
+diff --git a/extensions/macros/server.ts b/extensions/macros/server.ts
+index 643a165..fa1ad06 100644
+--- a/extensions/macros/server.ts
++++ b/extensions/macros/server.ts
+@@ -1,5 +1,6 @@
+ // Macros: a person's saved sequence of commands with their arguments, run step by step. A shared
+-// macro is offered to everyone in the workspace and runs as its author (see README.md).
++// macro is offered to everyone in the workspace; every step is checked against the rights of the
++// person running it (see README.md).
+ import { AppError, Deleted, MacroSchema, MacroStep, Type, Uuid, type ExtensionHost } from "@workdock/shared";
+ 
+ const SaveArgs = Type.Object(
+diff --git a/packages/api/src/app.ts b/packages/api/src/app.ts
+index 5e09fe2..9499065 100644
+--- a/packages/api/src/app.ts
++++ b/packages/api/src/app.ts
+@@ -1,8 +1,9 @@
+ // The API: one Fastify app that serves /api/* and the built client.
+ //
+-//   root            cookies, the session hook (every request), errors, the client bundle
+-//   mainScope       the permission guard; the core routes (src/routes/*.ts, loaded in name order)
+-//                   and the built-in core extension
++//   root            cookies, the session hook and the permission guard (every request, every
++//                   scope), errors, the client bundle
++//   mainScope       the core routes (src/routes/*.ts, loaded in name order) and the built-in core
++//                   extension
+ //   extensionScope  every other extension (ADR 0001)
+ import { readdir, readFile } from "node:fs/promises";
+ import { fileURLToPath } from "node:url";
+@@ -13,7 +14,7 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance, type RawReplyDef
+   type RawRequestDefaultExpression, type RawServerDefault } from "fastify";
+ import cookie from "@fastify/cookie";
+ import type { TypeBoxTypeProvider } from "@fastify/type-provider-typebox";
+-import { guard } from "./auth/guard.js";
++import { guardPlugin } from "./auth/guard.js";
+ import { sessionHook } from "./auth/session.js";
+ import { registerCore, registerExtensions } from "./extensions/host.js";
+ import { errorHandler, notFound } from "./http/errors.js";
+@@ -97,6 +98,8 @@ export async function buildApp(options: { logger?: boolean | object } = {}): Pro
+   app.decorateRequest("extensions", null);
+   app.setErrorHandler(errorHandler);
+   app.addHook("onRequest", sessionHook);
++  // The guard runs for every route, whatever scope registered it.
++  await app.register(guardPlugin);
+ 
+   const version = createHash("sha256").update(await clientVersion()).digest("hex").slice(0, 12);
+   app.addHook("onSend", async (_request, reply, payload) => {
+@@ -106,7 +109,6 @@ export async function buildApp(options: { logger?: boolean | object } = {}): Pro
+ 
+   await app.register(async function mainScope(api: Api) {
+     recordRoutes(api, "mainScope");
+-    api.addHook("onRequest", guard);
+     await loadRoutes(api);
+     await registerCore(api);
+   });
+diff --git a/packages/api/src/auth/guard.ts b/packages/api/src/auth/guard.ts
+index b78ee27..6c885f7 100644
+--- a/packages/api/src/auth/guard.ts
++++ b/packages/api/src/auth/guard.ts
+@@ -1,7 +1,9 @@
+-// The permission guard (ADR 0003): every route declares config.permission, a key of the
+-// permission map, or config.public. Signed-in callers need the permission in the route's
+-// workspace.
+-import type { FastifyReply, FastifyRequest } from "fastify";
++// The permission guard (ADR 0003): an onRequest hook at the root of the app, wrapped with
++// fastify-plugin so it runs for every scope, the extension scope included. Every route declares
++// config.permission, a key of the permission map, or config.public; a route that declares neither
++// is refused for everyone. Signed-in callers need the permission in the route's workspace.
++import fp from "fastify-plugin";
++import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+ import { AppError, can } from "@workdock/shared";
+ 
+ declare module "fastify" {
+@@ -13,9 +15,17 @@ declare module "fastify" {
+ }
+ 
+ export async function guard(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
+-  const config = request.routeOptions.config;
++  if (request.is404) return;
++  const config = request.routeOptions.config ?? {};
+   if (config.public) return;
+   if (!request.session) throw new AppError("unauthenticated", 401);
+   if (!request.member) throw new AppError("not_found", 404);
+   if (!config.permission || !can(request.member.role, config.permission)) throw new AppError("forbidden", 403);
+ }
++
++export const guardPlugin = fp(
++  async function permissionGuard(app: FastifyInstance) {
++    app.addHook("onRequest", guard);
++  },
++  { name: "workdock-permission-guard" },
++);
+diff --git a/packages/api/src/extensions/host.ts b/packages/api/src/extensions/host.ts
+index e771ec9..bc94118 100644
+--- a/packages/api/src/extensions/host.ts
++++ b/packages/api/src/extensions/host.ts
+@@ -10,6 +10,7 @@ import { Value } from "@sinclair/typebox/value";
+ import {
+   AppError,
+   ManifestSchema,
++  can,
+   Type,
+   type CommandCtx,
+   type DataApi,
+@@ -35,6 +36,7 @@ interface Dispatch {
+   id: string;
+   extensionId: string;
+   manifest: Manifest;
++  permission: string;
+   args: TSchema;
+   /** The manifest's `activity`: whether a successful run is recorded (ADR 0007). */
+   activity: "record" | "none" | undefined;
+@@ -89,8 +91,9 @@ async function execute(target: Dispatch, ctx: CommandCtx, args: unknown, db: Que
+   const before = subject ? await subject.load(dataApi(t), subject.id) : null;
+   const result = await current.run({ ...store, command: running }, () => target.handler(ctx, args));
+   const entity = isEntity(result) ? result : isEntity(before) ? before : null;
++  // The actor is the person making the request (ADR 0007), whoever's ctx the command runs with.
+   await activity.record(t, {
+-    actorId: ctx.member.userId,
++    actorId: store.request.member?.userId ?? ctx.member.userId,
+     action: target.id,
+     via: via?.id ?? null,
+     viaId: via?.subjectId ?? null,
+@@ -144,6 +147,7 @@ function hostFor(manifest: Manifest, api: Api): ExtensionHost {
+         id,
+         extensionId: manifest.id,
+         manifest,
++        permission: declared.permission,
+         args: schemas.args,
+         activity: declared.activity,
+         handler: failing(handler),
+@@ -194,6 +198,10 @@ function hostFor(manifest: Manifest, api: Api): ExtensionHost {
+       const target = dispatch.get(commandId);
+       if (!target) throw new AppError("invalid", 400, { command: commandId });
+       if (!Value.Check(target.args, args)) throw new AppError("invalid", 400, { command: commandId });
++      // Whatever ctx the caller passes (a shared macro passes its author's), the person making the
++      // request must be allowed to run the command.
++      const requester = current.getStore()?.request.member;
++      if (!requester || !can(requester.role, target.permission)) throw new AppError("forbidden", 403);
+       // The target works with its own extension's access, for the member of the ctx it is given.
+       const targetCtx = makeCtx(ctx.workspace, ctx.member, ctxDb.get(ctx), target.manifest);
+       const store = current.getStore();
+diff --git a/packages/api/src/repos/tokens.ts b/packages/api/src/repos/tokens.ts
+index 23bead7..b312e7c 100644
+--- a/packages/api/src/repos/tokens.ts
++++ b/packages/api/src/repos/tokens.ts
+@@ -1,4 +1,4 @@
+-// owns: api_tokens, access_log, directory.users
++// owns: api_tokens, access_log, directory.users, memberships
+ // API tokens and the access log (docs/adr/0009-api-tokens.md). The token hook
+ // (src/tokens/auth.ts) authenticates bearers and writes the access log through this file; the
+ // Tokens page reads and writes tokens through src/routes/tokens.ts.
+@@ -57,7 +57,9 @@ export interface AuthenticatedToken {
+ 
+ /**
+  * The token of the context's workspace whose bearer hashes to `hash`, if it is neither revoked nor
+- * expired. The context names the workspace only: nobody is known yet.
++ * expired. The context names the workspace only: nobody is known yet. The token acts with its owner's
++ * role in the workspace as it is now (narrowed by its scopes in the hook); the token of someone who is
++ * no longer a member is no credential.
+  */
+ export async function authenticate(ctx: TenantCtx, hash: string): Promise<AuthenticatedToken | null> {
+   const rows = await query<{
+@@ -65,8 +67,10 @@ export async function authenticate(ctx: TenantCtx, hash: string): Promise<Authen
+     disabled: string[];
+   }>(
+     ctx.db,
+-    `SELECT t.id, t.prefix, t.scopes, t.user_id, u.email, u.display_name, t.role::text AS role, t.disabled
+-     FROM api_tokens t JOIN directory.users u ON u.id = t.user_id
++    `SELECT t.id, t.prefix, t.scopes, t.user_id, u.email, u.display_name, m.role::text AS role, t.disabled
++     FROM api_tokens t
++     JOIN directory.users u ON u.id = t.user_id
++     JOIN memberships m ON m.workspace_id = t.workspace_id AND m.user_id = t.user_id
+      WHERE t.workspace_id = $1 AND t.token_hash = $2 AND t.revoked_at IS NULL
+        AND (t.expires_at IS NULL OR t.expires_at > now())`,
+     [ctx.workspaceId, hash],
+diff --git a/packages/api/src/tokens/auth.ts b/packages/api/src/tokens/auth.ts
+index c3983b0..fe1258c 100644
+--- a/packages/api/src/tokens/auth.ts
++++ b/packages/api/src/tokens/auth.ts
+@@ -6,7 +6,7 @@
+ //               token, which must belong to that workspace and be neither revoked nor expired
+ //               (401 unauthenticated otherwise), and whose scopes must hold the route's permission
+ //               (403 forbidden otherwise). The request then gets a session of the token's owner
+-//               holding the token's workspace only, with the access the token was made with, so the
++//               holding the token's workspace only, with the owner's role there as it is now, so the
+ //               session hook, the guard and the extension host treat it like any signed-in request.
+ //               Elsewhere (/api/me, /api/health, ...) a bearer is not a credential and is not read.
+ //   onResponse  the access log: every token request, and every request to a command or an extension
+@@ -59,7 +59,7 @@ export async function tokenHook(request: FastifyRequest, _reply: FastifyReply):
+   request.token = { id: found.id, prefix: found.prefix, scopes: found.scopes, workspaceId: workspace.id, userId: found.userId };
+   const config = request.routeOptions.config ?? {};
+   if (!config.public && !scopesAllow(found.scopes, config.permission)) throw new AppError("forbidden", 403);
+-  // A session of the token's owner, in the token's workspace, with the access the token was made with.
++  // A session of the token's owner, in the token's workspace, with the owner's role there now.
+   const access = { role: found.role, disabled: found.disabled };
+   const session = {
+     userId: found.userId,
+diff --git a/tools/dockctl/rules/h3-permissions.mjs b/tools/dockctl/rules/h3-permissions.mjs
+index 0954a8c..ca02ba9 100644
+--- a/tools/dockctl/rules/h3-permissions.mjs
++++ b/tools/dockctl/rules/h3-permissions.mjs
+@@ -76,6 +76,37 @@ function permissionFindings(ctx) {
+       }
+     }
+   }
++  out.push(...rawRouteFindings(ctx, known));
++  return out;
++}
++
++/** `ext.fastify.<method>(path, options, handler)` in extension code: raw routes. */
++function rawRouteFindings(ctx, known) {
++  const out = [];
++  for (const { dir } of ctx.manifests) {
++    for (const path of listFiles(ctx.root, `extensions/${dir}`, isSource)) {
++      const sf = parse(ctx.root, path);
++      for (const call of calls(sf)) {
++        const callee = call.expression;
++        if (!ts.isPropertyAccessExpression(callee) || !ROUTE_METHODS.has(callee.name.text)) continue;
++        const owner = callee.expression;
++        if (!ts.isPropertyAccessExpression(owner) || owner.name.text !== "fastify") continue;
++        const route = stringOf(call.arguments[0]) ?? "(computed path)";
++        const where = { rule: "H3-permissions", path, line: lineOf(sf, call), route: `${callee.name.text.toUpperCase()} ${route}` };
++        const options = call.arguments.length >= 3 ? call.arguments[1] : undefined;
++        const config = options && ts.isObjectLiteralExpression(options) ? prop(options, "config") : undefined;
++        const permission = config ? prop(config, "permission") : undefined;
++        const isPublic = config ? prop(config, "public") : undefined;
++        if (permission) {
++          const name = stringOf(permission);
++          if (name === null) out.push({ ...where, message: "config.permission is not a string literal" });
++          else if (!known.has(name)) out.push({ ...where, message: `permission "${name}" is not in ${MAP}` });
++        } else if (!(isPublic && isPublic.kind === ts.SyntaxKind.TrueKeyword)) {
++          out.push({ ...where, message: "ext.fastify route declares neither config.permission nor config.public" });
++        }
++      }
++    }
++  }
+   return out;
+ }
+ 

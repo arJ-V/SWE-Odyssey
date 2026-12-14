@@ -1,0 +1,725 @@
+diff --git a/common/assets.py b/common/assets.py
+index bd34033..8d5db34 100644
+--- a/common/assets.py
++++ b/common/assets.py
+@@ -19,7 +19,7 @@ STATES = ("uploaded", "probed", "rendering", "ready", "partial", "failed", "dele
+ # from state -> states it may move to
+ TRANSITIONS: dict[str, tuple[str, ...]] = {
+     "uploaded": ("probed", "failed"),
+-    "probed": ("rendering", "failed"),
++    "probed": ("rendering", "ready", "failed"),
+     "rendering": ("ready", "partial", "failed"),
+     "ready": ("rendering", "deleted"),
+     "partial": ("rendering", "deleted"),
+@@ -27,6 +27,9 @@ TRANSITIONS: dict[str, tuple[str, ...]] = {
+     "deleted": (),
+ }
+ 
++# States in which an asset holds content that other assets may share.
++SHAREABLE = ("probed", "rendering", "ready", "partial")
++
+ # Attributes left out of listings: they can be large.
+ _BULKY = ("metadata",)
+ 
+@@ -103,11 +106,16 @@ def put_record(record: dict) -> dict:
+     return record
+ 
+ 
+-def transition(asset: dict, to_state: str, changes: dict | None = None, remove: tuple[str, ...] = ()) -> dict:
++def transition(asset: dict, to_state: str, changes: dict | None = None, remove: tuple[str, ...] = (),
++               also: list[dict] | tuple = ()) -> dict:
+     """Move `asset` (as read) to `to_state`, setting `changes` and dropping `remove` with it.
+ 
++    `also` is a list of further TransactWriteItems entries (for example ref_count_change());
++    they are written in one transaction with the move, all or nothing.
++
+     Returns the record as written. Raises IllegalTransition for a move TRANSITIONS does not
+-    list and Conflict when the stored version is no longer the one in `asset`.
++    list and Conflict when the stored version is no longer the one in `asset` or a condition
++    of one of the `also` entries does not hold.
+     """
+     from_state = asset["state"]
+     if to_state not in TRANSITIONS.get(from_state, ()):
+@@ -122,20 +130,37 @@ def transition(asset: dict, to_state: str, changes: dict | None = None, remove:
+         expression += " REMOVE " + ", ".join(f"#r{i}" for i in range(len(remove)))
+     names.update({"#version": "version", "#state": "state"})
+     values.update({":expected": ddb.value(asset["version"]), ":from": ddb.value(from_state)})
++    update = dict(
++        TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
++        UpdateExpression=expression, ConditionExpression="#version = :expected AND #state = :from",
++        ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+     try:
+-        aws.dynamodb().update_item(
+-            TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
+-            UpdateExpression=expression, ConditionExpression="#version = :expected AND #state = :from",
+-            ExpressionAttributeNames=names, ExpressionAttributeValues=values)
++        if also:
++            aws.dynamodb().transact_write_items(TransactItems=[{"Update": update}, *also])
++        else:
++            aws.dynamodb().update_item(**update)
+     except ClientError as exc:
+-        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+-            raise Conflict(asset["asset_id"]) from exc
++        if exc.response["Error"]["Code"] in ("ConditionalCheckFailedException", "TransactionCanceledException"):
++            raise Conflict(f"{asset['asset_id']}: {exc.response['Error'].get('Message', '')[:200]}") from exc
+         raise
+     updated = {k: v for k, v in asset.items() if k not in remove}
+     updated.update(changes)
+     return updated
+ 
+ 
++def ref_count_change(tenant_id: str, asset_id: str, delta: int) -> dict:
++    """A transaction entry for transition(also=...): `delta` more (or fewer) assets link to this
++    one. It holds only while the asset is there and still has content to share."""
++    states = {f":s{i}": {"S": state} for i, state in enumerate(SHAREABLE)}
++    return {"Update": {
++        "TableName": config.ASSETS_TABLE, "Key": _key(tenant_id, asset_id),
++        "UpdateExpression": "ADD ref_count :delta",
++        "ConditionExpression": f"attribute_exists(asset_id) AND attribute_not_exists(linked_to) "
++                               f"AND #st IN ({', '.join(states)})",
++        "ExpressionAttributeNames": {"#st": "state"},
++        "ExpressionAttributeValues": dict(states, **{":delta": {"N": str(delta)}})}}
++
++
+ def scan(attributes: tuple[str, ...] | None = None):
+     """Every asset of every tenant (bulky attributes left out), one page at a time."""
+     args: dict = {"TableName": config.ASSETS_TABLE}
+diff --git a/common/config.py b/common/config.py
+index a5c1cf1..b29f9de 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -9,6 +9,7 @@ ACCOUNT = "000000000000"
+ ASSETS_TABLE = "assets"
+ ASSETS_BY_ID_INDEX = "by-asset"
+ TENANTS_TABLE = "tenants"
++CONTENT_INDEX_TABLE = "content_index"
+ # Release steps that have run in this environment (docs/adr/0011-release-steps.md).
+ OPS_TABLE = "ops_applied"
+ 
+diff --git a/common/content.py b/common/content.py
+new file mode 100644
+index 0000000..05cba50
+--- /dev/null
++++ b/common/content.py
+@@ -0,0 +1,62 @@
++"""Content identity: the SHA-256 of an original, and the index of which asset holds which content.
++
++The table `content_index` has one item per tenant and hash, naming the asset that holds that
++content for the tenant (the canonical asset). Other assets of the tenant with the same content
++are links to it: they carry `linked_to` and have no objects of their own. See
++docs/adr/0012-content-dedupe.md.
++"""
++
++from __future__ import annotations
++
++import hashlib
++
++from botocore.exceptions import ClientError
++
++from common import assets, aws, config
++
++CHUNK = 1024 * 1024
++
++
++def sha256_of(bucket: str, key: str) -> str:
++    """Hash an object without holding it in memory."""
++    digest = hashlib.sha256()
++    body = aws.s3().get_object(Bucket=bucket, Key=key)["Body"]
++    for chunk in body.iter_chunks(CHUNK):
++        digest.update(chunk)
++    return digest.hexdigest()
++
++
++def _key(tenant_id: str, sha256: str) -> dict:
++    return {"tenant_id": {"S": tenant_id}, "sha256": {"S": sha256}}
++
++
++def holder(tenant_id: str, sha256: str) -> str | None:
++    item = aws.dynamodb().get_item(TableName=config.CONTENT_INDEX_TABLE, Key=_key(tenant_id, sha256),
++                                   ConsistentRead=True).get("Item")
++    return item["asset_id"]["S"] if item else None
++
++
++def claim(tenant_id: str, sha256: str, asset_id: str) -> str:
++    """Register `asset_id` as the holder of this content unless the tenant already has one.
++    Returns the holder: `asset_id` itself when the claim won."""
++    current = holder(tenant_id, sha256)
++    if current:
++        return current
++    aws.dynamodb().put_item(
++        TableName=config.CONTENT_INDEX_TABLE,
++        Item=dict(_key(tenant_id, sha256), asset_id={"S": asset_id}, created_at={"N": str(assets.now())}))
++    return asset_id
++
++
++def reassign(tenant_id: str, sha256: str, from_asset: str, to_asset: str) -> bool:
++    """Hand the index entry from one asset to another; False when `from_asset` no longer holds it."""
++    try:
++        aws.dynamodb().update_item(
++            TableName=config.CONTENT_INDEX_TABLE, Key=_key(tenant_id, sha256),
++            UpdateExpression="SET asset_id = :to", ConditionExpression="asset_id = :from",
++            ExpressionAttributeValues={":to": {"S": to_asset}, ":from": {"S": from_asset}})
++        return True
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++            raise
++        return False
+diff --git a/common/storage.py b/common/storage.py
+index 82c0c34..6db8366 100644
+--- a/common/storage.py
++++ b/common/storage.py
+@@ -1,4 +1,4 @@
+-"""Writing objects for a tenant.
++"""Writing (and removing) objects for a tenant.
+ 
+ A tenant may bring its own KMS key (`kms_alias` on the tenant record, docs/adr/0010-tenant-keys.md).
+ Everything stored for such a tenant, originals and renditions alike, is encrypted with that key;
+@@ -33,3 +33,15 @@ def put(bucket: str, key: str, data: bytes, *, tenant: dict | None, content_type
+     if tags:
+         params["Tagging"] = urlencode(tags)
+     return aws.s3().put_object(**params)
++
++
++def remove_all_versions(bucket: str, key: str) -> int:
++    """Remove an object for good: every stored version and every delete marker of `key`.
++    Returns how many entries were removed."""
++    s3, removed = aws.s3(), 0
++    for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=key):
++        for entry in page.get("Versions", []) + page.get("DeleteMarkers", []):
++            if entry["Key"] == key:
++                s3.delete_object(Bucket=bucket, Key=key, VersionId=entry["VersionId"])
++                removed += 1
++    return removed
+diff --git a/common/views.py b/common/views.py
+index f56bf9e..2125983 100644
+--- a/common/views.py
++++ b/common/views.py
+@@ -5,11 +5,13 @@ from __future__ import annotations
+ from common import profiles
+ 
+ PUBLIC = ("asset_id", "tenant_id", "state", "version", "original_name", "content_type", "media_type",
+-          "size_bytes", "duration_ms", "created_at", "failure_reason", "failed_kinds")
++          "size_bytes", "duration_ms", "created_at", "failure_reason", "failed_kinds", "linked_to")
+ 
+ 
+-def summary(asset: dict) -> dict:
++def summary(asset: dict, holder: dict | None = None) -> dict:
++    """`holder` is the asset a link points to; a link's renditions are its holder's."""
+     view = {name: asset[name] for name in PUBLIC if name in asset}
++    files = holder if asset.get("linked_to") and holder else asset
+     view["renditions"] = sorted(kind for kind, profile in profiles.load_all().items()
+-                                if asset.get(profile["catalog_field"]))
++                                if files.get(profile["catalog_field"]))
+     return view
+diff --git a/deploy/components/catalog.py b/deploy/components/catalog.py
+index bf13373..26293ff 100644
+--- a/deploy/components/catalog.py
++++ b/deploy/components/catalog.py
+@@ -1,4 +1,5 @@
+-"""The catalog: DynamoDB tables `assets` and `tenants`, and `ops_applied`, the record of release steps."""
++"""The catalog: DynamoDB tables `assets`, `tenants` and `content_index`, and `ops_applied`, the record
++of release steps."""
+ 
+ import support
+ 
+@@ -9,4 +10,5 @@ def deploy():
+     support.ensure_table("assets", "tenant_id", sort="asset_id",
+                          indexes=[{"name": "by-asset", "key": "asset_id"}])
+     support.ensure_table("tenants", "tenant_id")
++    support.ensure_table("content_index", "tenant_id", sort="sha256")
+     support.ensure_table("ops_applied", "number")
+diff --git a/docs/adr/0012-content-dedupe.md b/docs/adr/0012-content-dedupe.md
+new file mode 100644
+index 0000000..c55f656
+--- /dev/null
++++ b/docs/adr/0012-content-dedupe.md
+@@ -0,0 +1,29 @@
++# ADR 0012: identical content is stored once per tenant
++
++Status: accepted
++
++## Context
++
++Tenants upload the same file many times: re-sent mail attachments, the same clip in several
++projects. Each copy was stored and rendered again.
++
++## Decision
++
++Within one tenant, content is stored and rendered once. The probe hashes every accepted upload
++(ADR 0004) and claims `(tenant, sha256)` in the table `content_index` with a conditional write.
++
++- The asset whose claim wins holds the content. It is rendered as before. This is the
++  *canonical* asset for that content.
++- An upload that finds the claim taken becomes a *link*: its record gets `linked_to` (the
++  canonical asset's id), it moves straight from `probed` to `ready`, and its own upload is
++  removed from the ingest bucket, every version of it. A link has no `original_key` and no
++  rendition keys; everything that needs its files reads them through `linked_to`.
++- The canonical asset counts its links in `ref_count`. The link's move to `ready` and the
++  increment happen in one transaction (`transition(..., also=[ref_count_change(...)])`), so the
++  count is never off by a crashed probe.
++- A link is an asset like any other to its owner: its own id, its own `original_name`, its own
++  metadata.
++
++Nothing is ever shared across tenants: the index is keyed by tenant first.
++
++The seed library predates the index and is not in it.
+diff --git a/docs/adr/0017-edge-cache.md b/docs/adr/0017-edge-cache.md
+index 4d3da1f..7171592 100644
+--- a/docs/adr/0017-edge-cache.md
++++ b/docs/adr/0017-edge-cache.md
+@@ -60,9 +60,10 @@ entry is not served instead, since it may name a file that is gone.
+   was made. Changes to stored files go with a change to the record, as they already must (ADR
+   0003, ADR 0011): a file replaced in storage by hand, with no record change, is served from the
+   edge until its entry expires.
+-- An asset's answers that depend on *another* record are purged with the asset, not with that
+-  record. Nothing in the delivery API reads another asset's record today; a change that makes it
+-  do so also says how the edge learns of changes to that record.
++- An asset's answers that depend on *another* record are purged with that record too. Delivery
++  answers a link (ADR 0012) with its holder's files, so a change to a holder that others link to
++  (`ref_count`) also purges the links' entries: the purge reads the holder's record and finds its
++  links among the tenant's assets. That is the only catalog read the edge makes.
+ - A kind taken out of service stops being served from the edge when the records that had it
+   change; a kind purge (`{"action": "purge", "kind": ...}`) does it at once for every tenant.
+ - Entries hold presigned links: they are kept only as long as the links are, and the operator's
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5cf702d..a38eff0 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -19,7 +19,7 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-de
+ | Component (`deploy/components/`) | Resources | What it does |
+ |---|---|---|
+ | `keys` | KMS `alias/mv-content` | The content key (tenants' own keys: ADR 0010) |
+-| `catalog` | DynamoDB `assets`, `tenants`, `ops_applied` | Asset records, tenants, the release steps run here |
++| `catalog` | DynamoDB `assets`, `tenants`, `content_index`, `ops_applied` | Asset records, tenants, which asset holds which content, the release steps run here |
+ | `storage` | S3 `mv-ingest` (versioned, encrypted with the content key), `mv-renditions` (versioned), `mv-branding` (versioned) | Originals, renditions, tenants' watermark images |
+ | `render` | Lambda `mv-render`, state machine `RenditionMachine` | Writes renditions |
+ | `ingest` | SQS `ingest-queue`, `ingest-dlq`, Lambda `mv-probe`, Lambda `mv-notify` | Turns uploads into assets |
+@@ -38,8 +38,10 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-de
+ 3. `mv-probe` consumes the queue. It inspects the object (size, content type, and the container
+    header every original starts with: media type, duration, frame size; `common/container.py`),
+    records the findings and moves the asset to `probed`, or to `failed` when the
+-   upload is not acceptable. It then starts `RenditionMachine` for the profiles that apply to
+-   the asset's media type and moves the asset to `rendering`.
++   upload is not acceptable. When the tenant already has the same content, the asset becomes a
++   link to the asset that holds it and is `ready` at once (ADR 0012). Otherwise the probe starts
++   `RenditionMachine` for the profiles that apply to the asset's media type and moves the asset
++   to `rendering`.
+ 4. The machine runs one `mv-render` task per profile. Each task reads the original, writes the
+    rendition object (under the tenant's own key when it has one, ADR 0010) and records its key
+    on the asset. A last task moves the asset to `ready`, or to `partial` when some kinds failed;
+diff --git a/docs/data-model.md b/docs/data-model.md
+index a0b88d1..394b8bb 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -23,10 +23,17 @@ lets operator tools find an asset without knowing its tenant. One item per asset
+ | `<kind>_key` | S | Key of a rendition; the attribute name is the profile's `catalog_field` |
+ | `rendition_sizes` | M | Rendition kind to size in bytes |
+ | `rendition_bytes` | N | Sum of `rendition_sizes` when the asset last finished rendering |
++| `linked_to` | S | On a link: the asset of the same tenant that holds this content (ADR 0012) |
++| `ref_count` | N | On a canonical asset: how many links point at it |
+ | `failed_kinds` | L | Rendition kinds whose last render failed; empty or absent when none did |
+ | `failure_reason` | S | Why a `failed` asset failed (`unsupported_type`, `unsupported_container`, `empty`, `too_large`, `render_failed`) |
+ | `created_at`, `probed_at`, `rendered_at`, `updated_at` | N | Epoch seconds |
+ 
++## Table `content_index`
++
++Partition key `tenant_id`, sort key `sha256`. One item per tenant and content hash; `asset_id`
++names the asset that holds that content for the tenant (ADR 0012).
++
+ ## Table `tenants`
+ 
+ Partition key `tenant_id`. Account management maintains tenants in the tenant console.
+diff --git a/iam/mv-edge-role.json b/iam/mv-edge-role.json
+index c0ec619..621d908 100644
+--- a/iam/mv-edge-role.json
++++ b/iam/mv-edge-role.json
+@@ -9,6 +9,8 @@
+     {"Sid": "FollowCatalog", "Effect": "Allow",
+      "Action": ["dynamodb:DescribeStream", "dynamodb:GetRecords", "dynamodb:GetShardIterator", "dynamodb:ListStreams"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets/stream/*"},
++    {"Sid": "HoldersLinks", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:Query"],
++     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
+     {"Sid": "AskOrigin", "Effect": "Allow", "Action": ["lambda:InvokeFunction"],
+      "Resource": "arn:aws:lambda:us-east-1:000000000000:function:mv-deliver"}
+   ]
+diff --git a/iam/mv-probe-role.json b/iam/mv-probe-role.json
+index db43491..899c697 100644
+--- a/iam/mv-probe-role.json
++++ b/iam/mv-probe-role.json
+@@ -7,8 +7,15 @@
+     {"Sid": "Catalog", "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
++    {"Sid": "ContentIndex", "Effect": "Allow",
++     "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
++     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/content_index"},
+     {"Sid": "ReadUploads", "Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
++    {"Sid": "DropDuplicateUploads", "Effect": "Allow", "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
++     "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
++    {"Sid": "ListVersions", "Effect": "Allow", "Action": ["s3:ListBucketVersions"],
++     "Resource": "arn:aws:s3:::mv-ingest"},
+     {"Sid": "ContentKey", "Effect": "Allow", "Action": ["kms:Decrypt"],
+      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*", "Condition": {"ForAnyValue:StringEquals": {"kms:ResourceAliases": "alias/mv-content"}}},
+     {"Sid": "TenantKeys", "Effect": "Allow", "Action": ["kms:Decrypt"],
+diff --git a/services/analyze/source.py b/services/analyze/source.py
+index 625a317..337b9a4 100644
+--- a/services/analyze/source.py
++++ b/services/analyze/source.py
+@@ -16,7 +16,7 @@ from __future__ import annotations
+ 
+ from botocore.exceptions import ClientError
+ 
+-from common import aws, config, container
++from common import assets, aws, config, container
+ 
+ # Bytes of payload read after the header.
+ SAMPLE_BYTES = 1024 * 1024
+@@ -61,6 +61,8 @@ def fingerprint(record: dict) -> str | None:
+ def read(record: dict, sample_bytes: int = SAMPLE_BYTES) -> Sample:
+     """The header and payload sample of the record's original. Raises Unavailable."""
+     key = record.get("original_key")
++    if not key and record.get("linked_to"):     # a link's original is its holder's (ADR 0012)
++        key = (assets.get(record["tenant_id"], record["linked_to"]) or {}).get("original_key")
+     if not key:
+         raise Unavailable("no_original", "the asset's record names no original")
+     try:
+diff --git a/services/deliver/handler.py b/services/deliver/handler.py
+index 08f56ad..0f3ee07 100644
+--- a/services/deliver/handler.py
++++ b/services/deliver/handler.py
+@@ -23,19 +23,31 @@ def _link(bucket: str, key: str, content_type: str | None) -> str:
+     return aws.s3().generate_presigned_url("get_object", Params=params, ExpiresIn=config.LINK_TTL_SEC)
+ 
+ 
++def _holder(asset: dict) -> dict:
++    """The record that points at the asset's files: the asset itself, or for a link the asset it
++    links to (a link has no files of its own)."""
++    if not asset.get("linked_to"):
++        return asset
++    holder = assets.get(asset["tenant_id"], asset["linked_to"])
++    if holder is None or holder["state"] not in DELIVERABLE or holder.get("linked_to"):
++        raise http.ApiError(409, "not_ready", "the shared content is not available")
++    return holder
++
++
+ def _target(asset: dict, kind: str) -> tuple[str, str, str | None]:
+     """(bucket, key, content type) of the file to serve. Keys are read from the record, never
+     rebuilt: the record is the only place that knows where an asset's files are."""
++    files = _holder(asset)
+     if kind == keys.ORIGINAL:
+-        if not asset.get("original_key"):
++        if not files.get("original_key"):
+             raise http.ApiError(404, "rendition_not_found", "the asset has no original")
+-        return config.INGEST_BUCKET, asset["original_key"], asset.get("content_type")
++        return config.INGEST_BUCKET, files["original_key"], asset.get("content_type")
+     if kind in profiles.retired():
+         raise http.ApiError(410, "gone", f"{kind} renditions are no longer available")
+     profile = profiles.get(kind)
+     if profile is None:
+         raise http.ApiError(404, "unknown_kind", f"no rendition kind {kind}")
+-    key = asset.get(profile["catalog_field"])
++    key = files.get(profile["catalog_field"])
+     if not key:
+         raise http.ApiError(404, "rendition_not_found", f"the asset has no {kind}")
+     return profile.get("bucket") or config.RENDITIONS_BUCKET, key, profile["content_type"]
+diff --git a/services/edge/purge.py b/services/edge/purge.py
+index 211e7de..004dbaf 100644
+--- a/services/edge/purge.py
++++ b/services/edge/purge.py
+@@ -19,13 +19,26 @@ with a change to the record (docs/adr/0017-edge-cache.md).
+ 
+ from __future__ import annotations
+ 
+-from common import asset_changes, edge_cache
++from common import asset_changes, assets, edge_cache
++
++
++def with_links(tenant_id: str, asset_ids) -> list[str]:
++    """The assets named, and the links to any of them that holds content for others (`ref_count`):
++    a link is served its holder's files (ADR 0012), so what changes the holder's answers changes
++    the link's."""
++    named = set(asset_ids)
++    holders = {asset_id for asset_id in named if ((assets.get(tenant_id, asset_id) or {}).get("ref_count") or 0) > 0}
++    if holders:
++        named |= {record["asset_id"] for record in assets.list_for_tenant(tenant_id)
++                  if record.get("linked_to") in holders}
++    return sorted(named)
+ 
+ 
+ def act(tenant_id: str, changes: list) -> dict:
+-    """Purge every asset of one tenant that the batch names."""
++    """Purge every asset of one tenant that the batch names, with the links to the holders among them."""
+     events = sorted({change.event for change in changes})
+-    done = edge_cache.purge_assets(tenant_id, asset_changes.asset_ids(changes), f"catalog change ({', '.join(events)})")
++    done = edge_cache.purge_assets(tenant_id, with_links(tenant_id, asset_changes.asset_ids(changes)),
++                                   f"catalog change ({', '.join(events)})")
+     return {"fenced": done["fenced"], "deleted": done["deleted"]}
+ 
+ 
+diff --git a/services/export/selection.py b/services/export/selection.py
+index 0b98789..91101f2 100644
+--- a/services/export/selection.py
++++ b/services/export/selection.py
+@@ -42,12 +42,21 @@ def exported(record: dict) -> dict:
+     return {name: record[name] for name in views.PUBLIC + EXTRA if record.get(name) is not None}
+ 
+ 
++def holder(record: dict) -> dict:
++    """The record that names the asset's files: its own, or a link's holder's (ADR 0012). A file two
++    records name is copied once per page (tasks.copy)."""
++    if not record.get("linked_to"):
++        return record
++    return assets.get(record["tenant_id"], record["linked_to"]) or record
++
++
+ def files(record: dict) -> list[File]:
+     found = []
+-    if record.get("original_key"):
+-        found.append(File(keys.ORIGINAL, record["original_key"], record.get("content_type")))
++    named = holder(record)
++    if named.get("original_key"):
++        found.append(File(keys.ORIGINAL, named["original_key"], record.get("content_type")))
+     for kind, profile in sorted(profiles.load_all().items()):
+-        key = record.get(profile["catalog_field"])
++        key = named.get(profile["catalog_field"])
+         if key:
+             found.append(File(kind, key, profile["content_type"]))
+     return found
+diff --git a/services/ops/rerender.py b/services/ops/rerender.py
+index b0cd1a6..8dc9d28 100644
+--- a/services/ops/rerender.py
++++ b/services/ops/rerender.py
+@@ -14,6 +14,8 @@ def run(event: dict) -> dict:
+     asset = assets.find(event["asset_id"])
+     if asset is None:
+         raise LookupError(f"no asset {event['asset_id']}")
++    if asset.get("linked_to"):
++        raise ValueError(f"{asset['asset_id']} shares the renditions of {asset['linked_to']}; rerender that asset")
+     wanted = profiles.applicable(asset["media_type"])
+     name = sfn.execution_name(asset)
+     kind = event.get("kind")
+diff --git a/services/portal/files.py b/services/portal/files.py
+index 3d29208..9c715d7 100644
+--- a/services/portal/files.py
++++ b/services/portal/files.py
+@@ -19,12 +19,13 @@ fields of the kinds in service; anything this module reads from a record must be
+ 
+ from __future__ import annotations
+ 
+-from common import keys
++from common import assets, keys
+ 
+ import registry
+ 
+ # Record attributes read here besides the kinds' catalog fields.
+-ATTRIBUTES = ("asset_id", "original_key", "original_name", "content_type", "size_bytes", "rendition_sizes")
++ATTRIBUTES = ("tenant_id", "asset_id", "original_key", "original_name", "content_type", "size_bytes",
++              "rendition_sizes", "linked_to")
+ 
+ # States in which the delivery API hands out links (services/deliver/handler.py).
+ DELIVERABLE = ("ready", "partial")
+@@ -47,19 +48,30 @@ def _entry(record: dict, kind: str, role: str, content_type, size, filename) ->
+     return entry
+ 
+ 
++def holder(record: dict) -> dict:
++    """The record that names the asset's files: the asset's own, or for a link (`linked_to`,
++    docs/adr/0012-content-dedupe.md) the record of the asset that holds the content. A link has no
++    files of its own; it is listed with its holder's, under its own id."""
++    if not record.get("linked_to"):
++        return record
++    return assets.get(record["tenant_id"], record["linked_to"]) or record
++
++
+ def original(record: dict) -> dict | None:
+-    if not record.get("original_key"):
++    files = holder(record)
++    if not files.get("original_key"):
+         return None
+-    return _entry(record, ORIGINAL, "original", record.get("content_type"), record.get("size_bytes"),
++    return _entry(record, ORIGINAL, "original", record.get("content_type"), files.get("size_bytes"),
+                   record.get("original_name"))
+ 
+ 
+ def renditions(record: dict) -> list[dict]:
+     """The asset's renditions, one entry per kind in service that the record names, in kind order."""
+-    sizes = record.get("rendition_sizes") or {}
++    files = holder(record)
++    sizes = files.get("rendition_sizes") or {}
+     found = []
+     for kind, profile in sorted(registry.kinds().items()):
+-        if not record.get(profile["catalog_field"]):
++        if not files.get(profile["catalog_field"]):
+             continue
+         found.append(_entry(record, kind, "rendition", profile.get("content_type"), sizes.get(kind),
+                             profile.get("filename")))
+diff --git a/services/presign/handler.py b/services/presign/handler.py
+index 019cdf6..7f1a43b 100644
+--- a/services/presign/handler.py
++++ b/services/presign/handler.py
+@@ -84,12 +84,16 @@ def complete_multipart(event: dict) -> dict:
+ 
+ def list_assets(event: dict) -> dict:
+     tenant = _tenant(event)
+-    return http.respond(200, {"assets": [views.summary(a) for a in assets.list_for_tenant(tenant["tenant_id"])]})
++    listed = assets.list_for_tenant(tenant["tenant_id"])
++    by_id = {a["asset_id"]: a for a in listed}
++    return http.respond(200, {"assets": [views.summary(a, by_id.get(a.get("linked_to"))) for a in listed]})
+ 
+ 
+ def get_asset(event: dict) -> dict:
+     tenant = _tenant(event)
+-    return http.respond(200, views.summary(_asset(event, tenant)))
++    asset = _asset(event, tenant)
++    holder = assets.get(asset["tenant_id"], asset["linked_to"]) if asset.get("linked_to") else None
++    return http.respond(200, views.summary(asset, holder))
+ 
+ 
+ ROUTES = {
+diff --git a/services/probe/handler.py b/services/probe/handler.py
+index 2500c58..5c6484b 100644
+--- a/services/probe/handler.py
++++ b/services/probe/handler.py
+@@ -7,6 +7,9 @@ that apply. A message that cannot be processed is reported back to the queue on
+ 
+ Events arrive at least once. An event for an asset that already left `uploaded` is old news and
+ changes nothing.
++
++An upload whose content the tenant already has is not rendered again: it becomes a link to the
++asset that holds the content (common/content.py) and its own copy of the bytes is removed.
+ """
+ 
+ from __future__ import annotations
+@@ -14,7 +17,7 @@ from __future__ import annotations
+ import json
+ 
+ import inspect_media
+-from common import assets, aws, config, container, drills, keys, profiles, sfn
++from common import assets, aws, config, container, content, drills, keys, profiles, sfn, storage
+ 
+ # single-part uploads and assembled multipart uploads announce themselves differently
+ UPLOAD_EVENTS = ("ObjectCreated:Put", "ObjectCreated:Post", "ObjectCreated:CompleteMultipartUpload")
+@@ -28,6 +31,34 @@ def _leading(key: str, head: dict) -> bytes:
+     return response["Body"].read()
+ 
+ 
++def link(asset: dict, holder_id: str) -> bool:
++    """Make `asset` a link to the tenant's holder of the same content. False when there is
++    nothing to link to (the caller then renders the asset itself)."""
++    tenant_id = asset["tenant_id"]
++    for _ in range(3):
++        holder = assets.get(tenant_id, holder_id)
++        if holder is None or holder["state"] not in assets.SHAREABLE or holder.get("linked_to"):
++            # the index names an asset that no longer holds the content: take the entry over
++            if content.reassign(tenant_id, asset["sha256"], holder_id, asset["asset_id"]):
++                return False
++            holder_id = content.holder(tenant_id, asset["sha256"]) or asset["asset_id"]
++            if holder_id == asset["asset_id"]:
++                return False
++            continue
++        try:
++            assets.transition(asset, "ready", {"linked_to": holder_id, "rendered_at": assets.now()},
++                              remove=("original_key",),
++                              also=[assets.ref_count_change(tenant_id, holder_id, 1)])
++        except assets.Conflict:
++            current = assets.get(tenant_id, asset["asset_id"])
++            if current is None or current["state"] != "probed":
++                return True     # somebody else finished this asset
++            continue
++        storage.remove_all_versions(config.INGEST_BUCKET, asset["original_key"])
++        return True
++    return False
++
++
+ def process(record: dict) -> str:
+     """Handle one storage event record. Returns what was done, for the log."""
+     if record.get("eventName") not in UPLOAD_EVENTS:
+@@ -47,11 +78,13 @@ def process(record: dict) -> str:
+ 
+     head = aws.s3().head_object(Bucket=config.INGEST_BUCKET, Key=key)
+     finding = inspect_media.inspect(head, _leading(key, head))
++    digest = None if finding["problem"] else content.sha256_of(config.INGEST_BUCKET, key)
+     drills.probe_hold(drills.tags(config.INGEST_BUCKET, key))
+ 
+     changes = {"original_key": key, "content_type": finding["content_type"], "media_type": finding["media_type"],
+                "size_bytes": finding["size_bytes"], "duration_ms": finding["duration_ms"],
+-               "frame_width": finding["width"], "frame_height": finding["height"], "probed_at": assets.now()}
++               "frame_width": finding["width"], "frame_height": finding["height"], "sha256": digest,
++               "probed_at": assets.now()}
+     try:
+         asset = assets.transition(asset, "probed", {k: v for k, v in changes.items() if v is not None})
+     except assets.Conflict:
+@@ -60,6 +93,10 @@ def process(record: dict) -> str:
+         assets.transition(asset, "failed", {"failure_reason": finding["problem"]})
+         return f"failed: {finding['problem']}"
+ 
++    holder_id = content.claim(asset["tenant_id"], digest, asset["asset_id"])
++    if holder_id != asset["asset_id"] and link(asset, holder_id):
++        return f"linked to {holder_id}"
++
+     wanted = profiles.applicable(asset["media_type"])
+     asset = assets.transition(asset, "rendering")
+     sfn.start_render(asset, wanted)
+diff --git a/services/shares/rules.py b/services/shares/rules.py
+index 1aed834..beb4456 100644
+--- a/services/shares/rules.py
++++ b/services/shares/rules.py
+@@ -95,9 +95,12 @@ def offered_files(share: dict, record: dict) -> list[dict]:
+     first. Read from the record and the profiles, as the portal reads them."""
+     declared = profiles.load_all()
+     files = []
+-    if offers(share, keys.ORIGINAL) and record.get("original_key"):
++    named = record
++    if record.get("linked_to"):     # a link's files are its holder's (ADR 0012)
++        named = assets.get(record["tenant_id"], record["linked_to"]) or record
++    if offers(share, keys.ORIGINAL) and named.get("original_key"):
+         files.append({"kind": keys.ORIGINAL, "content_type": record.get("content_type")})
+     for kind, profile in sorted(declared.items()):
+-        if offers(share, kind) and record.get(profile["catalog_field"]):
++        if offers(share, kind) and named.get(profile["catalog_field"]):
+             files.append({"kind": kind, "content_type": profile["content_type"]})
+     return files
+diff --git a/services/webhooks/events.py b/services/webhooks/events.py
+index fcf960e..2d07a69 100644
+--- a/services/webhooks/events.py
++++ b/services/webhooks/events.py
+@@ -37,7 +37,9 @@ def text(payload: dict) -> str:
+ 
+ 
+ def asset_view(record: dict) -> dict:
+-    return views.summary(record)
++    """What the APIs show of the asset; a link is shown with its holder's renditions (ADR 0012)."""
++    holder = assets.get(record["tenant_id"], record["linked_to"]) if record.get("linked_to") else None
++    return views.summary(record, holder)
+ 
+ 
+ def build(kind: str, tenant_id: str, record: dict | None, *, asset_id: str, at_ms: int | None = None) -> dict:
+diff --git a/tests/edge/test_component.py b/tests/edge/test_component.py
+index 24cc234..d96816a 100644
+--- a/tests/edge/test_component.py
++++ b/tests/edge/test_component.py
+@@ -83,7 +83,9 @@ class Role(unittest.TestCase):
+     def test_the_edge_may_ask_the_delivery_function_and_nothing_else(self):
+         self.assertEqual(self.granted["function:mv-deliver"], {"lambda:InvokeFunction"})
+         self.assertEqual(set(self.granted), {"table/edge_cache", "table/edge_cache/index/by-kind",
+-                                             "table/assets/stream/*", "function:mv-deliver"})
++                                             "table/assets/stream/*", "table/assets", "function:mv-deliver"})
++        # catalog records are read only to find a holder's links (purge.with_links), never written
++        self.assertEqual(self.granted["table/assets"], {"dynamodb:GetItem", "dynamodb:Query"})
+ 
+     def test_no_storage_and_no_keys(self):
+         everything = set().union(*self.granted.values())
+@@ -102,9 +104,11 @@ class Sources(unittest.TestCase):
+         self.assertEqual(found, [])
+ 
+     def test_the_edge_reads_no_catalog_record(self):
++        """Only the purge reads records, and only to find the links of a holder (ADR 0017)."""
+         for path in SERVICE.glob("*.py"):
+             source = path.read_text()
+-            self.assertNotIn("assets.get", source, path.name)
++            if path.name != "purge.py":
++                self.assertNotIn("assets.get", source, path.name)
+             self.assertNotIn("profiles", source, path.name)
+ 
+     def test_the_runbook_lists_every_action_and_the_policy(self):

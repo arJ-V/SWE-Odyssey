@@ -1,0 +1,363 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a9dbef8..97f02bc 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,10 @@
+ # Changelog
+ 
++## 2026-03-02
++- Incident: tenant-isolation v4 named a scope the catalog does not have; the gateway could not
++  compile it and ran with an empty tenant layer. tenant-isolation v5 fixes the scope, and a bundle
++  version the gateway cannot compile now never replaces the one it enforces (ADR 0003, "Reloads").
++
+ ## 2026-03-01
+ - tenant-isolation v4: tenants export their own invoices with the export scope (FIN-212).
+ 
+diff --git a/crates/gk-gateway/src/admin.rs b/crates/gk-gateway/src/admin.rs
+index 394b204..4381c7c 100644
+--- a/crates/gk-gateway/src/admin.rs
++++ b/crates/gk-gateway/src/admin.rs
+@@ -31,14 +31,15 @@ pub async fn reload(h: HeaderMap) -> Response {
+     }
+ }
+ 
+-/// `GET /admin/snapshot`: the generation, each policy bundle's version and the limiter instances.
++/// `GET /admin/snapshot`: the generation, each policy bundle's active `version` and the version the
++/// gateway enforces (`enforced`, null when none can be), and the limiter instances.
+ pub async fn snapshot(h: HeaderMap) -> Response {
+     if let Err(e) = authorized(&h) {
+         return e.into_response();
+     }
+     let snap = snapshot::current();
+     let policy = snap.part::<CompiledPolicy>("policy").unwrap_or_default();
+-    let bundles: Vec<_> = policy.bundles().map(|b| json!({ "layer": b.layer, "name": b.name, "version": b.version })).collect();
++    let bundles: Vec<_> = policy.states.iter().map(|b| json!({ "layer": b.layer, "name": b.name, "version": b.version, "enforced": b.enforced })).collect();
+     let limiters: Vec<_> = snap
+         .part::<Limiters>("limits")
+         .map(|l| l.instances.iter().map(|i| json!({ "name": i.limiter.name(), "kind": i.limiter.kind() })).collect())
+diff --git a/crates/gk-gateway/src/layers/policy.rs b/crates/gk-gateway/src/layers/policy.rs
+index 496421d..d1782b7 100644
+--- a/crates/gk-gateway/src/layers/policy.rs
++++ b/crates/gk-gateway/src/layers/policy.rs
+@@ -36,7 +36,7 @@ slot!(PolicyLayer, PolicySlot, |req, inner| {
+         &PolicyRequest { principal: &principal, method: &method, path: &path, route_id: route.id(), resource_tenant: &resource_tenant },
+     );
+     let decided_by = match &decision {
+-        Decision::Allow { bundle, .. } | Decision::Deny { bundle, .. } => Some(bundle.clone()),
++        Decision::Allow { bundle, .. } | Decision::Deny { bundle, .. } | Decision::Unavailable { bundle, .. } => Some(bundle.clone()),
+         Decision::NoDecision => None,
+     };
+     if let Some(entry) = req.extensions().get::<AccessEntry>() {
+@@ -45,6 +45,9 @@ slot!(PolicyLayer, PolicySlot, |req, inner| {
+     let (layer, why) = match decision {
+         Decision::Allow { .. } => return inner.call(req).await,
+         Decision::Deny { layer, rule, .. } => (layer, format!("denied by {}", rule)),
++        Decision::Unavailable { layer, bundle } => {
++            return Ok(AppError::new("policy_unavailable", "policy").detail(format!("{} layer: {} has no version to enforce", layer, bundle)).into_response());
++        }
+         Decision::NoDecision => ("none", "no layer decided".to_string()),
+     };
+     if let Some(c) = metrics::counter("gk_policy_denials_total", &[("layer", layer)]) {
+diff --git a/crates/gk-gateway/src/listen.rs b/crates/gk-gateway/src/listen.rs
+index 97b14b8..070fdec 100644
+--- a/crates/gk-gateway/src/listen.rs
++++ b/crates/gk-gateway/src/listen.rs
+@@ -17,7 +17,8 @@ pub async fn rebuild() -> Result<u64, String> {
+     let previous = snapshot::current();
+     let mut snap = Snapshot::from_rows(previous.generation + 1, rows);
+     gk_core::metrics::declare_all(&snap.rows.metrics);
+-    let policy = reload::rebuild(&snap);
++    let prev_policy = previous.part::<reload::CompiledPolicy>("policy");
++    let policy = reload::rebuild(&snap, prev_policy.as_deref());
+     let prev_limits = previous.part::<Limiters>("limits");
+     let lim = limits::rebuild(&snap.rows.limits, prev_limits.as_deref());
+     snap.parts.insert("policy", Arc::new(policy));
+diff --git a/crates/gk-policy/src/compile.rs b/crates/gk-policy/src/compile.rs
+index 82414fb..f5f45a3 100644
+--- a/crates/gk-policy/src/compile.rs
++++ b/crates/gk-policy/src/compile.rs
+@@ -24,12 +24,21 @@ pub struct CompiledBundle {
+     pub version: i32,
+     pub routes: Vec<String>,
+     pub rules: Vec<CompiledRule>,
++    /// No version of this bundle could be compiled: the layer it governs cannot decide.
++    pub unavailable: bool,
+ }
+ 
+ impl CompiledBundle {
+     /// A bundle that decides nothing.
+     pub fn empty(layer: &str, name: &str, version: i32) -> CompiledBundle {
+-        CompiledBundle { layer: layer.to_string(), name: name.to_string(), version, routes: Vec::new(), rules: Vec::new() }
++        CompiledBundle { layer: layer.to_string(), name: name.to_string(), version, routes: Vec::new(), rules: Vec::new(), unavailable: false }
++    }
++
++    /// A bundle with no version the gateway can enforce. A route bundle keeps the routes its source
++    /// names (when it parses), so it makes only those routes unavailable.
++    pub fn unavailable(layer: &str, name: &str, version: i32, source: &str) -> CompiledBundle {
++        let routes = dsl::parse(source).map(|b| b.routes).unwrap_or_default();
++        CompiledBundle { layer: layer.to_string(), name: name.to_string(), version, routes, rules: Vec::new(), unavailable: true }
+     }
+ }
+ 
+@@ -85,5 +94,5 @@ pub fn compile(b: &Bundle, snap: &Snapshot) -> Result<CompiledBundle, String> {
+             }
+         }
+     }
+-    Ok(CompiledBundle { layer: b.layer.clone(), name: b.name.clone(), version: b.version, routes: b.routes.clone(), rules })
++    Ok(CompiledBundle { layer: b.layer.clone(), name: b.name.clone(), version: b.version, routes: b.routes.clone(), rules, unavailable: false })
+ }
+diff --git a/crates/gk-policy/src/engine.rs b/crates/gk-policy/src/engine.rs
+index 27dc5ac..83dad2f 100644
+--- a/crates/gk-policy/src/engine.rs
++++ b/crates/gk-policy/src/engine.rs
+@@ -3,6 +3,8 @@
+ //! with no matching rule passes the request on. No decision anywhere is a deny. Route-layer
+ //! bundles apply only to the routes they list. A decision names the bundle that made it
+ //! (`<layer>/<name>@<version>`, what access records keep) and the rule (`<layer>/<name>:<id>`).
++//! A request that any bundle with no version the gateway can enforce applies to is not evaluated
++//! at all (`Unavailable`): policy that cannot be enforced decides nothing, in either direction.
+ use crate::compile::CompiledBundle;
+ use crate::conditions::{action_matches, principal_matches, resource_matches, tenant_matches};
+ use gk_auth::Principal;
+@@ -11,6 +13,8 @@ use gk_auth::Principal;
+ pub enum Decision {
+     Allow { layer: &'static str, bundle: String, rule: String },
+     Deny { layer: &'static str, bundle: String, rule: String },
++    /// A bundle of this layer has no version the gateway can enforce.
++    Unavailable { layer: &'static str, bundle: String },
+     NoDecision,
+ }
+ 
+@@ -28,11 +32,17 @@ pub fn evaluate(layers: &[(&'static str, Vec<CompiledBundle>)], req: &Request<'_
+     let kind = req.principal.kind();
+     let label = req.principal.label();
+     let own = req.principal.tenant();
++    let applies = |layer: &str, b: &CompiledBundle| layer != "route" || b.routes.iter().any(|r| r == req.route_id);
++    for (layer, bundles) in layers {
++        if let Some(b) = bundles.iter().find(|b| b.unavailable && applies(layer, b)) {
++            return Decision::Unavailable { layer, bundle: format!("{}/{}", b.layer, b.name) };
++        }
++    }
+     for (layer, bundles) in layers {
+         let mut allow = None;
+         let mut deny = None;
+         for b in bundles {
+-            if *layer == "route" && !b.routes.iter().any(|r| r == req.route_id) {
++            if !applies(layer, b) {
+                 continue;
+             }
+             for r in &b.rules {
+@@ -58,6 +68,9 @@ pub fn evaluate(layers: &[(&'static str, Vec<CompiledBundle>)], req: &Request<'_
+         if let Some((bundle, rule)) = allow {
+             return Decision::Allow { layer, bundle, rule };
+         }
++        // A layer that decides nothing must not let a later layer open what it should have
++        // guarded (the v4 incident): no decision in a layer is a deny.
++        return Decision::Deny { layer, bundle: format!("{}/(empty layer)", layer), rule: "no rule matched".into() };
+     }
+     Decision::NoDecision
+ }
+diff --git a/crates/gk-policy/src/reload.rs b/crates/gk-policy/src/reload.rs
+index 481f8f0..9d5001c 100644
+--- a/crates/gk-policy/src/reload.rs
++++ b/crates/gk-policy/src/reload.rs
+@@ -1,31 +1,70 @@
+ //! Compiled policy for a new snapshot: every active bundle version, compiled against the running
+ //! system (compile.rs), grouped by layer in evaluation order.
++//!
++//! A bundle version the gateway cannot compile is never enforced (ADR 0003, "Reloads"): the bundle
++//! keeps the version the previous snapshot enforced, and the failure is counted in
++//! `gk_policy_reload_failures_total{layer, bundle}`. With no version to keep (at start-up), the
++//! bundle is unavailable: the layers it governs answer `policy_unavailable`.
+ use crate::compile::{compile, CompiledBundle};
+ use crate::dsl;
+ use crate::layers::{layer_name, ORDER};
++use gk_core::metrics;
+ use gk_core::snapshot::Snapshot;
+ 
++/// One bundle of the snapshot: the version the database made active, and the version enforced
++/// (None: none could be compiled, the bundle is unavailable).
++#[derive(Debug, Clone)]
++pub struct BundleState {
++    pub layer: String,
++    pub name: String,
++    pub version: i32,
++    pub enforced: Option<i32>,
++}
++
+ #[derive(Debug, Clone, Default)]
+ pub struct CompiledPolicy {
+     pub layers: Vec<(&'static str, Vec<CompiledBundle>)>,
++    pub states: Vec<BundleState>,
+ }
+ 
+ impl CompiledPolicy {
+     pub fn bundles(&self) -> impl Iterator<Item = &CompiledBundle> {
+         self.layers.iter().flat_map(|(_, b)| b.iter())
+     }
++
++    fn enforced(&self, layer: &str, name: &str) -> Option<&CompiledBundle> {
++        self.bundles().find(|b| b.layer == layer && b.name == name && !b.unavailable)
++    }
+ }
+ 
+-pub fn rebuild(snap: &Snapshot) -> CompiledPolicy {
++pub fn rebuild(snap: &Snapshot, previous: Option<&CompiledPolicy>) -> CompiledPolicy {
+     let mut out = CompiledPolicy::default();
+     for layer in ORDER {
+         let mut bundles = Vec::new();
+         for row in snap.rows.bundles.iter().filter(|b| b.active && b.layer == layer) {
+             match dsl::parse(&row.source).and_then(|b| compile(&b, snap)) {
+-                Ok(c) => bundles.push(c),
++                Ok(c) => {
++                    out.states.push(BundleState { layer: row.layer.clone(), name: row.name.clone(), version: row.version, enforced: Some(c.version) });
++                    bundles.push(c);
++                }
+                 Err(e) => {
+                     eprintln!("policy: {}", e);
+-                    bundles.push(CompiledBundle::empty(&row.layer, &row.name, row.version));
++                    if let Some(c) = metrics::counter("gk_policy_reload_failures_total", &[("layer", &row.layer), ("bundle", &row.name)]) {
++                        c.inc();
++                    }
++                    let kept = previous.and_then(|p| p.enforced(&row.layer, &row.name)).cloned();
++                    match kept {
++                        Some(c) => {
++                            eprintln!("policy: {}/{}: keeps enforcing v{}", row.layer, row.name, c.version);
++                            out.states.push(BundleState { layer: row.layer.clone(), name: row.name.clone(), version: row.version, enforced: Some(c.version) });
++                            bundles.push(c);
++                        }
++                        None => {
++                            eprintln!("policy: {}/{}: no version to enforce; unavailable", row.layer, row.name);
++                            out.states.push(BundleState { layer: row.layer.clone(), name: row.name.clone(), version: row.version, enforced: None });
++                            bundles.push(CompiledBundle::unavailable(&row.layer, &row.name, row.version, &row.source));
++                        }
++                    }
+                 }
+             }
+         }
+diff --git a/crates/gk-policy/tests/engine.rs b/crates/gk-policy/tests/engine.rs
+index 4197d50..28f55e5 100644
+--- a/crates/gk-policy/tests/engine.rs
++++ b/crates/gk-policy/tests/engine.rs
+@@ -29,7 +29,7 @@ fn rule(id: &str, allow: bool, scopes: &[&str], tenants: &[&str], resources: &[&
+ }
+ 
+ fn bundle(layer: &str, routes: &[&str], rules: Vec<CompiledRule>) -> CompiledBundle {
+-    CompiledBundle { layer: layer.into(), name: "test".into(), version: 1, routes: routes.iter().map(|s| s.to_string()).collect(), rules }
++    CompiledBundle { layer: layer.into(), name: "test".into(), version: 1, routes: routes.iter().map(|s| s.to_string()).collect(), rules, unavailable: false }
+ }
+ 
+ fn request<'a>(p: &'a Principal, path: &'a str, resource_tenant: &'a str) -> Request<'a> {
+@@ -71,3 +71,15 @@ fn route_bundles_apply_to_their_routes_only() {
+     let p = token("t-acme", &[]);
+     assert_eq!(evaluate(&layers, &request(&p, "/t/t-acme/orders/1", "t-acme")), Decision::NoDecision);
+ }
++
++#[test]
++fn an_unavailable_bundle_stops_evaluation_in_its_layer() {
++    let mut broken = bundle("tenant", &[], vec![]);
++    broken.unavailable = true;
++    let layers = vec![
++        ("tenant", vec![broken]),
++        ("route", vec![bundle("route", &["orders"], vec![rule("read", true, &[], &["*"], &["/t/*/orders/**"])])]),
++    ];
++    let p = token("t-acme", &[]);
++    assert!(matches!(evaluate(&layers, &request(&p, "/t/t-acme/orders/1", "t-acme")), Decision::Unavailable { .. }));
++}
+diff --git a/docs/adr/0003-policy-layers-and-bundles.md b/docs/adr/0003-policy-layers-and-bundles.md
+index 1b0fb94..4936d16 100644
+--- a/docs/adr/0003-policy-layers-and-bundles.md
++++ b/docs/adr/0003-policy-layers-and-bundles.md
+@@ -53,6 +53,16 @@ version of each bundle.
+ The linter cannot know the system; only the gateway can. A bundle can pass the first check and
+ fail the second.
+ 
++## Reloads (amended 2026-03)
++
++A version the gateway cannot compile is never enforced, and it never loosens anything: the gateway
++keeps enforcing the last version of that bundle it did compile, while every other bundle of the
++same deploy takes effect. Each such failure is counted in `gk_policy_reload_failures_total`
++(labels `layer`, `bundle`), and `GET /admin/snapshot` shows, beside each bundle's active `version`,
++the version it enforces (`enforced`). A gateway that starts while a bundle's active version cannot
++be compiled has nothing to keep: every request that bundle governs is answered 503
++`policy_unavailable` until a version it can compile is deployed.
++
+ Why first-applicable across layers and deny-overrides inside them: the platform's own needs must
+ not depend on every tenant rule anticipating them, and inside one layer a deny is always the
+ careful reading.
+diff --git a/errors/taxonomy.toml b/errors/taxonomy.toml
+index ca15aca..5e9e139 100644
+--- a/errors/taxonomy.toml
++++ b/errors/taxonomy.toml
+@@ -66,6 +66,10 @@ message = "The credential lacks the scope this route needs."
+ status = 403
+ message = "Access denied by policy."
+ 
++[policy_unavailable]
++status = 503
++message = "Policy for this route cannot be enforced; try again later."
++
+ [tenant_unknown]
+ status = 403
+ message = "The credential's tenant is not known."
+diff --git a/gateway/metrics.toml b/gateway/metrics.toml
+index 13eda91..3c16dd9 100644
+--- a/gateway/metrics.toml
++++ b/gateway/metrics.toml
+@@ -25,6 +25,12 @@ kind = "counter"
+ labels = ["layer"]
+ help = "Requests denied by policy, by the layer that decided (none: no layer decided)."
+ 
++[[metric]]
++name = "gk_policy_reload_failures_total"
++kind = "counter"
++labels = ["layer", "bundle"]
++help = "Snapshot rebuilds in which a policy bundle's active version could not be compiled."
++
+ [[metric]]
+ name = "gk_basic_auth_total"
+ kind = "counter"
+diff --git a/policies/bundles.lock b/policies/bundles.lock
+index e16fc1d..61a5b18 100644
+--- a/policies/bundles.lock
++++ b/policies/bundles.lock
+@@ -7,6 +7,7 @@
+ "tenant/partners.v1" = "49b1da14ef00a1b64a563ea94a13228e17a12f4dacf769bc086ab6a2d9ea2c60"
+ "tenant/tenant-isolation.v3" = "a1701b7553755297bf1ada5d3aab414bd3c030cb19e17d2d16c25e30411e91cd"
+ "tenant/tenant-isolation.v4" = "9e4848136cdcd7d7a503d604be406519b97642f846dd22a0c6fb63d55952fd63"
++"tenant/tenant-isolation.v5" = "c63ccf09116d4ef4afd8bce6a7341ad1412ba70df6f06c48e6f0a77607ef57ce"
+ "route/admin.v1" = "00ad3bb6d2caa00076306949a306d95714f70d47baa9afd31cc98fefb00b78f3"
+ "route/bulk.v1" = "28f95baff86cc1b07479c68eb3286d7d0391866ad3b8e3e2d13c78982510fa7b"
+ "route/files.v1" = "8f3536f230679946a1a1d485facf23cc51f0e51e5d220f86790886939f1aeda9"
+diff --git a/policies/tenant/tenant-isolation.v5.toml b/policies/tenant/tenant-isolation.v5.toml
+new file mode 100644
+index 0000000..af3bdf7
+--- /dev/null
++++ b/policies/tenant/tenant-isolation.v5.toml
+@@ -0,0 +1,26 @@
++# Tenant isolation (ADR 0002, ADR 0003): a credential of one tenant never reaches another
++# tenant's data. Own-tenant requests are left to the route layer.
++# v5 (2026-03-02): v4's own-invoice exports with the scope the catalog has (invoices:export); v4
++# named a scope that does not exist, and the gateway could not enforce it.
++layer = "tenant"
++name = "tenant-isolation"
++version = 5
++supersedes = 4
++description = "Credentials stay inside their tenant; own invoice exports."
++
++[[rule]]
++id = "deny-other-tenants"
++effect = "deny"
++principals = ["token:*", "key:*"]
++tenants = ["$other"]
++actions = ["*"]
++resources = ["/t/*/**"]
++
++[[rule]]
++id = "allow-own-exports"
++effect = "allow"
++principals = ["token:*", "key:*"]
++scopes = ["invoices:export"]
++tenants = ["$own"]
++actions = ["GET"]
++resources = ["/t/*/invoices/export/**"]

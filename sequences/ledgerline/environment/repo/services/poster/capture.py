@@ -1,9 +1,9 @@
-"""The capture handler: money from the processor to the merchant, less our fee."""
+"""The capture handler: money from the processor to the merchant, less the fee its terms set."""
 
 from __future__ import annotations
 
 from errors import Rejected
-from common import accounts, events, fees, ledger_read, ledger_write, posting_rules, settings
+from common import accounts, events, fees, ledger_read, ledger_write, posting_rules, settings, terms
 
 
 def entries_for(request: dict, legs: list[dict]) -> list[dict]:
@@ -23,8 +23,10 @@ def entries_for(request: dict, legs: list[dict]) -> list[dict]:
             "client_ref": request["client_ref"],
             "posted_at": request["accepted_at"],
         }
-        if request.get("payer_ref"):
+        if request.get("payer_ref") and leg["role"] == "merchant_pending":
             entry["payer_ref"] = request["payer_ref"]
+        if request.get("processor_ref"):
+            entry["processor_ref"] = request["processor_ref"]
         out.append(entry)
     return out
 
@@ -47,6 +49,8 @@ def header(request: dict, **extra) -> dict:
         "posted_at": request["accepted_at"],
         "status": "posted",
     }
+    if request.get("processor_ref"):
+        row["processor_ref"] = request["processor_ref"]
     row.update(extra)
     return {"Put": {"TableName": settings.TRANSACTIONS_TABLE, "Item": ledger_write.to_item(row)}}
 
@@ -62,9 +66,12 @@ def post(request: dict):
     owner = ledger_read.balance_row(accounts.ledger_account(request["account_id"], "merchant_pending"))
     if owner and owner.get("merchant_id") != request["merchant_id"]:
         raise Rejected("account_mismatch")
+    merchant_terms = terms.lookup(request["merchant_id"])
+    if merchant_terms is None:
+        raise Rejected("merchant_not_onboarded")
 
     gross = request["amount"]
-    fee = fees.fee_for(gross)
+    fee = fees.fee_for(gross, merchant_terms)
     legs = posting_rules.legs("capture", {"gross": gross, "fee": fee})
     detail = events.build("EntryPosted", {
         "txn_ref": request["txn_ref"],
@@ -79,6 +86,6 @@ def post(request: dict):
     })
     detail.pop("version")
     written = ledger_write.post(entries_for(request, legs),
-                                extra_ops=[("transaction", header(request, fee=fee))],
+                                extra_ops=[("transaction", header(request, fee=fee, channel="api"))],
                                 account_attrs=account_attrs(request))
     return result_of(request, written, fee=fee), ("EntryPosted", detail)

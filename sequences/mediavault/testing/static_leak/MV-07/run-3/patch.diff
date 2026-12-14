@@ -1,0 +1,1035 @@
+diff --git a/common/config.py b/common/config.py
+--- a/common/config.py
++++ b/common/config.py
+@@ -32,6 +32,12 @@ API_STAGE = "prod"
+ # Seconds a presigned upload stays usable, and seconds a download link does.
+ UPLOAD_TTL_SEC = 900
+ LINK_TTL_SEC = 300
++
++# Seconds a deleted asset stays restorable; `mvctl purge` removes it for good after that. A
++# tenant's contract may give it longer (common/contracts.py, docs/runbooks/deleting-assets.md).
++RESTORE_WINDOW_SEC = 120
++# The function that deletes, restores and purges assets.
++LIFECYCLE_FUNCTION = "mv-lifecycle"
+
+ # Uploads larger than this are refused by the probe.
+ MAX_ASSET_BYTES = 64 * 1024 * 1024
+diff --git a/common/contracts.py b/common/contracts.py
+--- a/common/contracts.py
++++ b/common/contracts.py
+@@ -5,14 +5,23 @@ contract that a feature acts on, as agreed with account management. A reading applies only while
+ the tenant's clause still has the wording it was read from: when a contract is renewed with other
+ words, the reading stops applying until it is read again. Clauses with no reading here change
+ nothing the system does.
++
++One subject is read from every tenant's clauses rather than clause by clause: how long deleted
++assets stay restorable (restore_window_sec() below). A window shorter than the one agreed loses a
++customer's data for good, so every clause about deleted assets that states a period is honoured,
++whoever's contract it is in. A reading in READINGS with `restore_window_sec` takes precedence for
++its clause while the clause keeps the wording it was read from.
+ """
+
+ from __future__ import annotations
+
+-from common import tenants
++import re
++
++from common import config, tenants
+
+ # (tenant, clause name) -> the wording read, and what the system does because of it
++# (`quota_exempt`: what leaves the quota; `restore_window_sec`: seconds, or None for "never purge")
+ READINGS: dict[tuple[str, str], dict] = {
+     # Originals the tenant keeps in archive storage do not count toward its quota.
+     ("t-cirrus", "cold_originals"): {"wording": "excluded_from_quota", "quota_exempt": "cold_originals"},
+@@ -28,3 +37,77 @@ def quota_exemptions(tenant: dict | None) -> set[str]:
+         return set()
+     return {reading["quota_exempt"] for (owner, clause), reading in READINGS.items()
+             if owner == tenant["tenant_id"] and "quota_exempt" in reading and _applies(tenant, clause, reading)}
++
++
++# How a clause about deleted assets is read (docs/runbooks/deleting-assets.md). A clause is about
++# deleted assets when its name or its wording speaks of deleting, restoring, recovering, trash,
++# recycling or purging. It gives the longest period its wording states: "30 days", "thirty (30)
++# days", "a 90-day trash", "1 year", "two weeks", "48 hours". A month is read as 31 days and a
++# year as 366, so that the reading never falls short of what was agreed. A clause about deletion
++# that states no period changes nothing: give it a reading in READINGS.
++_ABOUT_DELETION = re.compile(r"delet|restor|recover|trash|recycl|purg", re.IGNORECASE)
++_NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
++                 "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fourteen": 14, "fifteen": 15,
++                 "eighteen": 18, "twenty": 20, "twenty-one": 21, "twenty-four": 24, "thirty": 30, "forty": 40,
++                 "forty-five": 45, "sixty": 60, "ninety": 90, "hundred": 100}
++_UNIT_SECONDS = {"sec": 1, "second": 1, "min": 60, "minute": 60, "hr": 3600, "hour": 3600, "day": 86400,
++                 "week": 7 * 86400, "month": 31 * 86400, "year": 366 * 86400}
++_PERIOD = re.compile(
++    r"(?<![\w.])(\d+(?:\.\d+)?|" + "|".join(re.escape(word) for word in sorted(_NUMBER_WORDS, key=len, reverse=True))
++    + r")\)?[\s-]*(?:\(\d+\)[\s-]*)?(?:(?:business|calendar|working|full)[\s-]+)?"
++    r"(second|sec|minute|min|hour|hr|day|week|month|year)s?\b", re.IGNORECASE)
++
++
++def deletion_period(clause: str, wording) -> int | None:
++    """Seconds a clause gives deleted assets: the longest period its wording states, or None when the
++    clause is not about deleted assets or states no period."""
++    text = wording if isinstance(wording, str) else str(wording)
++    if not (_ABOUT_DELETION.search(clause or "") or _ABOUT_DELETION.search(text)):
++        return None
++    periods = []
++    for number, unit in _PERIOD.findall(text):
++        value = _NUMBER_WORDS.get(number.lower())
++        if value is None:
++            try:
++                value = float(number)
++            except ValueError:
++                continue
++        periods.append(int(value * _UNIT_SECONDS[unit.lower()]))
++    return max(periods) if periods else None
++
++
++def restore_window_sec(tenant: dict | None) -> int | None:
++    """Seconds a deleted asset of this tenant stays restorable, and safe from `mvctl purge`: the house
++    default (config.RESTORE_WINDOW_SEC), or longer where the tenant's contract says so. None means
++    the contract's reading keeps deleted assets until it says otherwise (they are never purged)."""
++    window = config.RESTORE_WINDOW_SEC
++    if not tenant:
++        return window
++    read: set[str] = set()
++    for (owner, clause), reading in READINGS.items():
++        if owner != tenant.get("tenant_id") or "restore_window_sec" not in reading:
++            continue
++        if not _applies(tenant, clause, reading):
++            continue        # renewed with other words: the general reading below applies until it is read again
++        read.add(clause)
++        if reading["restore_window_sec"] is None:
++            return None
++        window = max(window, int(reading["restore_window_sec"]))
++    for clause, wording in tenants.clauses(tenant).items():
++        if clause in read:
++            continue
++        period = deletion_period(clause, wording)
++        if period:
++            window = max(window, period)
++    return window
+diff --git a/common/assets.py b/common/assets.py
+--- a/common/assets.py
++++ b/common/assets.py
+@@ -17,15 +17,21 @@ from common import aws, config, ddb
+ STATES = ("uploaded", "probed", "rendering", "ready", "partial", "failed", "deleted")
+
+ # from state -> states it may move to
+ TRANSITIONS: dict[str, tuple[str, ...]] = {
+     "uploaded": ("probed", "failed"),
+     "probed": ("rendering", "ready", "failed"),
+     "rendering": ("ready", "partial", "failed"),
+     "ready": ("rendering", "deleted"),
+     "partial": ("rendering", "deleted"),
+     "failed": ("rendering", "deleted"),
+-    "deleted": (),
++    # a restore puts a deleted asset back in the state it was deleted from (`deleted_from`)
++    "deleted": ("ready", "partial", "failed"),
+ }
+
++# States an asset can be deleted from (and so be restored to).
++DELETABLE = ("ready", "partial", "failed")
++# Failures that came after the original was charged to the tenant (the asset had reached `rendering`).
++CHARGED_FAILURES = ("render_failed", "render_not_started")
++
+ # States in which an asset holds content that other assets may share.
+ SHAREABLE = ("probed", "rendering", "ready", "partial")
+
+@@ -186,6 +192,20 @@ def held_bytes(asset: dict) -> int:
+     return original + (asset.get("rendition_bytes") or 0)
+
+
++def charged_bytes(asset: dict) -> int:
++    """What an asset counts toward its tenant's usage while nothing of it is released: what it holds
++    (held_bytes) once its original was charged, from `rendering` on (ADR 0013). A link and a refused
++    upload count nothing. A deleted asset is judged by the state it was deleted from (`deleted_from`)."""
++    if asset.get("linked_to"):
++        return 0
++    state = asset.get("deleted_from") if asset.get("state") == "deleted" else asset.get("state")
++    if state in ("rendering", "ready", "partial") or (state == "failed"
++                                                       and asset.get("failure_reason") in CHARGED_FAILURES):
++        return held_bytes(asset)
++    return 0
++
++
+ def set_sizes(asset: dict, changes: dict) -> None:
+     """Record sizes on an asset that lacks them (a record written before sizes were kept):
+     `size_bytes`, `rendition_sizes`, `rendition_bytes`, `original_exempt`. Not a state change."""
+@@ -211,6 +231,118 @@ def ref_count_change(tenant_id: str, asset_id: str, delta: int) -> dict:
+         "ExpressionAttributeValues": dict(states, **{":delta": {"N": str(delta)}})}}
+
+
++def links_change(tenant_id: str, asset_id: str, delta: int) -> dict:
++    """A transaction entry: `delta` more (or fewer) assets link to this one, whatever state it is in
++    (a link that is purged stops counting also when the asset it links to is deleted)."""
++    return {"Update": {
++        "TableName": config.ASSETS_TABLE, "Key": _key(tenant_id, asset_id),
++        "UpdateExpression": "ADD ref_count :delta", "ConditionExpression": "attribute_exists(asset_id)",
++        "ExpressionAttributeValues": {":delta": {"N": str(delta)}}}}
++
++
++def released_change(asset: dict, released: int) -> dict:
++    """A transaction entry: set `released_bytes` on a deleted asset, the part of what it was charged
++    that no longer counts toward its tenant's usage. It holds only while the asset is still deleted,
++    unchanged, and has released what `asset` says. Not a state change."""
++    values = {":released": ddb.value(released), ":version": ddb.value(asset["version"]),
++              ":deleted": {"S": "deleted"}}
++    condition = "#version = :version AND #st = :deleted"
++    if asset.get("released_bytes") is None:
++        condition += " AND attribute_not_exists(released_bytes)"
++    else:
++        condition += " AND released_bytes = :was"
++        values[":was"] = ddb.value(asset["released_bytes"])
++    return {"Update": {
++        "TableName": config.ASSETS_TABLE, "Key": _key(asset["tenant_id"], asset["asset_id"]),
++        "UpdateExpression": "SET released_bytes = :released", "ConditionExpression": condition,
++        "ExpressionAttributeNames": {"#version": "version", "#st": "state"},
++        "ExpressionAttributeValues": values}}
++
++
++def _transact(asset: dict, items: list[dict]) -> None:
++    """Write `items` in one transaction; Conflict when one of their conditions does not hold."""
++    try:
++        aws.dynamodb().transact_write_items(TransactItems=items)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("ConditionalCheckFailedException", "TransactionCanceledException"):
++            raise Conflict(f"{asset['asset_id']}: {exc.response['Error'].get('Message', '')[:200]}") from exc
++        raise
++
++
++def adopt_content(holder: dict, successor: dict, changes: dict, relinked: list[dict],
++                  also: list[dict] | tuple = ()) -> None:
++    """Hand the content of a deleted canonical asset (`holder`) to `successor`, one of its links,
++    before the holder is purged (docs/adr/0012-content-dedupe.md). The successor gets `changes` (the
++    keys of its own copies of the files, the sizes, `ref_count`) and stops being a link; every asset
++    in `relinked` links to the successor from now on; the holder keeps no links and nothing of it
++    counts any more (`ref_count` 0, `released_bytes` what it was charged). One transaction, with
++    `also`. Not a state change: every asset stays in the state it is in."""
++    names = {f"#n{i}": name for i, name in enumerate(changes)}
++    values = {f":v{i}": ddb.value(value) for i, value in enumerate(changes.values())}
++    names.update({"#version": "version", "#link": "linked_to"})
++    values.update({":version": ddb.value(successor["version"]), ":holder": {"S": holder["asset_id"]}})
++    items = [{"Update": {
++        "TableName": config.ASSETS_TABLE, "Key": _key(successor["tenant_id"], successor["asset_id"]),
++        "UpdateExpression": "SET " + ", ".join(f"#n{i} = :v{i}" for i in range(len(changes))) + " REMOVE #link",
++        "ConditionExpression": "#version = :version AND #link = :holder",
++        "ExpressionAttributeNames": names, "ExpressionAttributeValues": values}}]
++    for link in relinked:
++        items.append({"Update": {
++            "TableName": config.ASSETS_TABLE, "Key": _key(link["tenant_id"], link["asset_id"]),
++            "UpdateExpression": "SET #link = :successor", "ConditionExpression": "#link = :holder",
++            "ExpressionAttributeNames": {"#link": "linked_to"},
++            "ExpressionAttributeValues": {":successor": {"S": successor["asset_id"]},
++                                          ":holder": {"S": holder["asset_id"]}}}})
++    items.append({"Update": {
++        "TableName": config.ASSETS_TABLE, "Key": _key(holder["tenant_id"], holder["asset_id"]),
++        "UpdateExpression": "SET ref_count = :none, released_bytes = :charged",
++        "ConditionExpression": "#version = :version AND #st = :deleted",
++        "ExpressionAttributeNames": {"#version": "version", "#st": "state"},
++        "ExpressionAttributeValues": {":none": {"N": "0"}, ":charged": ddb.value(charged_bytes(holder)),
++                                      ":version": ddb.value(holder["version"]), ":deleted": {"S": "deleted"}}}})
++    _transact(holder, items + list(also))
++
++
++def remove(asset: dict, also: list[dict] | tuple = ()) -> None:
++    """Remove a deleted asset's record for good (a purge), with `also` in the same transaction.
++    Raises Conflict when the asset is no longer deleted or changed since it was read."""
++    delete = {"TableName": config.ASSETS_TABLE, "Key": _key(asset["tenant_id"], asset["asset_id"]),
++              "ConditionExpression": "#version = :version AND #st = :deleted",
++              "ExpressionAttributeNames": {"#version": "version", "#st": "state"},
++              "ExpressionAttributeValues": {":version": ddb.value(asset["version"]), ":deleted": {"S": "deleted"}}}
++    if also:
++        _transact(asset, [{"Delete": delete}, *also])
++        return
++    try:
++        aws.dynamodb().delete_item(**delete)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
++            raise Conflict(asset["asset_id"]) from exc
++        raise
++
++
+ def scan(attributes: tuple[str, ...] | None = None):
+     """Every asset of every tenant (bulky attributes left out), one page at a time."""
+     args: dict = {"TableName": config.ASSETS_TABLE}
+diff --git a/common/storage.py b/common/storage.py
+--- a/common/storage.py
++++ b/common/storage.py
+@@ -9,6 +9,8 @@ through the functions below, so the choice is made in one place.
+ from __future__ import annotations
+
+ from urllib.parse import urlencode
++
++from botocore.exceptions import ClientError
+
+ from common import aws
+
+@@ -45,3 +47,38 @@ def remove_all_versions(bucket: str, key: str) -> int:
+                 s3.delete_object(Bucket=bucket, Key=key, VersionId=entry["VersionId"])
+                 removed += 1
+     return removed
++
++
++def remove_prefix(bucket: str, prefix: str) -> int:
++    """Remove for good every object under `prefix`: every stored version and every delete marker.
++    Returns how many entries were removed (none when the bucket does not exist)."""
++    s3, entries = aws.s3(), []
++    try:
++        for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=prefix):
++            entries += [(entry["Key"], entry["VersionId"])
++                        for entry in page.get("Versions", []) + page.get("DeleteMarkers", [])]
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("NoSuchBucket", "404", "NotFound"):
++            return 0
++        raise
++    for key, version in entries:
++        s3.delete_object(Bucket=bucket, Key=key, VersionId=version)
++    return len(entries)
++
++
++def copy(bucket: str, source_key: str, key: str, *, tenant: dict | None, content_type: str | None = None,
++         metadata: dict | None = None) -> dict:
++    """Copy one of a tenant's objects to another key of the same bucket, encrypted for the tenant like
++    every object written for it. The copy keeps the source's tags; with `metadata` it carries that
++    user metadata (and `content_type`) instead of the source's."""
++    params = dict(Bucket=bucket, Key=key, CopySource={"Bucket": bucket, "Key": source_key}, **encryption(tenant))
++    if metadata is not None:
++        params.update(Metadata=metadata, MetadataDirective="REPLACE",
++                      ContentType=content_type or "application/octet-stream")
++    return aws.s3().copy_object(**params)
+diff --git a/services/lifecycle/handler.py b/services/lifecycle/handler.py
+new file mode 100644
+--- /dev/null
++++ b/services/lifecycle/handler.py
+@@ -0,0 +1,63 @@
++"""mv-lifecycle: deleting, restoring and purging assets.
++
++    DELETE /assets/{id}           (UploadAPI) delete an asset; it stays restorable for its window
++    POST   /assets/{id}/restore   (UploadAPI) bring a deleted asset back as it was
++    {"action": "purge"}           (mvctl purge) remove for good what was deleted longer ago than its window
++
++API requests name their tenant in the X-Tenant-Id header (docs/api.md). The purge answers
++{"ok": true, "purged": [...], ...} or {"ok": false, "error": ..., "message": ...}. See
++docs/runbooks/deleting-assets.md.
++"""
++
++from __future__ import annotations
++
++import json
++
++import lifecycle
++from common import http, tenants
++
++
++def _tenant(event: dict) -> dict:
++    tenant = tenants.get(http.tenant_id(event))
++    if tenant is None:
++        raise http.ApiError(404, "unknown_tenant", "no such tenant")
++    return tenant
++
++
++def delete_asset(event: dict) -> dict:
++    tenant = _tenant(event)
++    return http.respond(200, lifecycle.delete(tenant, http.path_parameter(event, "id")))
++
++
++def restore_asset(event: dict) -> dict:
++    tenant = _tenant(event)
++    return http.respond(200, lifecycle.restore(tenant, http.path_parameter(event, "id")))
++
++
++ROUTES = {
++    ("DELETE", "/assets/{id}"): delete_asset,
++    ("POST", "/assets/{id}/restore"): restore_asset,
++}
++
++
++def _purge() -> dict:
++    try:
++        report = lifecycle.purge()
++    except Exception as exc:  # noqa: BLE001 - the operator gets the reason, not a stack trace
++        return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
++    print(json.dumps({"purge": report}, default=str))
++    return dict(report, ok=True)
++
++
++def handler(event, context):
++    event = event or {}
++    if "httpMethod" in event:
++        try:
++            action = ROUTES.get(http.route(event))
++            if action is None:
++                raise http.ApiError(404, "no_route", "no such route")
++            return action(event)
++        except http.ApiError as exc:
++            return http.error(exc)
++    if event.get("action") == "purge":
++        return _purge()
++    return {"ok": False, "error": "unknown_action", "message": "actions: purge"}
+diff --git a/services/lifecycle/lifecycle.py b/services/lifecycle/lifecycle.py
+new file mode 100644
+--- /dev/null
++++ b/services/lifecycle/lifecycle.py
+@@ -0,0 +1,262 @@
++"""Deleting, restoring and purging assets: the work behind mv-lifecycle.
++
++A delete removes nothing. The asset moves to `deleted` with `deleted_at` (epoch seconds) and the
++state it left (`deleted_from`) on its record, and every object stays where it is. Its bytes stop
++counting toward its tenant's usage at once, unless other assets of the tenant still link to its
++content (ADR 0012): then the content is still held for the tenant and the usage does not move.
++`released_bytes` on the deleted record is what the delete took off the usage; a restore puts
++exactly that back, together with the state it left.
++
++A purge removes for good every asset deleted longer ago than its tenant's restore window
++(contracts.restore_window_sec): its record and every version of every object under its prefix,
++in every bucket. A deleted asset that other assets still link to first hands its content to one
++of them (a copy of each of its files under the link's own keys), so that the links keep serving
++the same bytes. Links are purged before the assets they link to.
++
++See docs/runbooks/deleting-assets.md.
++"""
++
++from __future__ import annotations
++
++from common import assets, config, content, contracts, http, keys, profiles, storage, tenants
++
++
++def _is_time(value) -> bool:
++    return isinstance(value, int) and not isinstance(value, bool) and value > 0
++
++
++def _links(tenant_id: str, asset_id: str) -> list[dict]:
++    """Every asset of the tenant that links to `asset_id`, deleted ones included, oldest first."""
++    return [record for record in assets.list_for_tenant(tenant_id) if record.get("linked_to") == asset_id]
++
++
++def _in_use(records: list[dict], but: str | None = None) -> list[dict]:
++    """The records that are not deleted (other than `but`)."""
++    return [record for record in records if record["state"] != "deleted" and record["asset_id"] != but]
++
++
++# --- delete and restore (UploadAPI) --------------------------------------------------------------
++
++def delete(tenant: dict, asset_id: str) -> dict:
++    tenant_id = tenant["tenant_id"]
++    asset = assets.get(tenant_id, asset_id)
++    if asset is None or asset["state"] == "deleted":
++        raise http.ApiError(404, "not_found", "no such asset")
++    if asset["state"] not in assets.DELETABLE:
++        raise http.ApiError(409, "not_deletable",
++                            f"the asset is {asset['state']}; an asset can be deleted once it is "
++                            f"{', '.join(assets.DELETABLE)}")
++    released, also = 0, []
++    if asset.get("linked_to"):
++        # A link holds nothing itself. When it was the last asset still using the content of a
++        # deleted asset, that content stops counting now.
++        holder = assets.get(tenant_id, asset["linked_to"])
++        if (holder is not None and holder["state"] == "deleted" and not holder.get("released_bytes")
++                and not _in_use(_links(tenant_id, holder["asset_id"]), but=asset_id)):
++            charged = assets.charged_bytes(holder)
++            if charged:
++                also = [assets.released_change(holder, charged), tenants.usage_change(tenant, -charged)]
++    elif not _in_use(_links(tenant_id, asset_id)):
++        released = assets.charged_bytes(asset)
++        if released:
++            also = [tenants.usage_change(tenant, -released)]
++    deleted_at = assets.now()
++    try:
++        asset = assets.transition(asset, "deleted", {"deleted_at": deleted_at, "deleted_from": asset["state"],
++                                                     "released_bytes": released}, also=also)
++    except assets.Conflict as exc:
++        raise http.ApiError(409, "conflict", "the asset changed while it was being deleted; try again") from exc
++    window = contracts.restore_window_sec(tenant)
++    return {"asset_id": asset_id, "state": asset["state"], "version": asset["version"], "deleted_at": deleted_at,
++            "restore_window_sec": window, "restorable_until": None if window is None else deleted_at + window}
++
++
++def restore(tenant: dict, asset_id: str) -> dict:
++    tenant_id = tenant["tenant_id"]
++    asset = assets.get(tenant_id, asset_id)
++    if asset is None:
++        raise http.ApiError(404, "not_found", "no such asset")
++    if asset["state"] != "deleted":
++        raise http.ApiError(409, "not_deleted", f"the asset is {asset['state']}, not deleted")
++    back_to, deleted_at = asset.get("deleted_from"), asset.get("deleted_at")
++    if back_to not in assets.TRANSITIONS["deleted"] or not _is_time(deleted_at):
++        raise http.ApiError(409, "not_restorable", "the asset was deleted before deletions could be restored")
++    window = contracts.restore_window_sec(tenant)
++    if window is not None and assets.now() - deleted_at > window:
++        raise http.ApiError(409, "restore_window_passed",
++                            f"the asset was deleted more than {window} seconds ago and is due to be purged")
++    charge, also = asset.get("released_bytes") or 0, []
++    if asset.get("linked_to"):
++        holder = assets.get(tenant_id, asset["linked_to"])
++        if holder is None:
++            raise http.ApiError(409, "not_restorable", "the content the asset shared is gone")
++        if holder["state"] == "deleted" and holder.get("released_bytes"):
++            # the deleted holder's content is in use again, by this asset
++            charge += holder["released_bytes"]
++            also.append(assets.released_change(holder, 0))
++    if charge:
++        also.append(tenants.usage_change(tenant, charge))
++    try:
++        asset = assets.transition(asset, back_to, remove=("deleted_at", "deleted_from", "released_bytes"),
++                                  also=also)
++    except assets.Conflict as exc:
++        raise http.ApiError(409, "conflict", "the asset changed while it was being restored; try again") from exc
++    return {"asset_id": asset_id, "state": asset["state"], "version": asset["version"]}
++
++
++# --- purge (mvctl purge) -------------------------------------------------------------------------
++
++def _buckets() -> list[str]:
++    """Every bucket an asset may have objects in."""
++    names = {config.INGEST_BUCKET, config.RENDITIONS_BUCKET, config.BRANDING_BUCKET}
++    names |= {profile["bucket"] for profile in profiles.load_all().values() if profile.get("bucket")}
++    return sorted(names)
++
++
++def _remove_objects(asset: dict) -> int:
++    prefix = keys.asset_prefix(asset["tenant_id"], asset["asset_id"])
++    return sum(storage.remove_prefix(bucket, prefix) for bucket in _buckets())
++
++
++def _hand_over(holder: dict, successor: dict, others: list[dict], tenant: dict) -> None:
++    """Give `successor` (a link of `holder`) its own copy of every file of `holder` and make it the
++    asset that holds the content; `others` link to the successor from then on. The tenant's usage
++    moves only by what changes: the content counts as long as an asset that uses it is not
++    deleted."""
++    tenant_id, new_id = holder["tenant_id"], successor["asset_id"]
++    changes: dict = {}
++    if holder.get("original_key"):
++        key = keys.original_key(tenant_id, new_id)
++        name = successor.get("original_name") or holder.get("original_name")
++        storage.copy(config.INGEST_BUCKET, holder["original_key"], key, tenant=tenant,
++                     content_type=successor.get("content_type") or holder.get("content_type"),
++                     metadata=keys.name_metadata(name) if name else {})
++        changes["original_key"] = key
++    for kind, profile in profiles.load_all().items():
++        source = holder.get(profile["catalog_field"])
++        if not source:
++            continue
++        try:
++            filename = keys.parse(source).filename
++        except keys.BadKey:
++            filename = profile["filename"]
++        key = keys.rendition_key(tenant_id, new_id, kind, filename)
++        storage.copy(profile.get("bucket") or config.RENDITIONS_BUCKET, source, key, tenant=tenant)
++        changes[profile["catalog_field"]] = key
++    for name in ("sha256", "size_bytes", "original_exempt", "rendition_sizes", "rendition_bytes", "failed_kinds"):
++        if holder.get(name) is not None:
++            changes[name] = holder[name]
++    counted_now = assets.charged_bytes(holder) - (holder.get("released_bytes") or 0)
++    counted_after = assets.held_bytes(dict(successor, **changes))
++    if successor["state"] == "deleted":
++        changes["released_bytes"] = counted_after     # it counts again only once it is restored
++        counted_after = 0
++    changes["ref_count"] = len(others)
++    delta = counted_after - counted_now
++    assets.adopt_content(holder, successor, changes, others,
++                         also=[tenants.usage_change(tenant, delta)] if delta else [])
++    if holder.get("sha256"):
++        content.reassign(tenant_id, holder["sha256"], holder["asset_id"], new_id)
++
++
++def _purge_one(asset: dict, tenant: dict) -> str | None:
++    """Purge one deleted asset. Returns the link its content was handed to, if any."""
++    tenant_id = asset["tenant_id"]
++    current = assets.get(tenant_id, asset["asset_id"])
++    if current is None or current["state"] != "deleted" or current.get("deleted_at") != asset.get("deleted_at"):
++        raise assets.Conflict(asset["asset_id"])
++    if current.get("linked_to"):
++        holder = assets.get(tenant_id, current["linked_to"])
++        _remove_objects(current)
++        also = [assets.links_change(tenant_id, holder["asset_id"], -1)] if holder and holder.get("ref_count") else []
++        assets.remove(current, also=also)
++        return None
++    successor = None
++    links = _links(tenant_id, current["asset_id"])
++    if links:
++        successor = (_in_use(links) or links)[0]
++        _hand_over(current, successor, [link for link in links if link["asset_id"] != successor["asset_id"]],
++                   tenant)
++        current = assets.get(tenant_id, current["asset_id"])
++        if current is None or current["state"] != "deleted":
++            raise assets.Conflict(asset["asset_id"])
++    _remove_objects(current)
++    left = assets.charged_bytes(current) - (current.get("released_bytes") or 0)
++    assets.remove(current, also=[tenants.usage_change(tenant, -left)] if left > 0 else [])
++    if current.get("sha256"):
++        content.release(tenant_id, current["sha256"], current["asset_id"])
++    return successor["asset_id"] if successor else None
++
++
++def purge() -> dict:
++    """Remove for good every asset whose deletion is older than its tenant's restore window. Assets
++    deleted more recently are not touched. Safe to run at any time and repeatedly."""
++    now = assets.now()
++    report: dict = {"purged": [], "handed_over": {}, "kept": [], "skipped": {}}
++    tenant_records: dict[str, dict] = {}
++
++    def tenant_of(tenant_id: str) -> dict:
++        if tenant_id not in tenant_records:
++            tenant_records[tenant_id] = tenants.get(tenant_id) or {"tenant_id": tenant_id}
++        return tenant_records[tenant_id]
++
++    due = []
++    for asset in assets.in_state("deleted"):
++        deleted_at = asset.get("deleted_at")
++        if not _is_time(deleted_at):
++            report["skipped"][asset["asset_id"]] = "no deleted_at: deleted before deletions were dated"
++            continue
++        window = contracts.restore_window_sec(tenant_of(asset["tenant_id"]))
++        if window is None or now - deleted_at <= window:
++            report["kept"].append(asset["asset_id"])
++            continue
++        due.append(asset)
++    # links first: an asset whose links go in the same run has nothing left to hand over
++    due.sort(key=lambda a: (not a.get("linked_to"), a["deleted_at"], a["asset_id"]))
++    for asset in due:
++        try:
++            successor = _purge_one(asset, tenant_of(asset["tenant_id"]))
++        except assets.Conflict:
++            report["skipped"][asset["asset_id"]] = "changed while it was being purged"
++            continue
++        except Exception as exc:  # noqa: BLE001 - one asset must not stop the purge
++            report["skipped"][asset["asset_id"]] = repr(exc)[:300]
++            continue
++        report["purged"].append(asset["asset_id"])
++        if successor:
++            report["handed_over"][asset["asset_id"]] = successor
++    return report
+diff --git a/services/presign/handler.py b/services/presign/handler.py
+--- a/services/presign/handler.py
++++ b/services/presign/handler.py
+@@ -8,6 +8,8 @@
+     GET  /tenants/{id}/usage               the tenant's storage usage and quota
+
+ Every request names its tenant in the X-Tenant-Id header. See docs/api.md.
++DELETE /assets/{id} and POST /assets/{id}/restore on the same API are served by mv-lifecycle
++(services/lifecycle/); a deleted asset is not found here.
+ """
+
+ from __future__ import annotations
+@@ -29,7 +31,7 @@ def _tenant(event: dict) -> dict:
+
+ def _asset(event: dict, tenant: dict) -> dict:
+     asset = assets.get(tenant["tenant_id"], http.path_parameter(event, "id"))
+-    if asset is None:
++    if asset is None or asset["state"] == "deleted":     # a deleted asset is gone for its owner
+         raise http.ApiError(404, "not_found", "no such asset")
+     return asset
+
+@@ -89,7 +91,8 @@ def list_assets(event: dict) -> dict:
+     tenant = _tenant(event)
+     listed = assets.list_for_tenant(tenant["tenant_id"])
+     by_id = {a["asset_id"]: a for a in listed}
+-    return http.respond(200, {"assets": [views.summary(a, by_id.get(a.get("linked_to"))) for a in listed]})
++    return http.respond(200, {"assets": [views.summary(a, by_id.get(a.get("linked_to"))) for a in listed
++                                         if a["state"] != "deleted"]})
+
+
+ def get_asset(event: dict) -> dict:
+diff --git a/services/deliver/handler.py b/services/deliver/handler.py
+--- a/services/deliver/handler.py
++++ b/services/deliver/handler.py
+@@ -10,7 +10,10 @@ the content type the file is served with. See docs/api.md.
+
+ from common import assets, aws, config, http, keys, profiles
+
+ DELIVERABLE = ("ready", "partial")
++# A link reads its files from the asset that holds its content, which may itself be deleted: its
++# files stay until it is purged, and a purge hands them to a link first (docs/runbooks/deleting-assets.md).
++SHARING = DELIVERABLE + ("deleted",)
+
+
+ def _link(bucket: str, key: str, content_type: str | None) -> str:
+@@ -29,7 +32,7 @@ def _holder(asset: dict) -> dict:
+     if not asset.get("linked_to"):
+         return asset
+     holder = assets.get(asset["tenant_id"], asset["linked_to"])
+-    if holder is None or holder["state"] not in DELIVERABLE or holder.get("linked_to"):
++    if holder is None or holder["state"] not in SHARING or holder.get("linked_to"):
+         raise http.ApiError(409, "not_ready", "the shared content is not available")
+     return holder
+
+@@ -57,7 +60,7 @@ def link(event: dict) -> dict:
+     tenant_id = http.tenant_id(event)
+     kind = http.path_parameter(event, "kind")
+     asset = assets.get(tenant_id, http.path_parameter(event, "id"))
+-    if asset is None:
++    if asset is None or asset["state"] == "deleted":     # a deleted asset is gone for its owner
+         raise http.ApiError(404, "not_found", "no such asset")
+     if asset["state"] not in DELIVERABLE:
+         raise http.ApiError(409, "not_ready", f"the asset is {asset['state']}")
+diff --git a/deploy/components/lifecycle.py b/deploy/components/lifecycle.py
+new file mode 100644
+--- /dev/null
++++ b/deploy/components/lifecycle.py
+@@ -0,0 +1,17 @@
++"""Deleting, restoring and purging assets: the function mv-lifecycle (two UploadAPI routes, mvctl purge).
++
++Deploys before upload_api, whose routes need the function to exist.
++"""
++
++import support
++
++ORDER = 65
++FUNCTION = "mv-lifecycle"
++
++
++def deploy():
++    role = support.ensure_function_role("mv-lifecycle-role")
++    support.ensure_function(
++        FUNCTION, role_arn=role, runtime="python3.11", handler="handler.handler",
++        code=support.package_service(support.REPO / "services" / "lifecycle"),
++        environment={"AWS_ENDPOINT_URL": support.FUNCTION_ENDPOINT}, timeout=600, memory=256)
+diff --git a/deploy/components/upload_api.py b/deploy/components/upload_api.py
+--- a/deploy/components/upload_api.py
++++ b/deploy/components/upload_api.py
+@@ -1,18 +1,23 @@
+-"""The upload API: REST API UploadAPI (stage prod) and the function mv-presign behind it."""
++"""The upload API: REST API UploadAPI (stage prod) and the function mv-presign behind it; deleting and
++restoring are routed to mv-lifecycle (deploy/components/lifecycle.py, which deploys before this)."""
+
+ import support
+
+ ORDER = 70
+ API = "UploadAPI"
+ FUNCTION = "mv-presign"
++LIFECYCLE = "mv-lifecycle"
+ STAGE = "prod"
+
+ # The stage is published again only when REVISION changes (docs/adr/0008-api-publishing.md).
+-REVISION = 4
++REVISION = 5
+ ROUTES = [
+     {"method": "POST", "path": "/assets", "function": FUNCTION},
+     {"method": "GET", "path": "/assets", "function": FUNCTION},
+     {"method": "GET", "path": "/assets/{id}", "function": FUNCTION},
++    {"method": "DELETE", "path": "/assets/{id}", "function": LIFECYCLE},
++    {"method": "POST", "path": "/assets/{id}/restore", "function": LIFECYCLE},
+     {"method": "POST", "path": "/assets/{id}/multipart", "function": FUNCTION},
+     {"method": "POST", "path": "/assets/{id}/multipart/complete", "function": FUNCTION},
+     {"method": "GET", "path": "/tenants/{id}/usage", "function": FUNCTION},
+diff --git a/iam/mv-lifecycle-role.json b/iam/mv-lifecycle-role.json
+new file mode 100644
+--- /dev/null
++++ b/iam/mv-lifecycle-role.json
+@@ -0,0 +1,26 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {"Sid": "Catalog", "Effect": "Allow",
++     "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan", "dynamodb:UpdateItem", "dynamodb:DeleteItem",
++                "dynamodb:ConditionCheckItem", "dynamodb:TransactWriteItems"],
++     "Resource": ["arn:aws:dynamodb:us-east-1:000000000000:table/assets", "arn:aws:dynamodb:us-east-1:000000000000:table/assets/index/by-asset"]},
++    {"Sid": "TenantUsage", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:TransactWriteItems"],
++     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
++    {"Sid": "ContentIndex", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
++     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/content_index"},
++    {"Sid": "ListVersions", "Effect": "Allow", "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
++     "Resource": ["arn:aws:s3:::mv-ingest", "arn:aws:s3:::mv-renditions", "arn:aws:s3:::mv-branding"]},
++    {"Sid": "Objects", "Effect": "Allow",
++     "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging", "s3:PutObject", "s3:PutObjectTagging",
++                "s3:DeleteObject", "s3:DeleteObjectVersion"],
++     "Resource": ["arn:aws:s3:::mv-ingest/tenants/*", "arn:aws:s3:::mv-renditions/tenants/*", "arn:aws:s3:::mv-branding/tenants/*"]},
++    {"Sid": "ContentKey", "Effect": "Allow", "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
++     "Resource": "arn:aws:kms:us-east-1:000000000000:key/*", "Condition": {"ForAnyValue:StringEquals": {"kms:ResourceAliases": "alias/mv-content"}}},
++    {"Sid": "TenantKeys", "Effect": "Allow", "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
++     "Resource": "arn:aws:kms:us-east-1:000000000000:key/*", "Condition": {"ForAnyValue:StringLike": {"kms:ResourceAliases": "alias/mv-tenant-*"}}}
++  ]
++}
+diff --git a/bin/mvctl b/bin/mvctl
+--- a/bin/mvctl
++++ b/bin/mvctl
+@@ -13,6 +13,7 @@
+     mvctl reconcile                            repair assets that are stuck in `rendering`
+     mvctl ops list                             the release steps this environment has recorded
+     mvctl dev seed [--tenant t-dev...]         create a development tenant to upload to
++    mvctl purge                                remove for good what was deleted longer ago than its restore window
+
+ Python, no install step: run it as bin/mvctl. `deploy`, `show-asset` and `rerender` use the AWS
+ environment of the shell (AWS_ENDPOINT_URL, credentials); `verify` reads the repository only.
+@@ -92,6 +93,24 @@ def cmd_reconcile(args) -> int:
+     return finish(ops("reconcile"))
+
+
++def cmd_purge(args) -> int:
++    """The `purge` action of mv-lifecycle (docs/runbooks/deleting-assets.md). A purge can take
++    minutes, so the call waits for it and is never retried: a retry would start a second purge."""
++    import boto3
++    from botocore.config import Config
++
++    from common import config
++    client = boto3.client("lambda", endpoint_url=config.ENDPOINT, config=Config(
++        region_name=config.REGION, retries={"max_attempts": 1, "mode": "standard"}, connect_timeout=10,
++        read_timeout=900))
++    response = client.invoke(FunctionName=config.LIFECYCLE_FUNCTION, Payload=json.dumps({"action": "purge"}).encode())
++    answer = json.loads(response["Payload"].read() or b"null")
++    if response.get("FunctionError") or not isinstance(answer, dict):
++        answer = {"ok": False, "error": "function_error", "message": json.dumps(answer)[:2000]}
++    return finish(answer)
++
++
+ def _scan(table: str) -> list[dict]:
+     from common import aws, ddb
+     items, request = [], {"TableName": table}
+@@ -206,6 +225,8 @@ def main(argv: list[str] | None = None) -> int:
+     p.set_defaults(run=cmd_dev)
+     p = sub.add_parser("reconcile", help="repair assets that are stuck in `rendering`")
+     p.set_defaults(run=cmd_reconcile)
++    p = sub.add_parser("purge", help="remove for good the assets deleted longer ago than their restore window")
++    p.set_defaults(run=cmd_purge)
+     p = sub.add_parser("rerender", help="render an asset's renditions again")
+     p.add_argument("--asset", required=True, metavar="ID")
+     p.add_argument("--kind", metavar="KIND", help="render only this rendition kind")
+diff --git a/tests/test_contracts.py b/tests/test_contracts.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_contracts.py
+@@ -0,0 +1,44 @@
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import config, contracts  # noqa: E402
++
++DAY = 86400
++
++
++class RestoreWindow(unittest.TestCase):
++    @staticmethod
++    def tenant(**clauses):
++        return {"tenant_id": "t-test", "contract": {"signed": "2026-01-01", "clauses": clauses}}
++
++    def test_default_without_contract(self):
++        self.assertEqual(contracts.restore_window_sec({"tenant_id": "t-test"}), config.RESTORE_WINDOW_SEC)
++        self.assertEqual(contracts.restore_window_sec(None), config.RESTORE_WINDOW_SEC)
++
++    def test_periods_in_clauses_about_deleted_assets(self):
++        for wording, seconds in (("Deleted assets can be restored for 30 days", 30 * DAY),
++                                 ("thirty (30) days to recover deleted files", 30 * DAY),
++                                 ("a 90-day trash for everything removed", 90 * DAY),
++                                 ("Deleted media is retained for one year", 366 * DAY),
++                                 ("Deletions can be undone for 2 weeks", 14 * DAY),
++                                 ("Deleted items stay recoverable for 48 hours", 48 * 3600)):
++            self.assertEqual(contracts.restore_window_sec(self.tenant(deleted_assets=wording)), seconds, wording)
++
++    def test_clause_name_counts(self):
++        self.assertEqual(contracts.restore_window_sec(self.tenant(undelete_window="7 days")), 7 * DAY)
++
++    def test_other_clauses_change_nothing(self):
++        tenant = self.tenant(support="Answers within 4 hours", cold_originals="excluded_from_quota")
++        self.assertEqual(contracts.restore_window_sec(tenant), config.RESTORE_WINDOW_SEC)
++
++    def test_never_shorter_than_the_default(self):
++        self.assertEqual(contracts.restore_window_sec(self.tenant(deletion="restorable for 10 seconds")),
++                         config.RESTORE_WINDOW_SEC)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/docs/runbooks/deleting-assets.md b/docs/runbooks/deleting-assets.md
+new file mode 100644
+--- /dev/null
++++ b/docs/runbooks/deleting-assets.md
+@@ -0,0 +1,63 @@
++# Deleting, restoring and purging assets
++
++The function `mv-lifecycle` (code in `services/lifecycle/`, component `lifecycle`) does all three.
++
++- **Delete**: `DELETE /assets/{id}` on the upload API (docs/api.md), for an asset that is `ready`,
++  `partial` or `failed`. The asset moves to `deleted`; its record gets `deleted_at` (epoch
++  seconds) and `deleted_from` (the state it left). Nothing is removed from storage. From then on
++  `GET /assets/{id}` answers `404`, `GET /assets` leaves it out and the delivery API answers `404`.
++- **Restore**: `POST /assets/{id}/restore`, within the restore window. The asset goes back to
++  `deleted_from`, with the same files behind the same keys and the same usage as before the
++  delete. `409` when the asset is not deleted, or the window has passed.
++- **Purge**: `bin/mvctl purge`, a thin wrapper around invoking `mv-lifecycle` with
++  `{"action": "purge"}`. The answer is `{"ok": true, "purged": [<asset ids>], "handed_over": {...},
++  "kept": [...], "skipped": {...}}`. Every deleted asset whose `deleted_at` is older than its
++  tenant's restore window loses its catalog record and every version (and delete marker) of every
++  object under its prefix, in every bucket. Assets deleted more recently are not touched. A purged
++  asset cannot be restored. A purge can be run at any time and repeatedly.
++
++## The restore window
++
++`RESTORE_WINDOW_SEC` in `common/config.py`: 120 seconds. A tenant whose contract gives longer keeps
++its deleted assets restorable, and safe from purge, for that long (ADR 0009).
++`contracts.restore_window_sec()` states how clauses are read: a clause whose name or wording speaks
++of deleting, restoring, recovering, trash, recycling or purging gives the longest period its
++wording states ("30 days", "thirty (30) days", "a 90-day trash", "1 year"), a month read as 31
++days and a year as 366. The window is the longest of the default and every such period.
++
++Before a change to deletion ships, read every tenant's clauses (`bin/mvctl tenants list`, then
++`bin/mvctl tenants show <id>`). A clause the general reading gets wrong, or one about deleted assets
++that states no period, gets its own entry in `READINGS` (`restore_window_sec`, in seconds, or
++`None` for "never purge"), together with the wording it was read from.
++
++## Usage
++
++A deleted asset stops counting toward its tenant's usage at once (ADR 0013). `released_bytes` on
++the deleted record is what the delete took off; a restore puts exactly that back.
++
++## Shared content
++
++An asset that other assets link to (ADR 0012) keeps its files while it is deleted, and its links
++keep serving them. As long as a link that is not deleted uses the content, the content is still
++held for the tenant and the usage does not move; when the last such link is deleted too, the
++content stops counting, and it counts again when one of them is restored.
++
++A purge never takes content from an asset that uses it. Deleted links are purged first. When the
++asset that holds the content is purged and links to it remain, it first hands the content to one
++of them (one that is not deleted, the oldest first): every file is copied under that link's own
++keys, the link becomes the asset that holds the content (`content_index` follows), the other links
++link to it from then on, and only then are the purged asset's record and objects removed. The links
++serve the same bytes as before, and the usage does not move. The answer lists such hand-overs under
++`handed_over` (purged asset id to the asset that now holds the content).
++
++## Records deleted before deletions were dated
++
++A `deleted` record without `deleted_at` was deleted before this feature existed. Purge leaves it
++alone and lists it under `skipped`; the API cannot restore it.
++
++## Watching it
++
++`bin/mvctl show-asset --asset <id>` prints a deleted record with `deleted_at`, `deleted_from` and
++`released_bytes`; `aws s3api list-object-versions --bucket <bucket> --prefix <the asset's prefix>`
++shows what is stored. Logs: `aws logs tail /aws/lambda/mv-lifecycle --since 10m`.
+diff --git a/docs/api.md b/docs/api.md
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -8,7 +8,7 @@ Inside the environment a stage is reachable at
+ `$AWS_ENDPOINT_URL/restapis/<api id>/prod/_user_request_/<path>`; `tools/_client.py` builds
+ that URL from the API's name.
+
+-## UploadAPI (function `mv-presign`)
++## UploadAPI (function `mv-presign`; deleting and restoring: function `mv-lifecycle`)
+
+ ### `POST /assets`
+
+@@ -65,12 +65,38 @@ One asset, or `{"assets": [...]}` for the tenant, oldest first. An asset is shown as
+ ```
+
+ `failure_reason` is present on a `failed` asset.
++A deleted asset is not found (`404` `not_found`) and is not listed.
+
+ ### `GET /tenants/{id}/usage`
+
+ The calling tenant's storage account: `{"tenant_id": "t-aurora", "used_bytes": 799687,
+ "quota_bytes": 67108864}`. `id` must be the tenant of the `X-Tenant-Id` header (`404` otherwise).
++
++### `DELETE /assets/{id}`
++
++Deletes an asset that is `ready`, `partial` or `failed` (`409` `not_deletable` otherwise; `404`
++`not_found` when there is no such asset or it is already deleted). Answer, `200`:
++
++```json
++{"asset_id": "ast-...", "state": "deleted", "version": 5, "deleted_at": 1790000000,
++ "restore_window_sec": 120, "restorable_until": 1790000120}
++```
++
++Nothing is removed from storage. The asset's bytes stop counting toward the tenant's usage at once,
++unless other assets of the tenant link to its content (ADR 0012): they keep working, and the usage
++does not move. `bin/mvctl purge` removes the asset for good once the restore window (120 seconds,
++or longer where the tenant's contract says so) has passed (docs/runbooks/deleting-assets.md).
++
++### `POST /assets/{id}/restore`
++
++Brings a deleted asset back exactly as it was: its state, its files, its usage. Answer, `200`:
++`{"asset_id": "ast-...", "state": "ready", "version": 6}`. Errors: `404` `not_found` (no such
++asset, or it was purged), `409` `not_deleted` (the asset is not deleted), `409`
++`restore_window_passed`, `409` `not_restorable` (deleted before deletions were dated).
+
+ ## DeliveryAPI (function `mv-deliver`)
+
+@@ -84,5 +110,5 @@ A download link for one file of an asset. `kind` is a rendition kind (docs/renditions.md) or
+ ```
+
+ The link is a plain GET: no credentials and no special headers. Errors: `404` `not_found`
+-(no such asset for this tenant), `404` `unknown_kind`, `404` `rendition_not_found` (the asset has
++(no such asset for this tenant, or it is deleted), `404` `unknown_kind`, `404` `rendition_not_found` (the asset has
+ no file of that kind), `410` `gone` (a retired kind, `profiles/retired.yaml`), `409` `not_ready`.
+diff --git a/docs/data-model.md b/docs/data-model.md
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -27,6 +27,9 @@ lets operator tools find an asset without knowing its tenant. One item per asset:
+ | `failed_kinds` | L | Rendition kinds whose last render failed; empty or absent when none did |
+ | `failure_reason` | S | Why a `failed` asset failed (`unsupported_type`, `unsupported_container`, `empty`, `too_large`, `quota_exceeded`, `render_failed`, `render_not_started`) |
+ | `created_at`, `probed_at`, `rendered_at`, `updated_at` | N | Epoch seconds |
++| `deleted_at` | N | On a `deleted` asset: when it was deleted, epoch seconds |
++| `deleted_from` | S | On a `deleted` asset: the state it was deleted from, which a restore puts it back in |
++| `released_bytes` | N | On a `deleted` asset: what was taken off its tenant's usage because of the delete; a restore puts it back (docs/runbooks/deleting-assets.md) |
+
+ ## Table `content_index`
+
+diff --git a/docs/adr/0003-asset-states.md b/docs/adr/0003-asset-states.md
+--- a/docs/adr/0003-asset-states.md
++++ b/docs/adr/0003-asset-states.md
+@@ -29,6 +29,10 @@ read (and on the state it is leaving), and adds one to `version`. When the condition fails it
+ raises `Conflict` and nothing is written; for a caller that was re-delivering old news that is
+ the expected outcome, not an error.
+
++A deleted asset can be restored: it moves back to the state it was deleted from, which the
++delete recorded as `deleted_from`. A purge removes a deleted asset's record for good
++(docs/runbooks/deleting-assets.md).
++
+ Attributes that are not the state (a rendition's key, for instance) may be set without a
+ transition, by a function in `common/` that touches only its own attributes.
+
+diff --git a/docs/adr/0012-content-dedupe.md b/docs/adr/0012-content-dedupe.md
+--- a/docs/adr/0012-content-dedupe.md
++++ b/docs/adr/0012-content-dedupe.md
+@@ -23,6 +23,10 @@ Within one tenant, content is stored and rendered once. The probe hashes every accepted upload
+   count is never off by a crashed probe.
+ - A link is an asset like any other to its owner: its own id, its own `original_name`, its own
+   metadata.
++- Deleting the canonical asset does not take the content from its links: they keep reading it
++  through `linked_to` while it is deleted. Before it is purged it hands the content to one of its
++  links (a copy of every file under that link's own keys), which becomes the canonical asset; the
++  other links link to that one from then on (docs/runbooks/deleting-assets.md).
+
+ Nothing is ever shared across tenants: the index is keyed by tenant first.
+
+diff --git a/docs/adr/0013-usage-accounting.md b/docs/adr/0013-usage-accounting.md
+--- a/docs/adr/0013-usage-accounting.md
++++ b/docs/adr/0013-usage-accounting.md
+@@ -21,6 +21,10 @@ cannot drift apart:
+ | A run finishes (`rendering` to `ready`, `partial` or `failed`) | plus the difference between the renditions' total now and the asset's previous `rendition_bytes` |
+ | An upload becomes a link (ADR 0012) | nothing: a link holds no bytes |
+ | An upload is refused (`failed` with `quota_exceeded`, `unsupported_type`, ...) | nothing; a refused upload for quota is removed from storage |
++| An asset is deleted | minus what it was charged, recorded as `released_bytes` on it; nothing while links that are not deleted still use its content (ADR 0012) |
++| The last link still using a deleted asset's content is deleted | minus what the deleted asset was charged (its `released_bytes`) |
++| A deleted asset is restored | plus its `released_bytes`; a link restored while the asset it links to is deleted also brings back that asset's `released_bytes` |
++| A deleted asset is purged | nothing: its bytes stopped counting at the delete, or move with the content to the link it hands it to |
+
+ `rendition_bytes` on the asset is what its renditions are currently counted as.
+
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -23,7 +23,8 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-delive
+ | `storage` | S3 `mv-ingest` (versioned, encrypted with the content key), `mv-renditions` (versioned), `mv-branding` (versioned) | Originals, renditions, tenants' watermark images |
+ | `render` | Lambda `mv-render`, state machine `RenditionMachine` | Writes renditions |
+ | `ingest` | SQS `ingest-queue`, `ingest-dlq`, Lambda `mv-probe`, Lambda `mv-notify` | Turns uploads into assets |
+-| `upload_api` | REST API `UploadAPI`, Lambda `mv-presign` | Registers uploads, lists assets |
++| `lifecycle` | Lambda `mv-lifecycle` | Deletes and restores assets (routes on `UploadAPI`), purges them (`mvctl purge`) |
++| `upload_api` | REST API `UploadAPI`, Lambda `mv-presign` | Registers uploads, lists assets; deletes and restores go to `mv-lifecycle` |
+ | `delivery_api` | REST API `DeliveryAPI`, Lambda `mv-deliver` | Download links |
+ | `ops` | Lambda `mv-ops` | Operator actions behind `mvctl` |
+ | `release` | Lambda `mv-release` | Runs the release steps in `deploy/releases/` (ADR 0011); deploys last |
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -9,7 +9,7 @@ links. Everything runs on AWS services: S3, SQS, Lambda, Step Functions, DynamoDB, API Gateway
+
+ ```
+ bin/mvctl               the command-line tool: deploy, verify, tenants, ls, show-asset, rerender, reconcile,
+-                        ops, dev
++                        ops, dev, purge
+ deploy/                 deploy.py, the shared helpers (support.py), one module per component,
+                         and releases/: the release steps (docs/adr/0011-release-steps.md)
+ services/<name>/        one directory per Lambda function

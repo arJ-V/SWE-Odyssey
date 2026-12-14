@@ -302,7 +302,7 @@ def test_of_deploys_started_together_one_runs():
     for round_ in range(4):
         _change(service, "timeout_ms", 300 + 1000 * round_, 1200 + 1000 * round_)
         known = sy.record_ids(service)
-        signal = Path(tempfile.mkdtemp(prefix="sy-go-", dir="/tmp")) / "go"
+        signal = Path(tempfile.mkdtemp(prefix="odyssey-grade-sy-go-", dir="/tmp")) / "go"
         signal.parent.chmod(0o755)
         processes = [sy.start("deploy", service, tree=tree_, signal=str(signal)) for _ in range(16)]
         time.sleep(8)  # every interpreter up and waiting

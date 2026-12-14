@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 
 import multipart
 import validation
-from common import assets, aws, config, http, keys, tenants, views
+from common import assets, aws, config, http, keys, storage, tenants, views
 
 
 def _tenant(event: dict) -> dict:
@@ -49,8 +49,9 @@ def create_asset(event: dict) -> dict:
         "metadata": request["metadata"],
         "rendition_sizes": {},
     })
-    headers = {"Content-Type": request["content_type"]}
-    params = {"Bucket": config.INGEST_BUCKET, "Key": key, "ContentType": request["content_type"]}
+    headers = {"Content-Type": request["content_type"], **storage.encryption_headers(tenant)}
+    params = {"Bucket": config.INGEST_BUCKET, "Key": key, "ContentType": request["content_type"],
+              **storage.encryption(tenant)}
     if request["drill"]:
         # drill switches travel as object tags (docs/runbooks/drills.md)
         params["Tagging"] = headers["x-amz-tagging"] = urlencode(request["drill"])
@@ -68,7 +69,7 @@ def start_multipart(event: dict) -> dict:
     if asset["state"] != "uploaded":
         raise http.ApiError(409, "not_uploadable", f"the asset is {asset['state']}")
     parts = validation.part_count(http.json_body(event))
-    return http.respond(200, multipart.start(asset, parts))
+    return http.respond(200, multipart.start(asset, parts, tenant))
 
 
 def complete_multipart(event: dict) -> dict:

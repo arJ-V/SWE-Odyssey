@@ -28,7 +28,9 @@ Registers an upload.
             "expires_in": 900}}
 ```
 
-The client PUTs the bytes to `upload.url` and sends exactly the headers in `upload.headers`.
+The client PUTs the bytes to `upload.url` and sends exactly the headers in `upload.headers`. The
+bytes start with the container header (`common/container.py`); an upload without one ends
+`failed` with `failure_reason` `unsupported_container`.
 Errors: `400` (`bad_filename`, `bad_content_type`, `bad_size`, `bad_metadata`), `401`
 `tenant_required`, `404` `unknown_tenant`, `413` `too_large`.
 
@@ -66,7 +68,8 @@ One asset, or `{"assets": [...]}` for the tenant, oldest first. An asset is show
 
 ### `GET /assets/{id}/renditions/{kind}`
 
-A download link for one file of an asset. `kind` is a rendition kind (docs/renditions.md) or
+A download link for one file of an asset. `kind` is `poster` (the poster frame named by the
+record's `poster`, `image/jpeg`, `404 rendition_not_found` when there is none), a rendition kind (docs/renditions.md) or
 `original`. Answer, `200`:
 
 ```json

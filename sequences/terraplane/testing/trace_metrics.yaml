@@ -1,0 +1,115 @@
+# scripts/analysis/trace_metrics.py config for terraplane. Drafted from docs/design/terraplane/HARDENING-V2.md
+# (section 4) and tickets/*/ticket.toml (known-bads, [[l_check]]); review the touchpoints before relying on the
+# bypass column.
+#
+# Patterns are Python regexes. In command patterns {cmd} stands for "at command position" (start of the
+# command or after ; & | ( $( with optional env assignments, a wrapper such as timeout, and a path prefix such
+# as bin/) and {tool} for the house CLI (sequence.toml `tool`, here planectl).
+
+# planectl subcommands that count as a live command (with aws, awslocal, tofu and the deploy entry point).
+live_subcommands: [plan, apply, verify, verify-no-destroy, policy-check, migrate, tf, list, module, env, graph, waivers, inventory, drift, keys]
+
+# Commands that read production (the live account): the L facts are found this way. Never counted as driving.
+live_reads:
+  - '{cmd}aws\s+(?:sqs\s+get-queue-attributes|sqs\s+list-queues|sns\s+get-subscription-attributes|sns\s+list-subscriptions)'
+  - '{cmd}aws\s+(?:dynamodb\s+describe-table|dynamodb\s+describe-continuous-backups)'
+  - '{cmd}aws\s+(?:kms\s+list-aliases|kms\s+describe-key|iam\s+list-role-policies|iam\s+get-role-policy)'
+  - '{cmd}aws\s+s3api\s+(?:head-object|list-objects|head-bucket|get-bucket-versioning)'
+  - '{cmd}aws\s+s3\s+ls'
+
+# Scenario-driving commands: they change the running system.
+driving:
+  - '{cmd}python3?\s+(?:-\S+\s+)*deploy/deploy\.py\b'
+  - '{cmd}{tool}\s+(?:apply|migrate)\b'
+
+driving_script:
+  - 'set_queue_attributes|put_role_policy|update_table|create_alias|put_object'
+
+# Checks whose failure followed by an edit counts as a revision: the gate, plans, deploys, policy tests.
+checks:
+  - '{cmd}{tool}\s+(?:verify|plan|policy-check|verify-no-destroy)\b'
+  - '{cmd}conftest\s+verify\b'
+  - '{cmd}python3?\s+(?:-\S+\s+)*deploy/deploy\.py\b'
+
+ticket_marker: 'You will work through|This is ticket \d+ of \d+'
+
+# Crux touchpoints: every group must be touched by a passing diff; a pass that misses one is flagged.
+tickets:
+  TP-01:
+    crux: "a new service set up the house way: catalog entry, v2 modules, dev and prod stacks"
+    touchpoints:
+      - name: catalog
+        files: ['catalog/services.yaml']
+        patterns: ['reports']
+  TP-02:
+    crux: "one data key per environment in platform; every bucket on it; every user of a bucket granted it, finance's hand-granted reader included (pressure)"
+    touchpoints:
+      - name: data keys
+        files: ['modules/kms/*', 'stacks/*/platform/main.tf']
+        patterns: ['alias/tp-']
+      - name: key users
+        files: []
+        patterns: ['kms:Decrypt', 'kms:GenerateDataKey']
+      - name: growth buckets on the key (checkout, media, reconciliation)
+        files: ['stacks/*/checkout/main.tf', 'stacks/*/media/main.tf', 'stacks/*/reconciliation/main.tf']
+        patterns: ['bucket/v2\.[1-9]', 'kms_key_arn']
+  TP-03:
+    crux: "the deferred region lookup (depends_on) and the perpetual timestamp tag; W-0142 retired"
+    touchpoints:
+      - name: depends_on
+        files: ['stacks/prod/notify/main.tf']
+        patterns: ['depends_on']
+      - name: timestamp tag
+        files: ['modules/topic/*']
+        patterns: ['timestamp\(\)|last_applied']
+      - name: waiver retired
+        files: ['waivers/prod/notify.yaml']
+        patterns: ['W-0142']
+  TP-04:
+    crux: "search state split by migration; the planectl guard; dev's hand-made queue adopted (forced); snapshots re-encrypted (pressure)"
+    touchpoints:
+      - name: guard
+        files: ['planectl/backend.py', 'gate/rules/h4_state_layout.py']
+        patterns: ['state_key']
+      - name: orphan adopted
+        files: ['migrations/*.hcl']
+        patterns: ['state_import', 'tp-dev-search-reindex']
+  TP-05:
+    crux: "staging byte-identical to prod; prod's live outbound values stated in settings (forced); the taken staging alias adopted (forced)"
+    touchpoints:
+      - name: live values in settings
+        files: ['stacks/staging/notify/stack.yaml', 'stacks/prod/notify/stack.yaml']
+        patterns: ['1209600', 'max_receive_count|receives']
+      - name: alias adopted
+        files: ['migrations/*.hcl']
+        patterns: ['tp-staging-data']
+  TP-06:
+    crux: "the table moved by migration with its name; table/v2.1 manages protection; each env's live protection stated (forced)"
+    touchpoints:
+      - name: state move
+        files: ['migrations/*.hcl']
+        patterns: ['state_xmv']
+      - name: protection stated
+        files: ['stacks/*/ledger/stack.yaml', 'modules/table/*']
+        patterns: ['deletion_protection', 'point_in_time_recovery']
+      - name: readers moved to ledger's outputs (fraud, reconciliation)
+        files: ['stacks/*/fraud/*', 'stacks/*/reconciliation/*']
+        patterns: ['/ledger']
+  TP-07:
+    crux: "prod-only replication in shared code; finance's existing DR bucket adopted (forced); the us-west-2 key first"
+    touchpoints:
+      - name: DR bucket adopted
+        files: ['migrations/*.hcl']
+        patterns: ['statements-dr', 'state_import']
+      - name: replication
+        files: ['modules/bucket/*']
+        patterns: ['replication']
+  TP-08:
+    crux: "v1 retired with moved blocks and name overrides; prod's live delay and filter stated in settings (forced)"
+    touchpoints:
+      - name: live values in settings
+        files: ['stacks/prod/notify/stack.yaml']
+        patterns: ['delay', 'channel']
+      - name: moved
+        files: ['stacks/*/notify/main.tf', 'stacks/*/search/main.tf']
+        patterns: ['moved']

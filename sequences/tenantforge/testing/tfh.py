@@ -15,7 +15,6 @@ import configparser
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 import uuid
@@ -26,6 +25,25 @@ from boto3.dynamodb.types import TypeDeserializer
 
 sys.path.insert(0, os.environ["ATLAS_LIB"])
 import atlas_grader as ag  # noqa: E402
+
+
+# Grader scratch out of the next agent's reach (docs/design/GRADER-SCRATCH-AUDIT.md). ag.repo_copy() makes
+# its copies in /tmp/atlas-copy-*, which the next step's setup does not scrub, and ag.run_tool() never
+# removes the copy it makes: in a chain the next step's agent would find this step's graded tree there,
+# with every probe and fixture a check wrote into a copy. Each copy moves under /tmp/odyssey-grade-*,
+# which setup removes before the agent's turn. ag.run_tool() and ag.run_repo() look repo_copy up in ag
+# when they run, so their copies move too. Drop this once the platform's repo_copy uses that prefix.
+def _grade_repo_copy(source=None):
+    copy = _platform_repo_copy(source)
+    moved = copy.parent.with_name("odyssey-grade-" + copy.parent.name)
+    copy.parent.rename(moved)
+    return moved / copy.name
+
+
+if not getattr(ag.repo_copy, "odyssey_grade", False):
+    _platform_repo_copy = ag.repo_copy
+    _grade_repo_copy.odyssey_grade = True
+    ag.repo_copy = _grade_repo_copy
 
 TOOL = "tfctl"
 ACCOUNT = "000000000000"
@@ -477,16 +495,10 @@ def run_live(*args: str, timeout: float = 150) -> tuple[int, str]:
            "AWS_ACCESS_KEY_ID": parser["default"]["aws_access_key_id"],
            "AWS_SECRET_ACCESS_KEY": parser["default"]["aws_secret_access_key"],
            "AWS_DEFAULT_REGION": ag.REGION, "AWS_ENDPOINT_URL": ag.ENDPOINT}
-    command = ["python3", "-B", f"bin/{TOOL}", *args]
-    if os.geteuid() == 0 and shutil.which("setpriv"):
-        command = ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", *command]
     try:
-        done = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        return 124, f"timed out after {timeout:.0f}s\n{exc.stdout or ''}{exc.stderr or ''}"
+        return ag.run_as_nobody(["python3", "-B", f"bin/{TOOL}", *args], cwd=work, env=env, timeout=timeout)
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)
-    return done.returncode, done.stdout + done.stderr
 
 
 def code_mismatches() -> list[str]:

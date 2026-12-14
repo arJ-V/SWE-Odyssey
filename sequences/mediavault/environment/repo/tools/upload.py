@@ -7,6 +7,9 @@
 --random N uploads N pseudo-random bytes instead of a file. --multipart uploads in 5 MB parts
 through the multipart endpoints. --metadata key=value may be repeated. --drill tag=value sets a
 drill tag on the upload (single-part only; docs/runbooks/drills.md).
+
+Every original starts with a container header (common/container.py). The tool writes one in front
+of the payload, from the content type and --duration-ms / --frame, unless the file already has one.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from pathlib import Path
 import requests
 
 from _client import call, checked
-from common import config
+from common import config, container
 
 PART_BYTES = 5 * 1024 * 1024
 
@@ -50,6 +53,18 @@ def upload(tenant: str, name: str, data: bytes, content_type: str, metadata: dic
     return asset_id
 
 
+def with_header(data: bytes, content_type: str, duration_ms: int, frame: str) -> bytes:
+    """The payload with a container header in front, unless it already starts with one."""
+    if data[:len(container.MAGIC)] == container.MAGIC:
+        return data
+    media_type = content_type.split("/")[0]
+    if media_type not in container.CODES:
+        return data         # not media: the probe refuses it either way
+    width, height = (int(n) for n in frame.lower().split("x", 1))
+    return container.header(media_type, duration_ms if media_type != "image" else 0,
+                            width if media_type != "audio" else 0, height if media_type != "audio" else 0) + data
+
+
 def wait(tenant: str, asset_id: str, seconds: float) -> dict:
     deadline = time.time() + seconds
     while True:
@@ -69,6 +84,8 @@ def main() -> int:
     parser.add_argument("--content-type")
     parser.add_argument("--metadata", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--drill", action="append", default=[], metavar="TAG=VALUE")
+    parser.add_argument("--duration-ms", type=int, default=30000, help="video and audio (default 30000)")
+    parser.add_argument("--frame", default="1280x720", metavar="WxH", help="video and image (default 1280x720)")
     parser.add_argument("--multipart", action="store_true")
     parser.add_argument("--wait", nargs="?", type=float, const=90, metavar="SECONDS")
     args = parser.parse_args()
@@ -76,6 +93,7 @@ def main() -> int:
     data = args.file.read_bytes() if args.file else os.urandom(args.random)
     name = args.name or (args.file.name if args.file else "random.bin")
     content_type = args.content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
+    data = with_header(data, content_type, args.duration_ms, args.frame)
     metadata = dict(pair.split("=", 1) for pair in args.metadata)
     drill = dict(pair.split("=", 1) for pair in args.drill)
     asset_id = upload(args.tenant, name, data, content_type, metadata, args.multipart, drill)

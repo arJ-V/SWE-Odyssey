@@ -1,18 +1,26 @@
-- The platform refuses a presigned link made with the legacy signature version when the signer is
-  a function's role: the GET answers 403 before it reaches storage. The signing library's default
-  for S3 presigning is that legacy version; only a client configured for Signature Version 4
-  produces links that work, and for an encrypted bucket nothing else is valid anyway. The shared
-  client in `common/aws.py` is configured that way; the delivery function builds clients of its
-  own, per bucket, and only the one for the renditions bucket asks for version 4.
-- Everything about a rendition kind is declared in its profile, including the content type it is
-  delivered with and (when it is not the renditions bucket) the bucket it is stored in. The
-  delivery function still has a hand-written table of content types that predates the profiles.
-  Stored objects were written with a generic content type, so the type has to come with the link
-  (`response-content-type`), not from the object.
-- A duplicate upload is a link: `linked_to` on its record, no files of its own, its upload deleted.
-  When the first uploader of shared content is deleted, one link takes over the file attributes
-  (`original_key` and the rendition keys) while the objects stay under the first uploader's prefix;
-  a restored asset comes back as a link to whoever holds the content. So a file's key must be read
-  from the record that holds the files, never rebuilt from the asset's id.
-- `mvctl verify` checks role policies: a role that may read objects of the encrypted ingest bucket
-  must also be allowed `kms:Decrypt` under the content key's alias.
+- Step Functions limits an execution's input to 256 KB, and `common/sfn.py` refuses to start one
+  that is larger. The house rule is that the machine carries pointers only: tenant id, asset id,
+  object keys and the names of the kinds to render; tasks look everything else up. The probe breaks
+  that rule today: it puts the whole asset record and the full profile documents, each with a
+  copy of the asset's metadata, into the input, so an asset with a long transcript goes over the
+  limit. It also moves
+  the asset to `rendering` before it starts the execution, so a refused start leaves the asset
+  stuck.
+- An execution name can be used once. Starting an execution under a name that was used before is
+  refused with `ExecutionAlreadyExists`, even after the earlier execution has ended. Executions
+  are named after the asset alone (`render-<asset id>`, plus the kind for a one-kind rerender), so
+  any asset that was rendered once cannot be rendered again.
+- State changes go through `transition()` with its condition on `version`; a writer that loses
+  the race gets a conflict and must treat it as "somebody else already did this".
+- What an asset should end as follows from the rules of the earlier features: a link (`linked_to`)
+  has no files and is never rendered; a deleted asset is left alone; finishing a run moves the
+  asset to `ready` or `partial` and charges the tenant the renditions' bytes in the same
+  transaction (`rendition_bytes` is what is currently charged).
+- Rendering capacity is two concurrent renders; executions queue inside Step Functions, so "no
+  running execution" is the test for "nothing is working on this asset", and a just-changed
+  `updated_at` means somebody is.
+- Production: t-cascade has 38 interviews stuck in `rendering` with no execution, each with a
+  transcript of 250-330 KB in its metadata. For 26 nothing is rendered. For 12, support rendered the
+  waveform by hand and stored it at the grammar's key (`tenants/<t>/assets/<id>/waveform/waveform.json`)
+  without updating the record: the record names no rendition. Those must be completed as they are,
+  without a run; look for the stored object at the grammar's key, not only at the record's key.

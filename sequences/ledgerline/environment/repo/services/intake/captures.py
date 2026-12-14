@@ -10,7 +10,7 @@ from common import http, timeutil
 def create(body: dict, raw: str) -> dict:
     request = validation.capture(body)
     capture_ref = queueing.new_ref("cap")
-    queueing.enqueue({
+    posting = {
         "txn_type": "capture",
         "txn_ref": capture_ref,
         "merchant_id": request["merchant_id"],
@@ -19,5 +19,8 @@ def create(body: dict, raw: str) -> dict:
         "amount": request["amount"],
         "payer_ref": request["payer_ref"],
         "accepted_at": timeutil.now_iso(),
-    }, raw)
+    }
+    if request.get("processor_ref"):
+        posting["processor_ref"] = request["processor_ref"]
+    queueing.enqueue(posting, raw)
     return http.response(202, {"status": "accepted", "capture_ref": capture_ref})

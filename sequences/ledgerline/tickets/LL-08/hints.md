@@ -1,20 +1,13 @@
-# Things a teammate would tell you before you start
-
-- All ledger writes, the poster's and settlement's, go through one helper. The sequence ADR
-  says its transaction is conditioned on `next_seq` still being the value that was read, with a
-  retry for the writer that loses.
-- The poster handles one merchant account's requests one at a time (the queue's message group).
-  Settlement writes from its own function.
-- `TransactWriteItems` is all or nothing and reports per item why it was cancelled
-  (`ConditionalCheckFailed`, `TransactionConflict`); the helper already tells its callers when
-  one of *their* extra operations failed, by tag.
-- The helper has a fault-injection checkpoint between reading and writing; a `delay_ms` fault on
-  an account makes overlapping writers easy to produce.
-- Both writers package the helper. A fix in the shared code is live for a function only when
-  that function's component has been deployed again.
-- Entries are append-only and have registered writers. Changing the ledger outside a normal
-  posting is a maintenance posting: a posting request of type `maintenance` handled by the
-  poster. The idempotency record of every posted request, settlements included, lists the
-  entries exactly as they were written (`result.entries`), which is what a lost entry can be
-  rebuilt from; each entry has a unique `entry_id`.
-- The reconciler only ever opens findings.
+- Who carries chargebacks is in the contract clauses legal recorded (`bin/ledgerctl terms show all`),
+  worded as each agreement words it. Three merchants' agreements put chargebacks on the platform:
+  mer-quayside (`chargebacks: platform_absorbs`), mer-fernway (`dispute_liability: Platform`) and
+  mer-tallow (`chargebacks_and_refund_losses: borne by platform ...`). Clauses that mention the
+  platform but do not: mer-oakmere's `chargeback_fees` (the platform pays the processor's fee only;
+  its dispute fee is 0), mer-hollin's offer that expired on 2025-12-31, mer-ashgrove's notice clause
+  ("liability unchanged"), and the payout rails. Record it as data a release step sets.
+- The inbox (`bin/ledgerctl disputes inbox`) has duplicates, a `dispute.won` queued before its
+  `dispute.opened`, and two test-mode notifications.
+- Settlement only moves the transaction types it lists; the refund limit lives on the capture's row;
+  statements and the GL export need lines and mappings for new types.
+- Finance's reports (`ll-finance-reports`) book every transaction of a day through the GL mapping and refuse a
+  day with a type they cannot book; they package the posting rules, so they are deployed again with new types.

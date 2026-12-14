@@ -1,0 +1,168 @@
+# Feature monitoring (ADR 0009): what `bin/featctl monitor run` measures and when a measurement is an
+# alert. The metrics are in `bin/featctl monitor metrics`; how rules, overrides and silences work is in
+# featurely/monitor/spec.py and docs/runbooks/monitoring.md. Changes to a rule that pages need the
+# platform team's review and the feature owner's.
+settings:
+  history_days: 14          # missing cutoffs, baselines of nulls and rows, parity trend
+  online_limit: 50000       # keys of each kind read per view by the online and counters checks
+  drift:
+    bins: 10
+    min_rows: 200
+    sample: 2000
+  parity:
+    sample: 200
+
+checks: [freshness, online, counters, nulls, drift, parity]
+
+rules:
+  # --- freshness: the serving rule (ADR 0002) -----------------------------------------------------
+  no-run-in-force:
+    check: freshness
+    metric: run_in_force
+    when: "< 1"
+    severity: page
+    summary: no run of {ref} is in force; every reader gets its missing-value policy
+  ttl-running-out:
+    check: freshness
+    metric: ttl_headroom_hours
+    when: "< 8"
+    severity: page
+    summary: the run in force of {ref} stops being served in {value} h and no newer run is served
+  run-late:
+    check: freshness
+    metric: run_age_hours
+    when: "> 30"
+    severity: ticket
+    summary: the run in force of {ref} is {value} h old; last night's run is not served
+  missing-cutoffs:
+    check: freshness
+    metric: missing_cutoffs
+    when: "> 0"
+    severity: ticket
+    summary: "{value} cutoff(s) of the last 14 days have no run of {ref}"
+  in-force-off-lock:
+    check: freshness
+    metric: in_force_off_lock
+    when: "> 0"
+    severity: page
+    summary: the run of {ref} in force was computed under a definition the lock no longer records
+  runs-off-lock:
+    check: freshness
+    metric: runs_off_lock
+    when: "> 0"
+    severity: ticket
+    for: 2
+    summary: "{value} run(s) of {ref} in the window were computed under another definition than the lock's"
+
+  # --- online: the slots (ADR 0001, 0003) ------------------------------------------------------------
+  not-loaded:
+    check: online
+    metric: not_loaded
+    when: "> 0"
+    severity: page
+    summary: "{value} entities of {ref}'s run in force have no value at its slot"
+  wrong-cutoff:
+    check: online
+    metric: wrong_cutoff
+    when: "> 0"
+    severity: ticket
+    summary: "{value} entities of {ref}'s run in force hold a value of another run"
+  past-ttl:
+    check: online
+    metric: past_ttl
+    when: "> 0"
+    severity: ticket
+    for: 2
+    summary: "{value} entities hold a value of {ref} older than its ttl"
+  not-in-run:
+    check: online
+    metric: not_in_run
+    when: "> 0"
+    severity: info
+    summary: "{value} entities hold a value of {ref} and are not in its run in force"
+
+  # --- counters: streaming (ADR 0007) -----------------------------------------------------------
+  consumer-stalled:
+    check: counters
+    metric: oldest_waiting_minutes
+    when: "> 15"
+    severity: page
+    summary: the consumer has not applied a batch {ref} reads that landed {value} min ago
+  batches-skipped:
+    check: counters
+    metric: unapplied_batches
+    when: "> 0"
+    severity: page
+    summary: "{value} batch(es) {ref} reads were passed without being applied"
+  counters-off-lock:
+    check: counters
+    metric: built_off_lock
+    when: "> 0"
+    severity: page
+    summary: the counters of {ref} were not built under the lock's definition and slot
+  key-format:
+    check: counters
+    metric: key_format_off
+    when: "> 0"
+    severity: page
+    summary: the online store's key format is not the encoder's; deploy's online component migrates it
+
+  # --- nulls --------------------------------------------------------------------------------------
+  nulls-up:
+    check: nulls
+    metric: null_rate_change
+    when: "> 0.05"
+    severity: ticket
+    summary: "{ref}: NULL values up by {value} on the window's runs"
+  rows-down:
+    check: nulls
+    metric: row_change
+    when: "< -0.3"
+    severity: ticket
+    summary: "{ref}: the run in force has {value} fewer rows than usual (as a share)"
+
+  # --- drift (ADR 0010) ---------------------------------------------------------------------------
+  drift:
+    check: drift
+    metric: psi
+    when: "> 0.25"
+    severity: ticket
+    for: 3
+    summary: "{ref}: served values have moved from the training set (PSI {value})"
+  drift-watch:
+    check: drift
+    metric: psi
+    when: "> 0.1"
+    severity: info
+    summary: "{ref}: served values are shifting from the training set (PSI {value})"
+
+  # --- parity (ADR 0006) --------------------------------------------------------------------------
+  parity-mismatches:
+    check: parity
+    metric: mismatch_rate
+    when: "> 0.01"
+    severity: ticket
+    summary: "{ref}: {value} of the parity sample differs between serving and training"
+  parity-rising:
+    check: parity
+    metric: mismatch_rate_change
+    when: "> 0.005"
+    severity: page
+    summary: "{ref}: parity mismatches rose by {value} against the last two weeks"
+
+overrides:
+  # Served 3 h after its cutoff (its registry entry's lag), so a night's run is older when served.
+  customer_days_since_last_order@2:
+    run-late: {when: "> 33"}
+  # The board's zones are dispatch's, and a quiet zone is not a stalled consumer: dispatch is paged on
+  # their own board, the platform team on the consumer.
+  zone_orders_today@1:
+    consumer-stalled: {owner: platform}
+    batches-skipped: {owner: platform}
+
+silences: []
+
+routes:
+  page: "pager:{owner}"
+  ticket: "queue:{owner}"
+  info: "digest:{owner}"

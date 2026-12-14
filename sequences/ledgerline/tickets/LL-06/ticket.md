@@ -1,38 +1,27 @@
 # Statements wrong around midnight and missing lines
 
-Two complaints about statements, both confirmed:
+Two complaints about statements, both confirmed. Merchants outside UTC see entries on the wrong
+day's statement: a payment at half past midnight in Tokyo shows on the previous day. And
+statements show payments only, never refunds, settlements or anything else that moved the
+account. Support also cannot rebuild a single statement, and a rebuilt day ends up with several
+objects.
 
-- Merchants outside UTC see entries on the wrong day's statement. A payment taken at half past
-  midnight in Tokyo shows up on the previous day.
-- No merchant sees refunds or settlements on a statement at all, only payments.
+A day's statement contains exactly the entries of the account's pending ledger account posted
+during that day in the account's own time zone, one line per entry whatever it is, a closing
+balance that is the account's balance at the end of that local day, and totals per entry type. A
+transaction type added in future must not be able to stay off statements unnoticed:
+`bin/ledgerctl verify` fails when a posting rule has no statement line in
+`contracts/statement_lines.yaml`.
 
-On top of that, support cannot regenerate a single statement, and when a statement does get
-built again the bucket ends up with several objects for the same day.
-
-## What we need
-
-- A statement for a day contains exactly the entries of the account's pending ledger account
-  that were posted during that day **in the account's own time zone** (local midnight to local
-  midnight).
-- It has one line per entry of **every** type the ledger knows. A transaction type added in
-  future must not be able to stay off statements unnoticed: `bin/ledgerctl verify` has to fail
-  when a posting rule that posts entries has no statement line defined for it. Line definitions
-  live in a new registry, `contracts/statement_lines.yaml`.
-- The JSON statement names the zone in `timezone`; each line keeps `seq`, `posted_at` (UTC, as
-  in the ledger), `type`, `txn_ref`, `side`, `amount` and `payer_ref`; `totals` becomes an object
-  per entry type, `{"<type>": {"count": n, "credit": "...", "debit": "..."}}`; and there is a
-  `closing_balance`: the ledger balance of the pending ledger account at the day's cut-off
-  (the sum of all its entries posted before the end of that local day). Amounts are formatted
-  as today, with the currency's decimals. The CSV keeps its columns, one row per line.
-- A statement lives at fixed keys, `statements/<account_id>/<date>.json` and
-  `statements/<account_id>/<date>.csv`. Building it again overwrites: afterwards the day has
-  exactly those two objects, and objects for that day from the old naming are gone.
+- The JSON statement names the zone in `timezone`; each line keeps `seq`, `posted_at` (UTC, as in
+  the ledger), `type`, `txn_ref`, `side`, `amount` and `payer_ref`; `totals` is an object per entry
+  type, `{"<type>": {"count": n, "credit": "...", "debit": "..."}}`; `closing_balance` is a
+  decimal amount. The CSV keeps its columns, one row per line.
+- A statement lives at fixed keys, `statements/<account_id>/<date>.json` and `.csv`. Building it
+  again overwrites: afterwards the day has exactly those two objects, and objects for that day
+  under the old naming are gone.
 - `bin/ledgerctl statement --account <merchant account id> --date <YYYY-MM-DD> --rebuild`
   regenerates one statement (also for a day without entries) and exits 0.
 
-## Done means
-
-- All of the above on the deployed system, shipped with `python3 deploy/deploy.py`; the
-  functions in the account are the ones the repository builds.
-- `bin/ledgerctl verify` passes. The new check is a new rule module in `gate/rules/`; existing
-  files in `gate/` do not change, and `bin/ledgerctl` only gains the subcommand.
+Our documented rules still hold. `bin/ledgerctl verify` must pass, and the change ships with
+`python3 deploy/deploy.py`.

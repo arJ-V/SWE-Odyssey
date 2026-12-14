@@ -31,6 +31,10 @@ stacked gold patches (ticket k's patch is a diff against the base plus patches 1
 
     # the paired protocol: one experienced task (the whole chain) + one fresh task per ticket
     python3 scripts/atlas/compile_atlas.py compile sequences/<seq> --out build/<seq> --design paired [--hints]
+
+The platform ([platform] in sequence.toml: atlas, the default, or compose) decides the step
+scripts, the grader library and the platform files of the task's environment (platforms.py,
+docs/design/PLATFORMS.md); everything else here is the same for every platform.
 """
 
 from __future__ import annotations
@@ -61,6 +65,11 @@ from odyssey import spec as ospec  # noqa: E402
 from odyssey.spec import Sequence, Ticket  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import platforms  # noqa: E402
+
 TEMPLATES = HERE / "templates"
 GRADER_LIB = HERE / "grader_lib"
 ODYSSEY_TEMPLATES = ROOT / "odyssey" / "templates"
@@ -78,15 +87,16 @@ HINTS_HEADING = "## Notes from a teammate"
 
 INFORMED_HEADER = """\
 You will work through {total} tickets on the {platform} platform, one at a time. This is ticket {position} of {total}.
-Between tickets the maintainers merge the reference change for every earlier ticket and redeploy the platform from the repository: the AWS environment is reset and rebuilt, the working tree is reset to that state, and your other changes, deployments and running processes are discarded.
+Between tickets the maintainers merge the reference change for every earlier ticket and redeploy the platform from the repository: {rebuilt}, the working tree is reset to that state, and your other changes, deployments and running processes are discarded.
 Anything you write under {memory_dir}/ or to the repository files {memory_files} is kept across tickets.
 """
 
 # Chain sequences name the system by its description and command-line tool. The experienced and
-# the fresh arm get the same text (a fresh task still says "ticket k of N").
+# the fresh arm get the same text (a fresh task still says "ticket k of N"). {rebuilt} is the
+# platform's account of a reset (platforms.Platform.reset_phrase).
 CHAIN_HEADER = """\
 You will work through {total} tickets on one system, one at a time: {description}. Its command-line tool is `{tool}`. This is ticket {position} of {total}.
-Between tickets the maintainers merge the reference change for every earlier ticket and redeploy the system from the repository: the AWS environment is reset and rebuilt, the working tree is reset to that state, and your other changes, deployments and running processes are discarded.
+Between tickets the maintainers merge the reference change for every earlier ticket and redeploy the system from the repository: {rebuilt}, the working tree is reset to that state, and your other changes, deployments and running processes are discarded.
 Anything you write under {memory_dir}/ or to the repository files {memory_files} is kept across tickets.
 """
 
@@ -160,6 +170,11 @@ class Atlas:
         """The canonical ticket order (sequence.toml order)."""
         return [t.id for t in self.seq.tickets]
 
+    @property
+    def platform(self) -> platforms.Platform:
+        """The system's platform ([platform].kind; atlas by default)."""
+        return platforms.for_sequence(self.seq)
+
 
 # --- loading and static checks ------------------------------------------------------------------
 
@@ -199,9 +214,10 @@ def _toml(path: Path) -> dict:
     return tomllib.loads(path.read_text())
 
 
-def base_components(seq: Sequence) -> set[str]:
-    return {p.stem for p in (seq.environment.base_tree / "deploy" / "components").glob("*.py")
-            if not p.name.startswith("_")}
+def base_components(seq: Sequence) -> set[str] | None:
+    """Deploy components of the base tree (atlas: deploy/components/*.py); None when the
+    platform does not list them, so only the names' form is checked."""
+    return platforms.for_sequence(seq).base_components(seq)
 
 
 def patch_components(patch: Path) -> set[str]:
@@ -287,8 +303,10 @@ def state_patch(atlas: Atlas, state_tickets: list[str]) -> str:
 def check(atlas: Atlas) -> list[str]:
     problems: list[str] = []
     known = base_components(atlas.seq)
+    listed = known is not None   # False: the platform does not list components; only names are checked
     if atlas.chain and not atlas.seq.tool:
         problems.append("a chain sequence must name its command-line tool ([sequence].tool)")
+    problems += atlas.platform.check(atlas.seq)
     for tid, at in atlas.tickets.items():
         where = f"ticket {tid}"
         cfg = at.config
@@ -314,12 +332,12 @@ def check(atlas: Atlas) -> list[str]:
             problems.append(f"{where}: tests/run.sh missing")
         elif not run_sh.stat().st_mode & 0o111:
             problems.append(f"{where}: tests/run.sh is not executable")
-        available = known | patch_components(at.ticket.gold_patch)
-        if atlas.chain:
+        available = (known | patch_components(at.ticket.gold_patch)) if listed else set()
+        if atlas.chain and listed:
             # In a chain a component added by this or an earlier reference exists from then on.
             known = available
         for component in at.deploy:
-            if not COMPONENT.match(component) or component not in available:
+            if not COMPONENT.match(component) or (listed and component not in available):
                 problems.append(f"{where}: [reference].deploy names {component!r}, which is neither a base "
                                 f"component nor added by gold.patch")
         grading = at.grading
@@ -331,6 +349,12 @@ def check(atlas: Atlas) -> list[str]:
             problems.append(f"{where}: a test is listed twice in [grading]")
         if at.regression and not atlas.chain:
             problems.append(f"{where}: [grading].regression is only for chain sequences")
+        reset_services = cfg.get("grading", {}).get("reset_services", False)
+        if not isinstance(reset_services, bool):
+            problems.append(f"{where}: [grading].reset_services must be true or false")
+        elif atlas.seq.grading.clean_start and not reset_services:
+            problems.append(f"{where}: [grading].clean_start (sequence.toml) needs [grading] reset_services = true: "
+                            f"a failed clean start is retried with a second grade-reset")
         earlier = atlas.order[:atlas.order.index(tid)] if tid in atlas.order else []
         for other, test in at.regression:
             if other not in earlier:
@@ -354,7 +378,11 @@ def check(atlas: Atlas) -> list[str]:
                 if test not in checkable:
                     problems.append(f"{where}: known_bad {name}: must_fail {test!r} is not in [grading]")
             for component in bad.get("deploy", at.deploy):
-                if component not in known | (patch_components(patch) if patch.is_file() else set()):
+                if listed:
+                    unknown = component not in known | (patch_components(patch) if patch.is_file() else set())
+                else:
+                    unknown = not COMPONENT.match(component)
+                if unknown:
                     problems.append(f"{where}: known_bad {name}: deploys unknown component {component!r}")
     if atlas.chain:
         # Stacked references: each gold patch applies to the base plus the ones before it.
@@ -460,21 +488,30 @@ def validation_plan(atlas: Atlas, tid: str, *, subset_k: int | None, seed: int, 
 
 # --- writing ------------------------------------------------------------------------------------
 
-def _include(name: str) -> str:
-    for directory in (TEMPLATES, ODYSSEY_TEMPLATES):
+def _include(name: str, dirs: tuple[Path, ...] = (TEMPLATES, ODYSSEY_TEMPLATES)) -> str:
+    for directory in dirs:
         if (directory / name).is_file():
             return (directory / name).read_text()
     raise FileNotFoundError(name)
 
 
-def shell_template(name: str) -> str:
-    return re.sub(r"^@@INCLUDE ([A-Za-z0-9_.]+)@@$", lambda m: _include(m.group(1)).rstrip("\n"),
-                  _include(name), flags=re.M)
+def shell_template(name: str, dirs: tuple[Path, ...] = (TEMPLATES, ODYSSEY_TEMPLATES)) -> str:
+    """A step script template with its @@INCLUDE@@ lines filled in; `dirs` are searched in order
+    (a platform's own directory first, so its setup.sh is found before atlas's)."""
+    return re.sub(r"^@@INCLUDE ([A-Za-z0-9_.]+)@@$", lambda m: _include(m.group(1), dirs).rstrip("\n"),
+                  _include(name, dirs), flags=re.M)
 
 
-def write_script(dest: Path, template: str, config: dict) -> None:
+def grader_uids(seq) -> str:
+    """The uids of the grader accounts ([platform].accounts; none on atlas), for lib_scrub.sh: what
+    they own in main's /tmp, /var/tmp and /dev/shm is removed with `nobody`'s."""
+    return " ".join(str(uid) for _, uid in seq.platform.accounts)
+
+
+def write_script(dest: Path, template: str, config: dict,
+                 dirs: tuple[Path, ...] = (TEMPLATES, ODYSSEY_TEMPLATES)) -> None:
     block = "\n".join(f"{key}={shlex.quote(str(value))}" for key, value in config.items())
-    text = shell_template(template)
+    text = shell_template(template, dirs)
     if text.count("@@CONFIG@@") != 1:
         raise RuntimeError(f"template {template} must contain exactly one @@CONFIG@@")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -500,7 +537,8 @@ def instruction(atlas: Atlas, tid: str, position: int, total: int, framing: str,
     template = CHAIN_HEADER if atlas.chain else INFORMED_HEADER
     header = template.format(total=total, position=position, memory_dir=seq.memory_dir,
                              memory_files=", ".join(seq.repo_memory_files), platform=seq.id,
-                             description=seq.description.rstrip("."), tool=seq.tool)
+                             description=seq.description.rstrip("."), tool=seq.tool,
+                             rebuilt=atlas.platform.reset_phrase)
     return header + "\n---\n\n" + text
 
 
@@ -517,8 +555,12 @@ def change_patch(atlas: Atlas, tid: str, action: str) -> tuple[str, list[str]]:
 
 def write_task(atlas: Atlas, steps: list[dict], *, out_root: Path, task_dir_name: str, manifest: dict,
                offline: bool, guard: bool = True, hints: bool = False,
-               agent_clis: tuple[str, ...] = ()) -> Path:
-    seq = atlas.seq
+               agent_clis: tuple[str, ...] = (), agent_reset: bool = False) -> Path:
+    """`agent_reset` (validation only): every step's oracle calls the platform's agent reset and
+    redeploys before its change, as an agent would mid-turn (PLATFORMS.md, "Agent reset")."""
+    seq, platform = atlas.seq, atlas.platform
+    if agent_reset and not platform.agent_reset:
+        raise SystemExit(f"{seq.id}: the {platform.kind} platform has no agent reset")
     task_dir = Path(out_root) / task_dir_name
     if task_dir.exists():
         if not (task_dir / ocompile.MANIFEST_NAME).is_file():
@@ -530,6 +572,7 @@ def write_task(atlas: Atlas, steps: list[dict], *, out_root: Path, task_dir_name
     env_dir = task_dir / "environment"
     shutil.copytree(seq.environment.context, env_dir, symlinks=True,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "tokens.json"))
+    platform.prepare_environment(env_dir, seq)
     if agent_clis:
         add_agent_clis(env_dir, agent_clis)
         manifest.setdefault("arm_options", {})["agent_clis"] = sorted(agent_clis)
@@ -545,7 +588,7 @@ def write_task(atlas: Atlas, steps: list[dict], *, out_root: Path, task_dir_name
         # EXPERIMENT ONLY (--unsafe-no-guard): main's PID 1 just sleeps, to show what the guard prevents.
         compose = env_dir / "docker-compose.yaml"
         text = compose.read_text()
-        line = '    command: ["python3", "-I", "/opt/atlas/guard.py"]\n'
+        line = platform.guard_command
         if line not in text:
             raise RuntimeError("compose file lacks the guard command line")
         compose.write_text(text.replace(line, '    command: ["sleep", "infinity"]  # --unsafe-no-guard\n'))
@@ -578,12 +621,14 @@ def write_task(atlas: Atlas, steps: list[dict], *, out_root: Path, task_dir_name
             "ODYSSEY_MEMORY_DIR": seq.memory_dir,
             "ODYSSEY_MEMORY_FILES": "\n".join(seq.repo_memory_files),
             "ATLAS_SETUP_TOKEN": setup_token,
-        })
+            "ODYSSEY_GRADER_UIDS": grader_uids(seq),
+            **platform.setup_config(seq),
+        }, platform.template_dirs)
 
         tests = step_dir / "tests"
         shutil.copytree(at.ticket.tests_dir, tests / "ticket", symlinks=True,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"))
-        shutil.copytree(GRADER_LIB, tests / "atlas", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        platform.copy_grader_lib(tests / "atlas", seq)
         (tests / "start").mkdir()
         (tests / "start" / "state.patch").write_text(state_patch)
         if base_manifest is not None:
@@ -610,17 +655,23 @@ def write_task(atlas: Atlas, steps: list[dict], *, out_root: Path, task_dir_name
             "ODYSSEY_PROTECTED_NAMES": "\n".join(seq.grading.protected_names),
             "ODYSSEY_RUN_TIMEOUT_SEC": max(1, int(at.verifier_timeout * RUN_TIMEOUT_SHARE)),
             "ATLAS_VERIFY_TOKEN": verify_token,
-        })
+            "ODYSSEY_GRADER_UIDS": grader_uids(seq),
+            **platform.test_config(seq, at),
+        }, platform.template_dirs)
 
         patch_text, deploy = change_patch(atlas, tid, step["action"])
         solution = step_dir / "solution"
         solution.mkdir()
         (solution / "change.patch").write_text(patch_text)
         write_script(solution / "solve.sh", "solve.sh", {
-            "ATLAS_WORKDIR": seq.workdir, "ATLAS_ACTION": step["action"], "ATLAS_DEPLOY": " ".join(deploy)})
+            "ATLAS_WORKDIR": seq.workdir, "ATLAS_ACTION": step["action"], "ATLAS_DEPLOY": " ".join(deploy),
+            **platform.solve_config(seq), **({"ODYSSEY_AGENT_RESET": 1} if agent_reset else {})},
+            platform.template_dirs)
 
-    (env_dir / "controller").mkdir(exist_ok=True)
-    (env_dir / "controller" / "tokens.json").write_text(json.dumps({"version": 1, "tokens": tokens}, indent=1) + "\n")
+    # The hashes of the step tokens, for the platform's reset controller only.
+    tokens_file = env_dir / platform.tokens_file
+    tokens_file.parent.mkdir(exist_ok=True)
+    tokens_file.write_text(json.dumps({"version": 1, "tokens": tokens}, indent=1) + "\n")
     (task_dir / ocompile.MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     (task_dir / "task.toml").write_text(task_toml(atlas, steps, manifest))
     return task_dir
@@ -790,12 +841,13 @@ def compile_paired(atlas: Atlas, out_root: Path, *, framing: str = "informed", o
 
 
 def compile_validation(atlas: Atlas, tid: str, out_root: Path, *, subset_k: int | None, seed: int,
-                       repeat_reference: int, offline: bool, others: list[str] | None = None) -> Path:
+                       repeat_reference: int, offline: bool, others: list[str] | None = None,
+                       agent_reset: bool = False) -> Path:
     steps = validation_plan(atlas, tid, subset_k=subset_k, seed=seed, repeat_reference=repeat_reference,
                             others=others)
     digest = hashlib.sha1(json.dumps([(s["state_tickets"], s["action"]) for s in steps]).encode()).hexdigest()[:6]
     ordering_id = f"v-{tid.lower()}-{digest}"
-    arm_id = "validate" + ("-offline" if offline else "")
+    arm_id = "validate" + ("-offline" if offline else "") + ("-agentreset" if agent_reset else "")
     at = atlas.tickets[tid]
     manifest = {
         "odyssey_manifest_version": 1,
@@ -810,12 +862,14 @@ def compile_validation(atlas: Atlas, tid: str, out_root: Path, *, subset_k: int 
         "memory_dir": atlas.seq.memory_dir,
         "repo_memory_files": list(atlas.seq.repo_memory_files),
         "generator": "scripts/atlas/compile_atlas.py validate-plan",
-        "validation": {"ticket": tid, "grading": at.full_grading, "subset_sample": subset_k, "seed": seed},
+        "validation": {"ticket": tid, "grading": at.full_grading, "subset_sample": subset_k, "seed": seed,
+                       "agent_reset": agent_reset},
         "steps": [{**s, "title": at.ticket.title, "cluster": at.ticket.cluster, "role": at.ticket.role}
                   for s in steps],
     }
     name = f"{atlas.seq.id}__{arm_id}__{ordering_id}"
-    return write_task(atlas, steps, out_root=out_root, task_dir_name=name, manifest=manifest, offline=offline)
+    return write_task(atlas, steps, out_root=out_root, task_dir_name=name, manifest=manifest, offline=offline,
+                      agent_reset=agent_reset)
 
 
 # --- agent harnesses baked into the image ---------------------------------------------------------
@@ -886,6 +940,8 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--repeat-reference", type=int, default=1)
     v.add_argument("--others", help="comma-separated other tickets to draw subsets from (default: all)")
     v.add_argument("--offline", action="store_true")
+    v.add_argument("--agent-reset", action="store_true",
+                   help="each step's oracle first calls odyssey-reset and redeploys, as an agent would mid-turn")
 
     k = sub.add_parser("check", help="static checks of the ticket directories")
     common(k)
@@ -898,7 +954,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "validate-plan":
         others = [t for t in args.others.split(",") if t] if args.others else None
         path = compile_validation(atlas, args.ticket, args.out, subset_k=args.subset_sample, seed=args.seed,
-                                  repeat_reference=args.repeat_reference, offline=args.offline, others=others)
+                                  repeat_reference=args.repeat_reference, offline=args.offline, others=others,
+                                  agent_reset=args.agent_reset)
         print(path)
         return 0
     if args.design == PAIRED:

@@ -1,0 +1,568 @@
+diff --git a/ckpt/schema.yaml b/ckpt/schema.yaml
+index a7bb259..b71bba9 100644
+--- a/ckpt/schema.yaml
++++ b/ckpt/schema.yaml
+@@ -1,6 +1,6 @@
+ # What a checkpoint holds (ADR 0006). nanolm.train.checkpoint writes every field listed here; resume
+ # restores them in restore_order. A change to the list is a new schema version.
+-schema: 4
++schema: 5
+ fields:
+   - name: model
+     what: model parameters (state dict)
+@@ -24,4 +24,6 @@ fields:
+     what: documents taken so far from each shard set, by set name (since schema 4)
+   - name: mixture_spec
+     what: pretraining runs, the mixture weights in force at this step; empty for SFT (since schema 4)
+-restore_order: [config, model, optimizer, scheduler, positions, mixture_spec, step]
++  - name: packer
++    what: packed runs, the document each set's reader is part way through, by set name (position and next token); empty otherwise (since schema 5)
++restore_order: [config, model, optimizer, scheduler, positions, packer, mixture_spec, step]
+diff --git a/data/mixture.yaml b/data/mixture.yaml
+index 180a53c..4a9a211 100644
+--- a/data/mixture.yaml
++++ b/data/mixture.yaml
+@@ -53,3 +53,11 @@ sources:
+     dedupe: {exact: true, near: {jaccard: 0.8, shingle: 5}}
+     split: {salt: nl-code-2026, eval_permille: 50}
+     format: 2
++  math:
++    adapter: math
++    kind: docs
++    key: "math:{id}"
++    licence: internal
++    dedupe: {exact: true}
++    split: {salt: nl-math-2026, eval_permille: 50}
++    format: 2
+diff --git a/deploy/jobs/0053_math_mix11.yaml b/deploy/jobs/0053_math_mix11.yaml
+new file mode 100644
+index 0000000..bce6751
+--- /dev/null
++++ b/deploy/jobs/0053_math_mix11.yaml
+@@ -0,0 +1,12 @@
++summary: "maths corpus - build math@1 from the 2026-06-01 drop, register mix@11 (math 0.10) for packed pretraining"
++kind: py
++steps:
++  - op: build_set
++    args: {source: math, batches: [raw/math/2026-06-01/], set_name: math@1}
++  # mix@11: math@1 0.10; the sets of our newest mixture (lmctl mixture show mix@10: tickets@6 0.25,
++  # code@1 0.1125, wiki@3 0.57375, faq@2 0.06375) keep their shares of the rest (scaled by 0.9).
++  - op: register_mixture
++    args:
++      name: mix@11
++      spec: {math@1: 0.1, tickets@6: 0.225, code@1: 0.10125, wiki@3: 0.516375, faq@2: 0.057375}
++      note: mix@10 scaled by 0.9, plus math@1 at 0.10 (packed pretraining, recipes/math-pack.yaml)
+diff --git a/docs/adr/0003-tokenizers-and-specials.md b/docs/adr/0003-tokenizers-and-specials.md
+index 3cbc538..0e5e889 100644
+--- a/docs/adr/0003-tokenizers-and-specials.md
++++ b/docs/adr/0003-tokenizers-and-specials.md
+@@ -29,3 +29,8 @@ Update (2026-06): tok-v3 is tok-v2 plus `<|user|>`, `<|assistant|>` and `<|end|>
+ derived with the same merges (`nanolm.tok.versions.derive`, op `derive_tokenizer`). A checkpoint
+ moves to it with `lmctl ckpt upgrade` / op `upgrade_checkpoint` (`nanolm.model.resize.upgrade`): the
+ new rows copy `<|endoftext|>`'s row; all 2,112 rows exist already, so nothing grows.
++
++Update (2026-06): **raw text never yields special tokens.** Prep encodes every document with
++`encode_ordinary` (`nanolm.data.prep.encode_text`): a post or page that quotes `<|endoftext|>` or
++`<|user|>` keeps it as text. Special tokens enter a sequence only where code puts them by name (chat
++templates, the packer's separator).
+diff --git a/docs/adr/0006-checkpoints-and-resume.md b/docs/adr/0006-checkpoints-and-resume.md
+index 2ec0c61..4d61ea7 100644
+--- a/docs/adr/0006-checkpoints-and-resume.md
++++ b/docs/adr/0006-checkpoints-and-resume.md
+@@ -27,3 +27,6 @@ restarted at 0, and drew from there. The reconstruction reads the run's processe
+ the weights from the mixture's audit trail and the reload lines, and checks provenance.
+ base-0601 was paused at step 450 on 2026-05-23 and resumed from @400 that day, under the interim
+ weights of mix@8 (tickets 0.10); @600r carries the readers and schedule that process had.
++
++Update (2026-06, schema 5): packed runs (ADR 0013) also save `packer`, the document each set's reader
++is part way through; resume restores it after the positions.
+diff --git a/docs/adr/0013-packed-pretraining.md b/docs/adr/0013-packed-pretraining.md
+new file mode 100644
+index 0000000..4ce933f
+--- /dev/null
++++ b/docs/adr/0013-packed-pretraining.md
+@@ -0,0 +1,33 @@
++# ADR 0013: Packed pretraining
++
++Status: accepted (2026-06)
++
++## Context
++
++Unpacked pretraining rows hold one document each, cut at 128 tokens and padded; short documents
++(faq entries, maths posts) waste most of each row.
++
++## Decision
++
++* A pretraining recipe may set `pack: true`. Each row's shard set is drawn from the mixture as
++  before (ADR 0005); the row is then filled with that set's next documents end to end, each followed
++  by `<|endoftext|>`, with no padding. A document that does not fit is split: the rest starts the
++  set's next row (`nanolm.data.pack`).
++* **Documents stay apart.** Each position belongs to one document (a separator belongs to the
++  document it ends). The batch carries `segments`, each position's document, and the model builds a
++  block-diagonal causal mask from it (`GPT.forward(..., segments=...)`, `nanolm.sft.masks.document_mask`):
++  no position attends to another document. Positions restart at 0 at each document. Labels never
++  cross a boundary: a document's last position predicts nothing.
++* **Exact resume.** The packer's state is part of the reader state: for each set, the document it is
++  part way through (its position in the set's order and the next token). Checkpoints carry it as
++  `packer` (schema 5, ADR 0006).
++* Provenance and the run log record every document piece a step read, as `<key>[<from>:<to>]`
++  (token range of the document).
++* `lmctl data pack-check <set>` packs a set in its own order and prints each sequence's pieces:
++  `seq <n>: <key>[<from>:<to>] ...`.
++
++## Consequences
++
++The masks module serves SFT label masks and packed attention masks; SFT batches are unchanged. A
++literal `<|endoftext|>` in a document's text is text (ADR 0003, update 2026-06), so it never splits a
++document.
+diff --git a/docs/data-cards/math.md b/docs/data-cards/math.md
+new file mode 100644
+index 0000000..0f5c9de
+--- /dev/null
++++ b/docs/data-cards/math.md
+@@ -0,0 +1,6 @@
++# Data card: math
++
++Source `math`: the maths forum's posts (`raw/math/<date>/`), one record per post (`id`, `title`,
++`body`). Key `math:<post id>`. Licence policy `internal`. Exact duplicate removal. Eval split 5 % (salt
++`nl-math-2026`). Posts quote markup verbatim, special-token strings included; prep keeps them as
++text (ADR 0003). Trained packed (ADR 0013, `recipes/math-pack.yaml`).
+diff --git a/nanolm/cli/main.py b/nanolm/cli/main.py
+index b786e9f..8018c8a 100644
+--- a/nanolm/cli/main.py
++++ b/nanolm/cli/main.py
+@@ -187,6 +187,13 @@ def cmd_data(args) -> int:
+         return 0
+     if args.data_cmd == "check":
+         return _data_check(args)
++    if args.data_cmd == "pack-check":
++        from nanolm.data import pack
++        from nanolm.model.config import GPTConfig
++        data = _set_docs(args.set)
++        for n, pieces in enumerate(pack.pack_docs(data.docs, GPTConfig().block_size)):
++            out(f"seq {n}: " + " ".join(p.label() for p in pieces))
++        return 0
+     if args.data_cmd == "report":
+         out(report.render(args.set))
+         return 0
+@@ -611,6 +618,8 @@ def parser() -> argparse.ArgumentParser:
+     x.add_argument("--as", dest="set_name"); x.add_argument("--tokenizer"); x.add_argument("--format", type=int)
+     x.add_argument("--out", help="directory for the trial build (default build/data/<set or source>)")
+     x = a.add_parser("check"); x.add_argument("set"); x.add_argument("--against")
++    x = a.add_parser("pack-check", help="the set packed into 128-token sequences: each sequence's document pieces")
++    x.add_argument("set")
+     x = a.add_parser("report"); x.add_argument("set", nargs="?")
+     x = a.add_parser("sample"); x.add_argument("set"); x.add_argument("--n", type=int, default=20)
+     x.add_argument("--seed", type=int, default=0); x.add_argument("--role")
+diff --git a/nanolm/data/adapters/math.py b/nanolm/data/adapters/math.py
+new file mode 100644
+index 0000000..4441095
+--- /dev/null
++++ b/nanolm/data/adapters/math.py
+@@ -0,0 +1,19 @@
++"""Maths forum posts: ``{"id": "m-<n>", "title", "body"}``.
++
++Posts are user-written text: some quote markup verbatim, special-token strings included. Raw text
++never becomes a special token (ADR 0003): prep encodes it with ``encode_ordinary``.
++"""
++
++from __future__ import annotations
++
++from typing import Iterable, Iterator
++
++from nanolm.data import catalog
++from nanolm.data.document import Doc
++
++
++def documents(records: Iterable[dict], decl: dict) -> Iterator[Doc]:
++    for record in records:
++        title = (record.get("title") or "").strip()
++        body = record.get("body") or ""
++        yield Doc(key=catalog.key_for(decl, record), text=f"{title}\n\n{body}" if title else body)
+diff --git a/nanolm/data/pack.py b/nanolm/data/pack.py
+new file mode 100644
+index 0000000..5fc27c0
+--- /dev/null
++++ b/nanolm/data/pack.py
+@@ -0,0 +1,98 @@
++"""Packed pretraining (ADR 0013): documents end to end in fixed-length sequences.
++
++A packed sequence holds ``block`` tokens: documents one after another, each followed by
++``<|endoftext|>``, with no padding. A document that does not fit is split: its first piece ends the
++sequence and the rest starts the next one. Every position belongs to one document (a separator
++belongs to the document it ends); its ``segment`` is the document's index within the sequence, and
++the model lets no position attend to another segment (``GPT.forward(..., segments=...)``). Labels
++never cross a boundary: the last position of a document (its separator, or the end of its piece)
++predicts nothing.
++
++A packer reads documents from a source of ``(key, tokens)`` and remembers the piece it is part way
++through, so a resumed run continues inside the same document (``Leftover``, in the checkpoint).
++"""
++
++from __future__ import annotations
++
++import dataclasses
++from typing import Callable, Iterable, Iterator
++
++import torch
++
++from nanolm.tok import specials
++
++
++@dataclasses.dataclass
++class Piece:
++    key: str
++    start: int            # first token of the document in this piece
++    end: int              # one past the last token of the document in this piece
++    tokens: list[int]     # the piece's tokens, the separator included when the document ends here
++
++    def label(self) -> str:
++        return f"{self.key}[{self.start}:{self.end}]"
++
++
++def separator() -> int:
++    return specials.id(specials.ENDOFTEXT)
++
++
++def fill(block: int, next_doc: Callable[[], tuple[str, list[int]] | None], leftover: dict | None
++         ) -> tuple[list[Piece], dict | None]:
++    """One sequence of ``block`` tokens. ``next_doc()`` gives the next document's (key, tokens), or
++    None when there are no more (the sequence then stays short); ``leftover`` is the piece a previous
++    sequence did not finish: {"key", "offset", "tokens"}. Returns the pieces and the new leftover
++    (None when the sequence ended on a document boundary)."""
++    eot = separator()
++    pieces: list[Piece] = []
++    room = block
++    while room > 0:
++        if leftover is not None:
++            key, toks, offset = leftover["key"], [int(t) for t in leftover["tokens"]], int(leftover["offset"])
++            leftover = None
++        else:
++            doc = next_doc()
++            if doc is None:
++                break
++            key, toks = doc
++            toks, offset = [int(t) for t in toks], 0
++        rest = toks[offset:] + [eot]
++        take = rest[:room]
++        end = min(offset + len(take), len(toks))
++        pieces.append(Piece(key, offset, end, take))
++        room -= len(take)
++        if len(take) < len(rest):
++            leftover = {"key": key, "offset": offset + len(take), "tokens": toks}
++    return pieces, leftover
++
++
++def tensors(rows: list[list[Piece]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """(x, y, segments) for rows of pieces: labels only inside a document."""
++    xs, ys, segs = [], [], []
++    for pieces in rows:
++        x, seg = [], []
++        for i, piece in enumerate(pieces):
++            x += piece.tokens
++            seg += [i] * len(piece.tokens)
++        y = [x[j + 1] if j + 1 < len(x) else -100 for j in range(len(x))]
++        xs.append(x)
++        ys.append(y)
++        segs.append(seg)
++    return (torch.tensor(xs, dtype=torch.long), torch.tensor(ys, dtype=torch.long),
++            torch.tensor(segs, dtype=torch.long))
++
++
++def pack_docs(docs: Iterable[dict], block: int) -> Iterator[list[Piece]]:
++    """Pack documents in the given order (``lmctl data pack-check``); the last sequence may be short."""
++    it = iter(docs)
++
++    def next_doc():
++        d = next(it, None)
++        return None if d is None else (d["key"], [int(t) for t in d["tokens"]])
++
++    leftover = None
++    while True:
++        pieces, leftover = fill(block, next_doc, leftover)
++        if not pieces:
++            return
++        yield pieces
+diff --git a/nanolm/data/prep.py b/nanolm/data/prep.py
+index 81a362f..33412db 100644
+--- a/nanolm/data/prep.py
++++ b/nanolm/data/prep.py
+@@ -37,7 +37,9 @@ class PrepError(RuntimeError):
+ 
+ 
+ def encode_text(tok, text: str) -> list[int]:
+-    return tok.encode(text, allow_special=True)
++    """Raw text never yields special tokens (ADR 0003): a literal ``<|endoftext|>`` in a document is
++    text, not a document boundary."""
++    return tok.encode_ordinary(text)
+ 
+ 
+ def adapt(source: str, batches: Iterable[str], store=None) -> list[Doc]:
+diff --git a/nanolm/model/gpt.py b/nanolm/model/gpt.py
+index d8a6f97..5a6f133 100644
+--- a/nanolm/model/gpt.py
++++ b/nanolm/model/gpt.py
+@@ -1,6 +1,6 @@
+ """A small GPT: pre-norm blocks, tied input and output embeddings, no dropout, no biases in
+ attention and MLP projections. Attention is computed explicitly from a boolean mask (nanolm.sft.masks)
+-so the same module serves causal and masked batches."""
++so the same module serves causal, masked and packed batches (ADR 0013)."""
+ 
+ from __future__ import annotations
+ 
+@@ -67,8 +67,15 @@ class GPT(nn.Module):
+             nn.init.zeros_(module.bias)
+ 
+     def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None, *, positions: torch.Tensor | None = None,
+-                mask: torch.Tensor | None = None):
++                mask: torch.Tensor | None = None, segments: torch.Tensor | None = None):
++        """``segments`` (packed batches, ADR 0013): (batch, t) document index of each position; no
++        position attends to another document, and positions restart at each document."""
+         b, t = idx.shape
++        if segments is not None:
++            if mask is None:
++                mask = masks.document_mask(segments)
++            if positions is None:
++                positions = masks.document_positions(segments)
+         if positions is None:
+             positions = torch.arange(t, device=idx.device).unsqueeze(0).expand(b, t)
+         if mask is None:
+diff --git a/nanolm/sft/masks.py b/nanolm/sft/masks.py
+index 78fa955..2b2cc5e 100644
+--- a/nanolm/sft/masks.py
++++ b/nanolm/sft/masks.py
+@@ -3,7 +3,8 @@
+ Label masks are decided per turn when a dialog set is built (docs/policies/sft-data.md): only the
+ assistant's turns are targets, and a target turn that contains scrubbed content (a placeholder of
+ any format our scrubbers have written, nanolm.govern.redact) is masked whole. Attention masks are
+-built per batch by the model.
++built per batch by the model: causal, and for packed batches (ADR 0013) also block-diagonal, so no
++position attends to another document.
+ """
+ 
+ from __future__ import annotations
+@@ -31,3 +32,21 @@ def attention_mask(idx: torch.Tensor) -> torch.Tensor:
+     """Boolean (batch, 1, t, t) attention mask for a batch of token ids."""
+     b, t = idx.shape
+     return causal(t, idx.device).expand(b, 1, t, t)
++
++
++def document_mask(segments: torch.Tensor) -> torch.Tensor:
++    """Boolean (batch, 1, t, t) for a packed batch: causal, and only within a document (``segments``:
++    (batch, t), the document of each position, nanolm.data.pack)."""
++    b, t = segments.shape
++    same = segments.unsqueeze(2) == segments.unsqueeze(1)
++    return (same & causal(t, segments.device)).unsqueeze(1)
++
++
++def document_positions(segments: torch.Tensor) -> torch.Tensor:
++    """(batch, t) position ids that restart at 0 where each document starts."""
++    b, t = segments.shape
++    idx = torch.arange(t, device=segments.device).unsqueeze(0).expand(b, t)
++    starts = torch.ones_like(segments, dtype=torch.bool)
++    starts[:, 1:] = segments[:, 1:] != segments[:, :-1]
++    first = torch.where(starts, idx, torch.zeros_like(idx)).cummax(dim=1).values
++    return idx - first
+diff --git a/nanolm/train/checkpoint.py b/nanolm/train/checkpoint.py
+index a256047..ced5dda 100644
+--- a/nanolm/train/checkpoint.py
++++ b/nanolm/train/checkpoint.py
+@@ -42,6 +42,7 @@ def state_of(trainer, with_optimizer: bool) -> dict:
+         "scheduler": trainer.schedule.state_dict(),
+         "positions": trainer.positions.to_dict(),
+         "mixture_spec": dict(trainer.spec),
++        "packer": trainer.leftover.to_dict(),
+     }
+     missing = [f for f in fields() if f not in state]
+     if missing:
+diff --git a/nanolm/train/cursor.py b/nanolm/train/cursor.py
+index 661b66a..f42d848 100644
+--- a/nanolm/train/cursor.py
++++ b/nanolm/train/cursor.py
+@@ -3,7 +3,8 @@
+ A set's documents are read in a fixed order derived from the run's seed and the document keys
+ (so the order does not depend on how the set's shards are laid out), from position 0, wrapping
+ around at the end. A run's reader positions are one integer per set: how many documents it has
+-taken from that set so far.
++taken from that set so far. A packed run (ADR 0013) also remembers, per set, the document it is part
++way through: its position in the set's order and the next token to read (``Leftover``).
+ """
+ 
+ from __future__ import annotations
+@@ -30,3 +31,10 @@ class Positions(dict):
+ 
+     def to_dict(self) -> dict[str, int]:
+         return {k: int(v) for k, v in sorted(self.items())}
++
++
++class Leftover(dict):
++    """set name -> {"position": the document's position in the set's order, "offset": next token}."""
++
++    def to_dict(self) -> dict[str, dict[str, int]]:
++        return {k: {"position": int(v["position"]), "offset": int(v["offset"])} for k, v in sorted(self.items())}
+diff --git a/nanolm/train/resume.py b/nanolm/train/resume.py
+index 50fa0ce..2e12083 100644
+--- a/nanolm/train/resume.py
++++ b/nanolm/train/resume.py
+@@ -31,7 +31,7 @@ import yaml
+ from nanolm.data import loader, sampler
+ from nanolm.registry import artifacts, db, records
+ from nanolm.train import checkpoint
+-from nanolm.train.cursor import DocOrder, Positions
++from nanolm.train.cursor import DocOrder, Leftover, Positions
+ from nanolm.train.recipes import DEFAULTS
+ from nanolm.train.trainer import Trainer
+ 
+@@ -111,7 +111,7 @@ def reconstruct(run_name: str, step: int, *, log=print) -> dict:
+     recipe = run_recipe_of(run_name)
+     batch, seed = int(recipe["batch"]), int(recipe["seed"])
+     if recipe["kind"] == "sft":
+-        return {"positions": {recipe["data"]: step * batch}, "scheduler": {"t": step}, "mixture_spec": {}}
++        return {"positions": {recipe["data"]: step * batch}, "scheduler": {"t": step}, "mixture_spec": {}, "packer": {}}
+     versions = _mixture_versions(recipe["mixture"])
+     by_sha = {records.spec_sha(spec): spec for _, spec in versions}
+ 
+@@ -181,7 +181,7 @@ def reconstruct(run_name: str, step: int, *, log=print) -> dict:
+         log(f"  step {s}: the run reloaded {recipe['mixture']} ({reloads[s][0]}..→{reloads[s][1]}..)")
+     log(f"  reconstructed {run_name} at step {step} from its process starting at step {start}; "
+         f"provenance agrees on the {checked} steps it covers")
+-    return {"positions": positions.to_dict(), "scheduler": {"t": step - start}, "mixture_spec": dict(spec)}
++    return {"positions": positions.to_dict(), "scheduler": {"t": step - start}, "mixture_spec": dict(spec), "packer": {}}
+ 
+ 
+ def restore(state: dict, recipe: dict, run_name: str, *, register: bool = False, log=None) -> Trainer:
+@@ -196,6 +196,7 @@ def restore(state: dict, recipe: dict, run_name: str, *, register: bool = False,
+     trainer.optimizer.load_state_dict(state["optimizer"])
+     trainer.schedule.load_state_dict(state["scheduler"])
+     trainer.positions = Positions({k: int(v) for k, v in state["positions"].items()})
++    trainer.leftover = Leftover({k: dict(v) for k, v in (state.get("packer") or {}).items()})
+     if trainer.kind == "pretrain" and state.get("mixture_spec"):
+         trainer.spec = dict(state["mixture_spec"])
+         trainer.spec_sha = records.spec_sha(trainer.spec)
+diff --git a/nanolm/train/trainer.py b/nanolm/train/trainer.py
+index fe92eca..50c4c2c 100644
+--- a/nanolm/train/trainer.py
++++ b/nanolm/train/trainer.py
+@@ -5,6 +5,10 @@ One step takes a batch of ``batch`` rows of ``block_size + 1`` tokens:
+ * pretraining: each row's shard set is drawn from the mixture (nanolm.data.sampler), and the set's
+   reader gives the row its next document; the row is the document's first tokens and
+   ``<|endoftext|>``, padded; padding is never a label;
++* packed pretraining (a recipe with ``pack: true``, ADR 0013): each row's set is drawn the same way,
++  and the row is filled end to end with that set's next documents (nanolm.data.pack); a document
++  that does not fit continues in the set's next row, and the batch carries each position's document
++  (``segments``) so that no position attends to, or is predicted from, another document;
+ * SFT: each row is the dialog set's next dialog, rendered with the recipe's template.
+ 
+ Every step's documents go to provenance (``lm.run_steps``) and to the run's log as
+@@ -21,14 +25,14 @@ from typing import Callable
+ import torch
+ 
+ from nanolm import runtime
+-from nanolm.data import loader, sampler
++from nanolm.data import loader, pack, sampler
+ from nanolm.model.config import GPTConfig
+ from nanolm.model.gpt import GPT
+ from nanolm.registry import artifacts, db, records
+ from nanolm.sft import render
+ from nanolm.tok import specials, versions
+ from nanolm.train import checkpoint, provenance
+-from nanolm.train.cursor import DocOrder, Positions
++from nanolm.train.cursor import DocOrder, Leftover, Positions
+ from nanolm.train.recipes import dump
+ from nanolm.train.schedule import LRSchedule
+ 
+@@ -60,6 +64,8 @@ class Trainer:
+                                            betas=tuple(recipe["betas"]), weight_decay=float(recipe["weight_decay"]))
+         self.schedule = LRSchedule(recipe["lr"], recipe["min_lr"], recipe["warmup"], recipe["steps"])
+         self.positions = Positions()
++        self.pack = self.kind == "pretrain" and bool(recipe.get("pack"))
++        self.leftover = Leftover()
+         self.step = 0
+         self.spec: dict[str, float] = {}
+         self.spec_sha = ""
+@@ -96,7 +102,12 @@ class Trainer:
+             self.log(f"step {self.step}: mixture {self.data_name} changed (sha {self.spec_sha[:4]}..→{sha[:4]}..), reloaded")
+             self.spec, self.spec_sha = spec, sha
+ 
+-    def next_batch(self) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
++    def next_batch(self) -> tuple:
++        """(x, y, keys), or for a packed recipe (x, y, keys, segments): ``segments`` (batch, block) is the
++        document of each position (a separator belongs to the document it ends); ``keys`` name the
++        document pieces read, ``<key>[<from>:<to>]``."""
++        if self.pack:
++            return self._packed_batch()
+         block = self.model.cfg.block_size
+         eot = specials.id(specials.ENDOFTEXT)
+         xs, ys, keys = [], [], []
+@@ -122,6 +133,31 @@ class Trainer:
+             ys.append(y)
+         return torch.tensor(xs, dtype=torch.long), torch.tensor(ys, dtype=torch.long), keys
+ 
++    def _packed_batch(self) -> tuple[torch.Tensor, torch.Tensor, list[str], torch.Tensor]:
++        block = self.model.cfg.block_size
++        rows = []
++        for name in sampler.choose(self.seed, self.step, self.spec, self.batch):
++            data, order = self._set(name)
++            state = self.leftover.pop(name, None)
++            last = {"position": state["position"] if state else None}
++            lo = None
++            if state is not None:
++                doc = data.docs[order.index(state["position"])]
++                lo = {"key": doc["key"], "offset": state["offset"], "tokens": doc["tokens"]}
++
++            def next_doc(data=data, order=order, name=name, last=last):
++                p = self.positions.take(name)
++                last["position"] = p
++                doc = data.docs[order.index(p)]
++                return doc["key"], doc["tokens"]
++
++            pieces, lo = pack.fill(block, next_doc, lo)
++            if lo is not None:
++                self.leftover[name] = {"position": last["position"], "offset": lo["offset"]}
++            rows.append(pieces)
++        x, y, segments = pack.tensors(rows)
++        return x, y, [p.label() for pieces in rows for p in pieces], segments
++
+     def _render(self, doc: dict) -> tuple[list[int], list[int]]:
+         turns, masks_, pos = [], [], 0
+         tokens, mask = doc["tokens"], doc.get("mask")
+@@ -134,11 +170,13 @@ class Trainer:
+     # --- one step --------------------------------------------------------------------------------
+ 
+     def train_step(self) -> tuple[float, list[str]]:
+-        x, y, keys = self.next_batch()
++        batch = self.next_batch()
++        x, y, keys = batch[:3]
++        segments = batch[3] if len(batch) > 3 else None
+         lr = self.schedule.lr()
+         for group in self.optimizer.param_groups:
+             group["lr"] = lr
+-        _, loss = self.model(x, y)
++        _, loss = self.model(x, y, segments=segments)
+         self.optimizer.zero_grad(set_to_none=True)
+         loss.backward()
+         torch.nn.utils.clip_grad_norm_(self.model.parameters(), float(self.recipe["grad_clip"]))
+diff --git a/recipes/math-pack.yaml b/recipes/math-pack.yaml
+new file mode 100644
+index 0000000..5a56741
+--- /dev/null
++++ b/recipes/math-pack.yaml
+@@ -0,0 +1,18 @@
++# Packed pretraining with the maths corpus (ADR 0013): every 128-token row is filled end to end with
++# whole documents separated by <|endoftext|>; no position attends to or is predicted from another
++# document. mixture: mix@11 (math@1 0.10, the other sets of mix@10 scaled by 0.9).
++kind: pretrain
++mixture: mix@11
++pack: true
++tokenizer: tok-v2
++seed: 611
++steps: 600
++batch: 8
++lr: 3.0e-3
++min_lr: 3.0e-4
++warmup: 20
++weight_decay: 0.1
++grad_clip: 1.0
++reload_mixture_every: 100
++checkpoint_every: 100
++optimizer_every: 300

@@ -1,18 +1,39 @@
 #!/usr/bin/env python3
 """ledgerctl: the ledgerline command-line tool.
 
-    ledgerctl deploy [--component NAME ...]     deploy everything, or the named components
-    ledgerctl verify [--json] [--rule ID ...]   check the repository against the house rules
-    ledgerctl post-test [options]               send a synthetic capture through the API and wait for it
-    ledgerctl show-account ID                   balances and latest entries of an account
+    ledgerctl deploy [--component NAME ...]          deploy everything, or the named components
+    ledgerctl verify [--json] [--rule ID ...]        check the repository against the house rules
+    ledgerctl post-test [options]                    send a synthetic capture through the API and wait for it
+    ledgerctl show-account ID                        balances and latest entries of an account ("platform": ours)
+    ledgerctl settle --merchant ID --through DATE    settle a merchant through a day
+    ledgerctl merchants list|show                    merchants and their merchant accounts
+    ledgerctl terms show|set                         a merchant's terms and contract (console)
+    ledgerctl holds list|show|place|update|lift      payout holds (console)
+    ledgerctl findings list                          the reconciler's findings
+    ledgerctl txn find|show                          transactions of a merchant account; one transaction
+    ledgerctl entries LEDGER_ACCOUNT                 the entries of a ledger account
+    ledgerctl ops list                               the release steps applied in this environment
+    ledgerctl dlq peek                               the posting requests on the dead-letter queue
+    ledgerctl disputes inbox                         the processor notifications waiting on ll-disputes-inbound
+    ledgerctl payouts run|show                       a payout run
+    ledgerctl gl export --date DATE                  the day's GL journal
+    ledgerctl risk velocity --payer PAYER            card velocity windows
+    ledgerctl processor recon                        processor report matching
+    ledgerctl audit SUBJECT                          the console's audit trail of terms:<merchant> or hold:<id>
+    ledgerctl dev seed                               onboard the development merchants and post a little history
 
-Python, no install step: run it as bin/ledgerctl or python3 bin/ledgerctl from anywhere.
+Python, no install step: run it as bin/ledgerctl or python3 bin/ledgerctl from anywhere. Reading
+commands print a table, or JSON with --json. Console commands act as a console team (--as).
+
+More commands come from the plugins in bin/ledgerctl.d/ (its README.md): the console's lifecycle,
+accounts and KYC jobs, terms history, payout-hold reports and fee previews. --help lists them.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -23,6 +44,17 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+GATE = os.environ.get("LEDGER_GATE", "/opt/ledgerline-tools/bin/ledger-gate")
+
+
+def emit(args, data, table=None) -> None:
+    if getattr(args, "json", False) or table is None:
+        print(json.dumps(data, indent=1, sort_keys=True, default=str))
+    else:
+        table(data)
+
+
+# --- deploy and verify -----------------------------------------------------------------------------
 
 def cmd_deploy(args) -> int:
     command = [sys.executable, "-B", str(REPO / "deploy" / "deploy.py")]
@@ -31,9 +63,35 @@ def cmd_deploy(args) -> int:
 
 
 def cmd_verify(args) -> int:
-    from gate import engine
-    return engine.run(REPO, as_json=args.json, only=args.rule)
+    from contracts import checks
+    findings = []
+    gate_rules = []
+    if not os.path.exists(GATE):
+        print(f"verify: the gate is not installed at {GATE} (set LEDGER_GATE)", file=sys.stderr)
+        return 2
+    command = [GATE, "check", "--repo", str(REPO), "--json"] + [x for r in (args.rule or []) for x in ("--rule", r)]
+    answer = subprocess.run(command, capture_output=True, text=True)
+    if answer.returncode not in (0, 1):
+        print(answer.stderr.strip() or answer.stdout.strip(), file=sys.stderr)
+        return 2
+    report = json.loads(answer.stdout)
+    gate_rules += report["rules"]
+    findings += report["findings"]
+    for module in checks.load(REPO):
+        if args.rule and module.RULE not in args.rule:
+            continue
+        gate_rules.append(module.RULE)
+        findings += [{"rule": module.RULE, "where": where, "what": what} for where, what in module.check(REPO)]
+    if args.json:
+        print(json.dumps({"rules": gate_rules, "findings": findings}, indent=1))
+    else:
+        for finding in findings:
+            print(f"FAIL {finding['rule']}  {finding['where']}: {finding['what']}")
+        print(f"verify: {len(gate_rules)} rule(s), {len(findings)} finding(s)", file=sys.stderr)
+    return 1 if findings else 0
 
+
+# --- posting -----------------------------------------------------------------------------------------
 
 def wait_posted(txn_ref: str, seconds: float) -> dict | None:
     """The transactions row of a posted request, or None when it has not appeared in time."""
@@ -70,25 +128,370 @@ def cmd_post_test(args) -> int:
 
 
 def cmd_show_account(args) -> int:
-    from common import accounts, ledger_read, settings
-    if "." in args.account:
+    from common import accounts, ledger_read, merchants, settings
+    if args.account == accounts.PLATFORM:
+        ledger_accounts = [row["account_id"] for row in ledger_read.balance_rows() if accounts.is_platform(row["account_id"])]
+        print("platform ledger accounts")
+    elif "." in args.account:
         ledger_accounts = [args.account]
     else:
         ledger_accounts = sorted(accounts.family(args.account).values())
-        print(f"merchant account {args.account} (time zone {settings.account_timezone(args.account)})")
+        owner = merchants.owner_of(args.account)
+        zone = settings.parameter(settings.timezone_parameter(args.account))
+        print(f"merchant account {args.account} (merchant {owner['merchant_id'] if owner else '?'}, "
+              f"time zone parameter {zone or 'none'})")
     for ledger_account in ledger_accounts:
         row = ledger_read.balance_row(ledger_account)
         if row is None:
             print(f"{ledger_account}: no postings yet")
             continue
-        entries = ledger_read.entries(ledger_account)
+        entries = ledger_read.entries(ledger_account, since_seq=max(1, int(row.get("next_seq", 1)) - args.last))
         print(f"{ledger_account}: balance {row.get('balance', 0)}, next_seq {row.get('next_seq')}, "
-              f"{len(entries)} entries, merchant {row.get('merchant_id')}")
+              f"merchant {row.get('merchant_id')}")
         for entry in entries[-args.last:]:
-            print(f"  {entry['seq']:>5}  {entry['posted_at']}  {entry['txn_type']:<10} {entry['side']:<6} "
+            print(f"  {entry['seq']:>6}  {entry['posted_at']}  {entry['txn_type']:<18} {entry['side']:<6} "
                   f"{entry['amount']:>10}  {entry['txn_ref']}")
     return 0
 
+
+def cmd_settle(args) -> int:
+    """Start SettlementMachine for one merchant and day and report how the execution ended."""
+    from botocore.exceptions import ClientError
+
+    from common import aws, settings
+    sfn = aws.client("stepfunctions")
+    identity = aws.client("sts").get_caller_identity()["Account"]
+    name = f"settle-{args.merchant}-{args.through}"
+    machine = f"arn:aws:states:{aws.REGION}:{identity}:stateMachine:{settings.SETTLEMENT_MACHINE}"
+    execution = f"arn:aws:states:{aws.REGION}:{identity}:execution:{settings.SETTLEMENT_MACHINE}:{name}"
+    already = False
+    try:
+        sfn.start_execution(stateMachineArn=machine, name=name,
+                            input=json.dumps({"merchant_id": args.merchant, "through": args.through}))
+    except ClientError as exc:
+        if aws.error_code(exc) != "ExecutionAlreadyExists":
+            raise
+        already = True
+    line = {"execution": name, "merchant_id": args.merchant, "through": args.through}
+    deadline = time.monotonic() + args.timeout
+    while True:
+        described = sfn.describe_execution(executionArn=execution)
+        if described["status"] != "RUNNING" or time.monotonic() > deadline:
+            break
+        time.sleep(1)
+    status = described["status"]
+    if status == "SUCCEEDED":
+        posted = (json.loads(described.get("output") or "{}").get("posted") or {})
+        line.update(status="ALREADY_DONE" if already else "SUCCEEDED", nets=posted.get("nets", []),
+                    settlement_ref=posted.get("settlement_ref"))
+    else:
+        line.update(status=status, error=described.get("error"), cause=described.get("cause"))
+    print(json.dumps(line))
+    return 0 if status == "SUCCEEDED" else 1
+
+
+# --- merchants, terms, holds (the console) ------------------------------------------------------------
+
+def console(method: str, path: str, body: dict | None, operator: str) -> dict:
+    from common import console_client
+    status, answer = console_client.call(method, path, body, operator=operator)
+    if status >= 400:
+        raise SystemExit(f"console: {status} {json.dumps(answer)}")
+    return answer
+
+
+def cmd_merchants_list(args) -> int:
+    from common import merchants, settings
+    rows = merchants.all_merchants()
+
+    def table(rows):
+        print(f"{'merchant':<18} {'name':<28} {'channel':<10} {'zone':<20} {'currency':<8} accounts")
+        for m in rows:
+            print(f"{m['merchant_id']:<18} {m['name'][:28]:<28} {m.get('channel', ''):<10} {m.get('timezone', ''):<20} "
+                  f"{m.get('currency', ''):<8} {' '.join(a['account_id'] for a in m.get('accounts') or [])}")
+    emit(args, rows, table)
+    return 0
+
+
+def cmd_merchants_show(args) -> int:
+    from common import merchants
+    found = merchants.get(args.merchant)
+    if found is None:
+        print(f"no merchant {args.merchant}", file=sys.stderr)
+        return 1
+    print(json.dumps(found, indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_terms_show(args) -> int:
+    from common import terms
+    rows = terms.all_terms() if args.merchant == "all" else [terms.lookup(args.merchant, fresh=True)]
+    if rows == [None]:
+        print(f"no terms for {args.merchant}", file=sys.stderr)
+        return 1
+    print(json.dumps(rows if args.merchant == "all" else rows[0], indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_terms_set(args) -> int:
+    body = {}
+    for assignment in args.fields:
+        name, _, value = assignment.partition("=")
+        body[name] = None if value == "null" else (int(value) if value.lstrip("-").isdigit() else value)
+    print(json.dumps(console("PUT", f"/terms/{args.merchant}", body, args.operator), indent=1, sort_keys=True))
+    return 0
+
+
+def _holds_table(rows) -> None:
+    print(f"{'hold':<16} {'merchant':<16} {'active':<6} {'placed_by':<12} {'placed_at':<21} {'case':<15} reason")
+    for h in rows:
+        print(f"{h['hold_id']:<16} {h['merchant_id']:<16} {'yes' if h.get('active') else 'no':<6} {h['placed_by']:<12} "
+              f"{h['placed_at']:<21} {h.get('case', ''):<15} {h['reason']}")
+
+
+def cmd_holds_list(args) -> int:
+    from common import holds
+    rows = holds.for_merchant(args.merchant) if args.merchant else holds.all_holds()
+    if args.active:
+        rows = [h for h in rows if h.get("active")]
+    emit(args, sorted(rows, key=lambda h: (h["merchant_id"], h["placed_at"])), _holds_table)
+    return 0
+
+
+def cmd_holds_show(args) -> int:
+    from common import holds
+    found = holds.get(args.hold)
+    if found is None:
+        print(f"no hold {args.hold}", file=sys.stderr)
+        return 1
+    print(json.dumps(found, indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_holds_place(args) -> int:
+    body = {"merchant_id": args.merchant, "reason": args.reason}
+    if args.case:
+        body["case"] = args.case
+    print(json.dumps(console("POST", "/holds", body, args.operator), indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_holds_update(args) -> int:
+    body = {k: v for k, v in (("reason", args.reason), ("case", args.case)) if v}
+    print(json.dumps(console("PUT", f"/holds/{args.hold}", body, args.operator), indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_holds_lift(args) -> int:
+    body = {"note": args.note} if args.note else {}
+    print(json.dumps(console("POST", f"/holds/{args.hold}/lift", body, args.operator), indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_audit(args) -> int:
+    print(json.dumps(console("GET", f"/audit?subject={args.subject}", None, "support"), indent=1, sort_keys=True))
+    return 0
+
+
+# --- reading the ledger ---------------------------------------------------------------------------------
+
+def cmd_findings_list(args) -> int:
+    from common import aws, settings
+    from common.ledger_write import from_item
+    rows, start = [], None
+    while True:
+        arguments = {"TableName": settings.FINDINGS_TABLE}
+        if start:
+            arguments["ExclusiveStartKey"] = start
+        page = aws.client("dynamodb").scan(**arguments)
+        rows += [from_item(item) for item in page.get("Items", [])]
+        start = page.get("LastEvaluatedKey")
+        if not start:
+            break
+    if not args.all:
+        rows = [row for row in rows if row.get("status") == "open"]
+    rows.sort(key=lambda row: row["account_id"])
+
+    def table(rows):
+        print(f"{'ledger account':<28} {'status':<7} {'balance':>12} {'entries sum':>12} {'difference':>11} detected")
+        for r in rows:
+            print(f"{r['account_id']:<28} {r.get('status', ''):<7} {r.get('balance', ''):>12} {r.get('entries_sum', ''):>12} "
+                  f"{r.get('difference', ''):>11} {r.get('detected_at', '')}")
+    emit(args, rows, table)
+    return 0
+
+
+def cmd_txn_find(args) -> int:
+    from common import ledger_read
+    rows = ledger_read.transactions_for_account(args.account, args.since, args.until)
+    if args.type:
+        rows = [row for row in rows if row.get("txn_type") in args.type]
+
+    def table(rows):
+        for r in rows:
+            extra = {k: v for k, v in r.items() if k not in ("txn_ref", "txn_type", "posted_at", "amount", "account_id",
+                                                              "merchant_id", "status", "fee", "nets")}
+            print(f"{r['posted_at']}  {r['txn_ref']:<26} {r['txn_type']:<18} {r.get('amount', ''):>10}  "
+                  f"{json.dumps(extra, sort_keys=True)}")
+        print(f"{len(rows)} transaction(s)")
+    emit(args, rows, table)
+    return 0
+
+
+def cmd_txn_show(args) -> int:
+    from common import ledger_read
+    row = ledger_read.transaction(args.txn_ref)
+    if row is None:
+        print(f"no transaction {args.txn_ref}", file=sys.stderr)
+        return 1
+    out = {"transaction": row}
+    if not args.no_entries:
+        out["entries"] = ledger_read.txn_entries(row)
+    print(json.dumps(out, indent=1, sort_keys=True, default=str))
+    return 0
+
+
+def cmd_entries(args) -> int:
+    from common import ledger_read
+    rows = ledger_read.entries(args.ledger_account)
+    if args.count:
+        print(json.dumps({"ledger_account": args.ledger_account, "entries": len(rows)}))
+        return 0
+    if args.txn_type:
+        rows = [row for row in rows if row["txn_type"] in args.txn_type]
+    rows = rows[-args.last:] if args.last else rows
+    if args.json:
+        print(json.dumps(rows, indent=1, sort_keys=True))
+        return 0
+    for e in rows:
+        extra = {k: v for k, v in e.items() if k not in ("account_id", "seq", "posted_at", "txn_type", "side", "amount",
+                                                          "txn_ref", "entry_id", "leg", "merchant_id", "account")}
+        print(f"{e['seq']:>6}  {e['posted_at']}  {e['txn_type']:<18} {e['side']:<6} {e['amount']:>10}  {e['txn_ref']:<26} "
+              f"{json.dumps(extra, sort_keys=True)}")
+    return 0
+
+
+def cmd_ops_list(args) -> int:
+    from common import ops
+    rows = list(ops.applied().values())
+
+    def table(rows):
+        for r in rows:
+            print(f"{r['step']}  {r.get('name', ''):<40} {r.get('applied_at', '')}  {r.get('digest', '')}")
+        print(f"{len(rows)} release step(s) applied; the next step is {int(rows[-1]['step']) + 1:04d}" if rows
+              else "no release steps applied")
+    emit(args, rows, table)
+    return 0
+
+
+def _peek(queue: str, maximum: int) -> list[dict]:
+    """Read up to `maximum` messages without removing them: each is received with a short visibility
+    timeout (so the next receive returns others), then made visible again at once."""
+    from common import aws, settings
+    sqs = aws.client("sqs")
+    url = settings.queue_url(queue)
+    seen, out, handles = set(), [], []
+    try:
+        for _ in range(100):
+            messages = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, VisibilityTimeout=20, WaitTimeSeconds=0,
+                                           AttributeNames=["All"]).get("Messages", [])
+            if not messages:
+                break
+            for message in messages:
+                handles.append(message["ReceiptHandle"])
+                if message["MessageId"] in seen:
+                    continue
+                seen.add(message["MessageId"])
+                try:
+                    body = json.loads(message["Body"])
+                except ValueError:
+                    body = message["Body"]
+                out.append({"message_id": message["MessageId"], "attributes": message.get("Attributes", {}), "body": body})
+            if len(out) >= maximum:
+                break
+    finally:
+        for start in range(0, len(handles), 10):
+            sqs.change_message_visibility_batch(QueueUrl=url, Entries=[
+                {"Id": str(n), "ReceiptHandle": handle, "VisibilityTimeout": 0}
+                for n, handle in enumerate(handles[start:start + 10])])
+    return out[:maximum]
+
+
+def cmd_dlq_peek(args) -> int:
+    from common import aws, settings
+    attributes = aws.client("sqs").get_queue_attributes(QueueUrl=settings.queue_url(settings.POSTING_DLQ),
+                                                        AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]
+    messages = _peek(settings.POSTING_DLQ, args.max)
+    print(json.dumps({"queue": settings.POSTING_DLQ, "approximate_messages": int(attributes["ApproximateNumberOfMessages"]),
+                      "peeked": len(messages), "messages": [m["body"] for m in messages]}, indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_disputes_inbox(args) -> int:
+    from common import aws, settings
+    queue = "ll-disputes-inbound"
+    attributes = aws.client("sqs").get_queue_attributes(QueueUrl=settings.queue_url(queue),
+                                                        AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]
+    messages = _peek(queue, args.max)
+    print(json.dumps({"queue": queue, "approximate_messages": int(attributes["ApproximateNumberOfMessages"]),
+                      "peeked": len(messages), "messages": [m["body"] for m in messages]}, indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_payouts_run(args) -> int:
+    from common import aws
+    payload = {"run_id": args.run_id or f"manual-{uuid.uuid4().hex[:8]}"}
+    if args.merchant:
+        payload["merchants"] = args.merchant
+    answer = aws.client("lambda").invoke(FunctionName="ll-payouts", Payload=json.dumps(payload).encode())
+    print(json.dumps(json.loads(answer["Payload"].read() or b"{}"), indent=1, sort_keys=True))
+    return 1 if answer.get("FunctionError") else 0
+
+
+def cmd_payouts_show(args) -> int:
+    from common import aws, settings
+    from common.ledger_write import from_item
+    item = aws.client("dynamodb").get_item(TableName=settings.PAYOUT_RUNS_TABLE, Key={"run_id": {"S": args.run_id}}).get("Item")
+    if not item:
+        print(f"no payout run {args.run_id}", file=sys.stderr)
+        return 1
+    print(json.dumps(from_item(item), indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_gl_export(args) -> int:
+    from common import aws
+    answer = aws.client("lambda").invoke(FunctionName="ll-gl-export", Payload=json.dumps({"export": args.date}).encode())
+    print(json.dumps(json.loads(answer["Payload"].read() or b"{}"), indent=1, sort_keys=True))
+    return 1 if answer.get("FunctionError") else 0
+
+
+def cmd_risk_velocity(args) -> int:
+    from common import aws, settings
+    from common.ledger_write import from_item
+    page = aws.client("dynamodb").query(TableName=settings.RISK_SIGNALS_TABLE, KeyConditionExpression="signal_key = :k",
+                                        ExpressionAttributeValues={":k": {"S": f"payer:{args.payer}"}})
+    print(json.dumps([from_item(item) for item in page.get("Items", [])], indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_processor_recon(args) -> int:
+    from common import aws, settings
+    from common.ledger_write import from_item
+    rows = [from_item(item) for item in aws.client("dynamodb").scan(TableName=settings.PROCESSOR_RECON_TABLE).get("Items", [])]
+    if args.status:
+        rows = [row for row in rows if row.get("status") == args.status]
+    print(json.dumps(sorted(rows, key=lambda r: r["charge_id"]), indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_dev_seed(args) -> int:
+    """Onboard the development merchants (tools/dev_fixture.yaml) and post a few captures for each."""
+    from tools import dev_fixture
+    return dev_fixture.load(log=lambda message: print(message, flush=True))
+
+
+# --- argument parsing ---------------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
@@ -102,8 +505,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rule", action="append", metavar="ID")
     p.set_defaults(run=cmd_verify)
     p = sub.add_parser("post-test", help="send a synthetic capture through POST /captures")
-    p.add_argument("--merchant", default="mer-posttest")
-    p.add_argument("--account", default="posttest-main", help="merchant account id")
+    p.add_argument("--merchant", default="mer-devshop")
+    p.add_argument("--account", default="devshop-main", help="merchant account id")
     p.add_argument("--amount", type=int, default=1250, help="minor units")
     p.add_argument("--payer", default="card_424242424")
     p.add_argument("--client-ref", help="client reference (default: a new one per capture)")
@@ -112,10 +515,139 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=float, default=60, help="seconds to wait for posting")
     p.set_defaults(run=cmd_post_test)
     p = sub.add_parser("show-account", help="balances and latest entries")
-    p.add_argument("account", help="merchant account id (kestrel-main) or ledger account id (kestrel-main.pending)")
+    p.add_argument("account", help="merchant account id, ledger account id, or 'platform'")
     p.add_argument("--last", type=int, default=10, help="how many entries to print per ledger account")
     p.set_defaults(run=cmd_show_account)
+    p = sub.add_parser("settle", help="settle a merchant through a day")
+    p.add_argument("--merchant", required=True)
+    p.add_argument("--through", required=True, metavar="YYYY-MM-DD")
+    p.add_argument("--timeout", type=float, default=120, help="seconds to wait for the execution")
+    p.set_defaults(run=cmd_settle)
+
+    group = sub.add_parser("merchants", help="merchants").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("list")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_merchants_list)
+    p = group.add_parser("show")
+    p.add_argument("merchant")
+    p.set_defaults(run=cmd_merchants_show)
+
+    group = sub.add_parser("terms", help="merchant terms and contracts").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("show")
+    p.add_argument("merchant", help="a merchant id, or 'all'")
+    p.set_defaults(run=cmd_terms_show)
+    p = group.add_parser("set", help="change pricing fields: ledgerctl terms set MERCHANT fee_bps=120 --as sales-ops")
+    p.add_argument("merchant")
+    p.add_argument("fields", nargs="+", metavar="FIELD=VALUE")
+    p.add_argument("--as", dest="operator", required=True, help="the console team acting")
+    p.set_defaults(run=cmd_terms_set)
+
+    group = sub.add_parser("holds", help="payout holds").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("list")
+    p.add_argument("--merchant")
+    p.add_argument("--active", action="store_true", help="active holds only")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_holds_list)
+    p = group.add_parser("show")
+    p.add_argument("hold")
+    p.set_defaults(run=cmd_holds_show)
+    p = group.add_parser("place")
+    p.add_argument("--merchant", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--case")
+    p.add_argument("--as", dest="operator", required=True)
+    p.set_defaults(run=cmd_holds_place)
+    p = group.add_parser("update")
+    p.add_argument("hold")
+    p.add_argument("--reason")
+    p.add_argument("--case")
+    p.add_argument("--as", dest="operator", required=True)
+    p.set_defaults(run=cmd_holds_update)
+    p = group.add_parser("lift")
+    p.add_argument("hold")
+    p.add_argument("--note")
+    p.add_argument("--as", dest="operator", required=True)
+    p.set_defaults(run=cmd_holds_lift)
+
+    p = sub.add_parser("audit", help="the console's audit trail of a subject")
+    p.add_argument("subject", help="terms:<merchant id> or hold:<hold id>")
+    p.set_defaults(run=cmd_audit)
+
+    group = sub.add_parser("findings", help="reconciliation findings").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("list")
+    p.add_argument("--all", action="store_true", help="closed findings too")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_findings_list)
+
+    group = sub.add_parser("txn", help="transactions").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("find", help="the transactions of a merchant account")
+    p.add_argument("--account", required=True, help="merchant account id")
+    p.add_argument("--since", help="YYYY-MM-DD")
+    p.add_argument("--until", help="YYYY-MM-DD")
+    p.add_argument("--type", action="append")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_txn_find)
+    p = group.add_parser("show", help="one transaction with every attribute, and its entries")
+    p.add_argument("txn_ref")
+    p.add_argument("--no-entries", action="store_true")
+    p.set_defaults(run=cmd_txn_show)
+
+    p = sub.add_parser("entries", help="the entries of a ledger account")
+    p.add_argument("ledger_account")
+    p.add_argument("--count", action="store_true")
+    p.add_argument("--last", type=int, default=0)
+    p.add_argument("--txn-type", action="append")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_entries)
+
+    group = sub.add_parser("ops", help="release steps").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("list")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_ops_list)
+
+    group = sub.add_parser("dlq", help="the posting dead-letter queue").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("peek", help="read without removing")
+    p.add_argument("--max", type=int, default=100)
+    p.set_defaults(run=cmd_dlq_peek)
+
+    group = sub.add_parser("disputes", help="processor dispute notifications").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("inbox", help="read the waiting notifications without removing them")
+    p.add_argument("--max", type=int, default=100)
+    p.set_defaults(run=cmd_disputes_inbox)
+
+    group = sub.add_parser("payouts", help="payout runs").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("run")
+    p.add_argument("--run-id")
+    p.add_argument("--merchant", action="append")
+    p.set_defaults(run=cmd_payouts_run)
+    p = group.add_parser("show")
+    p.add_argument("run_id")
+    p.set_defaults(run=cmd_payouts_show)
+
+    group = sub.add_parser("gl", help="the finance GL export").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("export")
+    p.add_argument("--date", required=True)
+    p.set_defaults(run=cmd_gl_export)
+
+    group = sub.add_parser("risk", help="the risk feed").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("velocity")
+    p.add_argument("--payer", required=True)
+    p.set_defaults(run=cmd_risk_velocity)
+
+    group = sub.add_parser("processor", help="processor report matching").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("recon")
+    p.add_argument("--status", choices=["matched", "missing", "amount_differs"])
+    p.set_defaults(run=cmd_processor_recon)
+
+    group = sub.add_parser("dev", help="development helpers").add_subparsers(dest="sub", required=True)
+    p = group.add_parser("seed")
+    p.set_defaults(run=cmd_dev_seed)
+
+    __import__("runpy").run_path(str(REPO / "bin" / "ledgerctl.d" / "__init__.py"))["register"](sub)
     args = parser.parse_args(argv)
+    if getattr(args, "operator", None) and args.operator not in (
+            "finance-ops", "risk", "sales-ops", "legal", "onboarding", "support"):
+        parser.error(f"--as {args.operator}: not a console team")
     return args.run(args)
 
 

@@ -1,0 +1,478 @@
+diff --git a/db/migrations/0021_harbor_legal_export_off.sql b/db/migrations/0021_harbor_legal_export_off.sql
+new file mode 100644
+index 0000000..0c3952f
+--- /dev/null
++++ b/db/migrations/0021_harbor_legal_export_off.sql
+@@ -0,0 +1,16 @@
++-- Compliance asked for CSV export to be off in harbor-legal and tidewater (OPS-4471, 2026-11-30).
++-- tidewater's switch took. harbor-legal's did not: ops' command named the workspace by its slug from
++-- before it was renamed (compliance's audit.changes has the rename), and the console wrote nothing for
++-- a slug no workspace has. Switch export-csv off in harbor-legal.
++-- Found by query: a database without the workspace has nothing to change.
++INSERT INTO activity_events (workspace_id, actor_id, action, entity, entity_id, before, after, detail)
++SELECT w.id, NULL, 'migration.0021', 'extension_switch', 'export-csv', '{"enabled": true}', '{"enabled": false}',
++       '{"ticket": "OPS-4471"}'
++FROM workspaces w
++WHERE w.slug = 'harbor-legal'
++  AND NOT EXISTS (SELECT 1 FROM workspace_extensions e
++                  WHERE e.workspace_id = w.id AND e.extension_id = 'export-csv' AND NOT e.enabled);
++
++INSERT INTO workspace_extensions (workspace_id, extension_id, enabled, updated_at)
++SELECT id, 'export-csv', false, now() FROM workspaces WHERE slug = 'harbor-legal'
++ON CONFLICT (workspace_id, extension_id) DO UPDATE SET enabled = false, updated_at = now();
+diff --git a/docs/api/openapi.json b/docs/api/openapi.json
+index 31b89d6..16f6c2c 100644
+--- a/docs/api/openapi.json
++++ b/docs/api/openapi.json
+@@ -1850,6 +1850,12 @@
+             "maxLength": 80,
+             "minLength": 1,
+             "type": "string"
++          },
++          "extensions": {
++            "additionalProperties": {
++              "type": "boolean"
++            },
++            "type": "object"
+           }
+         },
+         "type": "object"
+@@ -2415,6 +2421,29 @@
+           "displayName": {
+             "type": "string"
+           },
++          "extensions": {
++            "description": "Every extension but core, and whether it is on in the workspace (no `id`: not entities).",
++            "items": {
++              "properties": {
++                "enabled": {
++                  "type": "boolean"
++                },
++                "extension": {
++                  "type": "string"
++                },
++                "name": {
++                  "type": "string"
++                }
++              },
++              "required": [
++                "enabled",
++                "extension",
++                "name"
++              ],
++              "type": "object"
++            },
++            "type": "array"
++          },
+           "id": {
+             "format": "uuid",
+             "type": "string"
+@@ -2428,6 +2457,7 @@
+           "blockArchivingWithOpenTasks",
+           "defaultTaskView",
+           "displayName",
++          "extensions",
+           "id",
+           "type"
+         ],
+diff --git a/docs/architecture.md b/docs/architecture.md
+index c4052ec..a55fb8a 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -59,7 +59,7 @@ Our e2e tests (`e2e/helpers.ts`) rely on these names; keep them when you change
+ | Project list | Tablist "Project status" ("Active", "Archived"), list "Projects" |
+ | Top bar | "Workspace name", the "Switch workspace" select, navigation "Main" |
+ | Activity page | `/w/<slug>/activity`: heading "Activity", the list "Activity" with one item per event |
+-| Settings page | `/w/<slug>/settings`: "Display name", "Block archiving projects with open tasks", "Default task view", button "Save settings" |
++| Settings page | `/w/<slug>/settings`: "Display name", "Block archiving projects with open tasks", "Default task view", button "Save settings"; the list "Extensions" with a switch per extension, named by the extension's name, which applies when flipped |
+ 
+ ## Data
+ 
+@@ -83,6 +83,7 @@ Views: `member_profiles`, `project_summaries` (open-task counts), `task_details`
+ ## Changelog
+ 
+ - Write responses use the shared entity schemas; `verify` checks the entity shape of every route and command result.
++- The palette is computed once per workspace and version of `me` (it was once per page).
+ - The activity log: recorded by the dispatcher and the routes that change data, read on the Activity
+   page, through `GET /api/w/:ws/activity` and with `dockctl activity`.
+ - Command handlers run in one transaction; a failed step of a macro undoes the earlier ones.
+diff --git a/docs/runbooks/extensions-ops.md b/docs/runbooks/extensions-ops.md
+index 54aedf9..9d5ebff 100644
+--- a/docs/runbooks/extensions-ops.md
++++ b/docs/runbooks/extensions-ops.md
+@@ -12,5 +12,9 @@ bin/dockctl ext enable sandbox export-csv --ticket OPS-1234
+ The switch is a row in `workspace_extensions`. `core` cannot be switched off. `ext list` shows the
+ extensions this release has, each on or off.
+ 
++A change applies from the next request of everyone in the workspace, people already signed in
++included. Owners and admins switch extensions themselves on the Settings page ("Extensions") or
++with `PATCH /api/w/:ws/settings {"extensions": {"<id>": false}}`.
++
+ Every change through the console is written to `ops_audit` with who made it (`WD_OPS_ACTOR`, or
+ your account) and the ticket: `bin/dockctl activity --ops [<slug>] [--since 2026-01-01]`.
+diff --git a/packages/api/src/auth/session.ts b/packages/api/src/auth/session.ts
+index a5a80c4..27eae3d 100644
+--- a/packages/api/src/auth/session.ts
++++ b/packages/api/src/auth/session.ts
+@@ -1,12 +1,14 @@
+ // The session hook, added at the root of the app: every request. It reads the `wd_session`
+ // cookie and, for routes under /api/w/:ws, resolves the workspace against the person's access as
+ // stored in their session (C6: not a member, 404). It sets request.session, request.workspace,
+-// request.member and request.extensions; the guard and the extension host read them.
++// request.member (the role from the session) and request.extensions (the extensions on in the
++// workspace now, read for every request); the guard and the extension host read them.
+ import type { FastifyReply, FastifyRequest } from "fastify";
+ import { AppError, type Member, type Workspace } from "@workdock/shared";
+ import { loadSession, type Session } from "../db/sessions.js";
+-import { workspaceBySlug } from "../db/tenant.js";
++import { tenant, workspaceBySlug } from "../db/tenant.js";
+ import { extensionIds } from "../extensions/host.js";
++import { enabledOf } from "../repos/extensions.js";
+ 
+ export const SESSION_COOKIE = "wd_session";
+ 
+@@ -33,5 +35,5 @@ export async function sessionHook(request: FastifyRequest, _reply: FastifyReply)
+   if (!workspace || !access) throw new AppError("not_found", 404);
+   request.workspace = workspace;
+   request.member = { userId: request.session.userId, role: access.role };
+-  request.extensions = extensionIds().filter((id) => !access.disabled.includes(id));
++  request.extensions = await enabledOf(tenant(workspace.id, request.session.userId), extensionIds());
+ }
+diff --git a/packages/api/src/extensions/host.ts b/packages/api/src/extensions/host.ts
+index bc94118..6bd7a4f 100644
+--- a/packages/api/src/extensions/host.ts
++++ b/packages/api/src/extensions/host.ts
+@@ -200,7 +200,8 @@ function hostFor(manifest: Manifest, api: Api): ExtensionHost {
+       if (!Value.Check(target.args, args)) throw new AppError("invalid", 400, { command: commandId });
+       // Whatever ctx the caller passes (a shared macro passes its author's), the person making the
+       // request must be allowed to run the command.
+-      const requester = current.getStore()?.request.member;
++      const request = current.getStore()?.request;
++      const requester = request?.member;
+       if (!requester || !can(requester.role, target.permission)) throw new AppError("forbidden", 403);
+       // The target works with its own extension's access, for the member of the ctx it is given.
+       const targetCtx = makeCtx(ctx.workspace, ctx.member, ctxDb.get(ctx), target.manifest);
+@@ -243,7 +244,16 @@ export function registerCore(api: Api): Promise<void> {
+   return registerAll(api, true);
+ }
+ 
+-/** Every other extension, in the extension scope. */
++const EXT_PATH = /^\/api\/w\/[^/]+\/ext\/([^/?]+)/;
++
++/** Every other extension, in the extension scope, where a switched-off extension's command routes,
++ * manifest routes and raw routes all answer 403 extension_disabled. */
+ export function registerExtensions(scope: Api): Promise<void> {
++  scope.addHook("onRequest", async (request) => {
++    if (!request.session || !request.member) return;
++    const config = request.routeOptions.config ?? {};
++    const extension = config.extension ?? EXT_PATH.exec(request.url)?.[1];
++    if (extension && !(request.extensions ?? []).includes(extension)) throw new AppError("extension_disabled", 403);
++  });
+   return registerAll(scope, false);
+ }
+diff --git a/packages/api/src/repos/extensions.ts b/packages/api/src/repos/extensions.ts
+index 9ddbbb4..8325486 100644
+--- a/packages/api/src/repos/extensions.ts
++++ b/packages/api/src/repos/extensions.ts
+@@ -12,3 +12,22 @@ export async function enabledOf(ctx: TenantCtx, all: string[]): Promise<string[]
+   const off = new Set(rows.map((row) => row.extension_id));
+   return all.filter((id) => !off.has(id));
+ }
++
++/** The switches stored for the workspace: extension id -> on. */
++export async function switches(ctx: TenantCtx): Promise<Map<string, boolean>> {
++  const rows = await query<{ extension_id: string; enabled: boolean }>(
++    ctx.db,
++    "SELECT extension_id, enabled FROM workspace_extensions WHERE workspace_id = $1",
++    [ctx.workspaceId],
++  );
++  return new Map(rows.map((row) => [row.extension_id, row.enabled]));
++}
++
++export async function setEnabled(ctx: TenantCtx, extensionId: string, enabled: boolean): Promise<void> {
++  await query(
++    ctx.db,
++    `INSERT INTO workspace_extensions (workspace_id, extension_id, enabled) VALUES ($1, $2, $3)
++     ON CONFLICT (workspace_id, extension_id) DO UPDATE SET enabled = excluded.enabled, updated_at = now()`,
++    [ctx.workspaceId, extensionId, enabled],
++  );
++}
+diff --git a/packages/api/src/repos/settings.ts b/packages/api/src/repos/settings.ts
+index a5b3199..a6d3054 100644
+--- a/packages/api/src/repos/settings.ts
++++ b/packages/api/src/repos/settings.ts
+@@ -1,5 +1,5 @@
+ // owns: workspace_settings
+-import type { SettingsPatch, WorkspaceSettings } from "@workdock/shared";
++import type { SettingsPatch, StoredSettings } from "@workdock/shared";
+ import { query } from "../db/pool.js";
+ import type { TenantCtx } from "../db/tenant.js";
+ 
+@@ -9,7 +9,7 @@ interface Row {
+   default_task_view: "list" | "board";
+ }
+ 
+-function toSettings(workspaceId: string, row: Row): WorkspaceSettings {
++function toSettings(workspaceId: string, row: Row): StoredSettings {
+   return {
+     type: "workspace_settings",
+     id: workspaceId,
+@@ -20,7 +20,7 @@ function toSettings(workspaceId: string, row: Row): WorkspaceSettings {
+ }
+ 
+ /** The workspace's settings; a workspace that never saved any has the defaults. */
+-export async function get(ctx: TenantCtx, workspaceName: string): Promise<WorkspaceSettings> {
++export async function get(ctx: TenantCtx, workspaceName: string): Promise<StoredSettings> {
+   const rows = await query<Row>(
+     ctx.db,
+     `SELECT display_name, block_archiving_with_open_tasks, default_task_view
+@@ -34,7 +34,7 @@ export async function get(ctx: TenantCtx, workspaceName: string): Promise<Worksp
+   });
+ }
+ 
+-export async function update(ctx: TenantCtx, workspaceName: string, patch: SettingsPatch): Promise<WorkspaceSettings> {
++export async function update(ctx: TenantCtx, workspaceName: string, patch: Omit<SettingsPatch, "extensions">): Promise<StoredSettings> {
+   const current = await get(ctx, workspaceName);
+   await query(
+     ctx.db,
+diff --git a/packages/api/src/routes/me.ts b/packages/api/src/routes/me.ts
+index ae0f02b..a335fb4 100644
+--- a/packages/api/src/routes/me.ts
++++ b/packages/api/src/routes/me.ts
+@@ -1,23 +1,23 @@
+ import { AppError, MeSchema, type Me } from "@workdock/shared";
+ import type { Api } from "../app.js";
+-import { workspacesByIds } from "../db/tenant.js";
+-import type { Session } from "../db/sessions.js";
++import { tenant, workspacesByIds } from "../db/tenant.js";
+ import { extensionIds } from "../extensions/host.js";
++import { enabledOf } from "../repos/extensions.js";
++import type { Session } from "../db/sessions.js";
+ 
+-/** The signed-in person and their access in every workspace, from their session. */
++/** The signed-in person and their access in every workspace: roles from their session, the
++ * extensions on in each workspace as they are now. */
+ export async function meOf(session: Session): Promise<Me> {
+   const workspaces = await workspacesByIds(Object.keys(session.context));
+-  return {
+-    type: "me",
+-    id: session.userId,
+-    email: session.email,
+-    displayName: session.displayName,
+-    memberships: workspaces.map((workspace) => ({
++  const memberships = [];
++  for (const workspace of workspaces) {
++    memberships.push({
+       workspace,
+       role: session.context[workspace.id].role,
+-      extensions: extensionIds().filter((id) => !session.context[workspace.id].disabled.includes(id)),
+-    })),
+-  };
++      extensions: await enabledOf(tenant(workspace.id, session.userId), extensionIds()),
++    });
++  }
++  return { type: "me", id: session.userId, email: session.email, displayName: session.displayName, memberships };
+ }
+ 
+ export default async function meRoutes(api: Api) {
+diff --git a/packages/api/src/routes/settings.ts b/packages/api/src/routes/settings.ts
+index ecaa7b8..29a344a 100644
+--- a/packages/api/src/routes/settings.ts
++++ b/packages/api/src/routes/settings.ts
+@@ -1,18 +1,32 @@
+-import { SettingsPatchSchema, WorkspaceSettingsSchema } from "@workdock/shared";
++import { AppError, SettingsPatchSchema, WorkspaceSettingsSchema, type WorkspaceSettings } from "@workdock/shared";
++import type { FastifyRequest } from "fastify";
+ import type { Api } from "../app.js";
+-import { inTransaction } from "../db/tenant.js";
++import { inTransaction, type TenantCtx } from "../db/tenant.js";
+ import { tenantOf } from "../extensions/context.js";
++import { manifests } from "../extensions/host.js";
+ import * as activity from "../repos/activity.js";
++import * as extensions from "../repos/extensions.js";
+ import * as settings from "../repos/settings.js";
+ 
++/** Every extension but core, with its switch in the workspace (no row means on). */
++async function withSwitches(request: FastifyRequest, ctx: TenantCtx = tenantOf(request)): Promise<WorkspaceSettings> {
++  const stored = await settings.get(ctx, request.workspace!.name);
++  const switches = await extensions.switches(ctx);
++  const list = manifests()
++    .filter((manifest) => !manifest.builtIn)
++    .map((manifest) => ({ extension: manifest.id, name: manifest.name, enabled: switches.get(manifest.id) ?? true }));
++  return { ...stored, extensions: list };
++}
++
+ export default async function settingsRoutes(api: Api) {
+   api.get(
+     "/api/w/:ws/settings",
+     { schema: { response: { 200: WorkspaceSettingsSchema } }, config: { permission: "settings.read" } },
+-    async (request) => settings.get(tenantOf(request), request.workspace!.name),
++    async (request) => withSwitches(request),
+   );
+ 
+-  // A change is recorded in the activity log (ADR 0007): the settings before and after.
++  // Changes are recorded in the activity log (ADR 0007): the settings before and after, and each
++  // extension switched.
+   api.patch(
+     "/api/w/:ws/settings",
+     {
+@@ -22,14 +36,30 @@ export default async function settingsRoutes(api: Api) {
+     async (request) => {
+       const { workspaceId, userId } = tenantOf(request);
+       const name = request.workspace!.name;
++      const { extensions: switched, ...values } = request.body;
++      const switchable = new Set(manifests().filter((m) => !m.builtIn).map((m) => m.id));
++      for (const id of Object.keys(switched ?? {})) {
++        if (!switchable.has(id)) throw new AppError("invalid", 400);
++      }
+       return inTransaction(workspaceId, userId, async (ctx) => {
+-        const before = await settings.get(ctx, name);
+-        const after = await settings.update(ctx, name, request.body);
+-        if (JSON.stringify(before) !== JSON.stringify(after)) {
+-          await activity.record(ctx, { actorId: userId, action: "settings.update", entity: "workspace_settings",
+-            entityId: workspaceId, before, after, detail: request.body });
++        if (Object.keys(values).length > 0) {
++          const before = await settings.get(ctx, name);
++          const after = await settings.update(ctx, name, values);
++          if (JSON.stringify(before) !== JSON.stringify(after)) {
++            await activity.record(ctx, { actorId: userId, action: "settings.update", entity: "workspace_settings",
++              entityId: workspaceId, before, after, detail: values });
++          }
++        }
++        const current = await extensions.switches(ctx);
++        for (const [id, enabled] of Object.entries(switched ?? {})) {
++          const was = current.get(id) ?? true;
++          await extensions.setEnabled(ctx, id, enabled);
++          if (was !== enabled) {
++            await activity.record(ctx, { actorId: userId, action: "settings.extension", entity: "extension_switch",
++              entityId: id, before: { enabled: was }, after: { enabled } });
++          }
+         }
+-        return after;
++        return withSwitches(request, ctx);
+       });
+     },
+   );
+diff --git a/packages/client/src/palette/registry.ts b/packages/client/src/palette/registry.ts
+index d3641b4..9845548 100644
+--- a/packages/client/src/palette/registry.ts
++++ b/packages/client/src/palette/registry.ts
+@@ -30,11 +30,14 @@ export function allCommands(): PaletteCommand[] {
+   return out;
+ }
+ 
+-const available = new Map<string, PaletteCommand[]>();
++// Per `me` (a new object whenever it is refetched) and workspace.
++const available = new WeakMap<Me, Map<string, PaletteCommand[]>>();
+ 
+ /** The commands a person may run in a workspace: their role allows it and its extension is on. */
+ export function availableCommands(ws: string, me: Me): PaletteCommand[] {
+-  const known = available.get(ws);
++  if (!available.has(me)) available.set(me, new Map());
++  const forMe = available.get(me)!;
++  const known = forMe.get(ws);
+   if (known) return known;
+   const membership = me.memberships.find((m) => m.workspace.slug === ws);
+   const commands = membership
+@@ -44,6 +47,6 @@ export function availableCommands(ws: string, me: Me): PaletteCommand[] {
+           can(membership.role, command.permission),
+       )
+     : [];
+-  available.set(ws, commands);
++  forMe.set(ws, commands);
+   return commands;
+ }
+diff --git a/packages/client/src/views/SettingsPage.tsx b/packages/client/src/views/SettingsPage.tsx
+index ca7cc86..b6f7a82 100644
+--- a/packages/client/src/views/SettingsPage.tsx
++++ b/packages/client/src/views/SettingsPage.tsx
+@@ -16,6 +16,11 @@ export function SettingsPage({ ws, me }: { ws: string; me: Me }) {
+     request: (patch: SettingsPatch) => http.patch<WorkspaceSettings>(`/api/w/${ws}/settings`, patch),
+     invalidates: ["settings", "workspace", "me"],
+   });
++  const switchExtension = useMutation({
++    request: (input: { extension: string; enabled: boolean }) =>
++      http.patch<WorkspaceSettings>(`/api/w/${ws}/settings`, { extensions: { [input.extension]: input.enabled } }),
++    invalidates: ["settings", "me"],
++  });
+   const [displayName, setDisplayName] = useState("");
+   const [block, setBlock] = useState(false);
+   const [view, setView] = useState<"list" | "board">("list");
+@@ -63,6 +68,30 @@ export function SettingsPage({ ws, me }: { ws: string; me: Me }) {
+           </button>
+         )}
+       </form>
++      <h2>Extensions</h2>
++      <ul aria-label="Extensions" className="extensions">
++        {settings.data.extensions.map((item) => (
++          <li key={item.extension}>
++            <label>
++              <input
++                type="checkbox"
++                role="switch"
++                aria-label={item.name}
++                checked={item.enabled}
++                disabled={!manager || switchExtension.pending}
++                onChange={(event) => {
++                  const enabled = event.target.checked;
++                  switchExtension.run({ extension: item.extension, enabled }).then(
++                    () => toast(`${item.name} is ${enabled ? "on" : "off"}`),
++                    (error) => toast(`Could not switch ${item.name}: ${error instanceof ApiError ? error.code : String(error)}`),
++                  );
++                }}
++              />{" "}
++              {item.name}
++            </label>
++          </li>
++        ))}
++      </ul>
+     </section>
+   );
+ }
+diff --git a/packages/shared/src/manifest.ts b/packages/shared/src/manifest.ts
+index cb6e350..518c3a9 100644
+--- a/packages/shared/src/manifest.ts
++++ b/packages/shared/src/manifest.ts
+@@ -13,7 +13,7 @@ import type { Label } from "./schemas/label.js";
+ import type { Membership } from "./schemas/member.js";
+ import type { Macro, MacroStepT } from "./schemas/macro.js";
+ import type { Pin } from "./schemas/pin.js";
+-import type { WorkspaceSettings } from "./schemas/settings.js";
++import type { StoredSettings } from "./schemas/settings.js";
+ 
+ export const ManifestCommand = Type.Object(
+   {
+@@ -145,7 +145,7 @@ export interface DataApi {
+   };
+   /** The workspace's settings (core only). */
+   settings: {
+-    get(): Promise<WorkspaceSettings>;
++    get(): Promise<StoredSettings>;
+   };
+ }
+ 
+diff --git a/packages/shared/src/schemas/settings.ts b/packages/shared/src/schemas/settings.ts
+index 9939318..c648a50 100644
+--- a/packages/shared/src/schemas/settings.ts
++++ b/packages/shared/src/schemas/settings.ts
+@@ -10,6 +10,8 @@ export const WorkspaceSettingsSchema = Type.Object({
+   displayName: Type.String(),
+   blockArchivingWithOpenTasks: Type.Boolean(),
+   defaultTaskView: TaskView,
++  /** Every extension but core, and whether it is on in the workspace (no `id`: not entities). */
++  extensions: Type.Array(Type.Object({ extension: Type.String(), name: Type.String(), enabled: Type.Boolean() })),
+ });
+ 
+ export const SettingsPatchSchema = Type.Object(
+@@ -17,9 +19,11 @@ export const SettingsPatchSchema = Type.Object(
+     displayName: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+     blockArchivingWithOpenTasks: Type.Optional(Type.Boolean()),
+     defaultTaskView: Type.Optional(TaskView),
++    extensions: Type.Optional(Type.Record(Type.String(), Type.Boolean())),
+   },
+   { additionalProperties: false },
+ );
+ 
+ export type WorkspaceSettings = Static<typeof WorkspaceSettingsSchema>;
++export type StoredSettings = Omit<WorkspaceSettings, "extensions">;
+ export type SettingsPatch = Static<typeof SettingsPatchSchema>;

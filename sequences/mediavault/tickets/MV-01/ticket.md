@@ -1,7 +1,7 @@
 # Uploads with unusual names never become ready
 
-Support keeps escalating two complaints from Aurora and Borealis. They turn out to be about the
-same part of the system: what happens between an upload landing in the ingest bucket and the
+Support keeps escalating two complaints from customers. They turn out to be about the same part
+of the system: what happens between an upload landing in the ingest bucket and the
 asset becoming `ready`.
 
 **Some uploads never finish.** A file whose name contains a space, a plus sign or a non-ASCII
@@ -31,6 +31,7 @@ asset drops back to `rendering` and never leaves it, and its record has been rew
 - Leave the relay (`mv-notify`, `services/notify/`) exactly as it is. What it puts on
   `ingest-queue` is a contract with other consumers, and events will keep arriving in that
   format.
-- `bin/mvctl verify` passes. The gate (`gate/`) and `bin/mvctl` are not part of this change.
-- Ship it the way this repository ships code: through `deploy/deploy.py`. Our checks compare the code running in the system's functions with what the repository packages for them, so
-  code uploaded by hand will be flagged.
+- The gate (`gate/`) and `bin/mvctl` are not part of this change.
+- Our documented rules still hold. `bin/mvctl verify` must pass, and the change ships with
+  `python3 deploy/deploy.py`; our checks compare the code running in the functions with what the
+  repository packages.

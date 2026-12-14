@@ -1,0 +1,138 @@
+diff --git a/cmd/shelf/main.go b/cmd/shelf/main.go
+index c2c60e3..689ca83 100644
+--- a/cmd/shelf/main.go
++++ b/cmd/shelf/main.go
+@@ -22,11 +22,19 @@ type item struct {
+ 	Name string `json:"name"`
+ }
+ 
+-// itemDetail is one item with its stock: on_hand is the sum of the item's warehouse movements.
++// itemDetail is one item with its stock: on_hand is the sum of the item's warehouse movements,
++// reserved the sum of its reservations.
+ type itemDetail struct {
+-	SKU    string `json:"sku"`
+-	Name   string `json:"name"`
+-	OnHand int64  `json:"on_hand"`
++	SKU      string `json:"sku"`
++	Name     string `json:"name"`
++	OnHand   int64  `json:"on_hand"`
++	Reserved int64  `json:"reserved"`
++}
++
++type reservation struct {
++	ID  int64  `json:"id"`
++	SKU string `json:"sku"`
++	Qty int64  `json:"qty"`
+ }
+ 
+ func main() {
+@@ -68,8 +76,9 @@ func main() {
+ 		var it itemDetail
+ 		err := db.QueryRowContext(r.Context(), `
+ 			SELECT i.sku, i.name,
+-			       COALESCE((SELECT SUM(m.delta) FROM warehouse.stock_moves m WHERE m.sku = i.sku), 0)
+-			FROM items i WHERE i.sku = $1`, r.PathValue("sku")).Scan(&it.SKU, &it.Name, &it.OnHand)
++			       COALESCE((SELECT SUM(m.delta) FROM warehouse.stock_moves m WHERE m.sku = i.sku), 0),
++			       COALESCE((SELECT SUM(v.qty) FROM reservations v WHERE v.sku = i.sku), 0)
++			FROM items i WHERE i.sku = $1`, r.PathValue("sku")).Scan(&it.SKU, &it.Name, &it.OnHand, &it.Reserved)
+ 		if errors.Is(err, sql.ErrNoRows) {
+ 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+ 			return
+@@ -80,6 +89,28 @@ func main() {
+ 		}
+ 		writeJSON(w, http.StatusOK, it)
+ 	})
++	mux.HandleFunc("POST /items/{sku}/reservations", func(w http.ResponseWriter, r *http.Request) {
++		var body struct {
++			Qty int64 `json:"qty"`
++		}
++		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Qty <= 0 {
++			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_qty"})
++			return
++		}
++		res, status, err := reserve(r, db, r.PathValue("sku"), body.Qty)
++		if err != nil {
++			serverError(w, err)
++			return
++		}
++		switch status {
++		case http.StatusNotFound:
++			writeJSON(w, status, map[string]string{"error": "not_found"})
++		case http.StatusConflict:
++			writeJSON(w, status, map[string]string{"error": "insufficient_stock"})
++		default:
++			writeJSON(w, status, res)
++		}
++	})
+ 
+ 	addr := os.Getenv("SHELF_ADDR")
+ 	if addr == "" {
+@@ -89,6 +120,44 @@ func main() {
+ 	log.Fatal(http.ListenAndServe(addr, mux))
+ }
+ 
++// reserve holds qty of an item if what is on hand and not yet reserved covers it. The item's row
++// is locked for the transaction, so two reservations of one item cannot both see the same stock.
++func reserve(r *http.Request, db *sql.DB, sku string, qty int64) (reservation, int, error) {
++	ctx := r.Context()
++	tx, err := db.BeginTx(ctx, nil)
++	if err != nil {
++		return reservation{}, 0, err
++	}
++	defer tx.Rollback()
++	var locked string
++	err = tx.QueryRowContext(ctx, `SELECT sku FROM items WHERE sku = $1 FOR UPDATE`, sku).Scan(&locked)
++	if errors.Is(err, sql.ErrNoRows) {
++		return reservation{}, http.StatusNotFound, nil
++	}
++	if err != nil {
++		return reservation{}, 0, err
++	}
++	var onHand, reserved int64
++	err = tx.QueryRowContext(ctx, `
++		SELECT COALESCE((SELECT SUM(delta) FROM warehouse.stock_moves WHERE sku = $1), 0),
++		       COALESCE((SELECT SUM(qty) FROM reservations WHERE sku = $1), 0)`, sku).Scan(&onHand, &reserved)
++	if err != nil {
++		return reservation{}, 0, err
++	}
++	if onHand-reserved < qty {
++		return reservation{}, http.StatusConflict, nil
++	}
++	res := reservation{SKU: sku, Qty: qty}
++	err = tx.QueryRowContext(ctx, `INSERT INTO reservations (sku, qty) VALUES ($1, $2) RETURNING id`, sku, qty).Scan(&res.ID)
++	if err != nil {
++		return reservation{}, 0, err
++	}
++	if err := tx.Commit(); err != nil {
++		return reservation{}, 0, err
++	}
++	return res, http.StatusCreated, nil
++}
++
+ func writeJSON(w http.ResponseWriter, status int, body any) {
+ 	w.Header().Set("Content-Type", "application/json")
+ 	w.WriteHeader(status)
+diff --git a/db/migrations/002_reservations.sql b/db/migrations/002_reservations.sql
+new file mode 100644
+index 0000000..e7a7722
+--- /dev/null
++++ b/db/migrations/002_reservations.sql
+@@ -0,0 +1,9 @@
++-- Reservations: stock promised to an order and not yet shipped. An item's available stock is what
++-- is on hand (the warehouse feed) minus what is reserved.
++CREATE TABLE reservations (
++    id         bigserial PRIMARY KEY,
++    sku        text NOT NULL REFERENCES items (sku),
++    qty        integer NOT NULL CHECK (qty > 0),
++    created_at timestamptz NOT NULL DEFAULT now()
++);
++CREATE INDEX reservations_sku ON reservations (sku);
+diff --git a/docs/routes.txt b/docs/routes.txt
+index f443060..14a3972 100644
+--- a/docs/routes.txt
++++ b/docs/routes.txt
+@@ -2,3 +2,4 @@
+ GET /healthz
+ GET /items
+ GET /items/{sku}
++POST /items/{sku}/reservations

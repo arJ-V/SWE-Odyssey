@@ -1,0 +1,818 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index c58a0a5..860fdcf 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,7 @@
+ # Changelog
+ 
+ ## Unreleased
++- Unchanged TOASTed values keep the warehouse's value again (ADR 0006): the decoder no longer turns them into NULL, history names the columns a change did not carry (`_cdc_unchanged`, migration 0037), an older change arriving late fills columns newer ones left unchanged, and changes of one transaction apply in their order (ADR 0002); `restore-unchanged` op kind; ops 0032-0033 restore contracts' terms for legal's contract archive.
+ - The nightly dump is retired (ADR 0016): products and price_overrides replicated (source ops 0011-0013, migration 0036, ops 0031-0032); the catalogue marts computed from the stream.
+ - New source columns reach the warehouse on their own (redacted unless allowed); `sources:` mapping; `backfill-column` op kind; migration 0035 and ops 0030 for the shop's 2026-11-24 change.
+ - Positions are confirmed only after the warehouse commit (ADR 0003); `replay-window` op kind; ops 0029 replays the 2026-11-28 drill window.
+diff --git a/docs/adr/0002-apply-contract.md b/docs/adr/0002-apply-contract.md
+index 15d6ea0..8bdb5f4 100644
+--- a/docs/adr/0002-apply-contract.md
++++ b/docs/adr/0002-apply-contract.md
+@@ -19,7 +19,11 @@ restarts after crashes, and replays ranges during recoveries. Several writers of
+ 3. **LSN ordering.** Every row of `raw` carries `_cdc_lsn`, the commit position of the change that
+    wrote it. A change applies to a row only if its position is greater than the row's
+    `_cdc_lsn`: an older change never overwrites a newer one, whatever order changes arrive in.
+-   Rows read from a snapshot (bootstrap, resync) carry the snapshot's position.
++   Rows read from a snapshot (bootstrap, resync) carry the snapshot's position. Changes of one
++   transaction share its position and apply in their order (`_cdc_seq`, ADR 0009). Columns a
++   change did not resend keep their value (ADR 0006); an older change still brings the value of
++   a column every newer change left unchanged, without moving the row's position (amended for
++   CB-08).
+ 4. **Exact representation.** Values keep the source's exact representation. Numbers keep their
+    scale (`numeric(p,s)` is `DECIMAL(p,s)`); timestamps keep microseconds and their zone; text is
+    never trimmed. Stream, bootstrap and resync decode through the same codec table (`core`).
+diff --git a/docs/adr/0006-unchanged-toast.md b/docs/adr/0006-unchanged-toast.md
+index d312e36..047cdfd 100644
+--- a/docs/adr/0006-unchanged-toast.md
++++ b/docs/adr/0006-unchanged-toast.md
+@@ -1,6 +1,6 @@
+ # ADR 0006: Unchanged TOASTed values
+ 
+-Status: accepted (2024-03)
++Status: accepted (2024-03), amended for CB-08
+ 
+ ## Context
+ 
+@@ -12,3 +12,22 @@ whatever the table's replica identity.
+ 
+ An unchanged marker keeps the warehouse's existing value for that column. It is not a value: it
+ is never written as NULL, in `raw` or in `hist`.
++
++Amended for CB-08. The decoder had turned markers into NULL and the applier wrote them: contracts
++lost their terms at their first update that left the terms alone (legal's contract archive).
++
++- The decoder leaves a column with a marker out of the change (`SourceChange.unchanged` names
++  it); the applier does not write it. A NULL the source sends is a value and is written: terms
++  the shop cleared (legal's redactions) stay NULL.
++- `hist` records, for such a column, the value the row kept, and `_cdc_unchanged` (a JSON array)
++  names the columns the change did not carry. It is NULL in rows written before migration 0037.
++- Whatever order changes arrive in (ADR 0002): a change older than the row still writes the
++  columns that every newer change in history left unchanged, since it holds their latest value;
++  the row keeps its position. A row first written by a change with markers lacks those values
++  until an older change, a `resync` or `restore-unchanged` brings them. Changes of one
++  transaction apply in their order (`_cdc_seq`).
++- `restore-unchanged` (ADR 0008) repairs rows blanked before the fix from history. History older
++  than `_cdc_unchanged` cannot tell a marker from a NULL the shop sent: an UPDATE that left the
++  column NULL keeps the earlier value unless the column was NULL already or the update changed
++  nothing else but `updated_at` (the shop clearing it). Resync the table first: rows the shop
++  still has take the shop's value.
+diff --git a/docs/adr/0008-warehouse-ledger.md b/docs/adr/0008-warehouse-ledger.md
+index c1a9398..d380c9a 100644
+--- a/docs/adr/0008-warehouse-ledger.md
++++ b/docs/adr/0008-warehouse-ledger.md
+@@ -23,5 +23,6 @@ Status: accepted (2024-01), amended 2026-09 (pruning 0001-0031)
+ | `reconcile-missing` | `tables` (or `table`) | rows the bridge has written (`_cdc_op` set) that the source no longer has are deleted through the applier per the table's delete policy; rows that never came from the stream are left alone |
+ | `backfill-column` | `tables`: table to the list of warehouse columns | re-reads those columns of every row the warehouse has from the source, through the applier |
+ | `replay-window` | `slot`; `after_lsn` and `through_lsn`, or `after_batch` and `before_batch` (ids in `meta.applied_batches`: after the first's `through_lsn`, through the second's `after_lsn`); optional `tables` | replays the slot's transactions committed in the window through the applier, read with the SQL peek: the slot does not move and nothing is confirmed. Idempotent: raw keeps LSN ordering and history skips changes it holds |
++| `restore-unchanged` | `tables`: table to the list of warehouse columns | rows whose columns are NULL get the value of the latest change in history that carried them (values lost to unchanged-TOAST markers written as NULL, ADR 0006); NULLs the shop sent stay; positions do not move and history is not appended to. Run it after a `resync` of the table |
+ 
+ `cdcctl ops list` prints the kinds the build knows.
+diff --git a/docs/adr/0009-history.md b/docs/adr/0009-history.md
+index a9b3fa4..4ca0b8c 100644
+--- a/docs/adr/0009-history.md
++++ b/docs/adr/0009-history.md
+@@ -13,6 +13,9 @@ writer in the same warehouse transaction as the change's merge into `raw`:
+ - `_old_key`: the identity columns of the old tuple the source sent, as JSON (NULL when the source
+   sent none), each decided and masked like the row's own column (amended for CB-04): under
+   REPLICA IDENTITY FULL the old tuple is the whole old row, personal data included.
++- `_cdc_unchanged` (amended for CB-08): the columns of the new tuple the source did not resend
++  (unchanged TOAST, ADR 0006), as a JSON array; those columns hold the value the row kept, never
++  a NULL the source did not send. NULL in rows written before migration 0037.
+ 
+ Rows read by bootstrap and resync are recorded too, with `_cdc_op = 'r'`.
+ 
+diff --git a/docs/warehouse/catalog.yaml b/docs/warehouse/catalog.yaml
+index 4e233f0..8357ec9 100644
+--- a/docs/warehouse/catalog.yaml
++++ b/docs/warehouse/catalog.yaml
+@@ -290,6 +290,7 @@ tables:
+       payment_terms_days: "days to pay, from the shop (2026-11-24)"
+       billing_contact_email: "billing contact (personal; redacted)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.invoice_lines_changes:
+     owner: finance
+     description: every change received for invoice_lines (ADR 0009)
+@@ -308,6 +309,7 @@ tables:
+       unit_amount: "price per unit"
+       amount: "amount of the row"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.payments_changes:
+     owner: finance
+     description: every change received for payments (ADR 0009)
+@@ -328,6 +330,7 @@ tables:
+       processor_ref: "card processor reference (redacted)"
+       updated_at: "the shop's last change of the row (business time)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.refunds_changes:
+     owner: finance
+     description: every change received for refunds (ADR 0009)
+@@ -345,6 +348,7 @@ tables:
+       created_at: "creation time"
+       updated_at: "the shop's last change of the row (business time)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.support_tickets_changes:
+     owner: support
+     description: every change received for support_tickets (ADR 0009)
+@@ -366,6 +370,7 @@ tables:
+       closed_at: "when it was closed"
+       updated_at: "the shop's last change of the row (business time)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.contracts_changes:
+     owner: legal
+     description: every change received for contracts (ADR 0009)
+@@ -385,6 +390,7 @@ tables:
+       ends_on: "end date"
+       updated_at: "the shop's last change of the row (business time)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.contract_events_changes:
+     owner: legal
+     description: every change received for contract_events (ADR 0009)
+@@ -401,6 +407,7 @@ tables:
+       note: "free text (redacted)"
+       at: "when the event happened"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.addresses_changes:
+     owner: support
+     description: every change received for addresses (ADR 0009)
+@@ -421,6 +428,7 @@ tables:
+       country: "ISO country"
+       updated_at: "the shop's last change of the row (business time)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.price_lists_changes:
+     owner: catalogue
+     description: every change received for price_lists (ADR 0009)
+@@ -436,6 +444,7 @@ tables:
+       price: "price"
+       updated_at: "the shop's last change of the row (business time)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.products_changes:
+     owner: catalogue
+     description: every change received for products (ADR 0009)
+@@ -454,6 +463,7 @@ tables:
+       stock_on_order: "units on order from suppliers"
+       updated_at: "the shop's last change of the row (business time)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   dump.catalogue_daily:
+     owner: catalogue
+     description: daily copies of the storefront catalogue (ADR 0012)
+@@ -522,6 +532,7 @@ tables:
+       cancelled_at: "when the customer cancelled in self-service (status unchanged)"
+       reinstated_at: "when staff reinstated an order the customer cancelled (cancelled_at kept; a later cancelled_at cancels it again)"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   hist.order_lines_changes:
+     owner: finance
+     description: every change received for order lines (ADR 0009)
+@@ -539,6 +550,7 @@ tables:
+       line_total: "line total"
+       updated_at: "last change"
+       _old_key: "identity columns of the old tuple, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   marts.order_book:
+     owner: finance
+     description: orders, lines and gross amount per order date, cancelled orders excluded
+@@ -591,6 +603,7 @@ tables:
+       created_at: "creation time"
+       updated_at: "the shop's last change of the row"
+       _old_key: "identity columns of the old tuple, masked, JSON (ADR 0009)"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   marts.customer_360:
+     owner: support
+     description: one row per customer with orders, invoiced amount and open tickets
+@@ -628,6 +641,7 @@ tables:
+       discount_pct: "or a discount on the regional list price"
+       note: "free text (redacted)"
+       _old_key: "identity columns of the old tuple, JSON"
++      _cdc_unchanged: "columns the change did not carry (unchanged TOAST, ADR 0006), JSON; NULL before migration 0037"
+   marts.revenue_by_month:
+     owner: finance
+     description: mart view (modules/marts/src/main/resources/marts/revenue_by_month.sql)
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
+index e048230..b048a1e 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
+@@ -73,12 +73,15 @@ class Applier(
+         insertMissing: Boolean = true,
+     ) {
+         val shape = evolve(table, tables.shape(table.name), given.relation)
+-        val change = given.copy(newValues = table.toWarehouse(given.newValues), oldValues = table.toWarehouse(given.oldValues))
++        val change = given.copy(
++            newValues = table.toWarehouse(given.newValues), oldValues = table.toWarehouse(given.oldValues),
++            unchanged = warehouseNames(table, given.unchanged),
++        )
+         this.insertMissing = insertMissing
+         when (change.op) {
+             ChangeOp.INSERT, ChangeOp.UPDATE, ChangeOp.SNAPSHOT -> {
+-                merge(table, shape, change, lsn, commitTime)
+-                history.append(table, shape, change, lsn, commitTime)
++                val kept = merge(table, shape, change, lsn, commitTime)
++                history.append(table, shape, change, lsn, commitTime, kept)
+                 stats.changes++
+             }
+             ChangeOp.DELETE -> {
+@@ -122,6 +125,25 @@ class Applier(
+     private fun keyText(table: TablePolicy, values: Map<String, Any?>): String =
+         Json.write(table.key.associateWith { bindText(values[it]) })
+ 
++    /** The columns a change did not resend (unchanged TOAST, ADR 0006), under their warehouse names (`sources:`). */
++    private fun warehouseNames(table: TablePolicy, unchanged: Set<String>): Set<String> {
++        if (unchanged.isEmpty() || table.entry.sources.isEmpty()) return unchanged
++        val bySource = table.entry.sources.entries.associate { (w, s) -> s to w }
++        return unchanged.map { bySource[it] ?: it }.toSet()
++    }
++
++    /** A row's key values, as the merge binds them (text). */
++    private fun keyParams(table: TablePolicy, text: Map<String, String?>): List<Any?> = table.key.map<String, Any?> { text[it] }
++
++    /** The `hist` rows of one key, bound as text. */
++    private fun histKey(table: TablePolicy, shape: TableShape): String =
++        table.key.joinToString(" AND ") { "\"$it\" = CAST(? AS ${shape.histColumns.getValue(it)})" }
++
++    /** The columns an `_cdc_unchanged` value names (a JSON array of column names). */
++    private fun unchangedColumns(json: String): Set<String> =
++        json.trim().removePrefix("[").removeSuffix("]").split(',')
++            .map { it.trim().removeSurrounding("\"") }.filter { it.isNotEmpty() }.toSet()
++
+     /**
+      * A delete (ADR 0004): `soft` tables keep the row and mark it with the source's commit time;
+      * `hard` tables remove it and keep a tombstone, so an older change replayed later cannot bring
+@@ -171,13 +193,21 @@ class Applier(
+     private fun tombstone(table: TablePolicy, key: String): Long? =
+         warehouse.query("SELECT lsn FROM meta.tombstones WHERE table_name = ? AND key = ?", table.name, key) { it.getLong(1) }.firstOrNull()
+ 
+-    private fun merge(table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, commitTime: Instant?) {
+-        val values = change.newValues ?: return
++    /**
++     * Merges a change into `raw` by key when it is newer than the row (ADR 0002), and returns, for
++     * the columns the source did not resend (unchanged TOAST, ADR 0006), what the row holds for
++     * them, for history: those columns are never written from the change. Changes of one
++     * transaction share its position and apply in their order (`_cdc_seq`). A change older than
++     * the row writes only the columns every newer change left unchanged ([fillUnchanged]).
++     */
++    private fun merge(table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, commitTime: Instant?): Map<String, String?> {
++        val values = change.newValues ?: return emptyMap()
+         if (table.hardDelete) {
+             val dead = tombstone(table, keyText(table, values))
+-            if (dead != null && dead >= lsn.value) return
++            if (dead != null && dead >= lsn.value) return emptyMap()
+         }
+         val columns = shape.dataColumns.filter { it in values }
++        val kept = shape.dataColumns.filter { it !in values && it in change.unchanged }
+         val missingKey = table.key.filter { it !in columns }
+         require(missingKey.isEmpty()) { "${change.table}: change without key column(s) $missingKey" }
+         val bookkeeping = listOf("_cdc_lsn", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at") +
+@@ -185,16 +215,16 @@ class Applier(
+         val all = columns + bookkeeping
+         fun cast(c: String) = "CAST(? AS ${shape.rawColumns.getValue(c)})"
+         val keyWhere = table.key.joinToString(" AND ") { "\"$it\" = ${cast(it)}" }
++        val set = all.filter { it !in table.key }.joinToString(", ") { "\"$it\" = ${cast(it)}" }
+         // DuckDB 1.1's conditional ON CONFLICT DO UPDATE corrupts rows written earlier in the same
+         // transaction, so the merge is an LSN-guarded UPDATE, then an INSERT when no row has the key.
+         val update = statements.getOrPut("update:${table.name}:${columns.joinToString(",")}") {
+-            val set = all.filter { it !in table.key }.joinToString(", ") { "\"$it\" = ${cast(it)}" }
+             warehouse.connection.prepareStatement(
+                 "UPDATE ${shape.rawName} SET $set WHERE $keyWhere AND (_cdc_lsn IS NULL OR _cdc_lsn < CAST(? AS BIGINT))"
+             )
+         }
+-        val exists = statements.getOrPut("exists:${table.name}") {
+-            warehouse.connection.prepareStatement("SELECT count(*) FROM ${shape.rawName} WHERE $keyWhere")
++        val held = statements.getOrPut("held:${table.name}") {
++            warehouse.connection.prepareStatement("SELECT _cdc_lsn FROM ${shape.rawName} WHERE $keyWhere")
+         }
+         val insert = statements.getOrPut("insert:${table.name}:${columns.joinToString(",")}") {
+             warehouse.connection.prepareStatement(
+@@ -210,23 +240,189 @@ class Applier(
+         text["_cdc_deleted_at"] = null
+         if (bulk && change.op == ChangeOp.SNAPSHOT) {
+             loader.stageMerge(shape.rawName, all, all.map { shape.rawColumns.getValue(it) }, table.key, all.map { text[it] }, insertMissing)
+-            return
++            return emptyMap()
+         }
++        if (runUpdate(update, table, all, text, lsn)) return current(table, shape, text, kept)
++        if (!insertMissing) return emptyMap()
+         var i = 1
+-        for (c in all.filter { it !in table.key }) update.setString(i++, text[c])
+-        for (k in table.key) update.setString(i++, text[k])
+-        update.setString(i, lsn.value.toString())
+-        if (update.executeUpdate() > 0) return
+-        if (!insertMissing) return
+-        i = 1
+-        for (k in table.key) exists.setString(i++, text[k])
+-        val present = exists.executeQuery().use { rs -> rs.next(); rs.getLong(1) > 0 }
+-        if (present) return
++        for (k in table.key) held.setString(i++, text[k])
++        val rowLsn: Long? = held.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
++        if (rowLsn != null) {
++            // The row holds a newer change, or an earlier change of this same transaction.
++            if (rowLsn == lsn.value && newestInTransaction(table, shape, change, lsn, text)) {
++                val same = statements.getOrPut("same:${table.name}:${columns.joinToString(",")}") {
++                    warehouse.connection.prepareStatement(
++                        "UPDATE ${shape.rawName} SET $set WHERE $keyWhere AND _cdc_lsn = CAST(? AS BIGINT)"
++                    )
++                }
++                runUpdate(same, table, all, text, lsn)
++                return current(table, shape, text, kept)
++            }
++            fillUnchanged(table, shape, change, lsn, text, columns)
++            return earlier(table, shape, change, lsn, text, kept)
++        }
+         i = 1
+         for (c in all) insert.setString(i++, text[c])
+         insert.executeUpdate()
++        return kept.associateWith<String, String?> { null }
++    }
++
++    /** Binds a merge UPDATE (the set columns, the key, the position) and runs it; true when it wrote the row. */
++    private fun runUpdate(st: PreparedStatement, table: TablePolicy, all: List<String>, text: Map<String, String?>, lsn: Lsn): Boolean {
++        var i = 1
++        for (c in all.filter { it !in table.key }) st.setString(i++, text[c])
++        for (k in table.key) st.setString(i++, text[k])
++        st.setString(i, lsn.value.toString())
++        return st.executeUpdate() > 0
++    }
++
++    /** What the row holds for [cols] after the merge, as text: history records it (ADR 0006). */
++    private fun current(table: TablePolicy, shape: TableShape, text: Map<String, String?>, cols: List<String>): Map<String, String?> {
++        if (cols.isEmpty()) return emptyMap()
++        val keyWhere = table.key.joinToString(" AND ") { "\"$it\" = CAST(? AS ${shape.rawColumns.getValue(it)})" }
++        val row = warehouse.query(
++            "SELECT ${cols.joinToString(", ") { "CAST(\"$it\" AS VARCHAR)" }} FROM ${shape.rawName} WHERE $keyWhere",
++            *keyParams(table, text).toTypedArray(),
++        ) { rs -> cols.indices.map { rs.getString(it + 1) } }.firstOrNull() ?: return emptyMap()
++        return cols.zip(row).toMap()
++    }
++
++    /**
++     * True when history holds no later change of the same transaction for this key: the changes
++     * of one transaction share its position, and the last of them is the row (`_cdc_seq`, ADR 0009).
++     */
++    private fun newestInTransaction(table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, text: Map<String, String?>): Boolean {
++        val params: List<Any?> = keyParams(table, text) + listOf<Any?>(lsn.value, change.seq)
++        val later = warehouse.query(
++            "SELECT count(*) FROM ${shape.histName} WHERE ${histKey(table, shape)} AND _cdc_lsn = ? AND _cdc_seq > ?",
++            *params.toTypedArray(),
++        ) { it.getLong(1) }.firstOrNull() ?: 0L
++        return later == 0L
++    }
++
++    /**
++     * A change older than the row (it arrived late: a replay, a recovery) still brings the latest
++     * value of every column that each newer change in history left unchanged (ADR 0006): those
++     * columns are written, nothing else, and the row keeps its position. A NULL the shop sent later
++     * is a value and is kept. History written before `_cdc_unchanged` existed does not say which
++     * columns a change carried, so it decides nothing.
++     */
++    private fun fillUnchanged(
++        table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, text: Map<String, String?>, columns: List<String>,
++    ) {
++        if (TableShape.UNCHANGED !in shape.histColumns) return
++        val carried = columns.filter { it !in table.key }
++        if (carried.isEmpty()) return
++        val params: List<Any?> = keyParams(table, text) + listOf<Any?>(lsn.value, lsn.value, change.seq)
++        val later = warehouse.query(
++            "SELECT \"${TableShape.UNCHANGED}\" FROM ${shape.histName} WHERE ${histKey(table, shape)} AND _cdc_op <> 'd' " +
++                "AND (_cdc_lsn > ? OR (_cdc_lsn = ? AND _cdc_seq > ?))",
++            *params.toTypedArray(),
++        ) { rs -> rs.getString(1) }
++        if (later.isEmpty()) return
++        val left = later.map { unchangedColumns(it ?: return) }
++        val fill = carried.filter { c -> left.all { c in it } }
++        if (fill.isEmpty()) return
++        fun cast(c: String) = "CAST(? AS ${shape.rawColumns.getValue(c)})"
++        val set = fill.joinToString(", ") { "\"$it\" = ${cast(it)}" }
++        val keyWhere = table.key.joinToString(" AND ") { "\"$it\" = ${cast(it)}" }
++        val bound: List<Any?> = fill.map<String, Any?> { text[it] } + keyParams(table, text)
++        warehouse.execute("UPDATE ${shape.rawName} SET $set WHERE $keyWhere", *bound.toTypedArray())
++    }
++
++    /**
++     * For a change older than the row: what [cols] (columns it did not resend) held before it, from
++     * the latest earlier change in history that carried each (ADR 0006). For history only.
++     */
++    private fun earlier(
++        table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, text: Map<String, String?>, cols: List<String>,
++    ): Map<String, String?> {
++        if (cols.isEmpty() || TableShape.UNCHANGED !in shape.histColumns) return emptyMap()
++        val out = LinkedHashMap<String, String?>()
++        for (c in cols) {
++            if (c !in shape.histColumns) continue
++            val params: List<Any?> = keyParams(table, text) + listOf<Any?>(lsn.value, lsn.value, change.seq, "%\"$c\"%")
++            val found = warehouse.query(
++                "SELECT CAST(\"$c\" AS VARCHAR) FROM ${shape.histName} WHERE ${histKey(table, shape)} AND _cdc_op <> 'd' " +
++                    "AND (_cdc_lsn < ? OR (_cdc_lsn = ? AND _cdc_seq < ?)) " +
++                    "AND (\"${TableShape.UNCHANGED}\" IS NULL OR \"${TableShape.UNCHANGED}\" NOT LIKE ?) " +
++                    "ORDER BY _cdc_lsn DESC, _cdc_seq DESC LIMIT 1",
++                *params.toTypedArray(),
++            ) { rs -> rs.getString(1) }
++            if (found.isNotEmpty()) out[c] = found.first()
++        }
++        return out
++    }
++
++    /**
++     * `restore-unchanged` (ADR 0006, 0008): rows of `raw.<table>` whose [columns] are NULL get the
++     * value of the latest change in history that carried them: values lost to unchanged markers
++     * written as NULL before CB-08. History written before `_cdc_unchanged` existed cannot tell a
++     * marker from a NULL the shop sent; there, an UPDATE that left the column NULL keeps the earlier
++     * value, unless the column was NULL already, the change was not an UPDATE (inserts and snapshot
++     * reads carry every value), or it changed nothing else but `updated_at` (the shop clearing the
++     * column, as legal's redactions do). Deletes carry no values. The rows' positions and
++     * bookkeeping are not touched, and nothing is appended to history: no change was received.
++     * Run it after a `resync` of the table, so the rows the shop still has are decided by the shop.
++     */
++    fun restoreFromHistory(table: TablePolicy, columns: List<String>): Int {
++        val shape = tables.shape(table.name)
++        require(columns.isNotEmpty()) { "${table.name}: no columns to restore" }
++        for (c in columns) {
++            require(c in shape.rawColumns && c in shape.histColumns && c !in table.key && c !in TableShape.BOOKKEEPING) {
++                "${table.name}: $c is not a data column of raw.${table.name} and its history"
++            }
++        }
++        val others = shape.histColumns.keys.filter {
++            it !in TableShape.BOOKKEEPING && it !in columns && it !in table.key && it != "updated_at"
++        }
++        val marker = if (TableShape.UNCHANGED in shape.histColumns) "\"${TableShape.UNCHANGED}\"" else "CAST(NULL AS VARCHAR)"
++        val select = (listOf("_cdc_op", marker) + (columns + others).map { "CAST(\"$it\" AS VARCHAR)" }).joinToString(", ")
++        val histSql = "SELECT $select FROM ${shape.histName} WHERE ${histKey(table, shape)} ORDER BY _cdc_lsn, _cdc_seq"
++        val rawKey = table.key.joinToString(" AND ") { "\"$it\" = CAST(? AS ${shape.rawColumns.getValue(it)})" }
++        val keys = warehouse.query(
++            "SELECT ${table.key.joinToString(", ") { "CAST(\"$it\" AS VARCHAR)" }} FROM ${shape.rawName} " +
++                "WHERE ${columns.joinToString(" OR ") { "\"$it\" IS NULL" }}",
++        ) { rs -> table.key.indices.map<Int, Any?> { rs.getString(it + 1) } }
++        var restored = 0
++        for (key in keys) {
++            val history = warehouse.query(histSql, *key.toTypedArray()) { rs ->
++                HistRow(
++                    rs.getString(1),
++                    rs.getString(2)?.let { unchangedColumns(it) },
++                    columns.indices.map { rs.getString(3 + it) },
++                    others.indices.map { rs.getString(3 + columns.size + it) },
++                )
++            }
++            val found = LinkedHashMap<String, String>()
++            for ((i, c) in columns.withIndex()) {
++                var value: String? = null
++                var previous: HistRow? = null
++                for (h in history) {
++                    if (h.op == "d") continue
++                    val v = h.values[i]
++                    val unchanged = h.unchanged
++                    when {
++                        unchanged != null -> { if (c !in unchanged) value = v }
++                        v != null -> { value = v }
++                        h.op != "u" || value == null -> { value = null }
++                        previous != null && previous.others == h.others -> { value = null }
++                    }
++                    previous = h
++                }
++                if (value != null) found[c] = value
++            }
++            if (found.isEmpty()) continue
++            val set = found.keys.joinToString(", ") { "\"$it\" = coalesce(\"$it\", CAST(? AS ${shape.rawColumns.getValue(it)}))" }
++            val bound: List<Any?> = found.values.toList() + key
++            restored += warehouse.execute("UPDATE ${shape.rawName} SET $set WHERE $rawKey", *bound.toTypedArray())
++        }
++        return restored
+     }
+ 
++    /** One change of a row as history holds it, for [restoreFromHistory]. */
++    private class HistRow(val op: String, val unchanged: Set<String>?, val values: List<String?>, val others: List<String?>)
++
+     /** Writes staged snapshot rows; inside the caller's warehouse transaction. */
+     fun flush() = loader.flush()
+ 
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt
+index 7761d6e..8e84138 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt
+@@ -24,11 +24,23 @@ class HistoryWriter(
+ ) {
+     private val statements = HashMap<String, PreparedStatement>()
+ 
+-    fun append(table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, commitTime: Instant?) {
++    /**
++     * Appends one change. [kept] holds, as text, what the row holds for the columns the source did
++     * not resend (unchanged TOAST, ADR 0006): history records that value, never a NULL, and
++     * `_cdc_unchanged` names those columns.
++     */
++    fun append(
++        table: TablePolicy, shape: TableShape, change: SourceChange, lsn: Lsn, commitTime: Instant?,
++        kept: Map<String, String?> = emptyMap(),
++    ) {
+         if (skipKnown && known(shape, lsn, change.seq)) return
+         val values = change.newValues ?: change.oldValues?.filterKeys { it in table.key } ?: emptyMap()
+         val columns = shape.histColumns.keys.filter { it !in TableShape.BOOKKEEPING && it in values }
+-        val all = listOf("_cdc_lsn", "_cdc_seq", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at") + columns + "_old_key"
++        val unchanged = shape.histColumns.keys.filter { it !in TableShape.BOOKKEEPING && it !in values && it in change.unchanged }
++        val keptColumns = unchanged.filter { it in kept }
++        val marked = TableShape.UNCHANGED in shape.histColumns
++        val all = listOf("_cdc_lsn", "_cdc_seq", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at") + columns + keptColumns + "_old_key" +
++            (if (marked) listOf(TableShape.UNCHANGED) else emptyList())
+         val row = ArrayList<String?>(all.size)
+         row += lsn.value.toString()
+         row += change.seq.toString()
+@@ -36,6 +48,7 @@ class HistoryWriter(
+         row += commitTime?.toString()
+         row += HouseClock.now().toString()
+         for (c in columns) row += Applier.bindText(masker.apply(table.decide(c, values), values[c]))
++        for (c in keptColumns) row += kept[c]
+         // The old tuple is masked like the row: under REPLICA IDENTITY FULL it carries every
+         // column (ADR 0009).
+         val oldKey = change.oldValues?.let { old ->
+@@ -43,11 +56,12 @@ class HistoryWriter(
+                 .mapValues { (c, v) -> Applier.bindText(masker.apply(table.decide(c, old), v)) }
+         }
+         row += oldKey?.let { Json.write(it) }
++        if (marked) row += Json.write(unchanged)
+         if (loader != null && change.op == ChangeOp.SNAPSHOT) {
+             loader.stageInsert(shape.histName, all, all.map { shape.histColumns.getValue(it) }, row)
+             return
+         }
+-        val st = statements.getOrPut("${table.name}:${columns.joinToString(",")}") {
++        val st = statements.getOrPut("${table.name}:${all.joinToString(",")}") {
+             warehouse.connection.prepareStatement(
+                 "INSERT INTO ${shape.histName} (${all.joinToString(", ") { "\"$it\"" }}) VALUES (" +
+                     all.joinToString(", ") { "CAST(? AS ${shape.histColumns.getValue(it)})" } + ")"
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/WarehouseTables.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/WarehouseTables.kt
+index 97cb78f..19d7591 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/WarehouseTables.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/WarehouseTables.kt
+@@ -8,7 +8,9 @@ class TableShape(val table: String, val rawColumns: LinkedHashMap<String, String
+     val histName: String get() = "hist.${table}_changes"
+ 
+     companion object {
+-        val BOOKKEEPING = setOf("_cdc_lsn", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at", "_cdc_seq", "_old_key", "_cdc_deleted_at")
++        /** History's list of the columns a change did not carry (unchanged TOAST, ADR 0006, 0009). */
++        const val UNCHANGED = "_cdc_unchanged"
++        val BOOKKEEPING = setOf("_cdc_lsn", "_cdc_op", "_cdc_commit_ts", "_cdc_synced_at", "_cdc_seq", "_old_key", "_cdc_deleted_at", UNCHANGED)
+     }
+ 
+     /** Source columns `raw` keeps (bookkeeping excluded). */
+diff --git a/modules/apply/src/test/kotlin/com/fernbrook/cdc/apply/ApplierTest.kt b/modules/apply/src/test/kotlin/com/fernbrook/cdc/apply/ApplierTest.kt
+index e97a902..87f03bc 100644
+--- a/modules/apply/src/test/kotlin/com/fernbrook/cdc/apply/ApplierTest.kt
++++ b/modules/apply/src/test/kotlin/com/fernbrook/cdc/apply/ApplierTest.kt
+@@ -46,4 +46,84 @@ class ApplierTest {
+             Lsn(200) shouldBe Lsn(200)
+         }
+     }
++
++    @Test
++    fun `an unchanged marker keeps the value, in raw and in history`() {
++        ScratchWarehouse.create().use { wh ->
++            val applier = Applier(wh, TablesLoader.load(TestRepo.root()), Masker(emptyMap(), MaskSettings.DEFAULT), "test")
++            val asm = TransactionAssembler()
++            fun feed(vararg msgs: PgOutputBuilder) = msgs.mapNotNull { asm.accept(PgOutputDecoder.decode(it.build())) }
++            val txs = feed(
++                PgOutputBuilder().begin(100, 0, 1), PgOutputBuilder().relation(7, "app", "contracts", 'd', columns, setOf("id")),
++                PgOutputBuilder().insert(7, listOf("1", "5", "t", "active", "the terms")),
++                PgOutputBuilder().insert(7, listOf("2", "5", "t", "active", "terms legal redacts")),
++                PgOutputBuilder().commit(100, 100, 0),
++                PgOutputBuilder().begin(200, 0, 2),
++                PgOutputBuilder().update(7, listOf("1", "5", "t", "expired", PgOutputBuilder.UNCHANGED)),
++                PgOutputBuilder().update(7, listOf("2", "5", "t", "active", null)),
++                PgOutputBuilder().commit(200, 200, 0),
++            )
++            wh.transaction { applier.apply(txs) }
++            wh.scalar("SELECT status FROM raw.contracts WHERE id = 1") shouldBe "expired"
++            wh.scalar("SELECT terms FROM raw.contracts WHERE id = 1") shouldBe "the terms"
++            wh.scalar("SELECT terms FROM raw.contracts WHERE id = 2") shouldBe null
++            wh.scalar("SELECT terms FROM hist.contracts_changes WHERE id = 1 AND _cdc_lsn = 200") shouldBe "the terms"
++            wh.scalar("SELECT _cdc_unchanged FROM hist.contracts_changes WHERE id = 1 AND _cdc_lsn = 200") shouldBe "[\"terms\"]"
++        }
++    }
++
++    @Test
++    fun `values newer changes left unchanged come from older ones, whatever order they arrive in`() {
++        ScratchWarehouse.create().use { wh ->
++            val applier = Applier(wh, TablesLoader.load(TestRepo.root()), Masker(emptyMap(), MaskSettings.DEFAULT), "test")
++            val asm = TransactionAssembler()
++            fun feed(vararg msgs: PgOutputBuilder) = msgs.mapNotNull { asm.accept(PgOutputDecoder.decode(it.build())) }
++            val newer = feed(
++                PgOutputBuilder().begin(200, 0, 2), PgOutputBuilder().relation(7, "app", "contracts", 'd', columns, setOf("id")),
++                PgOutputBuilder().update(7, listOf("1", "5", "t", "expired", PgOutputBuilder.UNCHANGED)),
++                PgOutputBuilder().update(7, listOf("2", "5", "t", "active", null)),
++                PgOutputBuilder().commit(200, 200, 0),
++            )
++            val newest = feed(
++                PgOutputBuilder().begin(300, 0, 3),
++                PgOutputBuilder().update(7, listOf("1", "5", "t", "archived", PgOutputBuilder.UNCHANGED)),
++                PgOutputBuilder().commit(300, 300, 0),
++            )
++            val older = feed(
++                PgOutputBuilder().begin(100, 0, 1),
++                PgOutputBuilder().insert(7, listOf("1", "5", "t", "active", "terms v1")),
++                PgOutputBuilder().insert(7, listOf("2", "5", "t", "active", "redacted later")),
++                PgOutputBuilder().commit(100, 100, 0),
++            )
++            wh.transaction { applier.apply(newest + newer + older) }
++            wh.scalar("SELECT status FROM raw.contracts WHERE id = 1") shouldBe "archived"
++            wh.scalar("SELECT terms FROM raw.contracts WHERE id = 1") shouldBe "terms v1"
++            wh.scalar("SELECT _cdc_lsn FROM raw.contracts WHERE id = 1") shouldBe 300L
++            wh.scalar("SELECT terms FROM raw.contracts WHERE id = 2") shouldBe null
++            wh.scalar("SELECT status FROM raw.contracts WHERE id = 2") shouldBe "active"
++        }
++    }
++
++    @Test
++    fun `changes of one transaction apply in their order`() {
++        ScratchWarehouse.create().use { wh ->
++            val applier = Applier(wh, TablesLoader.load(TestRepo.root()), Masker(emptyMap(), MaskSettings.DEFAULT), "test")
++            val asm = TransactionAssembler()
++            fun feed(vararg msgs: PgOutputBuilder) = msgs.mapNotNull { asm.accept(PgOutputDecoder.decode(it.build())) }
++            val txs = feed(
++                PgOutputBuilder().begin(100, 0, 1), PgOutputBuilder().relation(7, "app", "contracts", 'd', columns, setOf("id")),
++                PgOutputBuilder().insert(7, listOf("1", "5", "t", "draft", null)),
++                PgOutputBuilder().update(7, listOf("1", "5", "t", "active", "signed terms")),
++                PgOutputBuilder().update(7, listOf("1", "5", "t", "active", PgOutputBuilder.UNCHANGED)),
++                PgOutputBuilder().commit(100, 100, 0),
++            )
++            wh.transaction { applier.apply(txs) }
++            wh.scalar("SELECT status FROM raw.contracts WHERE id = 1") shouldBe "active"
++            wh.scalar("SELECT terms FROM raw.contracts WHERE id = 1") shouldBe "signed terms"
++            (wh.scalar("SELECT count(*) FROM hist.contracts_changes WHERE id = 1") as Number).toInt() shouldBe 3
++            // the replayed transaction changes nothing
++            wh.transaction { applier.apply(txs) }
++            wh.scalar("SELECT terms FROM raw.contracts WHERE id = 1") shouldBe "signed terms"
++        }
++    }
+ }
+diff --git a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Backfill.kt b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Backfill.kt
+index 1d7a1b9..e4cc559 100644
+--- a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Backfill.kt
++++ b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Backfill.kt
+@@ -36,4 +36,19 @@ class Backfill(
+             applier.close()
+         }
+     }
++
++    /**
++     * `restore-unchanged` (ADR 0006, 0008): [columns] of rows left NULL by unchanged-TOAST markers
++     * written as NULL, from history, through the applier. Rows the shop still has should be resynced
++     * first: the shop's value wins.
++     */
++    fun fromHistory(name: String, columns: List<String>): Int {
++        val table = policy.table(name)
++        val applier = Applier(warehouse, policy, masker, slot)
++        try {
++            return warehouse.transaction { applier.restoreFromHistory(table, columns) }
++        } finally {
++            applier.close()
++        }
++    }
+ }
+diff --git a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
+index 3e882c7..e6831c4 100644
+--- a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
++++ b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
+@@ -14,6 +14,13 @@ object BootstrapOps {
+                 log("backfill-column $t ${names.joinToString(",")}: ${backfill().columns(t, names)} row(s) read")
+             }
+         }
++        registry.register("restore-unchanged", "restore the named columns of rows left NULL by unchanged-TOAST markers from history (`tables`: table -> [columns]); after a resync") { step, log ->
++            @Suppress("UNCHECKED_CAST")
++            for ((t, cols) in step.params.map("tables")) {
++                val names = (cols as List<Any?>).map { it.toString() }
++                log("restore-unchanged $t ${names.joinToString(",")}: ${backfill().fromHistory(t, names)} row(s) restored")
++            }
++        }
+         registry.register("replay-window", "replay a slot's transactions in (after_lsn, through_lsn] (or after_batch/before_batch) through the applier without moving the slot; optional `tables`") { step, log ->
+             val r = replay()
+             val w = r.window(step)
+diff --git a/modules/core/src/main/kotlin/com/fernbrook/cdc/core/Changes.kt b/modules/core/src/main/kotlin/com/fernbrook/cdc/core/Changes.kt
+index a9ec481..1a1d8fd 100644
+--- a/modules/core/src/main/kotlin/com/fernbrook/cdc/core/Changes.kt
++++ b/modules/core/src/main/kotlin/com/fernbrook/cdc/core/Changes.kt
+@@ -16,7 +16,8 @@ enum class ChangeOp(val code: String) {
+  * One decoded change of a source row. Values are typed by [Codecs]. [newValues] is null for
+  * deletes; [oldValues] holds what the source sent as the old tuple (identity columns, or the
+  * whole row under REPLICA IDENTITY FULL), or null. [seq] is the change's position in its
+- * transaction, from 0.
++ * transaction, from 0. [unchanged] names the new tuple's columns the source did not resend
++ * (unchanged TOASTed values, ADR 0006): they are not in [newValues], and they are not NULL.
+  */
+ data class SourceChange(
+     val relation: RelationMessage,
+@@ -24,6 +25,7 @@ data class SourceChange(
+     val newValues: Map<String, Any?>?,
+     val oldValues: Map<String, Any?>?,
+     val seq: Int,
++    val unchanged: Set<String> = emptySet(),
+ ) {
+     val table: String get() = relation.qualifiedName
+ }
+diff --git a/modules/core/src/main/kotlin/com/fernbrook/cdc/core/RelationCache.kt b/modules/core/src/main/kotlin/com/fernbrook/cdc/core/RelationCache.kt
+index 4a1ebf9..d58b007 100644
+--- a/modules/core/src/main/kotlin/com/fernbrook/cdc/core/RelationCache.kt
++++ b/modules/core/src/main/kotlin/com/fernbrook/cdc/core/RelationCache.kt
+@@ -28,8 +28,9 @@ class RelationCache {
+ /** Turns tuples into column maps through the codec table. */
+ object TupleDecoder {
+     /**
+-     * Column name to typed value. A cell the source did not resend (an unchanged TOASTed value)
+-     * has no text to decode and comes out as null.
++     * Column name to typed value. A cell the source did not resend (an unchanged TOASTed value,
++     * ADR 0006) is not a value: its column is left out of the map ([unchanged] names it), so it is
++     * never taken for a NULL the source sent.
+      */
+     fun decode(relation: RelationMessage, tuple: TupleData): Map<String, Any?> {
+         require(tuple.cells.size == relation.columns.size) {
+@@ -37,13 +38,20 @@ object TupleDecoder {
+         }
+         val out = LinkedHashMap<String, Any?>(relation.columns.size)
+         for ((i, column) in relation.columns.withIndex()) {
+-            out[column.name] = when (val cell = tuple.cells[i]) {
+-                Cell.Null -> null
+-                Cell.Unchanged -> null
+-                is Cell.Text -> Codecs.decode(column.typeOid, column.typmod, cell.text)
+-                is Cell.Binary -> cell.bytes
++            when (val cell = tuple.cells[i]) {
++                Cell.Null -> { out[column.name] = null }
++                Cell.Unchanged -> {}
++                is Cell.Text -> { out[column.name] = Codecs.decode(column.typeOid, column.typmod, cell.text) }
++                is Cell.Binary -> { out[column.name] = cell.bytes }
+             }
+         }
+         return out
+     }
++
++    /** The columns whose cell is the unchanged marker (`'u'`): not resent, not NULL (ADR 0006). */
++    fun unchanged(relation: RelationMessage, tuple: TupleData): Set<String> =
++        relation.columns.withIndex()
++            .filter { (i, _) -> tuple.cells.getOrNull(i) == Cell.Unchanged }
++            .map { it.value.name }
++            .toSet()
+ }
+diff --git a/modules/core/src/main/kotlin/com/fernbrook/cdc/core/TransactionAssembler.kt b/modules/core/src/main/kotlin/com/fernbrook/cdc/core/TransactionAssembler.kt
+index b6905dd..cc65c87 100644
+--- a/modules/core/src/main/kotlin/com/fernbrook/cdc/core/TransactionAssembler.kt
++++ b/modules/core/src/main/kotlin/com/fernbrook/cdc/core/TransactionAssembler.kt
+@@ -42,6 +42,7 @@ class TransactionAssembler(val relations: RelationCache = RelationCache()) {
+             newTuple?.let { TupleDecoder.decode(relation, it) },
+             oldTuple?.let { TupleDecoder.decode(relation, it) },
+             changes.size,
++            newTuple?.let { TupleDecoder.unchanged(relation, it) } ?: emptySet(),
+         )
+     }
+ }
+diff --git a/warehouse/migrations/0037_unchanged_columns.sql b/warehouse/migrations/0037_unchanged_columns.sql
+new file mode 100644
+index 0000000..06cd404
+--- /dev/null
++++ b/warehouse/migrations/0037_unchanged_columns.sql
+@@ -0,0 +1,16 @@
++-- Unchanged TOASTed values (CB-08, ADR 0006, 0009): history names the columns a change did not
++-- carry, as a JSON array of column names. NULL in rows written before this migration.
++ALTER TABLE hist.invoices_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.invoice_lines_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.payments_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.refunds_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.support_tickets_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.contracts_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.contract_events_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.addresses_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.price_lists_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.products_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.orders_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.order_lines_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.customers_changes ADD COLUMN _cdc_unchanged VARCHAR;
++ALTER TABLE hist.price_overrides_changes ADD COLUMN _cdc_unchanged VARCHAR;
+diff --git a/warehouse/ops/0033_resync_contracts.yaml b/warehouse/ops/0033_resync_contracts.yaml
+new file mode 100644
+index 0000000..e853157
+--- /dev/null
++++ b/warehouse/ops/0033_resync_contracts.yaml
+@@ -0,0 +1,5 @@
++# Contracts lost their terms to unchanged-TOAST markers written as NULL (CB-08, ADR 0006).
++# Re-read every contract the shop still has: its terms as the shop has them, so terms legal
++# redacted stay NULL.
++kind: resync
++tables: [contracts]
+diff --git a/warehouse/ops/0034_restore_contract_terms.yaml b/warehouse/ops/0034_restore_contract_terms.yaml
+new file mode 100644
+index 0000000..ac54264
+--- /dev/null
++++ b/warehouse/ops/0034_restore_contract_terms.yaml
+@@ -0,0 +1,6 @@
++# Contracts the shop no longer has (purged after expiry, or deleted since the last batch) get
++# the terms of the latest change in history that carried them (ADR 0006); terms the shop cleared
++# stay NULL. After 0032: the contracts the shop has are decided by the shop.
++kind: restore-unchanged
++tables:
++  contracts: [terms]

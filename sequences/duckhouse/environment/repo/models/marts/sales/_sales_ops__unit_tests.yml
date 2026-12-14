@@ -1,0 +1,83 @@
+# Unit tests of sales operations: each pins one rule on rows small enough to check by hand. dbt runs each
+# before its model: `bin/dh build --select path:models/marts/sales`.
+unit_tests:
+  - name: sales_territory_history_follows_the_account_history
+    description: >
+      Periods that change nothing sales tracks (a billing reference) are one period; a new owner starts one;
+      an account that leaves the CRM is released from its last owner and territory. An account without a
+      region is in Other. Each period ends where the next starts and the last one is open.
+    model: mart_sales__territory_history
+    given:
+      - input: ref('dim_accounts__history')
+        rows:
+          - {account_id: RB-000201, valid_from: "2026-06-01 00:00:00", valid_to: "2026-06-14 00:00:00", status: active, segment: Enterprise, owner_email: owner_one@sales.example}
+          - {account_id: RB-000201, valid_from: "2026-06-14 00:00:00", valid_to: "2026-06-20 00:00:00", status: active, segment: Enterprise, owner_email: owner_one@sales.example}
+          - {account_id: RB-000201, valid_from: "2026-06-20 00:00:00", valid_to: "2026-07-01 00:00:00", status: active, segment: Enterprise, owner_email: owner_two@sales.example}
+          - {account_id: RB-000201, valid_from: "2026-07-01 00:00:00", valid_to: "9999-12-31 00:00:00", status: deleted, segment: Enterprise, owner_email: owner_two@sales.example}
+          - {account_id: RB-000202, valid_from: "2026-06-12 00:00:00", valid_to: "9999-12-31 00:00:00", status: active, segment: SMB, owner_email: null}
+      - input: ref('int_sales__account_regions')
+        rows:
+          - {account_id: RB-000201, region: EMEA}
+      - input: ref('int_sales__territories')
+        rows:
+          - {territory: EMEA-ENT, region: EMEA, segment: Enterprise}
+          - {territory: Other-SMB, region: Other, segment: SMB}
+    expect:
+      rows:
+        - {account_id: RB-000201, valid_from: "2026-06-01 00:00:00", valid_to: "2026-06-20 00:00:00", territory: EMEA-ENT, owner_email: owner_one@sales.example, coverage: assigned, is_current: false}
+        - {account_id: RB-000201, valid_from: "2026-06-20 00:00:00", valid_to: "2026-07-01 00:00:00", territory: EMEA-ENT, owner_email: owner_two@sales.example, coverage: assigned, is_current: false}
+        - {account_id: RB-000201, valid_from: "2026-07-01 00:00:00", valid_to: "9999-12-31 00:00:00", territory: EMEA-ENT, owner_email: owner_two@sales.example, coverage: released, is_current: true}
+        - {account_id: RB-000202, valid_from: "2026-06-12 00:00:00", valid_to: "9999-12-31 00:00:00", territory: Other-SMB, owner_email: null, coverage: assigned, is_current: true}
+
+  - name: sales_ownership_spans_territory_moves
+    description: >
+      An owner keeps an account across a territory change; a new owner ends the period (transferred), a cleared
+      owner ends it (unowned) and leaves a gap, and a release ends it (released). An open period is held to the
+      end of the business date.
+    model: mart_sales__ownership_periods
+    given:
+      - input: ref('int_calendar__business_date')
+        rows:
+          - {business_date: 2026-07-14}
+      - input: ref('mart_sales__territory_history')
+        rows:
+          - {account_id: RB-000301, valid_from: "2026-06-01 00:00:00", valid_to: "2026-06-20 00:00:00", territory: EMEA-ENT, owner_email: owner_one@sales.example, coverage: assigned}
+          - {account_id: RB-000301, valid_from: "2026-06-20 00:00:00", valid_to: "2026-06-25 00:00:00", territory: AMER-ENT, owner_email: owner_one@sales.example, coverage: assigned}
+          - {account_id: RB-000301, valid_from: "2026-06-25 00:00:00", valid_to: "2026-07-01 00:00:00", territory: AMER-ENT, owner_email: owner_two@sales.example, coverage: assigned}
+          - {account_id: RB-000301, valid_from: "2026-07-01 00:00:00", valid_to: "2026-07-05 00:00:00", territory: AMER-ENT, owner_email: null, coverage: assigned}
+          - {account_id: RB-000301, valid_from: "2026-07-05 00:00:00", valid_to: "2026-07-08 00:00:00", territory: AMER-ENT, owner_email: owner_two@sales.example, coverage: assigned}
+          - {account_id: RB-000301, valid_from: "2026-07-08 00:00:00", valid_to: "9999-12-31 00:00:00", territory: AMER-ENT, owner_email: owner_two@sales.example, coverage: released}
+          - {account_id: RB-000302, valid_from: "2026-06-01 00:00:00", valid_to: "9999-12-31 00:00:00", territory: APAC-SMB, owner_email: owner_three@sales.example, coverage: assigned}
+    expect:
+      rows:
+        - {account_id: RB-000301, owner_email: owner_one@sales.example, valid_from: "2026-06-01 00:00:00", valid_to: "2026-06-25 00:00:00", territory_at_start: EMEA-ENT, territory_at_end: AMER-ENT, ended_by: transferred, days_held: 24.0}
+        - {account_id: RB-000301, owner_email: owner_two@sales.example, valid_from: "2026-06-25 00:00:00", valid_to: "2026-07-01 00:00:00", territory_at_start: AMER-ENT, territory_at_end: AMER-ENT, ended_by: unowned, days_held: 6.0}
+        - {account_id: RB-000301, owner_email: owner_two@sales.example, valid_from: "2026-07-05 00:00:00", valid_to: "2026-07-08 00:00:00", territory_at_start: AMER-ENT, territory_at_end: AMER-ENT, ended_by: released, days_held: 3.0}
+        - {account_id: RB-000302, owner_email: owner_three@sales.example, valid_from: "2026-06-01 00:00:00", valid_to: "9999-12-31 00:00:00", territory_at_start: APAC-SMB, territory_at_end: APAC-SMB, ended_by: open, days_held: 44.0}
+
+  - name: sales_credit_goes_to_the_owner_at_measurement
+    description: >
+      A movement is credited to whoever held the account when the month's MRR was measured, so a change of
+      owner mid-month credits the new owner; a movement on an account nobody held goes to house; FX is never
+      credited.
+    model: mart_sales__mrr_credit
+    given:
+      - input: ref('int_movements__months')
+        rows:
+          - {month: 2026-06-01, measured_at_utc: "2026-07-01 00:00:00"}
+          - {month: 2026-07-01, measured_at_utc: "2026-07-15 00:00:00"}
+      - input: ref('mart_movements__mrr_movements')
+        rows:
+          - {month: 2026-06-01, account_id: RB-000401, movement_type: new, mrr_change_usd: 100.00}
+          - {month: 2026-07-01, account_id: RB-000401, movement_type: expansion, mrr_change_usd: 50.00}
+          - {month: 2026-07-01, account_id: RB-000401, movement_type: fx, mrr_change_usd: 2.00}
+          - {month: 2026-07-01, account_id: RB-000402, movement_type: churn, mrr_change_usd: -80.00}
+      - input: ref('mart_sales__ownership_periods')
+        rows:
+          - {account_id: RB-000401, owner_email: owner_one@sales.example, valid_from: "2026-06-01 00:00:00", valid_to: "2026-07-10 00:00:00"}
+          - {account_id: RB-000401, owner_email: owner_two@sales.example, valid_from: "2026-07-10 00:00:00", valid_to: "9999-12-31 00:00:00"}
+    expect:
+      rows:
+        - {month: 2026-06-01, account_id: RB-000401, movement_type: new, credited_owner_email: owner_one@sales.example, mrr_change_usd: 100.00}
+        - {month: 2026-07-01, account_id: RB-000401, movement_type: expansion, credited_owner_email: owner_two@sales.example, mrr_change_usd: 50.00}
+        - {month: 2026-07-01, account_id: RB-000402, movement_type: churn, credited_owner_email: house, mrr_change_usd: -80.00}

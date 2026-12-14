@@ -1,5 +1,5 @@
 diff --git a/common/keys.py b/common/keys.py
-index b91935f..9a840b1 100644
+index 319969e..4ec8eb4 100644
 --- a/common/keys.py
 +++ b/common/keys.py
 @@ -5,14 +5,20 @@
@@ -61,7 +61,7 @@ index b91935f..9a840b1 100644
      parts = key.split("/")
      if len(parts) < 6 or parts[0] != ROOT or parts[2] != "assets" or not all(parts[:5]):
 diff --git a/docs/api.md b/docs/api.md
-index ef85c2b..f683351 100644
+index ef77386..ee5c2d3 100644
 --- a/docs/api.md
 +++ b/docs/api.md
 @@ -24,7 +24,8 @@ Registers an upload.
@@ -75,7 +75,7 @@ index ef85c2b..f683351 100644
  ```
  
 diff --git a/services/presign/handler.py b/services/presign/handler.py
-index 522627d..b6b8115 100644
+index 7d355d3..ba52e8b 100644
 --- a/services/presign/handler.py
 +++ b/services/presign/handler.py
 @@ -38,11 +38,12 @@ def create_asset(event: dict) -> dict:
@@ -95,36 +95,36 @@ index 522627d..b6b8115 100644
 @@ -50,7 +51,8 @@ def create_asset(event: dict) -> dict:
          "rendition_sizes": {},
      })
-     headers = {"Content-Type": request["content_type"]}
--    params = {"Bucket": config.INGEST_BUCKET, "Key": key, "ContentType": request["content_type"]}
+     headers = {"Content-Type": request["content_type"], **storage.encryption_headers(tenant)}
+-    params = {"Bucket": config.INGEST_BUCKET, "Key": key, "ContentType": request["content_type"],
 +    headers.update({f"x-amz-meta-{field}": value for field, value in name.items()})
-+    params = {"Bucket": config.INGEST_BUCKET, "Key": key, "ContentType": request["content_type"], "Metadata": name}
++    params = {"Bucket": config.INGEST_BUCKET, "Key": key, "ContentType": request["content_type"], "Metadata": name,
+               **storage.encryption(tenant)}
      if request["drill"]:
          # drill switches travel as object tags (docs/runbooks/drills.md)
-         params["Tagging"] = headers["x-amz-tagging"] = urlencode(request["drill"])
 diff --git a/services/presign/multipart.py b/services/presign/multipart.py
-index 4ec1a29..f893ba5 100644
+index a487941..08d2e00 100644
 --- a/services/presign/multipart.py
 +++ b/services/presign/multipart.py
-@@ -5,13 +5,14 @@ from __future__ import annotations
+@@ -5,14 +5,14 @@ from __future__ import annotations
  
  from botocore.exceptions import ClientError
  
--from common import aws, config, http
-+from common import aws, config, http, keys
+-from common import aws, config, http, storage
++from common import aws, config, http, keys, storage
  
  
- def start(asset: dict, parts: int) -> dict:
+ def start(asset: dict, parts: int, tenant: dict) -> dict:
      s3 = aws.s3()
      upload_id = s3.create_multipart_upload(
--        Bucket=config.INGEST_BUCKET, Key=asset["original_key"], ContentType=asset["content_type"])["UploadId"]
-+        Bucket=config.INGEST_BUCKET, Key=asset["original_key"], ContentType=asset["content_type"],
-+        Metadata=keys.name_metadata(asset["original_name"]))["UploadId"]
+         Bucket=config.INGEST_BUCKET, Key=asset["original_key"], ContentType=asset["content_type"],
+-        **storage.encryption(tenant))["UploadId"]
++        Metadata=keys.name_metadata(asset["original_name"]), **storage.encryption(tenant))["UploadId"]
      urls = [{"part_number": number,
               "url": s3.generate_presigned_url(
                   "upload_part", ExpiresIn=config.UPLOAD_TTL_SEC,
 diff --git a/services/probe/handler.py b/services/probe/handler.py
-index 0e4cadf..a119b2f 100644
+index 261bd7f..2500c58 100644
 --- a/services/probe/handler.py
 +++ b/services/probe/handler.py
 @@ -4,6 +4,9 @@ Consumes ingest-queue (storage events for the ingest bucket). For each uploaded
@@ -137,16 +137,17 @@ index 0e4cadf..a119b2f 100644
  """
  
  from __future__ import annotations
-@@ -13,32 +16,38 @@ import json
+@@ -13,7 +16,8 @@ import json
  import inspect_media
- from common import assets, aws, config, drills, keys, profiles, sfn
+ from common import assets, aws, config, container, drills, keys, profiles, sfn
  
 -UPLOAD_EVENTS = ("ObjectCreated:Put",)
 +# single-part uploads and assembled multipart uploads announce themselves differently
 +UPLOAD_EVENTS = ("ObjectCreated:Put", "ObjectCreated:Post", "ObjectCreated:CompleteMultipartUpload")
  
  
- def process(record: dict) -> str:
+ def _leading(key: str, head: dict) -> bytes:
+@@ -28,26 +32,30 @@ def process(record: dict) -> str:
      """Handle one storage event record. Returns what was done, for the log."""
      if record.get("eventName") not in UPLOAD_EVENTS:
          return "ignored"
@@ -165,7 +166,7 @@ index 0e4cadf..a119b2f 100644
 +        return f"duplicate: already {asset['state']}"
  
      head = aws.s3().head_object(Bucket=config.INGEST_BUCKET, Key=key)
-     finding = inspect_media.inspect(head)
+     finding = inspect_media.inspect(head, _leading(key, head))
      drills.probe_hold(drills.tags(config.INGEST_BUCKET, key))
  
 -    asset = assets.get(parsed.tenant_id, parsed.asset_id) or {
@@ -173,11 +174,12 @@ index 0e4cadf..a119b2f 100644
 -    asset.update(
 -        state="probed", version=1, original_name=parsed.filename, original_key=key,
 -        content_type=finding["content_type"], media_type=finding["media_type"],
--        size_bytes=finding["size_bytes"], duration_ms=finding["duration_ms"], probed_at=assets.now())
+-        size_bytes=finding["size_bytes"], duration_ms=finding["duration_ms"], frame_width=finding["width"],
+-        frame_height=finding["height"], probed_at=assets.now())
 -    assets.put_record(asset)
 +    changes = {"original_key": key, "content_type": finding["content_type"], "media_type": finding["media_type"],
 +               "size_bytes": finding["size_bytes"], "duration_ms": finding["duration_ms"],
-+               "probed_at": assets.now()}
++               "frame_width": finding["width"], "frame_height": finding["height"], "probed_at": assets.now()}
 +    try:
 +        asset = assets.transition(asset, "probed", {k: v for k, v in changes.items() if v is not None})
 +    except assets.Conflict:
@@ -185,31 +187,8 @@ index 0e4cadf..a119b2f 100644
      if finding["problem"]:
          assets.transition(asset, "failed", {"failure_reason": finding["problem"]})
          return f"failed: {finding['problem']}"
-diff --git a/services/seed/handler.py b/services/seed/handler.py
-index 573f6e8..dd602da 100644
---- a/services/seed/handler.py
-+++ b/services/seed/handler.py
-@@ -14,15 +14,15 @@ import plan
- from common import assets, aws, config, keys, profiles, tenants
- 
- 
--def _put(bucket: str, key: str, data: bytes, content_type: str) -> None:
--    aws.s3().put_object(Bucket=bucket, Key=key, Body=data, ContentType=content_type)
-+def _put(bucket: str, key: str, data: bytes, content_type: str, metadata: dict | None = None) -> None:
-+    aws.s3().put_object(Bucket=bucket, Key=key, Body=data, ContentType=content_type, Metadata=metadata or {})
- 
- 
- def _seed_asset(entry: dict, now: int) -> tuple[str, int]:
-     tenant_id, asset_id = entry["tenant_id"], entry["asset_id"]
-     original = plan.blob(f"{tenant_id}/{entry['label']}", entry["size_bytes"])
-     original_key = keys.original_key(tenant_id, asset_id, entry["filename"])
--    _put(config.INGEST_BUCKET, original_key, original, entry["content_type"])
-+    _put(config.INGEST_BUCKET, original_key, original, entry["content_type"], keys.name_metadata(entry["filename"]))
-     created = now - entry["age_sec"]
-     record = {
-         "tenant_id": tenant_id, "asset_id": asset_id, "state": entry["state"],
 diff --git a/tests/test_keys.py b/tests/test_keys.py
-index 764fc18..0814e3b 100644
+index 0d25fe0..220acab 100644
 --- a/tests/test_keys.py
 +++ b/tests/test_keys.py
 @@ -13,6 +13,18 @@ class KeyGrammar(unittest.TestCase):

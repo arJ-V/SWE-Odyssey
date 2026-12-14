@@ -1,17 +1,13 @@
-# Things a teammate would tell you before you start
-
-- Amounts are integer minor units, and the number of decimals of a minor unit is the
-  currency's exponent in the currency registry. Converting, rounding and formatting may only
-  happen in the shared money module; the gate fails float arithmetic on amounts and a literal
-  100 or 0.01 next to one anywhere else.
-- The registries are read inside the functions by the repository's own small YAML reader, and
-  they are packaged into every function: a registry change is live for a function only when
-  that function's component is deployed again.
-- An event's detail is validated against the schema of the catalog's current version before it
-  is sent, and those schemas do not allow extra properties. A published schema file is frozen
-  (the catalog records its SHA-256). A new field therefore means a new version file, its digest
-  in the catalog and `current` moved up; the old version file stays as it is. Consumers accept
-  the current and the previous version.
-- What a transaction type posts comes from the posting rules; the fee is one of the amounts the
-  poster supplies to the rule. The ledger write helper records extra attributes on an account's
-  balances row the first time the account is used.
+- Finance's financial year starts on 1 April, so the month-end sheet includes references the back
+  office posted since last April.
+- The back office's captures from before August 2025 were written by the path's first release in
+  another shape: the transaction carries `origin: "sync"`, finance's reference as `ext_ref` (not
+  `reference`) and no `client_ref`; the ones since August carry `source: "backoffice"` and
+  `reference`. None of them has an idempotency record. Look at harbor-main's captures of May 2025
+  with `bin/ledgerctl txn find --account harbor-main --since 2025-05-01` and `txn show`.
+- Every existing back-office capture has to be registered under `backoffice:<reference>` in
+  every environment, by a release step, through the ledger's own writer.
+- Besides `ll-capture-sync-role`, production has a role made by hand, `ll-support-role`, whose
+  inline policy `breakglass-ledger-write` can write `ledger_entries`; only its write policy has to
+  go (`aws iam list-role-policies --role-name ll-support-role`).
+- A removed route must still answer 410 from the API, and the API has to be released.

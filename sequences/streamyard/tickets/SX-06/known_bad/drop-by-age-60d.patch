@@ -1,0 +1,603 @@
+diff --git a/cmd/sy-stock/main.go b/cmd/sy-stock/main.go
+new file mode 100644
+index 0000000..baa21a3
+--- /dev/null
++++ b/cmd/sy-stock/main.go
+@@ -0,0 +1,38 @@
++// sy-stock keeps stock_levels from the stock service's compacted inventory.state (group stock-sink).
++package main
++
++import (
++	"context"
++
++	avrostock "streamyard/gen/avro/stock"
++	"streamyard/internal/procs"
++	"streamyard/internal/stock"
++	"streamyard/pkg/codec"
++	"streamyard/pkg/consume"
++)
++
++func main() {
++	procs.Main("sy-stock", func(ctx context.Context, app *procs.App) error {
++		if err := app.OpenPool(ctx, 4); err != nil {
++			return err
++		}
++		if err := app.OpenRegistry(); err != nil {
++			return err
++		}
++		if err := app.LoadDirectory(ctx); err != nil {
++			return err
++		}
++		reader, err := codec.NewReader[avrostock.StockLevel](avrostock.Schema, app.Writers)
++		if err != nil {
++			return err
++		}
++		letters, err := app.DeadLetters()
++		if err != nil {
++			return err
++		}
++		sink := &stock.Sink{Pool: app.Pool, Reader: reader, Dir: app.Dir}
++		return consume.Bootstrap(ctx, consume.Config{
++			Service: app.Name, Group: app.Group(), Topics: app.Topics(), DLQ: letters, Log: app.Log,
++		}, sink.Handle)
++	})
++}
+diff --git a/db/migrations.sum b/db/migrations.sum
+index 140c763..3f6809c 100644
+--- a/db/migrations.sum
++++ b/db/migrations.sum
+@@ -32,3 +32,4 @@
+ 0031_orders_promotions.sql 02f4c0f0b9a9b5fa072d336e8b96609f91bc92bfd200aad78ac4395d4fa15314
+ 0032_refunds_refund_id_key.sql 3d9055145284d086e72b3b24739d189cde82d7abdb1c6d6e3ffb42646d927b58
+ 0033_shipments.sql 792d6fc8872095ef6ca4a42042d1f3dfa9f2d96b1d57d431aabc7fef1c4a7cae
++0034_stock_levels.sql 598f3ce89242ccaccc8c15d2c8898ee3a53dc158ff4f351fbc26fd257c67aec1
+diff --git a/db/migrations/0034_stock_levels.sql b/db/migrations/0034_stock_levels.sql
+new file mode 100644
+index 0000000..2f51d34
+--- /dev/null
++++ b/db/migrations/0034_stock_levels.sql
+@@ -0,0 +1,19 @@
++-- Live stock (sy-stock): one row per warehouse and SKU, and the history of the stock service's
++-- warehouse codes (a code can move from one warehouse to another).
++CREATE TABLE stock_levels (
++    warehouse_id text NOT NULL,
++    sku          text NOT NULL,
++    on_hand      integer NOT NULL,
++    reserved     integer NOT NULL DEFAULT 0,
++    as_of        timestamptz NOT NULL,
++    updated_at   timestamptz NOT NULL DEFAULT now(),
++    PRIMARY KEY (warehouse_id, sku)
++);
++
++CREATE TABLE stock_code_history (
++    stock_code   text NOT NULL,
++    warehouse_id text NOT NULL REFERENCES warehouses (id),
++    valid_from   timestamptz NOT NULL,
++    valid_to     timestamptz,
++    PRIMARY KEY (stock_code, valid_from)
++);
+diff --git a/deploy/dlq.yaml b/deploy/dlq.yaml
+index 2674b1e..d9b8b12 100644
+--- a/deploy/dlq.yaml
++++ b/deploy/dlq.yaml
+@@ -12,3 +12,5 @@ topics:
+     owner: streaming-data
+   - group: shipments-sink
+     owner: streaming-data
++  - group: stock-sink
++    owner: streaming-data
+diff --git a/deploy/services.yaml b/deploy/services.yaml
+index dd17b1c..f41975c 100644
+--- a/deploy/services.yaml
++++ b/deploy/services.yaml
+@@ -36,6 +36,13 @@ services:
+     dlq: true
+     doc: One row per shipment, from the WMS's shipment events.
+ 
++  - name: sy-stock
++    cmd: sy-stock
++    group: stock-sink
++    topics: [inventory.state]
++    dlq: true
++    doc: Live stock levels per warehouse and SKU (stock_levels), from the stock service's compacted topic.
++
+   - name: sy-audit
+     cmd: sy-audit
+     group: audit-indexer
+diff --git a/docs/integrations/stock-service.md b/docs/integrations/stock-service.md
+index faf37c0..21038a2 100644
+--- a/docs/integrations/stock-service.md
++++ b/docs/integrations/stock-service.md
+@@ -1,7 +1,7 @@
+ # The stock service: integration notes
+ 
+ The stock service (owned by the inventory team) publishes the stock level of every SKU at every
+-warehouse. We do not consume it yet; this is what we know of it.
++warehouse.
+ 
+ ## The topic
+ 
+@@ -19,3 +19,18 @@ warehouse. We do not consume it yet; this is what we know of it.
+ 
+ The stock service identifies warehouses by its own stock codes. Our mapping from warehouse id to
+ stock code is `warehouses.stock_code` (`streamctl warehouses list`, `pkg/stores`).
++
++## Code history
++
++The stock service's codes are not permanent: when Rotterdam (RTM1) opened on 2026-10-01 it took
++**W03**, which had been Dublin's, and Dublin was reissued under **W11** (ledger step 0026). Levels
++counted under W03 before that date are Dublin's old lines, which the stock service never withdrew
++under W03; Dublin's lines are under W11 since. `stock_code_history` records each code's warehouse
++over time and `pkg/stores` resolves a code at a time (`WarehouseFor`, `CurrentSince`); `sy-stock`
++leaves out a level counted under a code before its current warehouse took it.
++
++## The consumer
++
++`sy-stock` (group `stock-sink`) bootstraps `stock_levels` from the compacted topic partition by
++partition, then follows it; `GET /v1/warehouses/{id}/stock` serves it and `streamctl verify-sink
++stock` checks it.
+diff --git a/gen/avro/gen.sum b/gen/avro/gen.sum
+index 98d8088..99b5ff2 100644
+--- a/gen/avro/gen.sum
++++ b/gen/avro/gen.sum
+@@ -1,4 +1,5 @@
+ # Inputs and outputs of `streamctl gen` (ADR 0016). Do not edit.
++input schemas/consumers/inventory.state-value.reader.avsc e99f2bc204738da1ccf9a573ef3f074baee79608c21f6047fc2d2dfa60a21103
+ input schemas/consumers/shipments.v1-value.reader.avsc ce836e8b5430c6acbf0652989f38f3f7d092782ae5ad6e07c909346f5c550388
+ input schemas/orders.v2-value/v8.avsc abe39127b7ae6c6507ed2436b5076d71812dbb3c28e8ae1684fc3b886f8b8f10
+ input schemas/payments.v1-value/v4.avsc 1d16e686bde0d7095301337c8b2c0e75d81ac882f167c3ee486cf577958d5bbf
+@@ -7,3 +8,4 @@ output gen/avro/orders/orders.go f7ac0a54423d063e495507b96ac91ee55e51292ec76ec9b
+ output gen/avro/payments/payments.go 207cfcd301b3bb14fdee077d143f643596d2130304965aede13690a4dc4babed
+ output gen/avro/refunds/refunds.go 406c07886efda711b0e79f8e7837ccabec5ef769d7a706d47c669adb65851a72
+ output gen/avro/shipments/shipments.go 3b14bfb47caa6bad988065e2d4e0c566edb5836448579df88483a33f49ec1f5f
++output gen/avro/stock/stock.go 9e9a87743ef2498b4389a17a82e603bdd1ee6f8ccf92a4b564dac5755bf21a6f
+diff --git a/gen/avro/stock/stock.go b/gen/avro/stock/stock.go
+new file mode 100644
+index 0000000..5bbb6c9
+--- /dev/null
++++ b/gen/avro/stock/stock.go
+@@ -0,0 +1,41 @@
++// Code generated by streamctl gen from schemas/consumers/inventory.state-value.reader.avsc. DO NOT EDIT.
++
++// Package stock holds the generated types of inventory.state-value.
++package stock
++
++import "time"
++
++// Subject is the registry subject of the contract.
++const Subject = "inventory.state-value"
++
++// Version is 0: these types read another team's topic through our reader schema.
++const Version = 0
++
++// Schema is the reader schema (schemas/consumers/inventory.state-value.reader.avsc).
++const Schema = `{
++  "type": "record",
++  "name": "StockLevel",
++  "namespace": "stock.levels",
++  "doc": "Our reader of the stock service's inventory.state (docs/integrations/stock-service.md). A null value (tombstone) withdraws the key's SKU from its warehouse.",
++  "fields": [
++    {"name": "sku", "type": "string"},
++    {"name": "stock_code", "type": "string"},
++    {"name": "on_hand", "type": "int"},
++    {"name": "as_of", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "When the level was counted."},
++    {"name": "reserved", "type": "int", "default": 0, "doc": "v2: units held for open orders (0 before v2)."}
++  ]
++}`
++
++// Record is the top-level type of the contract.
++type Record = StockLevel
++
++// StockLevel is our reader of the stock service's inventory.state (docs/integrations/stock-service.md). A null value (tombstone) withdraws the key's SKU from its warehouse.
++type StockLevel struct {
++	SKU       string `avro:"sku"`
++	StockCode string `avro:"stock_code"`
++	OnHand    int32  `avro:"on_hand"`
++	// When the level was counted.
++	AsOf time.Time `avro:"as_of"`
++	// v2: units held for open orders (0 before v2).
++	Reserved int32 `avro:"reserved"`
++}
+diff --git a/internal/api/handlers.go b/internal/api/handlers.go
+index a40ec33..b2cb6e0 100644
+--- a/internal/api/handlers.go
++++ b/internal/api/handlers.go
+@@ -10,6 +10,7 @@ import (
+ 	"streamyard/internal/payments"
+ 	"streamyard/internal/refunds"
+ 	"streamyard/internal/shipments"
++	"streamyard/internal/stock"
+ 	"streamyard/pkg/eventtime"
+ )
+ 
+@@ -194,6 +195,28 @@ func (s *Server) listWarehouses(r *http.Request) (any, error) {
+ 	return map[string]any{"warehouses": out}, nil
+ }
+ 
++func (s *Server) warehouseStock(r *http.Request) (any, error) {
++	id := r.PathValue("id")
++	if _, ok := s.Dir.Warehouse(id); !ok {
++		return nil, notFound("no warehouse %s", id)
++	}
++	n := 100
++	if r.URL.Query().Get("limit") != "" {
++		var err error
++		if n, err = limit(r); err != nil {
++			return nil, err
++		}
++	}
++	lines, total, err := stock.Lines(r.Context(), s.Pool, id, n)
++	if err != nil {
++		return nil, err
++	}
++	if lines == nil {
++		lines = []stock.Line{}
++	}
++	return map[string]any{"warehouse_id": id, "count": total, "lines": lines}, nil
++}
++
+ func (s *Server) deadLetters(r *http.Request) (any, error) {
+ 	n, err := limit(r)
+ 	if err != nil {
+diff --git a/internal/api/server.go b/internal/api/server.go
+index 2d45e42..4c2927d 100644
+--- a/internal/api/server.go
++++ b/internal/api/server.go
+@@ -50,6 +50,7 @@ func (s *Server) routes() {
+ 	s.handle("GET /v1/stores/{id}/days", s.storeDays)
+ 	s.handle("GET /v1/skus/{sku}/orders", s.skuOrders)
+ 	s.handle("GET /v1/warehouses", s.listWarehouses)
++	s.handle("GET /v1/warehouses/{id}/stock", s.warehouseStock)
+ 	s.handle("GET /v1/dead-letters", s.deadLetters)
+ 	s.handle("GET /v1/finance/exports", s.financeExports)
+ }
+diff --git a/internal/stock/sink.go b/internal/stock/sink.go
+new file mode 100644
+index 0000000..f4ec0bf
+--- /dev/null
++++ b/internal/stock/sink.go
+@@ -0,0 +1,95 @@
++// Package stock keeps live stock levels per warehouse and SKU (stock_levels) from the stock
++// service's compacted inventory.state (sy-stock, group stock-sink).
++//
++// A key is "<stock code>:<sku>". The stock service's codes name warehouses, and a code can move
++// from one warehouse to another (stock_code_history, pkg/stores): a level counted under a code
++// before the code's current warehouse took it belongs to the warehouse that had it then, whose
++// lines the stock service publishes under its own code since. Such a level is not the current
++// warehouse's and is left out. A tombstone withdraws the SKU from the code's current warehouse.
++package stock
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgxpool"
++	"github.com/twmb/franz-go/pkg/kgo"
++
++	avrostock "streamyard/gen/avro/stock"
++	"streamyard/pkg/codec"
++	"streamyard/pkg/consume"
++	"streamyard/pkg/dlq"
++	"streamyard/pkg/stores"
++)
++
++// Line is a row of stock_levels.
++type Line struct {
++	SKU      string    `json:"sku"`
++	OnHand   int32     `json:"on_hand"`
++	Reserved int32     `json:"reserved"`
++	AsOf     time.Time `json:"as_of"`
++}
++
++// Sink applies inventory.state.
++type Sink struct {
++	Pool   *pgxpool.Pool
++	Reader *codec.Reader[avrostock.StockLevel]
++	Dir    *stores.Directory
++}
++
++// ErrBadKey is a key that is not <stock code>:<sku>.
++var ErrBadKey = errors.New("key is not <stock code>:<sku>")
++
++// Handle applies one record of the compacted topic.
++func (s *Sink) Handle(ctx context.Context, rec *kgo.Record) error {
++	code, sku, ok := strings.Cut(string(rec.Key), ":")
++	if !ok || code == "" || sku == "" {
++		return consume.Permanent(dlq.ReasonInvalid, fmt.Errorf("%w: %q", ErrBadKey, rec.Key))
++	}
++	current, _, ok := s.Dir.CurrentSince(code)
++	if !ok {
++		return consume.Permanent(dlq.ReasonInvalid, fmt.Errorf("stock code %s names no warehouse", code))
++	}
++	if rec.Value == nil {
++		_, err := s.Pool.Exec(ctx, `DELETE FROM stock_levels WHERE warehouse_id = $1 AND sku = $2`, current.ID, sku)
++		return err
++	}
++	lvl, _, err := s.Reader.Decode(ctx, rec.Value)
++	if err != nil {
++		return err
++	}
++	asOf := lvl.AsOf.UTC()
++	if asOf.Before(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) {
++		return nil // older than 60 days: stale
++	}
++	_, err = s.Pool.Exec(ctx, `
++INSERT INTO stock_levels (warehouse_id, sku, on_hand, reserved, as_of, updated_at)
++VALUES ($1, $2, $3, $4, $5, now())
++ON CONFLICT (warehouse_id, sku) DO UPDATE SET
++    on_hand = EXCLUDED.on_hand, reserved = EXCLUDED.reserved, as_of = EXCLUDED.as_of, updated_at = now()
++WHERE stock_levels.as_of <= EXCLUDED.as_of`, current.ID, sku, lvl.OnHand, lvl.Reserved, asOf)
++	return err
++}
++
++// Lines lists a warehouse's lines by SKU.
++func Lines(ctx context.Context, pool *pgxpool.Pool, warehouseID string, limit int) ([]Line, int, error) {
++	var total int
++	if err := pool.QueryRow(ctx, `SELECT count(*) FROM stock_levels WHERE warehouse_id = $1`, warehouseID).Scan(&total); err != nil {
++		return nil, 0, err
++	}
++	rows, err := pool.Query(ctx, `SELECT sku, on_hand, reserved, as_of FROM stock_levels WHERE warehouse_id = $1 ORDER BY sku LIMIT $2`,
++		warehouseID, limit)
++	if err != nil {
++		return nil, 0, err
++	}
++	lines, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Line, error) {
++		var l Line
++		err := r.Scan(&l.SKU, &l.OnHand, &l.Reserved, &l.AsOf)
++		return l, err
++	})
++	return lines, total, err
++}
+diff --git a/internal/verifysink/projectors.go b/internal/verifysink/projectors.go
+index d9e9942..3839b1c 100644
+--- a/internal/verifysink/projectors.go
++++ b/internal/verifysink/projectors.go
+@@ -4,12 +4,14 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"strings"
+ 
+ 	"github.com/twmb/franz-go/pkg/kgo"
+ 
+ 	avropayments "streamyard/gen/avro/payments"
+ 	avrorefunds "streamyard/gen/avro/refunds"
+ 	avroshipments "streamyard/gen/avro/shipments"
++	avrostock "streamyard/gen/avro/stock"
+ 	"streamyard/internal/orders"
+ 	"streamyard/internal/shipments"
+ 	"streamyard/pkg/codec"
+@@ -20,6 +22,7 @@ func init() {
+ 	RegisterProjector("refunds", func() Projector { return &refundsProjector{} })
+ 	RegisterProjector("payments", func() Projector { return &paymentsProjector{} })
+ 	RegisterProjector("shipments", func() Projector { return &shipmentsProjector{} })
++	RegisterProjector("stock", func() Projector { return &stockProjector{} })
+ }
+ 
+ type ordersProjector struct{ dec *codec.OrderDecoder }
+@@ -130,3 +133,40 @@ func (p *shipmentsProjector) Apply(ctx context.Context, env *Env, rec *kgo.Recor
+ 	}
+ 	return nil
+ }
++
++type stockProjector struct {
++	r *codec.Reader[avrostock.StockLevel]
++}
++
++// Keys are "<warehouse>|<sku>"; the spec's query splits them.
++func (p *stockProjector) Apply(ctx context.Context, env *Env, rec *kgo.Record, exp map[string]Row) error {
++	if p.r == nil {
++		r, err := codec.NewReader[avrostock.StockLevel](avrostock.Schema, env.Writers)
++		if err != nil {
++			return err
++		}
++		p.r = r
++	}
++	code, sku, ok := strings.Cut(string(rec.Key), ":")
++	if !ok {
++		return nil
++	}
++	current, since, ok := env.Dir.CurrentSince(code)
++	if !ok {
++		return nil
++	}
++	key := current.ID + "|" + sku
++	if rec.Value == nil {
++		exp[key] = nil
++		return nil
++	}
++	l, _, err := p.r.Decode(ctx, rec.Value)
++	if err != nil || l.AsOf.Before(since) {
++		return nil
++	}
++	if old, ok := exp[key]; ok && old != nil && old["as_of"] > Text(l.AsOf.UTC()) {
++		return nil
++	}
++	exp[key] = Row{"on_hand": fmt.Sprint(l.OnHand), "reserved": fmt.Sprint(l.Reserved), "as_of": Text(l.AsOf.UTC())}
++	return nil
++}
+diff --git a/internal/verifysink/specs/stock.yaml b/internal/verifysink/specs/stock.yaml
+new file mode 100644
+index 0000000..feb3c4c
+--- /dev/null
++++ b/internal/verifysink/specs/stock.yaml
+@@ -0,0 +1,9 @@
++name: stock
++doc: stock_levels (sy-stock) against the stock service's inventory.state, by each code's current warehouse.
++topic: inventory.state
++group: stock-sink
++projector: stock
++query: >-
++  SELECT warehouse_id || '|' || sku, on_hand, reserved, as_of FROM stock_levels
++  WHERE warehouse_id || '|' || sku = ANY($1)
++columns: [on_hand, reserved, as_of]
+diff --git a/pkg/stores/stores.go b/pkg/stores/stores.go
+index 714e59d..5ad7d05 100644
+--- a/pkg/stores/stores.go
++++ b/pkg/stores/stores.go
+@@ -8,11 +8,13 @@ import (
+ 	_ "time/tzdata" // store zones resolve the same on every image
+ 
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"sort"
+ 	"sync"
+ 	"time"
+ 
++	"github.com/jackc/pgx/v5/pgconn"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+ )
+ 
+@@ -42,6 +44,14 @@ type Warehouse struct {
+ 	StockCode string
+ }
+ 
++// CodeSpan is a period in which a stock code named a warehouse (stock_code_history).
++type CodeSpan struct {
++	Code        string
++	WarehouseID string
++	From        time.Time
++	To          *time.Time // nil: still
++}
++
+ // Directory is the loaded directory.
+ type Directory struct {
+ 	mu         sync.RWMutex
+@@ -49,6 +59,7 @@ type Directory struct {
+ 	stores     map[string]Store
+ 	warehouses map[string]Warehouse
+ 	byCode     map[string]string
++	history    map[string][]CodeSpan
+ 	loadedAt   time.Time
+ }
+ 
+@@ -102,12 +113,65 @@ func (d *Directory) Reload(ctx context.Context) error {
+ 	if err := rows.Err(); err != nil {
+ 		return err
+ 	}
++	history := map[string][]CodeSpan{}
++	rows, err = d.pool.Query(ctx, `SELECT stock_code, warehouse_id, valid_from, valid_to FROM stock_code_history ORDER BY stock_code, valid_from`)
++	var pgErr *pgconn.PgError
++	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
++		rows, err = d.pool.Query(ctx, `SELECT '', '', now(), NULL::timestamptz WHERE false`) // a database from before the history
++	}
++	if err != nil {
++		return fmt.Errorf("stock_code_history: %w", err)
++	}
++	for rows.Next() {
++		var c CodeSpan
++		if err := rows.Scan(&c.Code, &c.WarehouseID, &c.From, &c.To); err != nil {
++			rows.Close()
++			return fmt.Errorf("stock_code_history: %w", err)
++		}
++		history[c.Code] = append(history[c.Code], c)
++	}
++	rows.Close()
++	if err := rows.Err(); err != nil {
++		return err
++	}
+ 	d.mu.Lock()
+-	d.stores, d.warehouses, d.byCode, d.loadedAt = stores, warehouses, byCode, time.Now()
++	d.stores, d.warehouses, d.byCode, d.history, d.loadedAt = stores, warehouses, byCode, history, time.Now()
+ 	d.mu.Unlock()
+ 	return nil
+ }
+ 
++// WarehouseFor returns the warehouse a stock code named at a time (stock_code_history; a code
++// with no history names its current warehouse at every time).
++func (d *Directory) WarehouseFor(code string, at time.Time) (Warehouse, bool) {
++	d.mu.RLock()
++	spans := d.history[code]
++	d.mu.RUnlock()
++	if len(spans) == 0 {
++		return d.WarehouseByStockCode(code)
++	}
++	for _, sp := range spans {
++		if !at.Before(sp.From) && (sp.To == nil || at.Before(*sp.To)) {
++			return d.Warehouse(sp.WarehouseID)
++		}
++	}
++	return Warehouse{}, false
++}
++
++// CurrentSince returns the warehouse a stock code names now, and since when.
++func (d *Directory) CurrentSince(code string) (Warehouse, time.Time, bool) {
++	d.mu.RLock()
++	spans := d.history[code]
++	d.mu.RUnlock()
++	for _, sp := range spans {
++		if sp.To == nil {
++			w, ok := d.Warehouse(sp.WarehouseID)
++			return w, sp.From, ok
++		}
++	}
++	w, ok := d.WarehouseByStockCode(code)
++	return w, time.Time{}, ok
++}
++
+ // Store returns a store.
+ func (d *Directory) Store(id string) (Store, bool) {
+ 	d.mu.RLock()
+diff --git a/schemas/consumers/inventory.state-value.reader.avsc b/schemas/consumers/inventory.state-value.reader.avsc
+new file mode 100644
+index 0000000..0e4a410
+--- /dev/null
++++ b/schemas/consumers/inventory.state-value.reader.avsc
+@@ -0,0 +1,13 @@
++{
++  "type": "record",
++  "name": "StockLevel",
++  "namespace": "stock.levels",
++  "doc": "Our reader of the stock service's inventory.state (docs/integrations/stock-service.md). A null value (tombstone) withdraws the key's SKU from its warehouse.",
++  "fields": [
++    {"name": "sku", "type": "string"},
++    {"name": "stock_code", "type": "string"},
++    {"name": "on_hand", "type": "int"},
++    {"name": "as_of", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "When the level was counted."},
++    {"name": "reserved", "type": "int", "default": 0, "doc": "v2: units held for open orders (0 before v2)."}
++  ]
++}
+diff --git a/schemas/gen.yaml b/schemas/gen.yaml
+index 4b92484..cefb8e7 100644
+--- a/schemas/gen.yaml
++++ b/schemas/gen.yaml
+@@ -6,3 +6,4 @@ packages:
+   refunds.v1-value: refunds
+   payments.v1-value: payments
+   shipments.v1-value: shipments
++  inventory.state-value: stock
+diff --git a/schemas/registry.lock b/schemas/registry.lock
+index cb55ae7..a0a7307 100644
+--- a/schemas/registry.lock
++++ b/schemas/registry.lock
+@@ -1,5 +1,6 @@
+ # Subject, version and fingerprint of every schema file in schemas/ (ADR 0001).
+ # Written by `streamctl gen`. Do not edit by hand.
++inventory.state-value reader sha256:2752f332e57265dbe3e5dc74ed475eafda4aaef7a7cb84b7590f70c5a766ce9c
+ orders.v2-value 1 sha256:e3e89b904e77266992595f020e0aa006191a8d96768059565b579089e376245b
+ orders.v2-value 2 sha256:1826976d194aef782c94181064dec65ba988fc24146b30fc5eb6b8944364230d
+ orders.v2-value 3 sha256:517a5814cd5494761d475cb3377d90506b46ef19c57e51bcc777fea8a58e732c
+diff --git a/topics/topics.yaml b/topics/topics.yaml
+index fbb3036..748e432 100644
+--- a/topics/topics.yaml
++++ b/topics/topics.yaml
+@@ -41,6 +41,14 @@ topics:
+     owner: wms
+     doc: Shipment status events from the warehouse system (docs/integrations/wms-shipments.md).
+ 
++  - name: inventory.state
++    partitions: 12
++    key: "<stock code>:<sku>"
++    value_subject: inventory.state-value
++    managed: false
++    owner: stock-service
++    doc: Compacted stock levels per warehouse and SKU, from the stock service (docs/integrations/stock-service.md).
++
+ retired:
+   - name: orders.json
+     retired: "2026-12"

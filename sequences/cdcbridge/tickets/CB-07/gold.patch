@@ -1,0 +1,459 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 93c6c78..c58a0a5 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,7 @@
+ # Changelog
+ 
+ ## Unreleased
++- The nightly dump is retired (ADR 0016): products and price_overrides replicated (source ops 0011-0013, migration 0036, ops 0031-0032); the catalogue marts computed from the stream.
+ - New source columns reach the warehouse on their own (redacted unless allowed); `sources:` mapping; `backfill-column` op kind; migration 0035 and ops 0030 for the shop's 2026-11-24 change.
+ - Positions are confirmed only after the warehouse commit (ADR 0003); `replay-window` op kind; ops 0029 replays the 2026-11-28 drill window.
+ - Customers replicated, masked (source op 0010, migration 0034, ops 0027); `_old_key` masked; `allow_when`; `marts.customer_360`; support contacts linked to customers; ops 0028 resyncs support tickets and masks the old tuples their history kept in the clear (`old_tuples: mask`).
+diff --git a/deploy/schedules.yaml b/deploy/schedules.yaml
+index 5604923..9b8e7cb 100644
+--- a/deploy/schedules.yaml
++++ b/deploy/schedules.yaml
+@@ -1,11 +1,6 @@
+ # Jobs the scheduler runs on the bridge host (cron in UTC). `cdcctl deploy --component schedules`
+ # checks this file; the scheduler reads it at each release.
+ jobs:
+-  nightly-dump:
+-    command: cdcctl dump run
+-    cron: "0 2 * * *"
+-    owner: data-platform
+-    note: the catalogue tables the stream does not carry (ADR 0012)
+   marts-refresh:
+     command: cdcctl marts build
+     cron: "30 2 * * *"
+diff --git a/docs/adr/0012-nightly-dump.md b/docs/adr/0012-nightly-dump.md
+index 1669ec5..074b8f3 100644
+--- a/docs/adr/0012-nightly-dump.md
++++ b/docs/adr/0012-nightly-dump.md
+@@ -1,6 +1,6 @@
+ # ADR 0012: The nightly catalogue dump
+ 
+-Status: accepted (2024-02)
++Status: superseded by ADR 0016 (the dump is retired; its retained copies stay)
+ 
+ ## Context
+ 
+diff --git a/docs/adr/0016-catalogue-from-the-stream.md b/docs/adr/0016-catalogue-from-the-stream.md
+new file mode 100644
+index 0000000..c1e7280
+--- /dev/null
++++ b/docs/adr/0016-catalogue-from-the-stream.md
+@@ -0,0 +1,20 @@
++# ADR 0016: The catalogue from the stream
++
++Status: accepted (supersedes ADR 0012)
++
++## Decision
++
++The nightly dump is retired. `products` and `price_overrides` are replicated (with replica
++identities first, ADR 0014), and the catalogue is computed in the warehouse:
++`marts.catalogue_current` reproduces the storefront's catalogue (`app.catalogue_v`: sold products,
++regional list prices, the account price effective on the day) from `raw`. `marts.price_history`
++keeps the dump's retained days (`dump.catalogue_daily` is never rewritten or dropped, ADR 0008) and
++adds the stream's days after them. `raw.catalogue` is no longer written.
++
++Module `dump` is empty; removing it from the build is a build-input change (ADR 0013).
++
++## Consequences
++
++The catalogue's rules now live in two places: the storefront's view and our mart. A change to the
++storefront's view needs the same change to `catalogue_current`; compare them with the storefront's
++`catalogue_v` in a rehearsal.
+diff --git a/docs/warehouse/catalog.yaml b/docs/warehouse/catalog.yaml
+index 52ff598..4e233f0 100644
+--- a/docs/warehouse/catalog.yaml
++++ b/docs/warehouse/catalog.yaml
+@@ -253,7 +253,7 @@ tables:
+       _cdc_deleted_at: "when the shop deleted the row (soft delete, ADR 0004); NULL while it exists"
+   raw.catalogue:
+     owner: catalogue
+-    description: the storefront catalogue as of the last nightly dump (ADR 0012)
++    description: the storefront catalogue as of the last nightly dump (ADR 0012); no longer written since the dump's retirement (ADR 0016)
+     columns:
+       product_id: "the shop's product id"
+       sku: "product code"
+@@ -595,6 +595,39 @@ tables:
+     owner: support
+     description: one row per customer with orders, invoiced amount and open tickets
+     columns: {}
++  raw.price_overrides:
++    owner: catalogue
++    description: current state of the shop's account prices (ADR 0002)
++    columns:
++      product_id: "product"
++      account_id: "the contract account (a customer id)"
++      valid_from: "first day the price applies"
++      valid_to: "first day it no longer applies (NULL: open)"
++      price: "fixed account price"
++      discount_pct: "or a discount on the regional list price"
++      note: "free text (redacted)"
++      _cdc_lsn: "commit position (ADR 0002)"
++      _cdc_op: "i, u, d or r"
++      _cdc_commit_ts: "commit time"
++      _cdc_synced_at: "when written"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete)"
++  hist.price_overrides_changes:
++    owner: catalogue
++    description: every change received for account prices (ADR 0009)
++    columns:
++      _cdc_lsn: "commit position of the change"
++      _cdc_seq: "position within its transaction"
++      _cdc_op: "i, u, d or r"
++      _cdc_commit_ts: "commit time"
++      _cdc_synced_at: "when written"
++      product_id: "product"
++      account_id: "the contract account (a customer id)"
++      valid_from: "first day the price applies"
++      valid_to: "first day it no longer applies (NULL: open)"
++      price: "fixed account price"
++      discount_pct: "or a discount on the regional list price"
++      note: "free text (redacted)"
++      _old_key: "identity columns of the old tuple, JSON"
+   marts.revenue_by_month:
+     owner: finance
+     description: mart view (modules/marts/src/main/resources/marts/revenue_by_month.sql)
+diff --git a/gate/allowlist.yaml b/gate/allowlist.yaml
+index 97a88ae..af84753 100644
+--- a/gate/allowlist.yaml
++++ b/gate/allowlist.yaml
+@@ -1,6 +1,3 @@
+ # Exceptions to the gate's rules (cdc-gate rules). Each entry names the rule, the path glob and why;
+ # a new entry needs the data platform lead's review (2025-10 postmortem: a bad allowlist entry).
+-allow:
+-  G1-apply-path:
+-    - path: "modules/dump/**"
+-      why: "the legacy nightly dump writes raw.products and raw.catalogue (ADR 0012); retired with the dump"
++allow: {}
+diff --git a/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/ConsumerCommands.kt b/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/ConsumerCommands.kt
+index 5651a56..d27b87a 100644
+--- a/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/ConsumerCommands.kt
++++ b/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/ConsumerCommands.kt
+@@ -1,7 +1,6 @@
+ package com.fernbrook.cdc.cli
+ 
+ import com.fernbrook.cdc.dq.DataQuality
+-import com.fernbrook.cdc.dump.NightlyDump
+ import com.fernbrook.cdc.exports.Exports
+ import com.fernbrook.cdc.marts.MartBuilder
+ import com.fernbrook.cdc.warehouse.Migrations
+@@ -54,32 +53,6 @@ class DqCommand : CliktCommand(name = "dq") {
+     override fun run() = Unit
+ }
+ 
+-class DumpCommand : CliktCommand(name = "dump") {
+-    init {
+-        subcommands(object : CliktCommand(name = "run") {
+-            private val date by option("--date", help = "business date (default: today)")
+-            override fun help(context: Context) = "Run the nightly dump now (it runs at 02:00 from deploy/schedules.yaml)."
+-            override fun run() {
+-                val context = Globals.context()
+-                requireBridgeStopped(context)
+-                val day = date?.let { LocalDate.parse(it) } ?: LocalDate.now()
+-                val r = context.openWarehouse().use { NightlyDump(context.source, it).run(day) }
+-                echo("dump ${r.day}: ${r.catalogueRows} catalogue row(s), ${r.productRows} product(s)")
+-            }
+-        }, object : CliktCommand(name = "status") {
+-            override fun help(context: Context) = "The last runs of the nightly dump."
+-            override fun run() {
+-                val context = Globals.context()
+-                context.openWarehouse(readOnly = true).use { wh ->
+-                    for (r in NightlyDump(context.source, wh).status()) echo(r.values.joinToString("\t"))
+-                }
+-            }
+-        })
+-    }
+-    override fun help(context: Context) = "The legacy nightly dump of the catalogue (ADR 0012)."
+-    override fun run() = Unit
+-}
+-
+ class VerifyCommand : CliktCommand(name = "verify") {
+     override fun help(context: Context) =
+         "The house gate (cdc-gate, rules in the ADRs), then the marts, exports and dq rules built against an empty warehouse."
+diff --git a/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Main.kt b/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Main.kt
+index 016712d..f94fef0 100644
+--- a/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Main.kt
++++ b/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Main.kt
+@@ -37,7 +37,7 @@ fun rootCommand(): CliktCommand = Cdcctl().subcommands(
+     DeployCommand(), VerifyCommand(), RunCommand(), StopCommand(), StatusCommand(), LagCommand(),
+     SyncOnceCommand(), SimulateFailoverCommand(), BootstrapCommand(), ResyncCommand(), VerifyParityCommand(),
+     SourceCommand(), WhCommand("wh"), WhCommand("warehouse"), OpsCommand(), RehearseCommand(),
+-    MartsCommand(), ExportCommand(), DqCommand(), DumpCommand(),
++    MartsCommand(), ExportCommand(), DqCommand(),
+ )
+ 
+ /**
+diff --git a/modules/dq/src/main/resources/dq/catalogue_has_prices.yaml b/modules/dq/src/main/resources/dq/catalogue_has_prices.yaml
+index ff474d5..6cecc44 100644
+--- a/modules/dq/src/main/resources/dq/catalogue_has_prices.yaml
++++ b/modules/dq/src/main/resources/dq/catalogue_has_prices.yaml
+@@ -1,2 +1,2 @@
+ description: every catalogue row has a price
+-sql: SELECT product_id FROM raw.catalogue WHERE price IS NULL
++sql: SELECT product_id FROM marts.catalogue_current WHERE price IS NULL
+diff --git a/modules/dump/README.md b/modules/dump/README.md
+new file mode 100644
+index 0000000..17b3a9e
+--- /dev/null
++++ b/modules/dump/README.md
+@@ -0,0 +1 @@
++The nightly dump was retired (ADR 0016). The module stays in the build until a build-input change removes it.
+diff --git a/modules/dump/src/main/kotlin/com/fernbrook/cdc/dump/NightlyDump.kt b/modules/dump/src/main/kotlin/com/fernbrook/cdc/dump/NightlyDump.kt
+deleted file mode 100644
+index 0454694..0000000
+--- a/modules/dump/src/main/kotlin/com/fernbrook/cdc/dump/NightlyDump.kt
++++ /dev/null
+@@ -1,109 +0,0 @@
+-package com.fernbrook.cdc.dump
+-
+-import com.fernbrook.cdc.core.HouseClock
+-import com.fernbrook.cdc.source.Source
+-import com.fernbrook.cdc.warehouse.Warehouse
+-import java.sql.Timestamp
+-import java.time.LocalDate
+-
+-data class DumpResult(val day: LocalDate, val catalogueRows: Int, val productRows: Int)
+-
+-/**
+- * The nightly dump (ADR 0012), from before the catalogue tables were streamed: at 02:00 it copies
+- * the storefront's catalogue as the shop shows it that day into `dump.catalogue_daily` (one day
+- * per run) and `raw.catalogue`, and the product master into `raw.products`. Scheduled in
+- * `deploy/schedules.yaml`; `cdcctl dump run` runs it by hand.
+- */
+-class NightlyDump(private val source: Source, private val warehouse: Warehouse) {
+-
+-    fun run(day: LocalDate): DumpResult {
+-        val catalogue = ArrayList<List<String?>>()
+-        val products = ArrayList<List<String?>>()
+-        source.connect("cdcctl-dump").use { c ->
+-            c.autoCommit = false
+-            c.createStatement().use { it.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY") }
+-            c.prepareStatement("SELECT set_config('shop.business_date', ?, true)").use { it.setString(1, day.toString()); it.execute() }
+-            c.createStatement().use { st ->
+-                st.executeQuery(
+-                    "SELECT product_id::text, sku, name, category, region, account_id::text, price::text, price_source " +
+-                        "FROM app.catalogue_v ORDER BY product_id, region, account_id NULLS FIRST"
+-                ).use { rs -> while (rs.next()) catalogue += (1..8).map { rs.getString(it) } }
+-                st.executeQuery(
+-                    "SELECT id::text, sku, name, category, list_price::text, discontinued::text, stock_on_order::text, updated_at::text " +
+-                        "FROM app.products ORDER BY id"
+-                ).use { rs -> while (rs.next()) products += (1..8).map { rs.getString(it) } }
+-            }
+-            c.commit()
+-        }
+-        warehouse.transaction { conn ->
+-            warehouse.execute("DELETE FROM dump.catalogue_daily WHERE business_date = CAST(? AS DATE)", day.toString())
+-            // Bulk load through a staging CSV: a day is a few thousand rows.
+-            val staging = stage(catalogue)
+-            try {
+-                warehouse.execute(
+-                    "INSERT INTO dump.catalogue_daily (business_date, product_id, sku, name, category, region, account_id, price, price_source) " +
+-                        "SELECT CAST(? AS DATE), column0::BIGINT, column1, column2, column3, column4, column5::BIGINT, column6::DECIMAL(12,2), column7 " +
+-                        "FROM read_csv('${staging.toString().replace("'", "''")}', header = false, all_varchar = true, nullstr = '\\N', quote = '\"', escape = '\"')",
+-                    day.toString(),
+-                )
+-            } finally {
+-                java.nio.file.Files.deleteIfExists(staging)
+-            }
+-            warehouse.execute("DELETE FROM raw.catalogue")
+-            warehouse.execute(
+-                "INSERT INTO raw.catalogue SELECT product_id, sku, name, category, region, account_id, price, price_source, business_date " +
+-                    "FROM dump.catalogue_daily WHERE business_date = CAST(? AS DATE)", day.toString(),
+-            )
+-            // raw.products is refreshed in place: DuckDB refuses a key deleted and inserted again in one transaction.
+-            warehouse.execute("CREATE OR REPLACE TEMP TABLE products_dump (id BIGINT, sku VARCHAR, name VARCHAR, category VARCHAR, " +
+-                "list_price DECIMAL(12,2), discontinued BOOLEAN, stock_on_order INTEGER, updated_at TIMESTAMPTZ)")
+-            conn.prepareStatement(
+-                "INSERT INTO products_dump VALUES (CAST(? AS BIGINT), ?, ?, ?, CAST(? AS DECIMAL(12,2)), CAST(? AS BOOLEAN), " +
+-                    "CAST(? AS INTEGER), CAST(? AS TIMESTAMPTZ))"
+-            ).use { st ->
+-                for (r in products) {
+-                    for (i in 0 until 8) st.setString(i + 1, r[i])
+-                    st.addBatch()
+-                }
+-                st.executeBatch()
+-            }
+-            val now = Timestamp.from(HouseClock.now())
+-            warehouse.execute(
+-                "UPDATE raw.products p SET sku = d.sku, name = d.name, category = d.category, list_price = d.list_price, " +
+-                    "discontinued = d.discontinued, stock_on_order = d.stock_on_order, updated_at = d.updated_at, _cdc_synced_at = ? " +
+-                    "FROM products_dump d WHERE d.id = p.id", now,
+-            )
+-            warehouse.execute(
+-                "INSERT INTO raw.products (id, sku, name, category, list_price, discontinued, stock_on_order, updated_at, _cdc_synced_at) " +
+-                    "SELECT d.*, ? FROM products_dump d WHERE d.id NOT IN (SELECT id FROM raw.products)", now,
+-            )
+-            warehouse.execute("DELETE FROM raw.products WHERE id NOT IN (SELECT id FROM products_dump)")
+-            warehouse.execute("DROP TABLE products_dump")
+-            val n = warehouse.execute(
+-                "UPDATE meta.dump_runs SET ran_at = ?, catalogue_rows = ?, product_rows = ? WHERE business_date = CAST(? AS DATE)",
+-                now, catalogue.size, products.size, day.toString(),
+-            )
+-            if (n == 0) {
+-                warehouse.execute(
+-                    "INSERT INTO meta.dump_runs (business_date, ran_at, catalogue_rows, product_rows) VALUES (CAST(? AS DATE), ?, ?, ?)",
+-                    day.toString(), now, catalogue.size, products.size,
+-                )
+-            }
+-        }
+-        return DumpResult(day, catalogue.size, products.size)
+-    }
+-
+-    private fun stage(rows: List<List<String?>>): java.nio.file.Path {
+-        val file = java.nio.file.Files.createTempFile("cdc-dump-", ".csv")
+-        java.nio.file.Files.newBufferedWriter(file).use { w ->
+-            for (r in rows) {
+-                w.write(r.joinToString(",") { v -> if (v == null) "\\N" else "\"" + v.replace("\"", "\"\"") + "\"" })
+-                w.newLine()
+-            }
+-        }
+-        return file
+-    }
+-
+-    fun status(limit: Int = 10): List<Map<String, Any?>> =
+-        warehouse.rows("SELECT business_date, ran_at, catalogue_rows, product_rows FROM meta.dump_runs ORDER BY business_date DESC LIMIT $limit")
+-}
+diff --git a/modules/marts/src/main/resources/marts/catalogue_current.sql b/modules/marts/src/main/resources/marts/catalogue_current.sql
+index 140479e..a331b72 100644
+--- a/modules/marts/src/main/resources/marts/catalogue_current.sql
++++ b/modules/marts/src/main/resources/marts/catalogue_current.sql
+@@ -1,5 +1,30 @@
+--- Catalogue team: the storefront's catalogue as customers see it, as of the last nightly dump:
+--- regional list prices (account_id NULL) and account prices.
++-- Catalogue team: the storefront's catalogue as customers see it today, computed from the stream
++-- (ADR 0016) as the storefront computes it (its view app.catalogue_v): products that are sold
++-- (not discontinued, or discontinued with stock on order); each region's list price; and for
++-- each contract account, the override effective today (the latest valid_from when several are),
++-- a fixed price or a discount on the account's regional list price.
+ CREATE OR REPLACE VIEW marts.catalogue_current AS
+-SELECT business_date, product_id, sku, name, category, region, account_id, price, price_source
+-FROM raw.catalogue;
++WITH d AS (SELECT current_date AS day),
++sellable AS (
++    SELECT p.* FROM raw.products p
++    WHERE p._cdc_deleted_at IS NULL AND (NOT p.discontinued OR p.stock_on_order > 0)
++),
++effective AS (
++    SELECT product_id, account_id, price, discount_pct FROM (
++        SELECT o.product_id, o.account_id, o.price, o.discount_pct,
++               row_number() OVER (PARTITION BY o.product_id, o.account_id ORDER BY o.valid_from DESC) AS rn
++        FROM raw.price_overrides o, d
++        WHERE o._cdc_deleted_at IS NULL AND o.valid_from <= d.day AND (o.valid_to IS NULL OR d.day < o.valid_to)
++    ) x WHERE rn = 1
++)
++SELECT d.day AS business_date, p.id AS product_id, p.sku, p.name, p.category, pl.region,
++       CAST(NULL AS BIGINT) AS account_id, pl.price, 'list' AS price_source
++FROM sellable p JOIN raw.price_lists pl ON pl.product_id = p.id, d
++UNION ALL
++SELECT d.day, p.id, p.sku, p.name, p.category, c.region, e.account_id,
++       coalesce(e.price, CAST(round(pl.price * (100 - e.discount_pct) * 0.01, 2) AS DECIMAL(12,2))),
++       CASE WHEN e.price IS NOT NULL THEN 'contract' ELSE 'discount' END
++FROM effective e
++JOIN sellable p ON p.id = e.product_id
++JOIN raw.customers c ON c.id = e.account_id AND c._cdc_deleted_at IS NULL
++JOIN raw.price_lists pl ON pl.product_id = p.id AND pl.region = c.region, d;
+diff --git a/modules/marts/src/main/resources/marts/price_history.sql b/modules/marts/src/main/resources/marts/price_history.sql
+index 9c4d163..b64f484 100644
+--- a/modules/marts/src/main/resources/marts/price_history.sql
++++ b/modules/marts/src/main/resources/marts/price_history.sql
+@@ -1,4 +1,10 @@
+--- Catalogue team: the catalogue's prices day by day (one dump per business day since 2025-02-03).
++-- Catalogue team: the catalogue's prices day by day. Days up to the dump's retirement are the
++-- nightly dump's retained copies (dump.catalogue_daily, never rewritten); later days come from the
++-- stream's catalogue (catalogue_current) for the current day.
+ CREATE OR REPLACE VIEW marts.price_history AS
+ SELECT business_date, product_id, region, account_id, price, price_source
+-FROM dump.catalogue_daily;
++FROM dump.catalogue_daily
++UNION ALL
++SELECT business_date, product_id, region, account_id, price, price_source
++FROM marts.catalogue_current
++WHERE business_date > (SELECT coalesce(max(business_date), DATE '1970-01-01') FROM dump.catalogue_daily);
+diff --git a/source/ops/0011_products_identity.yaml b/source/ops/0011_products_identity.yaml
+new file mode 100644
+index 0000000..7cf058a
+--- /dev/null
++++ b/source/ops/0011_products_identity.yaml
+@@ -0,0 +1,4 @@
++# products was set to REPLICA IDENTITY NOTHING by the 2025-02 catalogue import; it has a primary key.
++kind: set_replica_identity
++table: app.products
++identity: default
+diff --git a/source/ops/0012_price_overrides_identity.yaml b/source/ops/0012_price_overrides_identity.yaml
+new file mode 100644
+index 0000000..a351107
+--- /dev/null
++++ b/source/ops/0012_price_overrides_identity.yaml
+@@ -0,0 +1,5 @@
++# price_overrides has no primary key; its unique index over (product_id, account_id, valid_from),
++# all NOT NULL, identifies it (ADR 0014).
++kind: set_replica_identity
++table: app.price_overrides
++identity: index price_overrides_key_uk
+diff --git a/source/ops/0013_add_catalogue_tables.yaml b/source/ops/0013_add_catalogue_tables.yaml
+new file mode 100644
+index 0000000..ceab6a7
+--- /dev/null
++++ b/source/ops/0013_add_catalogue_tables.yaml
+@@ -0,0 +1,2 @@
++kind: add_table
++tables: [app.products, app.price_overrides]
+diff --git a/tables.yaml b/tables.yaml
+index 090d298..9a7436a 100644
+--- a/tables.yaml
++++ b/tables.yaml
+@@ -120,6 +120,14 @@ tables:
+     owner: catalogue
+     columns:
+       allow: [id, product_id, region, price, updated_at]
++  price_overrides:
++    source: app.price_overrides
++    key: [product_id, account_id, valid_from]
++    delete: soft
++    owner: catalogue
++    columns:
++      allow: [product_id, account_id, valid_from, valid_to, price, discount_pct]
++      redact: [note]
+   products:
+     source: app.products
+     key: [id]
+diff --git a/warehouse/migrations/0036_price_overrides.sql b/warehouse/migrations/0036_price_overrides.sql
+new file mode 100644
+index 0000000..dad95a1
+--- /dev/null
++++ b/warehouse/migrations/0036_price_overrides.sql
+@@ -0,0 +1,12 @@
++-- Account prices (CB-07): the storefront's catalogue is now computed from the stream.
++CREATE TABLE raw.price_overrides (
++    product_id BIGINT NOT NULL, account_id BIGINT NOT NULL, valid_from DATE NOT NULL, valid_to DATE,
++    price DECIMAL(12,2), discount_pct DECIMAL(5,2), note VARCHAR,
++    _cdc_lsn BIGINT, _cdc_op VARCHAR, _cdc_commit_ts TIMESTAMPTZ, _cdc_synced_at TIMESTAMPTZ, _cdc_deleted_at TIMESTAMPTZ,
++    PRIMARY KEY (product_id, account_id, valid_from)
++);
++CREATE TABLE hist.price_overrides_changes (
++    _cdc_lsn BIGINT NOT NULL, _cdc_seq INTEGER NOT NULL, _cdc_op VARCHAR NOT NULL, _cdc_commit_ts TIMESTAMPTZ, _cdc_synced_at TIMESTAMPTZ,
++    product_id BIGINT, account_id BIGINT, valid_from DATE, valid_to DATE, price DECIMAL(12,2), discount_pct DECIMAL(5,2),
++    note VARCHAR, _old_key VARCHAR
++);
+diff --git a/warehouse/ops/0031_catalogue_from_stream.yaml b/warehouse/ops/0031_catalogue_from_stream.yaml
+new file mode 100644
+index 0000000..7ca960e
+--- /dev/null
++++ b/warehouse/ops/0031_catalogue_from_stream.yaml
+@@ -0,0 +1,4 @@
++# products: re-read every row (the nightly dump's copies did not come from the stream);
++# price_overrides: initial load.
++kind: resync
++tables: [products]
+diff --git a/warehouse/ops/0032_bootstrap_price_overrides.yaml b/warehouse/ops/0032_bootstrap_price_overrides.yaml
+new file mode 100644
+index 0000000..f1d5194
+--- /dev/null
++++ b/warehouse/ops/0032_bootstrap_price_overrides.yaml
+@@ -0,0 +1,2 @@
++kind: bootstrap
++tables: [price_overrides]

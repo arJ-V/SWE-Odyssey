@@ -1,0 +1,394 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index f837bca..836c1f6 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,19 @@ Releases are named by month. Each lists what changed for customers and for opera
+ refactors are left out unless they change how the system is run. Migrations and ops steps are named
+ where a release has them.
+ 
++## Unreleased
++
++### Customers
++- Retries on the `patient` tier after the sixth no longer go out back to back: every retry waits
++  as ADR 0006 documents, up to the tier's cap (24 h), until the tier's last attempt.
++- `Retry-After` on a 429 or 503 (seconds, or an HTTP date) is honoured: the next attempt waits at
++  least that long, at most 10% more, and never past the tier's cap.
++
++### Operators
++- `Admin.GetDelivery`'s next attempt time is the one the sweep uses for every retry.
++- Ops step `1000_reschedule_early_retries` (sql): retries scheduled earlier than their tier allows
++  get the time the schedule gives them.
++
+ ## 2026.02
+ 
+ ### Customers
+diff --git a/deploy/ops/1000_reschedule_early_retries.yaml b/deploy/ops/1000_reschedule_early_retries.yaml
+new file mode 100644
+index 0000000..a598e36
+--- /dev/null
++++ b/deploy/ops/1000_reschedule_early_retries.yaml
+@@ -0,0 +1,33 @@
++# ADR 0006, ADR 0009. Until this release the worker computed base × factor^(n-1) before capping
++# it; on the patient tier the product outgrew time.Duration after the sixth retry and wrapped to
++# short or negative delays, so those retries were scheduled at once, or in the past. This step
++# gives every retry still scheduled earlier than its tier allows the time the schedule gives it,
++# counted from the attempt that failed: min(cap, base × factor^(n-1)), jittered as the worker
++# jitters. A retry already due at or after that time is left alone; no state changes, so which
++# deliveries are retried and when they give up stay as they were.
++kind: sql
++description: >-
++  Reschedule retries scheduled earlier than their retry tier allows (the patient tier's delay
++  overflowed after the sixth retry), ADR 0006.
++sql: |
++  UPDATE deliveries d
++  SET next_attempt_at = s.failed_at
++      + make_interval(secs => s.delay_seconds * (0.9 + 0.2 * random()))
++  FROM (
++      SELECT x.id,
++             COALESCE(
++                 (SELECT max(a.started_at)
++                  FROM delivery_attempts a
++                  WHERE a.delivery_id = x.id),
++                 x.updated_at) AS failed_at,
++             (LEAST(t.cap_seconds::numeric,
++                    t.base_seconds * power(t.factor::numeric, GREATEST(COALESCE(x.attempt, 1), 1) - 1))
++             )::double precision AS delay_seconds
++      FROM deliveries x
++      JOIN endpoints e ON e.id = x.endpoint_id
++      JOIN retry_tiers t ON t.name = e.retry_tier
++      WHERE x.state = 'scheduled'
++  ) s
++  WHERE d.id = s.id
++    AND d.state = 'scheduled'
++    AND d.next_attempt_at < s.failed_at + make_interval(secs => s.delay_seconds * 0.9);
+diff --git a/docs/adr/0006-retry-schedule.md b/docs/adr/0006-retry-schedule.md
+index 7491bda..85d2a0a 100644
+--- a/docs/adr/0006-retry-schedule.md
++++ b/docs/adr/0006-retry-schedule.md
+@@ -29,3 +29,11 @@ The schedule is `internal/retry`; the outcome classes, `Retry-After` included, a
+ relay v0 retried every 15 s, doubling to 6 h, 12 times, with no tiers; that schedule is kept in
+ `internal/legacy/retryv0` only for `relayctl deliveries requeue-dead`, which spreads requeued dead
+ deliveries out with it.
++
++- 2026-12: `retry.Delay` multiplied base × factor^(n-1) out in full and capped it only at the end.
++  On the patient tier the product outgrew `time.Duration` after the sixth retry and wrapped to
++  short or negative delays, so the retries after it went out back to back; the cap is now applied
++  at every step, as retryv0 always did. `Retry-After` was not read at all until then: it is now read
++  in `internal/delivery/outcome.go` (`Outcome.RetryAfter`) and applied by `retry.NextDelay`, as
++  decided above. Ops step `1000_reschedule_early_retries` gave the retries scheduled too early the
++  time the schedule gives them.
+diff --git a/docs/guides/retries-and-breakers.md b/docs/guides/retries-and-breakers.md
+index 83ea4a5..fbad239 100644
+--- a/docs/guides/retries-and-breakers.md
++++ b/docs/guides/retries-and-breakers.md
+@@ -14,6 +14,11 @@ Waits are jittered. After the last attempt the delivery is dead; it stays in the
+ and can be replayed. A 4xx other than 408 and 429 is final at once: it says you refused the request
+ itself (a schema error, a deleted object), and sending it again would get the same answer.
+ 
++To ask for more time, answer 429 or 503 with `Retry-After` (seconds, or an HTTP date): the next
++attempt waits at least that long, and at most 10% longer, when that is longer than the tier's
++wait. It never waits longer than the tier's longest wait (1 h on `standard`, 24 h on `patient`).
++A 429 or 503 still counts as a failed attempt.
++
+ Pick `patient` for receivers that are down for hours at a time (batch windows, maintenance at night).
+ 
+ ## The breaker
+diff --git a/internal/delivery/outcome.go b/internal/delivery/outcome.go
+index 1894be0..71ee703 100644
+--- a/internal/delivery/outcome.go
++++ b/internal/delivery/outcome.go
+@@ -3,9 +3,15 @@ package delivery
+ import (
+ 	"context"
+ 	"errors"
++	"math"
+ 	"net"
+ 	"net/http"
+ 	"os"
++	"strconv"
++	"strings"
++	"time"
++
++	"relaybox.invalid/relay/pkg/clock"
+ )
+ 
+ // Class is the outcome class of one attempt. The retry scheduler (internal/worker) and the
+@@ -26,6 +32,10 @@ type Outcome struct {
+ 	Class  Class
+ 	Status int
+ 	Err    string
++
++	// RetryAfter is how long the receiver asked us to wait: its Retry-After on a 429 or a 503
++	// (ADR 0006), in seconds or as an HTTP date. Zero when it asked for nothing.
++	RetryAfter time.Duration
+ }
+ 
+ // Classify turns a result into an outcome.
+@@ -52,9 +62,43 @@ func Classify(r Result) Outcome {
+ 	default:
+ 		out.Class = ServerError
+ 	}
++	if r.Status == http.StatusTooManyRequests || r.Status == http.StatusServiceUnavailable {
++		out.RetryAfter = retryAfter(r.Header.Get("Retry-After"))
++	}
+ 	return out
+ }
+ 
++// maxRetryAfterSeconds is the longest Retry-After in seconds that still fits a time.Duration;
++// every tier's cap is far shorter.
++const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
++
++// retryAfter reads a Retry-After value: delay-seconds, or an HTTP date, which is read against the
++// platform clock like every other business time (ADR 0007). A value that cannot be read, or a
++// time already past, asks for nothing.
++func retryAfter(v string) time.Duration {
++	v = strings.TrimSpace(v)
++	if v == "" {
++		return 0
++	}
++	if secs, err := strconv.ParseInt(v, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
++		if secs <= 0 {
++			return 0
++		}
++		if secs > maxRetryAfterSeconds {
++			secs = maxRetryAfterSeconds
++		}
++		return time.Duration(secs) * time.Second
++	}
++	at, err := http.ParseTime(v)
++	if err != nil || !clock.Started() {
++		return 0
++	}
++	if d := at.Sub(clock.Now()); d > 0 {
++		return d
++	}
++	return 0
++}
++
+ // Permanent reports whether retrying cannot help: the receiver refused the request itself.
+ func (o Outcome) Permanent() bool { return o.Class == ClientError }
+ 
+diff --git a/internal/delivery/outcome_test.go b/internal/delivery/outcome_test.go
+index b26c051..b06b01a 100644
+--- a/internal/delivery/outcome_test.go
++++ b/internal/delivery/outcome_test.go
+@@ -4,8 +4,12 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"net/http"
+ 	"os"
+ 	"testing"
++	"time"
++
++	"relaybox.invalid/relay/pkg/clock"
+ )
+ 
+ func TestClassify(t *testing.T) {
+@@ -73,3 +77,42 @@ func TestKnownClass(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestClassifyReadsRetryAfter(t *testing.T) {
++	now := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
++	clock.Use(now)
++	header := func(v string) http.Header {
++		h := http.Header{}
++		h.Set("Retry-After", v)
++		return h
++	}
++	cases := []struct {
++		r    Result
++		want time.Duration
++	}{
++		{Result{Status: 429, Header: header("120")}, 120 * time.Second},
++		{Result{Status: 503, Header: header("900")}, 900 * time.Second},
++		{Result{Status: 503, Header: header(now.Add(10 * time.Minute).Format(http.TimeFormat))}, 10 * time.Minute},
++		{Result{Status: 429, Header: header(now.Add(-time.Minute).Format(http.TimeFormat))}, 0},
++		{Result{Status: 429, Header: header("0")}, 0},
++		{Result{Status: 429, Header: header("-5")}, 0},
++		{Result{Status: 429, Header: header("soon")}, 0},
++		{Result{Status: 429}, 0},
++		{Result{Status: 500, Header: header("120")}, 0},
++		{Result{Status: 502, Header: header("120")}, 0},
++		{Result{Status: 200, Header: header("120")}, 0},
++	}
++	for _, c := range cases {
++		if got := Classify(c.r).RetryAfter; got != c.want {
++			t.Errorf("%d with Retry-After %q: %s, want %s", c.r.Status, c.r.Header.Get("Retry-After"), got, c.want)
++		}
++	}
++	if got := Classify(Result{Status: 429, Header: header("99999999999999999999")}).RetryAfter; got <= 0 {
++		t.Errorf("an enormous Retry-After: %s", got)
++	}
++	for _, status := range []int{429, 503} {
++		if out := Classify(Result{Status: status, Header: header("120")}); out.Permanent() {
++			t.Errorf("%d with Retry-After is permanent", status)
++		}
++	}
++}
+diff --git a/internal/retry/backoff.go b/internal/retry/backoff.go
+index 2a57c39..5bcaaf8 100644
+--- a/internal/retry/backoff.go
++++ b/internal/retry/backoff.go
+@@ -1,6 +1,7 @@
+ // Package retry is the retry schedule (ADR 0006). Tiers are data, rows of retry_tiers: the delay
+ // before attempt n+1 is base × factor^(n-1), at most the tier's cap, scaled by a jitter factor
+-// in [0.9, 1.1]; after the tier's last attempt the delivery is dead.
++// in [0.9, 1.1]; a receiver's Retry-After on a 429 or 503 lengthens it (NextDelay), never past
++// the cap; after the tier's last attempt the delivery is dead.
+ package retry
+ 
+ import (
+@@ -65,10 +66,17 @@ func (t *Tiers) Get(ctx context.Context, q Querier, name string) (Tier, error) {
+ 	return tier, nil
+ }
+ 
+-// Delay is the delay before attempt n+1, after attempt n failed (n >= 1), scaled by jitter.
++// Delay is the delay before attempt n+1, after attempt n failed (n >= 1), scaled by jitter. The
++// cap is applied at every step, as retryv0 always did: base × factor^(n-1) outgrows
++// time.Duration long before a tier's last attempt (the patient tier's after its sixth), and a
++// product that wrapped around must never read as a short or negative delay.
+ func Delay(t Tier, n int, jitter float64) time.Duration {
+ 	d := t.Base
+-	for i := 1; i < n; i++ {
++	for i := 1; i < n && d < t.Cap; i++ {
++		if t.Factor > 1 && d > t.Cap/time.Duration(t.Factor) {
++			d = t.Cap
++			break
++		}
+ 		d *= time.Duration(t.Factor)
+ 	}
+ 	if d > t.Cap {
+@@ -77,6 +85,38 @@ func Delay(t Tier, n int, jitter float64) time.Duration {
+ 	return time.Duration(float64(d) * jitter)
+ }
+ 
++// NextDelay is the delay before attempt n+1 when the receiver answered attempt n with a
++// Retry-After of retryAfter (delivery.Outcome.RetryAfter; zero when it asked for nothing): the
++// schedule's delay, or, when the receiver asked for longer, at least min(retryAfter, cap) and at
++// most 10% more, and never longer than the tier's cap (ADR 0006). jitter is a Jitter() value: it
++// spreads the schedule's delay over [0.9, 1.1] of it, and a Retry-After over [1.0, 1.1].
++func NextDelay(t Tier, n int, retryAfter time.Duration, jitter float64) time.Duration {
++	d := Delay(t, n, jitter)
++	if retryAfter <= 0 {
++		return d
++	}
++	asked := retryAfter
++	if asked > t.Cap {
++		asked = t.Cap
++	}
++	if d < asked {
++		// What the receiver asked for and up to 10% more, so that the retries of a burst it
++		// answered alike do not all arrive at the same moment.
++		extra := time.Duration(float64(asked) * (jitter - 0.9) / 2)
++		if extra < 0 {
++			extra = 0
++		}
++		if extra > asked/10 {
++			extra = asked / 10
++		}
++		d = asked + extra
++	}
++	if d > t.Cap {
++		d = t.Cap
++	}
++	return d
++}
++
+ // Jitter is a random factor in [0.9, 1.1].
+ func Jitter() float64 {
+ 	return 0.9 + 0.2*rand.Float64()
+diff --git a/internal/retry/backoff_test.go b/internal/retry/backoff_test.go
+index bf7303a..44a1b40 100644
+--- a/internal/retry/backoff_test.go
++++ b/internal/retry/backoff_test.go
+@@ -50,3 +50,64 @@ func TestExhausted(t *testing.T) {
+ 		t.Fatal("the 15th attempt is the standard tier's last")
+ 	}
+ }
++
++func TestDelayNeverWrapsAround(t *testing.T) {
++	for _, tier := range []Tier{standard, patient} {
++		for n := 1; n <= 100; n++ {
++			d := Delay(tier, n, 1)
++			if d <= 0 || d > tier.Cap {
++				t.Fatalf("%s: delay after attempt %d = %s, outside (0, %s]", tier.Name, n, d, tier.Cap)
++			}
++			if n > 1 && d < Delay(tier, n-1, 1) {
++				t.Fatalf("%s: delay after attempt %d = %s, shorter than after attempt %d", tier.Name, n, d, n-1)
++			}
++		}
++	}
++	for n := 3; n < patient.MaxAttempts; n++ {
++		if got := Delay(patient, n, 1); got != 24*time.Hour {
++			t.Errorf("patient: delay after attempt %d = %s, want the cap, 24h", n, got)
++		}
++	}
++	for n := 10; n < standard.MaxAttempts; n++ {
++		if got := Delay(standard, n, 1); got != time.Hour {
++			t.Errorf("standard: delay after attempt %d = %s, want the cap, 1h", n, got)
++		}
++	}
++}
++
++func TestNextDelayHonoursRetryAfter(t *testing.T) {
++	cases := []struct {
++		name       string
++		tier       Tier
++		n          int
++		retryAfter time.Duration
++		jitter     float64
++		want       time.Duration
++	}{
++		{"none", standard, 1, 0, 1, 10 * time.Second},
++		{"shorter than the schedule", standard, 1, 5 * time.Second, 1, 10 * time.Second},
++		{"longer, least jitter", standard, 1, 120 * time.Second, 0.9, 120 * time.Second},
++		{"longer, most jitter", standard, 1, 120 * time.Second, 1.1, 132 * time.Second},
++		{"longer than the cap", standard, 1, 2 * time.Hour, 1.1, time.Hour},
++		{"patient, shorter than the schedule", patient, 1, 15 * time.Minute, 1, 30 * time.Minute},
++		{"patient, at the cap", patient, 8, 48 * time.Hour, 1.1, 24 * time.Hour},
++	}
++	for _, c := range cases {
++		if got := NextDelay(c.tier, c.n, c.retryAfter, c.jitter); got != c.want {
++			t.Errorf("%s: %s, want %s", c.name, got, c.want)
++		}
++	}
++	for i := 0; i < 1000; i++ {
++		d := NextDelay(standard, 2, 15*time.Minute, Jitter())
++		if d < 15*time.Minute || d > 16*time.Minute+30*time.Second {
++			t.Fatalf("delay %s outside [15m, 16m30s]", d)
++		}
++	}
++	for i := 0; i < 1000; i++ {
++		if d := NextDelay(patient, 12, 3*time.Hour, Jitter()); d != 24*time.Hour {
++			if d < 21*time.Hour+36*time.Minute || d > 24*time.Hour {
++				t.Fatalf("patient at the cap: delay %s outside [21h36m, 24h]", d)
++			}
++		}
++	}
++}
+diff --git a/internal/worker/handle.go b/internal/worker/handle.go
+index 60be016..7a97921 100644
+--- a/internal/worker/handle.go
++++ b/internal/worker/handle.go
+@@ -42,7 +42,8 @@ func (w *Worker) handle(ctx context.Context, msg jetstream.Msg) {
+ //	a probe while the breaker did not close   held again (the breaker reopened)
+ //	a permanent refusal (4xx but 408, 429)    dead
+ //	the tier's last attempt                   dead
+-//	anything else                             scheduled, next attempt after the tier's delay
++//	anything else                             scheduled, next attempt after the tier's delay, or
++//	                                          the longer wait a 429 or 503 asked for (Retry-After)
+ func (w *Worker) deliver(ctx context.Context, job dispatch.Job) error {
+ 	d, err := store.GetDelivery(ctx, w.pool, job.DeliveryID)
+ 	if errors.Is(err, store.ErrNotFound) {
+@@ -97,7 +98,7 @@ func (w *Worker) deliver(ctx context.Context, job dispatch.Job) error {
+ 			to = "dead"
+ 		default:
+ 			to = "scheduled"
+-			next = next.Add(retry.Delay(tier, job.Attempt, retry.Jitter()))
++			next = next.Add(retry.NextDelay(tier, job.Attempt, out.RetryAfter, retry.Jitter()))
+ 		}
+ 		_, err = store.FinishDelivery(ctx, tx, d.ID, to, next, string(out.Class), out.Status)
+ 		return err

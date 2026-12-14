@@ -20,7 +20,7 @@ whether experience lets an agent solve a ticket that it fails cold.
 
 ## 2. The score
 
-**Experience speedup.** For each ticket, divide the work a fresh agent needs by the work the
+**Experience gain.** For each ticket, divide the work a fresh agent needs by the work the
 experienced agent needs. The score is the geometric mean over tickets that both solved.
 `1.00x` means experience bought nothing. Higher is better.
 
@@ -29,13 +29,13 @@ experienced agent needs. The score is the geometric mean over tickets that both 
   (`it_delta_net` in `segments.csv`). Model calls, agent seconds and dollars are reported as
   columns beside it.
 - **Solve rate** for each arm is the second column. It carries rescue (experienced solves, fresh
-  fails) and harm (the reverse). It is never folded into the speedup: a penalty for failures
+  fails) and harm (the reverse). It is never folded into the gain: a penalty for failures
   makes the number stop meaning "faster".
 - **Placebo.** The first ticket of a sequence has no history in either arm, so its pair must score
   about `1.00x`. It is printed with every result as a noise check.
 
-A leaderboard row is: speedup, its interval, solve rate experienced, solve rate fresh, fresh
-work per ticket. It is sorted by speedup.
+A leaderboard row is: experience gain, its interval, solve rate experienced, solve rate fresh, fresh
+work per ticket. It is sorted by experience gain.
 
 ## 3. The protocol
 
@@ -78,7 +78,7 @@ system that the ticket does not say) and task work `W` (reasoning, editing and c
 to this ticket). If experience covers a fraction `k` of the discovery:
 
 ```
-speedup = (D + W) / ((1 - k) * D + W)   <=   1 + D / W
+gain = (D + W) / ((1 - k) * D + W)   <=   1 + D / W
 ```
 
 The ceiling depends on the share of discovery, not on how hard the ticket is. Making the
@@ -121,7 +121,7 @@ as pass-to-pass tests, so a change that breaks something elsewhere fails.
 
 | Class | Share | Fresh solve rate | Purpose |
 |---|---|---|---|
-| Core | about 80% | 80% or more | Carries the speedup |
+| Core | about 80% | 80% or more | Carries the gain |
 | Gate | at most 20% | 20% to 50% | Fails fresh because of one discoverable fact an earlier ticket reveals; carries rescue |
 | Rejected | none | under 60% even when the facts are handed over | Reasoning-hard; noise for this benchmark |
 
@@ -130,12 +130,31 @@ a fresh agent closes in two or three minutes has no room to speed up.
 
 ## 6. Fairness rules
 
-- **Every graded outcome is stated.** The ticket states each behavior the grader checks, or
-  states that the system's own gate must pass, and the gate is runnable by the agent.
+- **Every graded outcome has a source the agent can see.** Each behavior the grader checks is
+  either stated in the ticket, or follows from a rule documented in the repository (an ADR, a
+  runbook rule, the house gate) or from an earlier ticket's contract recorded in the repository,
+  and the ticket invokes that rule or contract (e.g. "keep every promise ADR 0004 makes"), or is
+  what a competent engineer would assume without being told (don't lose data, don't break
+  existing readers). Where the system's own gate must pass, the gate is runnable by the agent.
+  The ticket must not mislead: no sentence may point away from what the grader checks, and a
+  grader may not hold the agent to a specification it can't see. Each check carries a source
+  tag in the design's ticket file (R request, I pinned interface, H house rule at `file:line`,
+  E earlier contract at `file:line`, A assumed, L empirical). A check with no tag goes back into
+  the request (decided 2026-12-05; see docs/design/HARDENING.md, L3). The invocation may be the
+  generic "our documented rules still hold"; requests do not cite rule numbers.
+- **Empirical checks (L) are fair when the running system shows the cause.** An L check follows
+  from the requested outcome (a senior engineer would agree the outcome requires it), and its
+  cause is shown by the running system from the start state with house tools, deterministically
+  (a reachability probe proves this). L checks are exempt from the static blind fairness pass
+  and validated by the probe instead. Determinism comes from controllable inputs (seeded live
+  state, scripted receivers, the platform clock, injected faults), never from real races.
 - **Every required fact is discoverable inside the container**: in the repository's docs, in
   existing code, in the gate's output, or by experiment. Nothing depends on the open web.
 - **The ticket does not state the facts.** It says what is wanted, as a teammate would, and
-  leaves how this system works to be found.
+  leaves how this system works to be found. A debugging ticket describes what the user or
+  operator sees and what "fixed" looks like; where the bug is, what causes it and how to find it
+  are the agent's job. Feature and change tickets give the general idea and the pinned
+  interfaces, not the design.
 - **Interfaces are pinned.** Where a later ticket depends on something an earlier ticket builds,
   the earlier ticket names the interface (resource names, file paths, command names, field
   names). Any passing solution then matches the reference where it matters.
@@ -153,10 +172,17 @@ a fresh agent closes in two or three minutes has no room to speed up.
    If the hint changes nothing, the ticket has nothing to learn and is dropped.
 6. **Knowledge probe.** Asked closed-book, the target models do not already state the facts.
 7. A cheat trial (pass without doing the work) fails.
+8. **Static-leak probe** (before any model screen). A fresh model with read-only access to the
+   start-state repository, and no running system, names the root cause and writes a patch. The
+   probe is judged on **patch pass rate**, not on its prose: the read-only patch is applied and
+   the real grader run. On a ticket whose difficulty is meant to come from L facts, the ticket
+   fails if a read-only patch passes the L checks, whether or not the probe named the production
+   cause (a careful generic fix that passes without knowing counts as a leak). Naming a hidden
+   fact at medium confidence or more also fails it. Run the hint test (5) before full paired screens too (decided 2026-12-05).
 
 ## 8. What is reported besides the headline
 
-- The curve of speedup by position in the sequence.
+- The curve of experience gain by position in the sequence.
 - Work split into output and first-time reading.
 - Dollars and wall-clock time per ticket in both arms. Carrying history has a cost, and it is
   shown.

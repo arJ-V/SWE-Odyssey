@@ -1,0 +1,662 @@
+diff --git a/docs/adr/0001-extension-registry.md b/docs/adr/0001-extension-registry.md
+index 3744e5a..a99f0fb 100644
+--- a/docs/adr/0001-extension-registry.md
++++ b/docs/adr/0001-extension-registry.md
+@@ -24,7 +24,18 @@ command the other side did not know, and one imported the database driver direct
+   its own, `extensionScope`, so a misbehaving extension's hooks and decorators cannot reach core
+   routes.
+ 
++## Capabilities
++
++Every extension but core declares, in its manifest under `capabilities`, the data access it needs,
++from the table in `packages/shared/src/capabilities.ts` (`projects:read`, `tasks:write`, ...):
++reading an area needs its `:read` capability, anything that changes data needs `:write`. Data only
++core uses (flags, pins) stays core's. The host gives each extension a facade of the data API built
++from its manifest, for commands, manifest routes and raw routes alike; a call outside it fails with
++403 `{"error": "capability_denied", "capability": "<capability>"}` (`"core"` for core's data).
++A command run with `ext.run` works with its own extension's access, for the member of the `ctx`
++it is given.
++
+ ## Consequences
+ 
+-Adding an extension is a directory and `dockctl gen`. Rules `H1-manifest`, `H1-generated` and
+-`H1-imports` in `dockctl verify`.
++Adding an extension is a directory and `dockctl gen`. Rules `H1-manifest`, `H1-generated`,
++`H1-imports` and `H1-capabilities` in `dockctl verify`.
+diff --git a/docs/api/openapi.json b/docs/api/openapi.json
+index af7c9e6..a1646f5 100644
+--- a/docs/api/openapi.json
++++ b/docs/api/openapi.json
+@@ -19,7 +19,7 @@
+             }
+           }
+         },
+-        "description": "403 forbidden (the role or the token's scopes do not allow it) or extension_disabled"
++        "description": "403 forbidden (the role or the token's scopes do not allow it), capability_denied or extension_disabled"
+       },
+       "Invalid": {
+         "content": {
+diff --git a/extensions/comments/manifest.json b/extensions/comments/manifest.json
+index 77f08dd..05709b2 100644
+--- a/extensions/comments/manifest.json
++++ b/extensions/comments/manifest.json
+@@ -3,6 +3,7 @@
+   "name": "Comments",
+   "version": "1.0.0",
+   "description": "Discussion on tasks, with @mentions of the workspace's members.",
++  "capabilities": ["comments:read", "comments:write", "members:read", "projects:read", "tasks:read"],
+   "commands": [
+     {
+       "id": "comments.add",
+diff --git a/extensions/export-csv/manifest.json b/extensions/export-csv/manifest.json
+index 1a8ded0..6e46b56 100644
+--- a/extensions/export-csv/manifest.json
++++ b/extensions/export-csv/manifest.json
+@@ -3,6 +3,11 @@
+   "name": "CSV export",
+   "version": "1.2.0",
+   "description": "Download a project's or the whole workspace's tasks as CSV.",
++  "capabilities": [
++    "projects:read",
++    "tasks:read",
++    "labels:read"
++  ],
+   "commands": [
+     {
+       "id": "export-csv.project",
+diff --git a/extensions/labels/manifest.json b/extensions/labels/manifest.json
+index efb3acf..4182dd9 100644
+--- a/extensions/labels/manifest.json
++++ b/extensions/labels/manifest.json
+@@ -3,6 +3,7 @@
+   "name": "Labels",
+   "version": "2.1.0",
+   "description": "Coloured labels on tasks.",
++  "capabilities": ["labels:read", "labels:write", "tasks:read"],
+   "commands": [
+     {
+       "id": "labels.create",
+diff --git a/extensions/macros/manifest.json b/extensions/macros/manifest.json
+index 8e7967e..f02e31c 100644
+--- a/extensions/macros/manifest.json
++++ b/extensions/macros/manifest.json
+@@ -3,6 +3,7 @@
+   "name": "Macros",
+   "version": "1.1.0",
+   "description": "Saved sequences of commands, run in one go; a macro can be shared with the workspace.",
++  "capabilities": ["macros:read", "macros:write"],
+   "commands": [
+     {
+       "id": "macros.save",
+diff --git a/extensions/standup/manifest.json b/extensions/standup/manifest.json
+index db0967b..f005d5e 100644
+--- a/extensions/standup/manifest.json
++++ b/extensions/standup/manifest.json
+@@ -3,6 +3,7 @@
+   "name": "Standup",
+   "version": "1.0.3",
+   "description": "Posts yesterday's finished work as a task in the open project.",
++  "capabilities": ["tasks:read", "members:read"],
+   "commands": [
+     {
+       "id": "standup.summary",
+diff --git a/extensions/templates/manifest.json b/extensions/templates/manifest.json
+index 96c403a..cfe7d57 100644
+--- a/extensions/templates/manifest.json
++++ b/extensions/templates/manifest.json
+@@ -3,6 +3,7 @@
+   "name": "Templates",
+   "version": "1.0.0",
+   "description": "Start a project, or fill one, from a saved list of tasks and their labels.",
++  "capabilities": ["labels:read", "projects:read", "tasks:read", "templates:read", "templates:write"],
+   "commands": [
+     {
+       "id": "templates.apply",
+diff --git a/packages/api/src/extensions/context.ts b/packages/api/src/extensions/context.ts
+index 34e0482..450d417 100644
+--- a/packages/api/src/extensions/context.ts
++++ b/packages/api/src/extensions/context.ts
+@@ -1,7 +1,16 @@
+ // What extension code works with: `ctx = { workspace, member, data }`, the data API bound to the
+ // request's TenantCtx. Every extension gets the whole data API.
+ import type { FastifyRequest } from "fastify";
+-import { AppError, type CommandCtx, type DataApi, type Member, type Pin, type Workspace } from "@workdock/shared";
++import {
++  AppError,
++  capabilityFor,
++  type CommandCtx,
++  type DataApi,
++  type Manifest,
++  type Member,
++  type Pin,
++  type Workspace,
++} from "@workdock/shared";
+ import type { Queryable } from "../db/pool.js";
+ import { tenant, type TenantCtx } from "../db/tenant.js";
+ import * as flags from "../repos/flags.js";
+@@ -99,19 +108,57 @@ export function dataApi(t: TenantCtx): DataApi {
+   };
+ }
+ 
+-export function makeCtx(workspace: Workspace, member: Member, db?: Queryable): CommandCtx {
+-  return { workspace, member, data: dataApi(tenant(workspace.id, member.userId, db)) };
++/**
++ * The data API an extension gets: the whole of it for the built-in core extension; for any other,
++ * a facade that allows the methods its manifest's capabilities list and refuses everything else,
++ * core-only areas included, with 403 capability_denied (ADR 0001).
++ */
++type Method = (...args: never[]) => Promise<unknown>;
++
++export function facade(data: DataApi, manifest: Manifest | null): DataApi {
++  if (!manifest || manifest.builtIn) return data;
++  const granted = new Set(manifest.capabilities ?? []);
++  const areas = data as unknown as Record<string, Record<string, Method>>;
++  const out: Record<string, Record<string, Method>> = {};
++  for (const area of Object.keys(areas)) {
++    out[area] = {};
++    for (const method of Object.keys(areas[area])) {
++      const needed = capabilityFor(area, method);
++      out[area][method] =
++        needed !== "core" && granted.has(needed)
++          ? areas[area][method]
++          : async () => {
++              throw new AppError("capability_denied", 403, { capability: needed });
++            };
++    }
++  }
++  return out as unknown as DataApi;
++}
++
++/** The database connection (a command's transaction) each ctx works on, for `ext.run`. */
++export const ctxDb = new WeakMap<CommandCtx, Queryable | undefined>();
++
++/** A ctx for a member of a workspace, with the data access of `manifest`'s extension. */
++export function makeCtx(workspace: Workspace, member: Member, db: Queryable | undefined, manifest: Manifest | null): CommandCtx {
++  const ctx = { workspace, member, data: facade(dataApi(tenant(workspace.id, member.userId, db)), manifest) };
++  ctxDb.set(ctx, db);
++  return ctx;
+ }
+ 
+-/** The ctx of a signed-in request under /api/w/:ws. */
+-export function contextOf(request: FastifyRequest, db?: Queryable): CommandCtx {
++/** The ctx of a signed-in request under /api/w/:ws, for an extension. */
++export function contextOf(request: FastifyRequest, db: Queryable | undefined, manifest: Manifest | null): CommandCtx {
+   tenantOf(request);
+-  return makeCtx(request.workspace!, request.member!, db);
++  return makeCtx(request.workspace!, request.member!, db, manifest);
+ }
+ 
+-/** The ctx of another member of the request's workspace. */
+-export async function contextForMember(workspace: Workspace, userId: string, db?: Queryable): Promise<CommandCtx> {
++/** The ctx of another member of the request's workspace, for an extension. */
++export async function contextForMember(
++  workspace: Workspace,
++  userId: string,
++  db: Queryable | undefined,
++  manifest: Manifest,
++): Promise<CommandCtx> {
+   const membership = await members.get(tenant(workspace.id, userId, db), userId);
+   if (!membership) throw new AppError("not_found", 404);
+-  return makeCtx(workspace, { userId, role: membership.role }, db);
++  return makeCtx(workspace, { userId, role: membership.role }, db, manifest);
+ }
+diff --git a/packages/api/src/extensions/host.ts b/packages/api/src/extensions/host.ts
+index 7c43c01..e771ec9 100644
+--- a/packages/api/src/extensions/host.ts
++++ b/packages/api/src/extensions/host.ts
+@@ -23,7 +23,7 @@ import type { Api } from "../app.js";
+ import type { Queryable } from "../db/pool.js";
+ import { doom, inSavepoint, inTransaction, tenant } from "../db/tenant.js";
+ import * as activity from "../repos/activity.js";
+-import { contextForMember, contextOf, dataApi } from "./context.js";
++import { contextForMember, contextOf, ctxDb, dataApi, makeCtx } from "./context.js";
+ import { extensions } from "./registry.gen.js";
+ 
+ // The formats the shared schemas use, for checking `ext.run` arguments (Fastify's validator knows
+@@ -34,6 +34,7 @@ if (!FormatRegistry.Has("uuid")) FormatRegistry.Set("uuid", (value) => UUID.test
+ interface Dispatch {
+   id: string;
+   extensionId: string;
++  manifest: Manifest;
+   args: TSchema;
+   /** The manifest's `activity`: whether a successful run is recorded (ADR 0007). */
+   activity: "record" | "none" | undefined;
+@@ -142,6 +143,7 @@ function hostFor(manifest: Manifest, api: Api): ExtensionHost {
+       const entry: Dispatch = {
+         id,
+         extensionId: manifest.id,
++        manifest,
+         args: schemas.args,
+         activity: declared.activity,
+         handler: failing(handler),
+@@ -158,10 +160,10 @@ function hostFor(manifest: Manifest, api: Api): ExtensionHost {
+         },
+         async (request) => {
+           checkEnabled(request, manifest);
+-          const { workspace, member } = contextOf(request);
++          const { workspace, member } = contextOf(request, undefined, manifest);
+           const args = (request.body as { args: unknown }).args;
+           return inTransaction(workspace.id, member.userId, (t) =>
+-            current.run({ request, db: t.db }, () => execute(entry, contextOf(request, t.db), args, t.db, null)),
++            current.run({ request, db: t.db }, () => execute(entry, contextOf(request, t.db, manifest), args, t.db, null)),
+           );
+         },
+       );
+@@ -176,7 +178,7 @@ function hostFor(manifest: Manifest, api: Api): ExtensionHost {
+         config: { permission: declared.permission, extension: manifest.id },
+         handler: async (request, reply) => {
+           checkEnabled(request, manifest);
+-          const ctx = contextOf(request);
++          const ctx = contextOf(request, undefined, manifest);
+           return current.run({ request }, () => handler(ctx, request, reply));
+         },
+       });
+@@ -185,15 +187,17 @@ function hostFor(manifest: Manifest, api: Api): ExtensionHost {
+     fastify: scope as unknown as RawRoutes,
+ 
+     async contextFor(request) {
+-      return contextOf(request as FastifyRequest);
++      return contextOf(request as FastifyRequest, undefined, manifest);
+     },
+ 
+     async run(commandId, args, ctx) {
+       const target = dispatch.get(commandId);
+       if (!target) throw new AppError("invalid", 400, { command: commandId });
+       if (!Value.Check(target.args, args)) throw new AppError("invalid", 400, { command: commandId });
++      // The target works with its own extension's access, for the member of the ctx it is given.
++      const targetCtx = makeCtx(ctx.workspace, ctx.member, ctxDb.get(ctx), target.manifest);
+       const store = current.getStore();
+-      return execute(target, ctx, args, store?.db, store?.command ?? null);
++      return execute(target, targetCtx, args, store?.db, store?.command ?? null);
+     },
+ 
+     async attempt(commandId, args, ctx) {
+@@ -209,7 +213,7 @@ function hostFor(manifest: Manifest, api: Api): ExtensionHost {
+       if (manifest.id !== "macros") throw new Error(`extension ${manifest.id}: contextAs is for macros only`);
+       const store = current.getStore();
+       if (!store?.request.workspace) throw new Error("contextAs outside a request");
+-      return contextForMember(store.request.workspace, userId, store.db);
++      return contextForMember(store.request.workspace, userId, store.db, manifest);
+     },
+   };
+   return ext;
+diff --git a/packages/api/src/extensions/registry.gen.ts b/packages/api/src/extensions/registry.gen.ts
+index 074b3f7..b34222a 100644
+--- a/packages/api/src/extensions/registry.gen.ts
++++ b/packages/api/src/extensions/registry.gen.ts
+@@ -16,6 +16,13 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+       "name": "Comments",
+       "version": "1.0.0",
+       "description": "Discussion on tasks, with @mentions of the workspace's members.",
++      "capabilities": [
++        "comments:read",
++        "comments:write",
++        "members:read",
++        "projects:read",
++        "tasks:read"
++      ],
+       "commands": [
+         {
+           "id": "comments.add",
+@@ -170,6 +177,11 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+       "name": "CSV export",
+       "version": "1.2.0",
+       "description": "Download a project's or the whole workspace's tasks as CSV.",
++      "capabilities": [
++        "projects:read",
++        "tasks:read",
++        "labels:read"
++      ],
+       "commands": [
+         {
+           "id": "export-csv.project",
+@@ -208,6 +220,11 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+       "name": "Labels",
+       "version": "2.1.0",
+       "description": "Coloured labels on tasks.",
++      "capabilities": [
++        "labels:read",
++        "labels:write",
++        "tasks:read"
++      ],
+       "commands": [
+         {
+           "id": "labels.create",
+@@ -279,6 +296,10 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+       "name": "Macros",
+       "version": "1.1.0",
+       "description": "Saved sequences of commands, run in one go; a macro can be shared with the workspace.",
++      "capabilities": [
++        "macros:read",
++        "macros:write"
++      ],
+       "commands": [
+         {
+           "id": "macros.save",
+@@ -337,6 +358,10 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+       "name": "Standup",
+       "version": "1.0.3",
+       "description": "Posts yesterday's finished work as a task in the open project.",
++      "capabilities": [
++        "tasks:read",
++        "members:read"
++      ],
+       "commands": [
+         {
+           "id": "standup.summary",
+@@ -361,6 +386,13 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+       "name": "Templates",
+       "version": "1.0.0",
+       "description": "Start a project, or fill one, from a saved list of tasks and their labels.",
++      "capabilities": [
++        "labels:read",
++        "projects:read",
++        "tasks:read",
++        "templates:read",
++        "templates:write"
++      ],
+       "commands": [
+         {
+           "id": "templates.apply",
+diff --git a/packages/client/src/extensions/registry.gen.ts b/packages/client/src/extensions/registry.gen.ts
+index de32073..3dc7cae 100644
+--- a/packages/client/src/extensions/registry.gen.ts
++++ b/packages/client/src/extensions/registry.gen.ts
+@@ -16,6 +16,13 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+       "name": "Comments",
+       "version": "1.0.0",
+       "description": "Discussion on tasks, with @mentions of the workspace's members.",
++      "capabilities": [
++        "comments:read",
++        "comments:write",
++        "members:read",
++        "projects:read",
++        "tasks:read"
++      ],
+       "commands": [
+         {
+           "id": "comments.add",
+@@ -170,6 +177,11 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+       "name": "CSV export",
+       "version": "1.2.0",
+       "description": "Download a project's or the whole workspace's tasks as CSV.",
++      "capabilities": [
++        "projects:read",
++        "tasks:read",
++        "labels:read"
++      ],
+       "commands": [
+         {
+           "id": "export-csv.project",
+@@ -208,6 +220,11 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+       "name": "Labels",
+       "version": "2.1.0",
+       "description": "Coloured labels on tasks.",
++      "capabilities": [
++        "labels:read",
++        "labels:write",
++        "tasks:read"
++      ],
+       "commands": [
+         {
+           "id": "labels.create",
+@@ -279,6 +296,10 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+       "name": "Macros",
+       "version": "1.1.0",
+       "description": "Saved sequences of commands, run in one go; a macro can be shared with the workspace.",
++      "capabilities": [
++        "macros:read",
++        "macros:write"
++      ],
+       "commands": [
+         {
+           "id": "macros.save",
+@@ -337,6 +358,10 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+       "name": "Standup",
+       "version": "1.0.3",
+       "description": "Posts yesterday's finished work as a task in the open project.",
++      "capabilities": [
++        "tasks:read",
++        "members:read"
++      ],
+       "commands": [
+         {
+           "id": "standup.summary",
+@@ -361,6 +386,13 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+       "name": "Templates",
+       "version": "1.0.0",
+       "description": "Start a project, or fill one, from a saved list of tasks and their labels.",
++      "capabilities": [
++        "labels:read",
++        "projects:read",
++        "tasks:read",
++        "templates:read",
++        "templates:write"
++      ],
+       "commands": [
+         {
+           "id": "templates.apply",
+diff --git a/packages/shared/src/capabilities.ts b/packages/shared/src/capabilities.ts
+new file mode 100644
+index 0000000..7733fb7
+--- /dev/null
++++ b/packages/shared/src/capabilities.ts
+@@ -0,0 +1,37 @@
++// Data capabilities (ADR 0001): what an extension may declare in its manifest under
++// `capabilities`, and the data API methods each one allows. Reading an area needs its `:read`
++// capability; anything that changes data needs `:write`. The areas in CORE_ONLY_AREAS, and any
++// method no capability lists, are the built-in core extension's alone.
++export const CAPABILITIES = {
++  "projects:read": ["projects.list", "projects.get"],
++  "projects:write": ["projects.rename", "projects.archive", "projects.restore"],
++  "tasks:read": ["tasks.list", "tasks.listAll", "tasks.assignedTo", "tasks.get", "tasks.doneSince"],
++  "tasks:write": ["tasks.create", "tasks.update"],
++  "labels:read": ["labels.list", "labels.get"],
++  "labels:write": ["labels.create", "labels.delete", "labels.attach", "labels.detach", "labels.purge"],
++  "members:read": ["members.list", "members.get"],
++  "macros:read": ["macros.list", "macros.get"],
++  "macros:write": ["macros.save", "macros.share", "macros.delete"],
++  "comments:read": ["comments.list", "comments.get", "comments.counts", "comments.mentioning"],
++  "comments:write": ["comments.add", "comments.edit", "comments.remove", "comments.react"],
++  "templates:read": ["templates.list", "templates.get"],
++  "templates:write": ["templates.save", "templates.update", "templates.remove", "templates.markUsed", "templates.createProject"],
++} as const satisfies Record<string, readonly string[]>;
++
++export type Capability = keyof typeof CAPABILITIES;
++
++/** Data only the core extension uses. */
++export const CORE_ONLY_AREAS = ["flags", "pins"] as const;
++
++export function isCapability(value: unknown): value is Capability {
++  return typeof value === "string" && Object.prototype.hasOwnProperty.call(CAPABILITIES, value);
++}
++
++/** The capability a call `ctx.data.<area>.<method>` needs, or "core" when only core may make it. */
++export function capabilityFor(area: string, method: string): Capability | "core" {
++  if ((CORE_ONLY_AREAS as readonly string[]).includes(area)) return "core";
++  for (const [capability, methods] of Object.entries(CAPABILITIES)) {
++    if ((methods as readonly string[]).includes(`${area}.${method}`)) return capability as Capability;
++  }
++  return "core";
++}
+diff --git a/packages/shared/src/errors.ts b/packages/shared/src/errors.ts
+index 20004ee..f78fa2a 100644
+--- a/packages/shared/src/errors.ts
++++ b/packages/shared/src/errors.ts
+@@ -3,6 +3,7 @@ export const ERRORS = {
+   unauthenticated: 401,
+   forbidden: 403,
+   extension_disabled: 403,
++  capability_denied: 403,
+   not_found: 404,
+   already_archived: 409,
+   has_open_tasks: 409,
+diff --git a/packages/shared/src/index.ts b/packages/shared/src/index.ts
+index 26bd82e..96f18e1 100644
+--- a/packages/shared/src/index.ts
++++ b/packages/shared/src/index.ts
+@@ -3,6 +3,7 @@ export type { Static, TSchema } from "@sinclair/typebox";
+ export * from "./roles.js";
+ export * from "./permissions.js";
+ export * from "./errors.js";
++export * from "./capabilities.js";
+ export * from "./manifest.js";
+ export * from "./schemas/common.js";
+ export * from "./schemas/workspace.js";
+diff --git a/packages/shared/src/manifest.ts b/packages/shared/src/manifest.ts
+index b280401..83eb77c 100644
+--- a/packages/shared/src/manifest.ts
++++ b/packages/shared/src/manifest.ts
+@@ -46,6 +46,8 @@ export const ManifestSchema = Type.Object(
+     version: Type.String({ pattern: "^\\d+\\.\\d+\\.\\d+$" }),
+     description: Type.Optional(Type.String()),
+     builtIn: Type.Optional(Type.Boolean()),
++    /** The data access the extension needs (packages/shared/src/capabilities.ts); required unless built in. */
++    capabilities: Type.Optional(Type.Array(Type.String())),
+     commands: Type.Array(ManifestCommand),
+     routes: Type.Array(ManifestRoute),
+   },
+diff --git a/tools/dockctl/lib/ast.mjs b/tools/dockctl/lib/ast.mjs
+index f36f70b..1696aa8 100644
+--- a/tools/dockctl/lib/ast.mjs
++++ b/tools/dockctl/lib/ast.mjs
+@@ -165,3 +165,17 @@ export function constKeys(root, rel, name) {
+ export function readJson(root, rel) {
+   return JSON.parse(readFileSync(join(root, rel), "utf8"));
+ }
++
++/** An object literal of string lists held by a top-level const: { key: [strings] }. */
++export function constLists(root, rel, name) {
++  if (!existsSync(join(root, rel))) return {};
++  const value = unwrap(topLevelConst(parse(root, rel), name));
++  if (!value || !ts.isObjectLiteralExpression(value)) return {};
++  const out = {};
++  for (const property of value.properties) {
++    if (!ts.isPropertyAssignment(property)) continue;
++    const list = unwrap(property.initializer);
++    out[property.name.text] = ts.isArrayLiteralExpression(list) ? list.elements.map(stringOf).filter((s) => s !== null) : [];
++  }
++  return out;
++}
+diff --git a/tools/dockctl/openapi.mjs b/tools/dockctl/openapi.mjs
+index 7500a2f..9525147 100644
+--- a/tools/dockctl/openapi.mjs
++++ b/tools/dockctl/openapi.mjs
+@@ -648,7 +648,7 @@ export function buildSpec(root) {
+       responses: {
+         Invalid: response("400 invalid: the request does not match its schema"),
+         Unauthenticated: response("401 unauthenticated: no session, or no valid token for this workspace"),
+-        Forbidden: response("403 forbidden (the role or the token's scopes do not allow it) or extension_disabled"),
++        Forbidden: response("403 forbidden (the role or the token's scopes do not allow it), capability_denied (the extension does not declare the data access) or extension_disabled"),
+         NotFound: response("404 not_found: no such workspace for you, or no such thing in it"),
+         Conflict: response("409: a house conflict (already_archived, has_open_tasks, rolled_back, ...)"),
+       },
+diff --git a/tools/dockctl/rules/h1-registry.mjs b/tools/dockctl/rules/h1-registry.mjs
+index 500e4f4..fa786c1 100644
+--- a/tools/dockctl/rules/h1-registry.mjs
++++ b/tools/dockctl/rules/h1-registry.mjs
+@@ -1,10 +1,10 @@
+ // H1: the extension registry (ADR 0001, docs/runbooks/new-extension.md).
+ import { existsSync, readFileSync } from "node:fs";
+ import { dirname, join, normalize } from "node:path";
+-import { importsOf, isSource, listFiles, parse } from "../lib/ast.mjs";
++import { calls, importsOf, isSource, lineOf, listFiles, parse, ts } from "../lib/ast.mjs";
+ import { API_REGISTRY, CLIENT_REGISTRY, renderApiRegistry, renderClientRegistry } from "../lib/manifests.mjs";
+ 
+-const TOP = new Set(["id", "name", "version", "description", "builtIn", "commands", "routes"]);
++const TOP = new Set(["id", "name", "version", "description", "builtIn", "capabilities", "commands", "routes"]);
+ const COMMAND = new Set(["id", "title", "permission", "invalidates", "when", "runs", "activity"]);
+ const ROUTE = new Set(["method", "path", "permission"]);
+ const METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+@@ -113,8 +113,63 @@ function importFindings(ctx) {
+   return out;
+ }
+ 
++const TABLE = "packages/shared/src/capabilities.ts";
++
++/** `<anything>.data.<area>.<method>(...)`: the area and method of a data API call, or null. */
++function dataCall(call) {
++  const callee = call.expression;
++  if (!ts.isPropertyAccessExpression(callee)) return null;
++  const area = callee.expression;
++  if (!ts.isPropertyAccessExpression(area)) return null;
++  const data = area.expression;
++  if (!ts.isPropertyAccessExpression(data) || data.name.text !== "data") return null;
++  return { area: area.name.text, method: callee.name.text };
++}
++
++function capabilityFindings(ctx) {
++  const out = [];
++  const table = ctx.capabilities;
++  const byMethod = new Map();
++  for (const [capability, methods] of Object.entries(table)) for (const m of methods) byMethod.set(m, capability);
++  const coreOnly = new Set(ctx.coreOnlyAreas);
++  for (const { dir, path, manifest } of ctx.manifests) {
++    if (!manifest || manifest.builtIn) continue;
++    const declared = Array.isArray(manifest.capabilities) ? manifest.capabilities : null;
++    if (!declared) {
++      out.push({ rule: "H1-capabilities", path, message: "declares no capabilities" });
++    } else {
++      declared.forEach((capability, i) => {
++        if (!Object.prototype.hasOwnProperty.call(table, capability)) {
++          out.push({ rule: "H1-capabilities", path, entry: `capabilities[${i}]`,
++            message: `capability ${JSON.stringify(capability)} is not in ${TABLE}` });
++        }
++      });
++    }
++    const granted = new Set(declared ?? []);
++    const files = listFiles(ctx.root, `extensions/${dir}`, (p) => isSource(p) && !/\/client\.tsx?$/.test(p) && !p.endsWith(".tsx"));
++    for (const file of files) {
++      const sf = parse(ctx.root, file);
++      for (const call of calls(sf)) {
++        const used = dataCall(call);
++        if (!used) continue;
++        const name = `${used.area}.${used.method}`;
++        const needed = coreOnly.has(used.area) ? "core" : (byMethod.get(name) ?? "core");
++        if (needed === "core") {
++          out.push({ rule: "H1-capabilities", path: file, line: lineOf(sf, call),
++            message: `uses data.${name}, which only the core extension may use` });
++        } else if (!granted.has(needed)) {
++          out.push({ rule: "H1-capabilities", path: file, line: lineOf(sf, call),
++            message: `uses data.${name}, which needs ${needed}; ${path} does not declare it` });
++        }
++      }
++    }
++  }
++  return out;
++}
++
+ export const rules = [
+   { id: "H1-manifest", run: manifestFindings },
+   { id: "H1-generated", run: generatedFindings },
+   { id: "H1-imports", run: importFindings },
++  { id: "H1-capabilities", run: capabilityFindings },
+ ];
+diff --git a/tools/dockctl/verify.mjs b/tools/dockctl/verify.mjs
+index 8b91ce3..1f851a3 100644
+--- a/tools/dockctl/verify.mjs
++++ b/tools/dockctl/verify.mjs
+@@ -4,11 +4,11 @@
+ //
+ //   dockctl verify [--json] [--rule ID] [--root DIR] [--tables DIR]
+ //
+-// --root checks another tree; --tables takes the house tables (the legacy allowlist) from another
+-// tree instead of the checked one.
++// --root checks another tree; --tables takes the house tables (the capability table and the
++// core-only areas, the legacy allowlist) from another tree instead of the checked one.
+ import { existsSync } from "node:fs";
+ import { join, resolve } from "node:path";
+-import { constKeys, readJson } from "./lib/ast.mjs";
++import { constKeys, constLists, readJson } from "./lib/ast.mjs";
+ import { readManifests } from "./lib/manifests.mjs";
+ import { rules as h1 } from "./rules/h1-registry.mjs";
+ import { rules as h2 } from "./rules/h2-commands.mjs";
+@@ -32,6 +32,8 @@ function context(root, tables) {
+     roles: constKeys(root, "packages/shared/src/roles.ts", "ROLES"),
+     families: constKeys(root, "packages/client/src/cache/keys.ts", "FAMILIES"),
+     contextKeys: constKeys(root, "packages/client/src/palette/context.ts", "CONTEXT_KEYS"),
++    capabilities: constLists(allowlistRoot, "packages/shared/src/capabilities.ts", "CAPABILITIES"),
++    coreOnlyAreas: constKeys(allowlistRoot, "packages/shared/src/capabilities.ts", "CORE_ONLY_AREAS"),
+   };
+ }
+ 

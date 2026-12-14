@@ -4,7 +4,7 @@ Status: accepted
 
 ## Context
 
-In the first release each kind of transaction had its own code that built ledger entries. Two
+Before this decision each kind of transaction had its own code that built ledger entries. Two
 of them disagreed about which side the fee goes on, and nobody could say from the code alone
 what a given transaction type does to the books.
 

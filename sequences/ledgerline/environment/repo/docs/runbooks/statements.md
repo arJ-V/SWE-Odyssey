@@ -9,13 +9,14 @@ Build particular statements:
 
 ```sh
 aws lambda invoke --function-name ll-statements --cli-binary-format raw-in-base64-out \
-    --payload '{"account_id": "kestrel-main", "date": "2026-01-14"}' /tmp/st.json && cat /tmp/st.json
-aws s3 ls s3://ll-statements/statements/kestrel-main/
-aws s3 cp s3://ll-statements/statements/kestrel-main/<key> -
+    --payload '{"account_id": "example-main", "date": "2026-01-14"}' /tmp/st.json && cat /tmp/st.json
+aws s3 ls s3://ll-statements/statements/example-main/
+aws s3 cp s3://ll-statements/statements/example-main/<key> -
 ```
 
-Statement QA uses `python3 tools/load_statement_fixtures.py --merchant mer-qa --account qa-main`
-to give an account a few captures for today and build its statement.
+Statement QA uses `python3 tools/load_statement_fixtures.py --merchant mer-devshop --account devshop-main`
+(after `bin/ledgerctl dev seed`) to give an account a few captures for today and build its statement.
+Merchants also see statements in the portal (`GET /accounts/{account_id}/statements/{date}`, docs/api.md),
+which shows the newest object of the day.
 
-Each merchant account has a time zone in SSM, `/ledgerline/accounts/<account id>/tz` (set from
-`seed/merchants.yaml` for the sample merchants; an account without the parameter is in UTC).
+Each merchant account has a time zone (ADR-0009).

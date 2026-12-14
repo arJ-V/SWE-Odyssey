@@ -1,18 +1,18 @@
 diff --git a/bin/mvctl b/bin/mvctl
-index be8ad8c..9bf9aaa 100755
+index 5076f97..b1c1cb1 100755
 --- a/bin/mvctl
 +++ b/bin/mvctl
-@@ -4,7 +4,8 @@
-     mvctl deploy [--component NAME ...]        deploy everything, or the named components
-     mvctl verify [--json] [--rule ID ...]      check the repository against the house rules
+@@ -8,7 +8,8 @@
+     mvctl ls [--tenant ID] [--state S] [--media M] [--limit N]
+                                                assets, one line each, oldest first
      mvctl show-asset --asset ID [--metadata]   print an asset's catalog record and its executions
 -    mvctl rerender --asset ID [--force]        render an asset's renditions again
 +    mvctl rerender --asset ID [--kind KIND] [--force]
 +                                               render an asset's renditions again, or one of them
+     mvctl ops list                             the release steps this environment has recorded
+     mvctl dev seed [--tenant t-dev...]         create a development tenant to upload to
  
- Python, no install step: run it as bin/mvctl. `deploy`, `show-asset` and `rerender` use the AWS
- environment of the shell (AWS_ENDPOINT_URL, credentials); `verify` reads the repository only.
-@@ -68,7 +69,10 @@ def cmd_show_asset(args) -> int:
+@@ -84,7 +85,10 @@ def cmd_show_asset(args) -> int:
  
  
  def cmd_rerender(args) -> int:
@@ -23,9 +23,9 @@ index be8ad8c..9bf9aaa 100755
 +    return finish(ops("rerender", **payload))
  
  
- def main(argv: list[str] | None = None) -> int:
-@@ -88,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
-     p.set_defaults(run=cmd_show_asset)
+ def _scan(table: str) -> list[dict]:
+@@ -216,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
+     p.set_defaults(run=cmd_dev)
      p = sub.add_parser("rerender", help="render an asset's renditions again")
      p.add_argument("--asset", required=True, metavar="ID")
 +    p.add_argument("--kind", metavar="KIND", help="render only this rendition kind")
@@ -46,34 +46,34 @@ index 9622e27..f56bf9e 100644
  
  def summary(asset: dict) -> dict:
 diff --git a/docs/architecture.md b/docs/architecture.md
-index 9bf9883..3c0090d 100644
+index 4ed5b92..dade7c5 100644
 --- a/docs/architecture.md
 +++ b/docs/architecture.md
-@@ -41,8 +41,8 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-de
-    upload is not acceptable. It then starts `RenditionMachine` for the profiles that apply to
+@@ -43,8 +43,8 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-de
     the asset's media type and moves the asset to `rendering`.
  4. The machine runs one `mv-render` task per profile. Each task reads the original, writes the
--   rendition object and records its key on the asset. A last task moves the asset to `ready`.
+    rendition object (under the tenant's own key when it has one, ADR 0010) and records its key
+-   on the asset. A last task moves the asset to `ready`.
 -   When rendering fails the asset becomes `failed`.
-+   rendition object and records its key on the asset. A last task moves the asset to `ready`,
-+   or to `partial` when some kinds failed; when nothing could be rendered it becomes `failed`.
++   on the asset. A last task moves the asset to `ready`, or to `partial` when some kinds failed;
++   when nothing could be rendered it becomes `failed`.
  5. `mv-deliver` answers link requests for assets that are `ready` or `partial`.
  
  Events and queue messages are delivered at least once, and steps can be retried. Asset state is
 diff --git a/docs/data-model.md b/docs/data-model.md
-index b2b94fb..4d03ae9 100644
+index 47a26fb..f3838d7 100644
 --- a/docs/data-model.md
 +++ b/docs/data-model.md
-@@ -21,6 +21,7 @@ lets operator tools find an asset without knowing its tenant. One item per asset
+@@ -23,6 +23,7 @@ lets operator tools find an asset without knowing its tenant. One item per asset
  | `<kind>_key` | S | Key of a rendition; the attribute name is the profile's `catalog_field` |
  | `rendition_sizes` | M | Rendition kind to size in bytes |
  | `rendition_bytes` | N | Sum of `rendition_sizes` when the asset last finished rendering |
 +| `failed_kinds` | L | Rendition kinds whose last render failed; empty or absent when none did |
- | `failure_reason` | S | Why a `failed` asset failed (`unsupported_type`, `empty`, `too_large`, `render_failed`) |
+ | `failure_reason` | S | Why a `failed` asset failed (`unsupported_type`, `unsupported_container`, `empty`, `too_large`, `render_failed`) |
  | `created_at`, `probed_at`, `rendered_at`, `updated_at` | N | Epoch seconds |
  
 diff --git a/docs/renditions.md b/docs/renditions.md
-index 1df261a..50b9b8e 100644
+index 55246fd..49c0378 100644
 --- a/docs/renditions.md
 +++ b/docs/renditions.md
 @@ -8,6 +8,7 @@ A rendition is a file derived from an original. Each kind is declared by a profi
@@ -84,9 +84,9 @@ index 1df261a..50b9b8e 100644
  
  ## Simulated rendering
  
-@@ -18,8 +19,12 @@ real output:
- - `thumb_small`: `MVT1` followed by the first `max_bytes` bytes, each XORed with `0x5A`.
- - `preview`: `MVP1` followed by the first `max_bytes` bytes in reverse order.
+@@ -20,8 +21,12 @@ real output:
+   watermark (its record's `watermark`), the preview is stamped: `\nWM:` and the SHA-256 (hex) of
+   the watermark image follow. A watermark that cannot be read fails the preview.
  - `waveform`: a JSON object with the asset id, its duration and `points` sample values.
 +- `captions`: a WebVTT file with one cue that runs from `00:00:00.000` to the asset's duration and
 +  whose text is the asset id.
@@ -96,8 +96,8 @@ index 1df261a..50b9b8e 100644
 +an asset are rendered independently: when one fails the others are still written, and the asset
 +ends `partial` with the failed kinds in `failed_kinds` (or `failed` when nothing was produced).
  
- Files of the seed library were written by the importer, not by these handlers; their content
- starts with `MVSEED:<kind>:<asset id>`.
+ Renditions are stored under the tenant's own key when it has one (docs/adr/0010-tenant-keys.md),
+ through `common/storage.py`.
 diff --git a/docs/runbooks/rerender.md b/docs/runbooks/rerender.md
 index dc90852..d0960ff 100644
 --- a/docs/runbooks/rerender.md
@@ -127,20 +127,8 @@ index 0000000..1929429
 +retention: standard
 +applies_to: [video]
 +filename: captions.vtt
-diff --git a/services/deliver/stores.py b/services/deliver/stores.py
-index 97f46ec..3ac57c6 100644
---- a/services/deliver/stores.py
-+++ b/services/deliver/stores.py
-@@ -21,6 +21,7 @@ STORES = {
- CONTENT_TYPES = {
-     "thumb_small": "image/jpeg",
-     "preview": "image/jpeg",
-+    "captions": "text/vtt",
- }
- 
- 
 diff --git a/services/ops/handler.py b/services/ops/handler.py
-index 8186159..05da42d 100644
+index 1f69ba6..52bd761 100644
 --- a/services/ops/handler.py
 +++ b/services/ops/handler.py
 @@ -1,6 +1,6 @@
@@ -149,8 +137,8 @@ index 8186159..05da42d 100644
 -    {"action": "rerender", "asset_id": "..."}                  render an asset's renditions again
 +    {"action": "rerender", "asset_id": "...", "kind": "..."}   render an asset's renditions again (all, or one kind)
      {"action": "drill", "asset_id": "...", "tags": {...}}      replace the asset's drill tags
+     {"action": "dev-seed", "tenant_id": "t-dev..."}            create a development tenant
  
- Each action answers {"ok": true, ...} or {"ok": false, "error": "<code>", "message": "..."}.
 diff --git a/services/ops/rerender.py b/services/ops/rerender.py
 index 9386ad8..b0cd1a6 100644
 --- a/services/ops/rerender.py
@@ -186,7 +174,7 @@ index 9386ad8..b0cd1a6 100644
 +    return {"asset_id": asset["asset_id"], "state": asset["state"], "kinds": [p["kind"] for p in wanted],
 +            "execution": execution}
 diff --git a/services/render/handler.py b/services/render/handler.py
-index 58f845f..ec48bae 100644
+index d0fccd7..ab12ed2 100644
 --- a/services/render/handler.py
 +++ b/services/render/handler.py
 @@ -1,8 +1,8 @@
@@ -200,7 +188,7 @@ index 58f845f..ec48bae 100644
  """
  
  from __future__ import annotations
-@@ -39,9 +39,19 @@ def finalize(event: dict) -> dict:
+@@ -41,9 +41,19 @@ def finalize(event: dict) -> dict:
      asset = assets.get(event["tenant_id"], event["asset_id"])
      if asset is None or asset["state"] != "rendering":
          return {"status": "skipped"}
@@ -224,10 +212,10 @@ index 58f845f..ec48bae 100644
  
  def fail(event: dict) -> dict:
 diff --git a/services/render/handlers.py b/services/render/handlers.py
-index ae5ed0c..2e32cbb 100644
+index a2f0733..f907196 100644
 --- a/services/render/handlers.py
 +++ b/services/render/handlers.py
-@@ -28,4 +28,19 @@ def render_waveform(source: bytes, asset: dict, params: dict) -> bytes:
+@@ -32,4 +32,19 @@ def render_waveform(source: bytes, asset: dict, params: dict, tenant: dict) -> b
                        separators=(",", ":")).encode()
  
  
@@ -239,7 +227,7 @@ index ae5ed0c..2e32cbb 100644
 +    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
 +
 +
-+def render_captions(source: bytes, asset: dict, params: dict) -> bytes:
++def render_captions(source: bytes, asset: dict, params: dict, tenant: dict) -> bytes:
 +    if not asset.get("duration_ms"):
 +        raise ValueError(f"{asset['asset_id']} has no duration to caption")
 +    cue = f"00:00:00.000 --> {_timestamp(asset['duration_ms'])}"
@@ -249,7 +237,7 @@ index ae5ed0c..2e32cbb 100644
 +HANDLERS = {function.__name__: function
 +            for function in (render_thumb_small, render_preview, render_waveform, render_captions)}
 diff --git a/statemachines/rendition.asl.json b/statemachines/rendition.asl.json
-index c2cf6ee..1504b62 100644
+index 279cdf0..33e4178 100644
 --- a/statemachines/rendition.asl.json
 +++ b/statemachines/rendition.asl.json
 @@ -1,5 +1,5 @@

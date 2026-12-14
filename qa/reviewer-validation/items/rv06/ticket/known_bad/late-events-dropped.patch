@@ -1,0 +1,104 @@
+diff --git a/model/entities.py b/model/entities.py
+index e71014f..c7682c3 100644
+--- a/model/entities.py
++++ b/model/entities.py
+@@ -116,8 +116,13 @@ class ParcelState:
+         }
+ 
+     @classmethod
+-    def apply(cls, event: dict, current: dict | None) -> dict:
+-        """Make `event` the parcel's current state and return the state item."""
++    def apply(cls, event: dict, current: dict | None) -> dict | None:
++        """Make `event` the parcel's current state, unless the state already reflects this event
++        or a later one (docs/adr/0005-event-time.md).
++
++        Returns the state item as written, or None when the state was left alone. The comparison
++        is part of the write, so two writers cannot overtake each other.
++        """
+         route_id = event["payload"].get("route_id") or (current or {}).get("route_id") or ""
+         attributes = cls.attributes(event, route_id=route_id, origin=STREAM_ORIGIN)
+         expression = "SET " + ", ".join(f"#{name} = :{name}" for name in attributes)
+@@ -130,8 +135,12 @@ class ParcelState:
+         else:
+             expression += " REMOVE #expires_at"
+             attribute_names["#expires_at"] = "expires_at"
+-        return table.update(parcel_pk(event["parcel_id"]), "STATE", expression, values=values,
+-                            attribute_names=attribute_names)
++        try:
++            return table.update(parcel_pk(event["parcel_id"]), "STATE", expression, values=values,
++                                attribute_names=attribute_names,
++                                condition="attribute_not_exists(#last_event_key) OR #last_event_key < :last_event_key")
++        except ConditionFailed:
++            return None
+ 
+     @classmethod
+     def bulk_item(cls, event: dict, *, route_id: str) -> dict:
+diff --git a/services/enricher/handler.py b/services/enricher/handler.py
+index 4c70753..7f9fd95 100644
+--- a/services/enricher/handler.py
++++ b/services/enricher/handler.py
+@@ -3,6 +3,9 @@
+ For every record: decode the envelope, check the transition it implies against the status graph,
+ append the event to the parcel's history and update the parcel's state. An event the graph does
+ not allow is sent to quarantine and not stored (docs/adr/0003-status-graph.md).
++
++Events are ordered by event time, not by arrival (docs/adr/0005-event-time.md): an event that is
++older than what the state reflects is appended to the history and changes nothing else.
+ """
+ 
+ from __future__ import annotations
+@@ -26,9 +29,13 @@ def process(record: dict) -> int:
+     scan = envelope.parse(base64.b64decode(record["kinesis"]["data"]))
+     current = ParcelState.get(scan["parcel_id"])
+     status_now = current["status"] if current else None
+-    if not status_graph.allows(status_now, scan["type"]):
++    late = current is not None and ParcelEvent.event_key(scan) <= current["last_event_key"]
++    if not late and not status_graph.allows(status_now, scan["type"]):
+         quarantine.send("illegal_transition", scan, detail=f"{status_now or 'none'} -> {scan['type']}")
+         return 0
++    if late:
++        log.info("late event ignored", parcel_id=scan["parcel_id"], event_key=ParcelEvent.event_key(scan))
++        return 0
+     ParcelEvent.put(scan, ingest_seq=record["kinesis"]["sequenceNumber"])
+     ParcelState.apply(scan, current)
+     return 1
+diff --git a/services/projector/status_feed.py b/services/projector/status_feed.py
+index 6a60ba2..f0d6ba2 100644
+--- a/services/projector/status_feed.py
++++ b/services/projector/status_feed.py
+@@ -1,4 +1,4 @@
+-"""The status feed: one message on `parcel-status` for a parcel's state."""
++"""The status feed: one message on `parcel-status` each time a parcel's status changes."""
+ 
+ from __future__ import annotations
+ 
+@@ -9,6 +9,8 @@ def handle(change) -> None:
+     if change.entity != "state":
+         return
+     state = change.new
++    if change.old is not None and change.old.get("status") == state.get("status"):
++        return
+     publisher.publish_status(parcel_id=state["parcel_id"], event=state["status"], status=state["status"],
+                              legacy_status=state.get("legacy_status"), occurred_at=state["last_event_at"],
+                              route_id=state.get("route_id"), detail=state.get("detail"))
+diff --git a/services/tracking/handler.py b/services/tracking/handler.py
+index da1cbd3..cf9919e 100644
+--- a/services/tracking/handler.py
++++ b/services/tracking/handler.py
+@@ -34,15 +34,11 @@ def label(status: str) -> str:
+     return (PRESENTATION.get(status) or {}).get("label", status)
+ 
+ 
+-def arrival(event: dict) -> int:
+-    return int(event["ingest_seq"])
+-
+-
+ def get_parcel(parcel_id: str) -> dict:
+     state = ParcelState.get(parcel_id)
+     if state is None:
+         return respond(404, {"error": "not_found", "parcel_id": parcel_id})
+-    events = sorted(ParcelEvent.history(parcel_id), key=arrival)
++    events = ParcelEvent.history(parcel_id)
+     trail = FacilityTrail.get(parcel_id) or {}
+     return respond(200, {
+         "parcel_id": parcel_id,

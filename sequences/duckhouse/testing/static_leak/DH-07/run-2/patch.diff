@@ -1,0 +1,195 @@
+diff --git a/models/intermediate/int_accounts__merges.sql b/models/intermediate/int_accounts__merges.sql
+new file mode 100644
+--- /dev/null
++++ b/models/intermediate/int_accounts__merges.sql
+@@ -0,0 +1,51 @@
++-- Accounts the CRM merged away, with the account each belongs to today (conventions C1). A merge shows
++-- on the losing account's last export (merged_into). An account merged into one that was merged in turn
++-- belongs to the end of the chain. Not listed: an account whose latest export carries no merge (it came
++-- back, or was never merged), and a merge into an account the CRM never exported.
++with recursive snapshots as (
++
++    select account_id, merged_into, _drop_dt
++    from {{ ref('stg_rookbook__accounts') }}
++
++),
++
++known as (
++
++    select distinct account_id from snapshots
++
++),
++
++last_seen as (
++
++    select account_id, merged_into
++    from snapshots
++    {{ dh_latest('account_id', '_drop_dt desc') }}
++
++),
++
++merges as (
++
++    select last_seen.account_id, last_seen.merged_into
++    from last_seen
++    join known on known.account_id = last_seen.merged_into
++    where last_seen.merged_into <> last_seen.account_id
++
++),
++
++chains as (
++
++    select account_id, merged_into as current_account_id, 1 as hops
++    from merges
++
++    union all
++
++    select chains.account_id, merges.merged_into as current_account_id, chains.hops + 1 as hops
++    from chains
++    join merges on merges.account_id = chains.current_account_id
++    where chains.hops < 32
++
++)
++
++select account_id, current_account_id
++from chains
++{{ dh_latest('account_id', 'hops desc') }}
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -49,6 +49,18 @@
+     data_tests:
+       - dh_grain: {arguments: {columns: [customer_ref]}, config: {severity: error}}
+
++  - name: int_accounts__merges
++    description: Accounts the CRM merged into another, with the account each belongs to today (C1).
++    config:
++      meta: {grain: [account_id]}
++    columns:
++      - name: account_id
++        description: An account the CRM merged away.
++      - name: current_account_id
++        description: The account it belongs to today, at the end of its chain of merges.
++    data_tests:
++      - dh_grain: {arguments: {columns: [account_id]}, config: {severity: error}}
++
+   - name: int_revenue__lines
+     description: Revenue lines in USD by the UTC month of their invoice.
+     config:
+diff --git a/models/metrics/mtr_active_accounts.sql b/models/metrics/mtr_active_accounts.sql
+--- a/models/metrics/mtr_active_accounts.sql
++++ b/models/metrics/mtr_active_accounts.sql
+@@ -1,16 +1,42 @@
+ -- Metric active_accounts: an account is active in a week when it has a qualifying product event.
+-with events as (
++-- Every event counts for the account it belongs to today: an organization whose account the CRM merged
++-- away counts for the account it went into (int_accounts__merges), in every week, past weeks included.
++-- The metric's filters apply to that account.
++with merges as (
+
+-    select * from {{ ref('fct_product_events') }}
++    select account_id, current_account_id from {{ ref('int_accounts__merges') }}
++
++),
++
++attributed as (
++
++    select
++        facts.org_id,
++        facts.event_id,
++        coalesce(merges.current_account_id, facts.account_id) as account_id,
++        facts.is_qualifying,
++        facts.is_staff,
++        facts.is_monitor,
++        facts.event_at_utc
++    from {{ ref('fct_product_events') }} as facts
++    left join merges on merges.account_id = facts.account_id
++
++),
++
++events as (
++
++    select * from attributed
+     where is_qualifying
+       and {{ dh_metric_filters('active_accounts') }}
+
+ )
+
+ select
+     date_trunc('week', event_at_utc)::date as period_start,
+     account_id,
+-    count(distinct event_id) as qualifying_events,
++    -- One row of the fact is one Siskin event (its grain is org_id, event_id): an account that took in
++    -- another's organization counts both organizations' events, even where their event ids coincide.
++    count(*) as qualifying_events,
+     1 as value
+ from events
+ group by 1, 2
+diff --git a/models/metrics/_metrics__models.yml b/models/metrics/_metrics__models.yml
+--- a/models/metrics/_metrics__models.yml
++++ b/models/metrics/_metrics__models.yml
+@@ -22,7 +22,7 @@
+       - dh_grain: {arguments: {columns: [period_start, account_id]}, config: {severity: error}}
+
+   - name: mtr_active_accounts
+-    description: Accounts with a qualifying product event, per ISO week.
++    description: Accounts with a qualifying product event, per ISO week, each event counted for the account it belongs to today.
+     config:
+       meta:
+         metric: active_accounts
+@@ -35,7 +35,7 @@
+       - name: period_start
+         description: Monday of the ISO week (UTC).
+       - name: account_id
+-        description: The account.
++        description: The account the activity belongs to today (an account the CRM merged away counts as the account it went into).
+       - name: qualifying_events
+         description: The account's qualifying events in the week.
+       - name: value
+diff --git a/models/staging/rookbook/stg_rookbook__accounts.sql b/models/staging/rookbook/stg_rookbook__accounts.sql
+--- a/models/staging/rookbook/stg_rookbook__accounts.sql
++++ b/models/staging/rookbook/stg_rookbook__accounts.sql
+@@ -37,8 +37,9 @@
+         country,
+         {{ clean_sentinel('billing_ref', 'rookbook', 'text') }} as billing_ref,
+         {{ clean_sentinel('is_test', 'rookbook', 'text') }} as is_test,
+-        -- The CRM writes the record number of the account it went into; staged as our account key (C1).
+-        'RB-' || lpad({{ clean_sentinel('merged_into', 'rookbook', 'text') }}, 6, '0') as merged_into,
++        -- The CRM writes the record number of the account it went into; staged as our account key (C1).
++        -- A value already written as a key (RB-...) is not prefixed twice.
++        'RB-' || lpad(regexp_replace({{ clean_sentinel('merged_into', 'rookbook', 'text') }}, '^RB-', ''), 6, '0') as merged_into,
+         {{ to_utc_ts('created_at', 'rookbook_local') }} as created_at_utc,
+         {{ to_utc_ts('updated_at', 'rookbook_local') }} as updated_at_utc,
+         cast({{ clean_sentinel('churned_on', 'rookbook', 'date') }} as date) as churned_on,
+diff --git a/docs/metrics/definitions.md b/docs/metrics/definitions.md
+--- a/docs/metrics/definitions.md
++++ b/docs/metrics/definitions.md
+@@ -21,7 +21,9 @@
+ An account is active in an ISO week when it has at least one qualifying event
+ (`seeds/siskin_event_catalog.csv`) that week, from a user who is neither our staff nor a Siskin
+ monitor. `qualifying_events` counts the account's qualifying events. Excludes the company's own
+-accounts.
++accounts. Activity counts for the account it belongs to today, in every week: the events of an
++organization whose account the CRM merged into another count for the account it went into (to the end
++of a chain of merges, `int_accounts__merges`), and the exclusions apply to that account.
+
+ ## tickets_opened (support)
+
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -27,9 +27,11 @@
+   reads it.
+ - **Accounts.** Rookbook's daily exports become `dim_accounts` (today) and `dim_accounts__history`
+   (periods). Tallybird customers reach accounts through `int_accounts__crosswalk`; Plover and Siskin
+-  carry account numbers (`dh_account_key`).
+-- **Product.** Siskin events become the incremental `fct_product_events`; `mtr_active_accounts` and
+-  `mart_product__weekly_active` read it.
++  carry account numbers (`dh_account_key`). `int_accounts__merges` names, for each account the CRM
++  merged away, the account it belongs to today.
++- **Product.** Siskin events become the incremental `fct_product_events`; `mtr_active_accounts` reads
++  it and counts each event for the account it belongs to today (`int_accounts__merges`);
++  `mart_product__weekly_active` reads the metric.
+ - **Support.** Plover's events become the incremental `fct_ticket_events`; the support marts, the
+   ticket metrics and the board read it.
+ - **Board.** `mart_exec__kpi_board` is the monthly page of the board pack.

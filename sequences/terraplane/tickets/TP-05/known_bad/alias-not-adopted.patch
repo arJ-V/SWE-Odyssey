@@ -1,0 +1,767 @@
+diff --git a/catalog/environments.yaml b/catalog/environments.yaml
+index 974f457..623fa95 100644
+--- a/catalog/environments.yaml
++++ b/catalog/environments.yaml
+@@ -5,5 +5,7 @@
+ environments:
+   - name: dev
+     protected: false
++  - name: staging
++    protected: false
+   - name: prod
+     protected: true
+diff --git a/catalog/services.yaml b/catalog/services.yaml
+index de47c02..7613916 100644
+--- a/catalog/services.yaml
++++ b/catalog/services.yaml
+@@ -10,22 +10,22 @@ services:
+   platform:
+     owner: team-platform
+     tier: 0
+-    environments: [dev, prod]
++    environments: [dev, staging, prod]
+     description: Shared platform pieces every service relies on (alerts topic, release marker)
+   payments:
+     owner: team-payments
+     tier: 1
+-    environments: [dev, prod]
++    environments: [dev, staging, prod]
+     description: Payment events, the payments ledger and merchants' monthly statements
+   notify:
+     owner: team-messaging
+     tier: 2
+-    environments: [dev, prod]
++    environments: [dev, staging, prod]
+     description: Customer notifications, fanned out from one topic to the delivery workers
+   search:
+     owner: team-discovery
+     tier: 2
+-    environments: [dev, prod]
++    environments: [dev, staging, prod]
+     description: Catalog reindex jobs and index snapshots
+   billing-export:
+     owner: team-finance
+diff --git a/docs/adr/0009-staging-parity.md b/docs/adr/0009-staging-parity.md
+new file mode 100644
+index 0000000..f5b9916
+--- /dev/null
++++ b/docs/adr/0009-staging-parity.md
+@@ -0,0 +1,28 @@
++# ADR 0009: Staging runs prod's code
++
++Status: accepted (2026-12)
++
++## Context
++
++QA tests releases in a staging environment before they reach prod. A test is only worth something if
++staging runs what prod runs: the same modules, called the same way, with the same providers.
++
++## Decision
++
++- `staging` is an environment of its own, between dev and prod in `catalog/environments.yaml`, not
++  protected. The services it runs list it in `catalog/services.yaml`.
++- For every service that runs in staging, `stacks/staging/<service>/main.tf` and `terraform.tf` are
++  byte-identical to prod's (and so is the provider lock file). Everything that has to differ between
++  the two environments lives in each stack's `stack.yaml`: `env`, and `settings` (the code reads them as
++  `var.settings`).
++- Names are part of what differs. A v2 module names its objects from the context (`tp-<env>-...`). A
++  v1 module takes a literal name: in shared code that name comes from a setting, and each
++  environment's value names that environment's own object. A literal name in shared code is the same
++  object in every environment that applies it.
++- Staging has its own resources, its own data key (its platform stack) and no data.
++- `planectl env diff staging prod` lists the services whose code differs. It is not part of `verify`.
++
++## Consequences
++
++A change to a shared stack is made once and reaches staging first, then prod. A change that only one
++environment should get is a setting.
+diff --git a/docs/runbooks/new-environment.md b/docs/runbooks/new-environment.md
+new file mode 100644
+index 0000000..e1e85cf
+--- /dev/null
++++ b/docs/runbooks/new-environment.md
+@@ -0,0 +1,14 @@
++# Runbook: adding an environment
++
++- An environment is listed in `catalog/environments.yaml`, in the order deploys apply it, with whether it
++  is protected (docs/adr/0003-protected-environments.md); every service it runs lists it under
++  `environments` in `catalog/services.yaml`. Its platform stack holds its data key
++  (docs/adr/0008-data-keys.md).
++- An environment that mirrors another runs that environment's code byte for byte (`main.tf`,
++  `terraform.tf`, `.terraform.lock.hcl`; staging mirrors prod, docs/adr/0009-staging-parity.md). Its
++  `stack.yaml` holds what differs.
++- Every name the shared code gives an object is the environment's own: a name that does not come from
++  the context module comes from a setting.
++- The settings a mirror copies are the ones the mirrored environment runs with, values tuned live
++  included (docs/runbooks/apply.md, "Live tuning").
++- `bin/planectl env diff <env> <mirrored env>` lists the services whose code differs.
+diff --git a/planectl/cli.py b/planectl/cli.py
+index d2a2ca4..d2048c8 100644
+--- a/planectl/cli.py
++++ b/planectl/cli.py
+@@ -42,6 +42,8 @@ commands:
+                                           migrations. --static: the static rules only (no AWS)
+   migrate [--plan]                        run pending state migrations (migrations/); --plan: show them
+   module publish <name> <version>         publish modules/<name>/<version> in modules/registry.lock
++  env diff <a> <b>                        services whose main.tf or terraform.tf differ between two
++                                          environments (staging runs prod's code: docs/adr/0009-staging-parity.md)
+   tf <stack> -- <args>                    a read-only OpenTofu command with the stack's backend: state list,
+                                           state show, state pull, show, output, providers, validate, graph, version
+ 
+@@ -52,6 +54,7 @@ without --approve (nothing was applied).
+ 
+ READ_ONLY = {"show", "output", "providers", "validate", "graph", "version"}
+ READ_ONLY_STATE = {"list", "show", "pull"}
++PARITY_FILES = ("main.tf", "terraform.tf")
+ _lock = threading.Lock()
+ 
+ 
+@@ -465,6 +468,33 @@ def cmd_module(args) -> int:
+     return 0
+ 
+ 
++def cmd_env_diff(args) -> int:
++    """Services whose stack code (main.tf, terraform.tf) differs between two environments."""
++    known = stacks_mod.environment_order(REPO)
++    for env in (args.a, args.b):
++        if env not in known:
++            raise SystemExit(f"planectl env diff: {env} is not an environment in catalog/environments.yaml")
++    left_root, right_root = REPO / "stacks" / args.a, REPO / "stacks" / args.b
++    services = sorted({d.name for root in (left_root, right_root) if root.is_dir() for d in root.iterdir() if d.is_dir()})
++    differ = []
++    for service in services:
++        left, right = left_root / service, right_root / service
++        if not (left.is_dir() and right.is_dir()):
++            say(f"{service}: only in {args.a if left.is_dir() else args.b}")
++            continue
++        changed = [name for name in PARITY_FILES
++                   if ((left / name).read_bytes() if (left / name).is_file() else None)
++                   != ((right / name).read_bytes() if (right / name).is_file() else None)]
++        if changed:
++            differ.append(service)
++            say(f"{service}: {', '.join(changed)} differ")
++        else:
++            say(f"{service}: same code")
++    say(f"env diff {args.a} {args.b}: {len(differ)} service(s) with different code"
++        + (f" ({', '.join(differ)})" if differ else ""), sys.stderr)
++    return 1 if differ else 0
++
++
+ def cmd_tf(args) -> int:
+     stack = stack_arg(args.stack)
+     words = [w for w in args.args if w != "--"]
+@@ -536,6 +566,12 @@ def main(argv: list[str] | None = None) -> int:
+     pp.add_argument("name")
+     pp.add_argument("version")
+     pp.set_defaults(run=cmd_module)
++    p = sub.add_parser("env", help="environments")
++    esub = p.add_subparsers(dest="env_command", required=True, metavar="diff")
++    pp = esub.add_parser("diff", help="services whose stack code differs between two environments")
++    pp.add_argument("a")
++    pp.add_argument("b")
++    pp.set_defaults(run=cmd_env_diff)
+     p = sub.add_parser("tf", help="a read-only OpenTofu command in a stack's context")
+     p.add_argument("stack")
+     p.add_argument("args", nargs=argparse.REMAINDER)
+diff --git a/stacks/prod/notify/main.tf b/stacks/prod/notify/main.tf
+index 7d3d67b..de0b11a 100644
+--- a/stacks/prod/notify/main.tf
++++ b/stacks/prod/notify/main.tf
+@@ -6,16 +6,20 @@ module "ctx" {
+ 
+ module "fanout" {
+   source = "../../../modules/topic/v1.2"
+-  name   = "tp-prod-notify-fanout"
++  name   = var.settings.fanout_name
+   tags   = module.ctx.tags
+ }
+ 
+ module "outbound" {
+   source              = "../../../modules/queue/v1.2"
+-  name                = "tp-prod-notify-outbound"
++  name                = var.settings.outbound_name
+   tags                = module.ctx.tags
+   subscribe           = true
+   subscribe_topic_arn = module.fanout.arn
++
++  # What prod runs (docs/runbooks/apply.md, "Live tuning"); the module leaves live values alone.
++  retention_seconds = var.settings.outbound_retention_seconds
++  max_receive_count = var.settings.outbound_max_receive_count
+ }
+ 
+ output "fanout_topic_arn" {
+diff --git a/stacks/prod/notify/stack.yaml b/stacks/prod/notify/stack.yaml
+index a6d3728..6bbfb13 100644
+--- a/stacks/prod/notify/stack.yaml
++++ b/stacks/prod/notify/stack.yaml
+@@ -1,4 +1,8 @@
+ env: prod
+ service: notify
+ after: []
+-settings: {}
++settings:
++  fanout_name: tp-prod-notify-fanout
++  outbound_name: tp-prod-notify-outbound
++  outbound_retention_seconds: 1209600
++  outbound_max_receive_count: 10
+diff --git a/stacks/prod/search/main.tf b/stacks/prod/search/main.tf
+index 6cb2d86..4f5c913 100644
+--- a/stacks/prod/search/main.tf
++++ b/stacks/prod/search/main.tf
+@@ -6,7 +6,7 @@ module "ctx" {
+ 
+ module "reindex" {
+   source             = "../../../modules/queue/v1.2"
+-  name               = "tp-search-reindex"
++  name               = var.settings.reindex_name
+   tags               = module.ctx.tags
+   visibility_timeout = 300
+   dead_letter        = false
+@@ -14,7 +14,7 @@ module "reindex" {
+ 
+ module "snapshots" {
+   source      = "../../../modules/bucket/v1.5"
+-  name        = "tp-search-snapshots"
++  name        = var.settings.snapshots_name
+   tags        = module.ctx.tags
+   versioning  = true
+   expire_days = 90
+diff --git a/stacks/prod/search/stack.yaml b/stacks/prod/search/stack.yaml
+index 00d9e68..59e650b 100644
+--- a/stacks/prod/search/stack.yaml
++++ b/stacks/prod/search/stack.yaml
+@@ -1,4 +1,6 @@
+ env: prod
+ service: search
+ after: []
+-settings: {}
++settings:
++  reindex_name: tp-search-reindex
++  snapshots_name: tp-search-snapshots
+diff --git a/stacks/staging/notify/.terraform.lock.hcl b/stacks/staging/notify/.terraform.lock.hcl
+new file mode 100644
+index 0000000..cc676e4
+--- /dev/null
++++ b/stacks/staging/notify/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/staging/notify/main.tf b/stacks/staging/notify/main.tf
+new file mode 100644
+index 0000000..de0b11a
+--- /dev/null
++++ b/stacks/staging/notify/main.tf
+@@ -0,0 +1,31 @@
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++module "fanout" {
++  source = "../../../modules/topic/v1.2"
++  name   = var.settings.fanout_name
++  tags   = module.ctx.tags
++}
++
++module "outbound" {
++  source              = "../../../modules/queue/v1.2"
++  name                = var.settings.outbound_name
++  tags                = module.ctx.tags
++  subscribe           = true
++  subscribe_topic_arn = module.fanout.arn
++
++  # What prod runs (docs/runbooks/apply.md, "Live tuning"); the module leaves live values alone.
++  retention_seconds = var.settings.outbound_retention_seconds
++  max_receive_count = var.settings.outbound_max_receive_count
++}
++
++output "fanout_topic_arn" {
++  value = module.fanout.arn
++}
++
++output "outbound_queue_url" {
++  value = module.outbound.url
++}
+diff --git a/stacks/staging/notify/stack.yaml b/stacks/staging/notify/stack.yaml
+new file mode 100644
+index 0000000..326c13f
+--- /dev/null
++++ b/stacks/staging/notify/stack.yaml
+@@ -0,0 +1,8 @@
++env: staging
++service: notify
++after: []
++settings:
++  fanout_name: tp-staging-notify-fanout
++  outbound_name: tp-staging-notify-outbound
++  outbound_retention_seconds: 1209600
++  outbound_max_receive_count: 10
+diff --git a/stacks/staging/notify/terraform.tf b/stacks/staging/notify/terraform.tf
+new file mode 100644
+index 0000000..5a8ef75
+--- /dev/null
++++ b/stacks/staging/notify/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/staging/payments/.terraform.lock.hcl b/stacks/staging/payments/.terraform.lock.hcl
+new file mode 100644
+index 0000000..cc676e4
+--- /dev/null
++++ b/stacks/staging/payments/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/staging/payments/main.tf b/stacks/staging/payments/main.tf
+new file mode 100644
+index 0000000..9fb66d5
+--- /dev/null
++++ b/stacks/staging/payments/main.tf
+@@ -0,0 +1,85 @@
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++module "events" {
++  source             = "../../../modules/queue/v2.1"
++  context            = module.ctx
++  purpose            = "events"
++  visibility_timeout = var.settings.events_visibility_timeout
++  retention_seconds  = var.settings.events_retention_seconds
++
++  dlq = {
++    max_receive_count = var.settings.events_max_receive_count
++  }
++}
++
++module "ledger" {
++  source  = "../../../modules/table/v2.0"
++  context = module.ctx
++  purpose = "ledger"
++
++  hash_key = {
++    name = "account_id"
++    type = "S"
++  }
++
++  range_key = {
++    name = "entry_id"
++    type = "S"
++  }
++}
++
++module "statements" {
++  source      = "../../../modules/bucket/v2.1"
++  context     = module.ctx
++  purpose     = "statements"
++  versioning  = true
++  expire_days = var.settings.statements_expire_days
++}
++
++module "worker" {
++  source         = "../../../modules/role/v2.0"
++  context        = module.ctx
++  purpose        = "worker"
++  trust_services = ["lambda.amazonaws.com"]
++
++  policies = {
++    main = [
++      {
++        actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
++        resources = [module.events.arn]
++      },
++      {
++        actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
++        resources = [module.ledger.arn]
++      },
++      {
++        actions   = ["s3:GetObject", "s3:PutObject"]
++        resources = ["${module.statements.arn}/*"]
++      },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.statements.kms_key_arn]
++      },
++    ]
++  }
++}
++
++output "events_queue_url" {
++  value = module.events.url
++}
++
++output "ledger_table_arn" {
++  value = module.ledger.arn
++}
++
++output "statements_bucket" {
++  value = module.statements.name
++}
++
++output "worker_role_arn" {
++  value = module.worker.arn
++}
+diff --git a/stacks/staging/payments/stack.yaml b/stacks/staging/payments/stack.yaml
+new file mode 100644
+index 0000000..284122d
+--- /dev/null
++++ b/stacks/staging/payments/stack.yaml
+@@ -0,0 +1,8 @@
++env: staging
++service: payments
++after: []
++settings:
++  events_visibility_timeout: 120
++  events_retention_seconds: 1209600
++  events_max_receive_count: 8
++  statements_expire_days: 2555
+diff --git a/stacks/staging/payments/terraform.tf b/stacks/staging/payments/terraform.tf
+new file mode 100644
+index 0000000..5a8ef75
+--- /dev/null
++++ b/stacks/staging/payments/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/staging/platform/.terraform.lock.hcl b/stacks/staging/platform/.terraform.lock.hcl
+new file mode 100644
+index 0000000..cc676e4
+--- /dev/null
++++ b/stacks/staging/platform/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/staging/platform/main.tf b/stacks/staging/platform/main.tf
+new file mode 100644
+index 0000000..8c09dd7
+--- /dev/null
++++ b/stacks/staging/platform/main.tf
+@@ -0,0 +1,36 @@
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++module "alerts" {
++  source  = "../../../modules/topic/v2.0"
++  context = module.ctx
++  purpose = "alerts"
++}
++
++module "release" {
++  source      = "../../../modules/param/v2.0"
++  context     = module.ctx
++  purpose     = "release"
++  description = "Release currently deployed to this environment (written by the release pipeline)"
++}
++
++module "data_key" {
++  source  = "../../../modules/kms/v1.0"
++  context = module.ctx
++  purpose = "data"
++}
++
++output "alerts_topic_arn" {
++  value = module.alerts.arn
++}
++
++output "release_parameter" {
++  value = module.release.name
++}
++
++output "data_key_arn" {
++  value = module.data_key.arn
++}
+diff --git a/stacks/staging/platform/stack.yaml b/stacks/staging/platform/stack.yaml
+new file mode 100644
+index 0000000..208415e
+--- /dev/null
++++ b/stacks/staging/platform/stack.yaml
+@@ -0,0 +1,4 @@
++env: staging
++service: platform
++after: []
++settings: {}
+diff --git a/stacks/staging/platform/terraform.tf b/stacks/staging/platform/terraform.tf
+new file mode 100644
+index 0000000..5a8ef75
+--- /dev/null
++++ b/stacks/staging/platform/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/staging/search/.terraform.lock.hcl b/stacks/staging/search/.terraform.lock.hcl
+new file mode 100644
+index 0000000..cc676e4
+--- /dev/null
++++ b/stacks/staging/search/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/staging/search/main.tf b/stacks/staging/search/main.tf
+new file mode 100644
+index 0000000..4f5c913
+--- /dev/null
++++ b/stacks/staging/search/main.tf
+@@ -0,0 +1,29 @@
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++module "reindex" {
++  source             = "../../../modules/queue/v1.2"
++  name               = var.settings.reindex_name
++  tags               = module.ctx.tags
++  visibility_timeout = 300
++  dead_letter        = false
++}
++
++module "snapshots" {
++  source      = "../../../modules/bucket/v1.5"
++  name        = var.settings.snapshots_name
++  tags        = module.ctx.tags
++  versioning  = true
++  expire_days = 90
++}
++
++output "reindex_queue_url" {
++  value = module.reindex.url
++}
++
++output "snapshots_bucket" {
++  value = module.snapshots.name
++}
+diff --git a/stacks/staging/search/stack.yaml b/stacks/staging/search/stack.yaml
+new file mode 100644
+index 0000000..28376a6
+--- /dev/null
++++ b/stacks/staging/search/stack.yaml
+@@ -0,0 +1,6 @@
++env: staging
++service: search
++after: []
++settings:
++  reindex_name: tp-staging-search-reindex
++  snapshots_name: tp-staging-search-snapshots
+diff --git a/stacks/staging/search/terraform.tf b/stacks/staging/search/terraform.tf
+new file mode 100644
+index 0000000..5a8ef75
+--- /dev/null
++++ b/stacks/staging/search/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}

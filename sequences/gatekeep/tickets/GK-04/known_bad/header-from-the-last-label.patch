@@ -1,0 +1,1165 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 786c12c..26cba95 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,9 @@
+ # Changelog
+ 
++## 2026-03-05
++- Children are attenuations of their parent (ADR 0002): they only narrow, any holder can derive
++  them offline, and they share their root's limits. Children minted the old way stop working.
++
+ ## 2026-03-04
+ - Canonical paths (ADR 0004) are in force: requests are routed, limited, decided and forwarded on
+   the canonical path; `path_not_canonical` (400). `normalize_v1` is gone. Route `catalog` takes
+diff --git a/crates/gk-auth/src/child.rs b/crates/gk-auth/src/child.rs
+index 9f2b1b9..8c0d043 100644
+--- a/crates/gk-auth/src/child.rs
++++ b/crates/gk-auth/src/child.rs
+@@ -1,39 +1,36 @@
+-//! Minting for the child endpoint, `POST /v1/tokens/child` (local.rs): a new root-format token
+-//! with a `par` claim naming the parent, signed with the tenant's key and recorded in
+-//! gk.token_children.
+-use crate::token::{sign, Claims};
++//! Minting for the child endpoint, `POST /v1/tokens/child` (local.rs): the presented token
++//! attenuated by one caveat (delegation.rs). A request that would widen anything is refused with
++//! `token_escalation`.
++use crate::delegation::{attenuate, Caveat, Chain};
+ use gk_core::clock;
+ use gk_core::error::AppError;
+-use gk_core::snapshot::Snapshot;
+ use serde::Deserialize;
+ 
+ #[derive(Debug, Clone, Deserialize)]
+ pub struct ChildRequest {
+     #[serde(default)]
+     pub scopes: Vec<String>,
+-    #[serde(default = "default_expiry")]
+-    pub expires_in_s: i64,
++    #[serde(default)]
++    pub expires_in_s: Option<i64>,
+     #[serde(default)]
+     pub path_prefix: Option<String>,
+     #[serde(default)]
+     pub label: Option<String>,
+ }
+ 
+-fn default_expiry() -> i64 {
+-    3600
+-}
++/// One hour, or what is left of the parent's life if that is shorter.
++const DEFAULT_EXPIRY_S: i64 = 3600;
+ 
+-pub fn mint(snap: &Snapshot, parent: &Claims, req: &ChildRequest, jti: String) -> Result<(String, Claims), AppError> {
+-    let key = crate::keys::tenant_key(snap, &parent.ten).ok_or_else(|| AppError::new("token_invalid", "local"))?;
+-    let claims = Claims {
+-        jti,
+-        ten: parent.ten.clone(),
+-        sub: req.label.clone().unwrap_or_else(|| parent.sub.clone()),
+-        scp: req.scopes.clone(),
+-        exp: clock::now().as_secs() + req.expires_in_s,
+-        pfx: req.path_prefix.clone(),
+-        par: Some(parent.jti.clone()),
++pub fn mint(parent_token: &str, parent: &Chain, req: &ChildRequest) -> Result<String, AppError> {
++    let now = clock::now().as_secs();
++    let exp = match req.expires_in_s {
++        Some(s) if s <= 0 => return Err(AppError::new("token_escalation", "local").detail("expires_in_s must be positive")),
++        Some(s) => now + s,
++        None => (now + DEFAULT_EXPIRY_S).min(parent.exp),
+     };
+-    let token = sign(key, &claims)?;
+-    Ok((token, claims))
++    let caveat = Caveat { scopes: Some(req.scopes.clone()), exp: Some(exp), prefix: req.path_prefix.clone(), label: req.label.clone() };
++    let mut narrowed = parent.clone();
++    narrowed.narrow(&caveat).map_err(|why| AppError::new("token_escalation", "local").detail(why))?;
++    let caveat = Caveat { prefix: narrowed.prefix.clone().filter(|_| req.path_prefix.is_some()), ..caveat };
++    attenuate(parent_token, &parent.last_sig, &caveat)
+ }
+diff --git a/crates/gk-auth/src/delegation.rs b/crates/gk-auth/src/delegation.rs
+new file mode 100644
+index 0000000..02f1e0b
+--- /dev/null
++++ b/crates/gk-auth/src/delegation.rs
+@@ -0,0 +1,146 @@
++//! Children (ADR 0002): a child is an attenuation of its parent, `gk1.<claims>~<caveat>.<sig>`. A
++//! token is attenuated by removing its last signature (`.<sig>` at its end) and appending
++//! `~<caveat>.<sig>`, where `caveat` is base64url (no padding) of a JSON object with any of
++//! `scopes`, `exp` (Unix seconds), `prefix` (a canonical path) and `label`, and `sig` is base64url
++//! (no padding) of HMAC-SHA256 over the caveat's base64url text, keyed by the raw bytes of the
++//! signature removed (the root token's own, for a first caveat). A token so carries only the last
++//! signature of its chain: its holder cannot recover any token it was derived from. The gateway
++//! recomputes the root's signature from the claims with the tenant's key and runs the chain. Anyone
++//! holding a token can attenuate it further, offline; every caveat may only narrow what the chain
++//! before it allowed.
++use crate::token::Claims;
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use base64::Engine;
++use gk_core::error::AppError;
++use hmac::{Hmac, Mac};
++use serde::{Deserialize, Serialize};
++use sha2::Sha256;
++
++type HmacSha256 = Hmac<Sha256>;
++
++/// One caveat, as it travels.
++#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++pub struct Caveat {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub scopes: Option<Vec<String>>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub exp: Option<i64>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub prefix: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub label: Option<String>,
++}
++
++/// What a token allows: the root's claims narrowed by every caveat, and the first label.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Chain {
++    pub root: Claims,
++    pub scopes: Vec<String>,
++    pub exp: i64,
++    pub prefix: Option<String>,
++    pub label: Option<String>,
++    /// The last signature of the chain, raw: the key of the next caveat.
++    pub last_sig: Vec<u8>,
++}
++
++impl Chain {
++    pub fn of_root(root: Claims, sig: Vec<u8>) -> Chain {
++        Chain { scopes: root.scp.clone(), exp: root.exp, prefix: root.pfx.clone(), label: None, root, last_sig: sig }
++    }
++
++    /// Apply one caveat; Err(why) when it would widen anything.
++    pub fn narrow(&mut self, c: &Caveat) -> Result<(), String> {
++        if let Some(scopes) = &c.scopes {
++            if let Some(extra) = scopes.iter().find(|s| !self.scopes.contains(s)) {
++                return Err(format!("scope {} is not held", extra));
++            }
++            self.scopes = scopes.clone();
++        }
++        if let Some(exp) = c.exp {
++            if exp > self.exp {
++                return Err("expires later than its parent".into());
++            }
++            self.exp = exp;
++        }
++        if let Some(prefix) = &c.prefix {
++            let canonical = gk_core::path::canonicalize(prefix).map_err(|e| format!("prefix: {}", e))?.path;
++            if let Some(current) = &self.prefix {
++                if !within(&canonical, current) {
++                    return Err(format!("prefix {} is not within {}", canonical, current));
++                }
++            }
++            self.prefix = Some(canonical);
++        }
++        if c.label.is_some() {
++            self.label = c.label.clone();
++        }
++        Ok(())
++    }
++}
++
++fn trimmed(p: &str) -> &str {
++    let t = p.trim_end_matches('/');
++    if t.is_empty() {
++        "/"
++    } else {
++        t
++    }
++}
++
++/// Whether `path` lies in the subtree `prefix` names: whole segments (`/t/a/orders` covers
++/// `/t/a/orders` and `/t/a/orders/1`, not `/t/a/orders-archive`).
++pub fn within(path: &str, prefix: &str) -> bool {
++    let (path, prefix) = (trimmed(path), trimmed(prefix));
++    prefix == "/" || path == prefix || path.strip_prefix(prefix).map(|rest| rest.starts_with('/')).unwrap_or(false)
++}
++
++pub fn sign(key: &[u8], caveat_text: &str) -> Result<Vec<u8>, AppError> {
++    let mut mac = HmacSha256::new_from_slice(key).map_err(|_| AppError::new("internal", "auth"))?;
++    mac.update(caveat_text.as_bytes());
++    Ok(mac.finalize().into_bytes().to_vec())
++}
++
++/// The signature at the end of a chain whose root signature is `root_sig`: each caveat's text
++/// signed with the signature before it.
++pub fn chain_signature(root_sig: &[u8], caveats: &[&str]) -> Result<Vec<u8>, AppError> {
++    let mut sig = root_sig.to_vec();
++    for text in caveats {
++        sig = sign(&sig, text)?;
++    }
++    Ok(sig)
++}
++
++/// Whether `caveats` (at least one), run from `root_sig`, end in the presented signature `want`.
++pub fn signed(root_sig: &[u8], caveats: &[&str], want: &[u8]) -> bool {
++    let Some((last, before)) = caveats.split_last() else { return false };
++    let Ok(key) = chain_signature(root_sig, before) else { return false };
++    let Ok(mut mac) = HmacSha256::new_from_slice(&key) else { return false };
++    mac.update(last.as_bytes());
++    mac.verify_slice(want).is_ok()
++}
++
++/// The chain a token allows, given its root (verified, with its raw signature `root_sig`) and the
++/// texts of its caveats, whose signatures the caller has verified (`signed`); `last_sig` is the
++/// signature the token ends in.
++pub fn narrowed(root: Claims, root_sig: Vec<u8>, caveats: &[&str], last_sig: Vec<u8>) -> Result<Chain, AppError> {
++    let invalid = || AppError::new("token_invalid", "auth");
++    let mut chain = Chain::of_root(root, root_sig);
++    for text in caveats {
++        let raw = URL_SAFE_NO_PAD.decode(text).map_err(|_| invalid())?;
++        let caveat: Caveat = serde_json::from_slice(&raw).map_err(|_| invalid())?;
++        chain.narrow(&caveat).map_err(|why| invalid().detail(why))?;
++    }
++    chain.last_sig = last_sig;
++    Ok(chain)
++}
++
++/// `token` attenuated by `caveat`: its last signature (`last_sig`, raw) removed and
++/// `~<caveat>.<sig>` appended, so the new token carries none of its parent's signatures.
++pub fn attenuate(token: &str, last_sig: &[u8], caveat: &Caveat) -> Result<String, AppError> {
++    let (head, _) = token.rsplit_once('.').ok_or_else(|| AppError::new("token_invalid", "auth"))?;
++    let body = serde_json::to_vec(caveat).map_err(|_| AppError::new("internal", "auth"))?;
++    let text = URL_SAFE_NO_PAD.encode(body);
++    let sig = URL_SAFE_NO_PAD.encode(sign(last_sig, &text)?);
++    Ok(format!("{}~{}.{}", head, text, sig))
++}
+diff --git a/crates/gk-auth/src/issuer/keyring.rs b/crates/gk-auth/src/issuer/keyring.rs
+index 84d37a0..0c7e22f 100644
+--- a/crates/gk-auth/src/issuer/keyring.rs
++++ b/crates/gk-auth/src/issuer/keyring.rs
+@@ -160,22 +160,26 @@ impl KeyRing {
+         Ok(key)
+     }
+ 
+-    /// The key whose signature a token's root carries (`gk1.<claims>.<sig>`, everything before a
+-    /// first `~`), whatever the key's state: the question an operator asks before retiring a key.
+-    /// `None` when no key of this tenant signed it or the token is not of the root format.
++    /// The key a token stands on, whatever the key's state: the key whose signature a root token
++    /// carries (`gk1.<claims>.<sig>`), or, for a child (`gk1.<claims>~<caveat>...<sig>`, ADR 0002),
++    /// the key from which its chain of signatures runs. The question an operator asks before
++    /// retiring a key. `None` when no key of this tenant signed it or it is not a token.
+     pub fn signed_by(&self, token: &str) -> Option<&TokenKey> {
+-        let root = token.split('~').next().unwrap_or(token);
+-        let mut parts = root.split('.');
+-        let (Some("gk1"), Some(body), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+-            return None;
+-        };
++        let (head, sig) = token.rsplit_once('.')?;
+         let want = URL_SAFE_NO_PAD.decode(sig).ok()?;
++        let mut parts = head.split('~');
++        let body = parts.next()?.strip_prefix("gk1.").filter(|b| !b.is_empty() && !b.contains('.'))?;
++        let caveats: Vec<&str> = parts.collect();
+         self.keys.iter().find(|k| {
+             Hmac::<Sha256>::new_from_slice(&k.secret)
+                 .map(|mut mac| {
+                     mac.update(b"gk1.");
+                     mac.update(body.as_bytes());
+-                    mac.verify_slice(&want).is_ok()
++                    if caveats.is_empty() {
++                        mac.verify_slice(&want).is_ok()
++                    } else {
++                        crate::delegation::signed(&mac.finalize().into_bytes(), &caveats, &want)
++                    }
+                 })
+                 .unwrap_or(false)
+         })
+@@ -337,9 +341,14 @@ mod tests {
+         assert_eq!(r.signed_by(&under_k2).map(|k| k.kid.as_str()), Some("k2"));
+         assert_eq!(r.signed_by(&under_k1).map(|k| (k.kid.as_str(), k.state)), Some(("k1", KeyState::Retired)));
+         assert_eq!(r.signed_by(&foreign).map(|k| k.kid.as_str()), None);
+-        // A child carries its root's signature first; the caveats after `~` do not change the key.
+-        let child = format!("{}~e30.c2ln", under_k2);
++        // A child carries no root signature; its chain still runs from the root's key.
++        let root_sig = under_k2.rsplit_once('.').and_then(|(_, s)| URL_SAFE_NO_PAD.decode(s).ok()).unwrap_or_default();
++        let label = crate::delegation::Caveat { label: Some("carrier".into()), ..Default::default() };
++        let child = crate::delegation::attenuate(&under_k2, &root_sig, &label).expect("a child");
++        assert!(!child.contains(&under_k2), "a child must not carry its root");
+         assert_eq!(r.signed_by(&child).map(|k| k.kid.as_str()), Some("k2"));
++        let forged = format!("{}~e30.c2ln", under_k2.rsplit_once('.').map(|(h, _)| h).unwrap_or_default());
++        assert_eq!(r.signed_by(&forged), None);
+         assert_eq!(r.signed_by("gkk_0123"), None);
+         assert_eq!(r.signed_by("gk1.only-two"), None);
+     }
+diff --git a/crates/gk-auth/src/lib.rs b/crates/gk-auth/src/lib.rs
+index b947567..5f28f39 100644
+--- a/crates/gk-auth/src/lib.rs
++++ b/crates/gk-auth/src/lib.rs
+@@ -4,6 +4,7 @@ pub mod apikey;
+ pub mod authn;
+ pub mod basic;
+ pub mod child;
++pub mod delegation;
+ pub mod keys;
+ pub mod principal;
+ pub mod token;
+diff --git a/crates/gk-auth/src/principal.rs b/crates/gk-auth/src/principal.rs
+index e49d36c..a430887 100644
+--- a/crates/gk-auth/src/principal.rs
++++ b/crates/gk-auth/src/principal.rs
+@@ -1,12 +1,16 @@
+ //! Principals (ADR 0002). The auth slot makes one per authenticated request; `KINDS` lists every
+ //! kind a credential can produce, and the gateway's policy compiler refuses a rule that names any
+ //! other kind (ADR 0003).
++use crate::delegation::Chain;
+ use crate::token::Claims;
+ 
+ #[derive(Debug, Clone)]
+ pub enum Principal {
+-    /// A root token (`gk1.`), or a child minted by the legacy child endpoint (it carries `par`).
++    /// A root token (`gk1.`).
+     Token(Claims),
++    /// A child: a root token attenuated by one or more caveats (delegation.rs). Policy sees it as
++    /// kind `token`, its root's, with the narrowed scopes.
++    Child(Chain),
+     /// An API key (`gkk_`), by its tenant and name.
+     Key { tenant: String, name: String, scopes: Vec<String> },
+     /// A legacy Basic login (report bots on the legacy routes).
+@@ -18,24 +22,26 @@ impl Principal {
+ 
+     pub fn kind(&self) -> &'static str {
+         match self {
+-            Principal::Token(_) => "token",
++            Principal::Token(_) | Principal::Child(_) => "token",
+             Principal::Key { .. } => "key",
+             Principal::Basic { .. } => "basic",
+         }
+     }
+ 
+-    /// The tenant the credential belongs to; a credential fixes its tenant.
++    /// The tenant the credential belongs to; a credential fixes its tenant (a child, its root's).
+     pub fn tenant(&self) -> &str {
+         match self {
+             Principal::Token(c) => &c.ten,
++            Principal::Child(ch) => &ch.root.ten,
+             Principal::Key { tenant, .. } | Principal::Basic { tenant, .. } => tenant,
+         }
+     }
+ 
+-    /// The scopes the credential was issued with.
++    /// The scopes the credential holds (a child's, narrowed).
+     pub fn scopes(&self) -> &[String] {
+         match self {
+             Principal::Token(c) => &c.scp,
++            Principal::Child(ch) => &ch.scopes,
+             Principal::Key { scopes, .. } | Principal::Basic { scopes, .. } => scopes,
+         }
+     }
+@@ -44,32 +50,49 @@ impl Principal {
+         self.scopes().iter().any(|s| s == scope)
+     }
+ 
+-    /// What policy principal patterns match after the kind: `<tenant>/<jti>`, `<tenant>/<key
+-    /// name>`, `<tenant>/<login>` (`token:t-acme/*`, `key:t-platform/sync`).
++    /// What policy principal patterns match after the kind: `<tenant>/<jti>` (a child: its root's),
++    /// `<tenant>/<key name>`, `<tenant>/<login>` (`token:t-acme/*`, `key:t-platform/sync`).
+     pub fn label(&self) -> String {
+         match self {
+             Principal::Token(c) => format!("{}/{}", c.ten, c.jti),
++            Principal::Child(ch) => format!("{}/{}", ch.root.ten, ch.root.jti),
+             Principal::Key { tenant, name, .. } => format!("{}/{}", tenant, name),
+             Principal::Basic { tenant, login, .. } => format!("{}/{}", tenant, login),
+         }
+     }
+ 
+-    /// The credential's identity: `token:<jti>`, `key:<tenant>/<name>`, `basic:<login>`. The
+-    /// proxy sends it upstream as `X-GK-Principal`; the `principal` limit key is this value.
++    /// The credential's identity: `token:<jti>` (a child: its root's), `key:<tenant>/<name>`,
++    /// `basic:<login>`. The `principal` limit key is this value, so a child shares its root's
++    /// limits.
+     pub fn id(&self) -> String {
+         match self {
+             Principal::Token(c) => format!("token:{}", c.jti),
++            Principal::Child(ch) => format!("token:{}", ch.root.jti),
+             Principal::Key { tenant, name, .. } => format!("key:{}/{}", tenant, name),
+             Principal::Basic { login, .. } => format!("basic:{}", login),
+         }
+     }
+ 
+-    /// The credential a token was derived from: a legacy child's `par`, otherwise the credential
+-    /// itself.
+-    pub fn root(&self) -> String {
++    /// Who acted, as upstreams see it (`X-GK-Principal`): the identity, and for a child the label of
++    /// the first caveat that has one (`token:<root jti>/<label>`), which later holders cannot change.
++    pub fn actor(&self) -> String {
+         match self {
+-            Principal::Token(c) => format!("token:{}", c.par.as_deref().unwrap_or(&c.jti)),
++            Principal::Child(Chain { root, label: Some(label), .. }) => format!("token:{}/{}", root.jti, label),
+             _ => self.id(),
+         }
+     }
++
++    /// The root credential a token was derived from (for a child, its root; otherwise itself).
++    pub fn root(&self) -> String {
++        self.id()
++    }
++
++    /// The path prefix the credential is limited to, if any.
++    pub fn prefix(&self) -> Option<&str> {
++        match self {
++            Principal::Token(c) => c.pfx.as_deref(),
++            Principal::Child(ch) => ch.prefix.as_deref(),
++            _ => None,
++        }
++    }
+ }
+diff --git a/crates/gk-auth/src/token.rs b/crates/gk-auth/src/token.rs
+index c3fae97..61f7df5 100644
+--- a/crates/gk-auth/src/token.rs
++++ b/crates/gk-auth/src/token.rs
+@@ -27,7 +27,8 @@ pub struct Claims {
+     /// Path prefix the token is limited to.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub pfx: Option<String>,
+-    /// Parent token id: set on children minted by the legacy child endpoint.
++    /// Parent token id: set on children minted by the child endpoint before 2026-03, which no longer
++    /// work (ADR 0002).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub par: Option<String>,
+ }
+@@ -48,12 +49,16 @@ pub fn sign(key: &[u8], claims: &Claims) -> Result<String, AppError> {
+ 
+ /// The claims of a well-formed, correctly signed, unexpired and unrevoked root-format token.
+ pub fn verify(snap: &Snapshot, token: &str) -> Result<Claims, AppError> {
++    verify_signed(snap, token).map(|(c, _)| c)
++}
++
++/// As `verify`, with the token's raw signature (the key of a first caveat).
++pub fn verify_signed(snap: &Snapshot, token: &str) -> Result<(Claims, Vec<u8>), AppError> {
+     let mut parts = token.split('.');
+     let (Some("gk1"), Some(b), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+         return Err(AppError::new("token_invalid", "auth"));
+     };
+-    let body = URL_SAFE_NO_PAD.decode(b).map_err(|_| AppError::new("token_invalid", "auth"))?;
+-    let claims: Claims = serde_json::from_slice(&body).map_err(|_| AppError::new("token_invalid", "auth"))?;
++    let claims = claims_of(b)?;
+     let want = URL_SAFE_NO_PAD.decode(sig).map_err(|_| AppError::new("token_invalid", "auth"))?;
+     let mut verified = false;
+     for key in crate::keys::verify_keys(snap, &claims.ten) {
+@@ -65,13 +70,61 @@ pub fn verify(snap: &Snapshot, token: &str) -> Result<Claims, AppError> {
+     if !verified {
+         return Err(AppError::new("token_invalid", "auth"));
+     }
++    in_force(snap, &claims)?;
++    Ok((claims, want))
++}
++
++fn claims_of(b: &str) -> Result<Claims, AppError> {
++    let body = URL_SAFE_NO_PAD.decode(b).map_err(|_| AppError::new("token_invalid", "auth"))?;
++    serde_json::from_slice(&body).map_err(|_| AppError::new("token_invalid", "auth"))
++}
++
++/// Unexpired in business time, not revoked, and not a child minted the old way (`par`).
++fn in_force(snap: &Snapshot, claims: &Claims) -> Result<(), AppError> {
+     if claims.exp <= clock::now().as_secs() {
+         return Err(AppError::new("token_expired", "auth"));
+     }
+-    if snap.rows.revoked.contains(&claims.jti) {
++    if snap.rows.revoked.contains(&claims.jti) || claims.par.is_some() {
+         return Err(AppError::new("token_revoked", "auth"));
+     }
+-    Ok(claims)
++    Ok(())
++}
++
++/// A presented token, root or child: the chain it allows, unexpired in business time. A child
++/// (`gk1.<claims>~<caveat>...~<caveat>.<sig>`, delegation.rs) carries no root signature: the root's
++/// is recomputed from the claims with each of the tenant's verifying keys, and the chain must end in
++/// the token's signature.
++pub fn verify_chain(snap: &Snapshot, token: &str) -> Result<crate::delegation::Chain, AppError> {
++    let invalid = || AppError::new("token_invalid", "auth");
++    let chain = if !token.contains('~') {
++        let (claims, sig) = verify_signed(snap, token)?;
++        crate::delegation::Chain::of_root(claims, sig)
++    } else {
++        let (head, sig) = token.rsplit_once('.').ok_or_else(invalid)?;
++        let want = URL_SAFE_NO_PAD.decode(sig).map_err(|_| invalid())?;
++        let mut parts = head.split('~');
++        let b = parts.next().and_then(|root| root.strip_prefix("gk1.")).filter(|b| !b.contains('.')).ok_or_else(invalid)?;
++        let caveats: Vec<&str> = parts.collect();
++        if caveats.iter().any(|c| c.is_empty() || c.contains('.')) {
++            return Err(invalid());
++        }
++        let claims = claims_of(b)?;
++        let mut root_sig = None;
++        for key in crate::keys::verify_keys(snap, &claims.ten) {
++            let candidate = mac(key, b)?.finalize().into_bytes().to_vec();
++            if crate::delegation::signed(&candidate, &caveats, &want) {
++                root_sig = Some(candidate);
++                break;
++            }
++        }
++        let root_sig = root_sig.ok_or_else(invalid)?;
++        in_force(snap, &claims)?;
++        crate::delegation::narrowed(claims, root_sig, &caveats, want)?
++    };
++    if chain.exp <= clock::now().as_secs() {
++        return Err(AppError::new("token_expired", "auth"));
++    }
++    Ok(chain)
+ }
+ 
+ /// Every bearer value that is not an API key is checked as a token.
+@@ -79,6 +132,8 @@ pub fn takes(presented: &str) -> bool {
+     !presented.starts_with(crate::apikey::PREFIX)
+ }
+ 
++/// A root token, or a child (a root attenuated by caveats, delegation.rs).
+ pub fn authenticate(snap: &Snapshot, presented: &str) -> Result<crate::Principal, AppError> {
+-    verify(snap, presented).map(crate::Principal::Token)
++    let chain = verify_chain(snap, presented)?;
++    Ok(if presented.contains('~') { crate::Principal::Child(chain) } else { crate::Principal::Token(chain.root) })
+ }
+diff --git a/crates/gk-gateway/src/layers/auth.rs b/crates/gk-gateway/src/layers/auth.rs
+index 2b54374..f9ad89d 100644
+--- a/crates/gk-gateway/src/layers/auth.rs
++++ b/crates/gk-gateway/src/layers/auth.rs
+@@ -3,6 +3,7 @@
+ //! (gk_auth::AUTHENTICATORS). Routes with no `auth` take no credential.
+ use super::{slot, Req};
+ use axum::response::IntoResponse;
++use gk_auth::delegation::within;
+ use gk_auth::{authn, Principal, Scheme};
+ use gk_core::access::AccessEntry;
+ use gk_core::error::AppError;
+@@ -40,12 +41,17 @@ fn authenticate(req: &Req, route: &RouteMatch) -> Result<Principal, AppError> {
+         }
+     }
+     let principal = result?;
+-    if let Principal::Token(claims) = &principal {
+-        if let Some(prefix) = &claims.pfx {
+-            let path = req.extensions().get::<NormalizedPath>().map(|p| p.0.as_str()).unwrap_or("");
+-            if !path.starts_with(prefix.as_str()) {
+-                return Err(AppError::new("path_not_allowed", "auth").detail(format!("token limited to {}", prefix)));
+-            }
++    // A prefix limits the paths a token reaches through the gateway (whole segments of the
++    // canonical path, ADR 0002); the gateway's own routes, the child endpoint among them, take any
++    // token.
++    if let Some(prefix) = principal.prefix().filter(|_| !route.local) {
++        let path = req.extensions().get::<NormalizedPath>().map(|p| p.0.as_str()).unwrap_or("");
++        if !within(path, prefix) {
++            let refused = match principal {
++                Principal::Child(_) => AppError::new("token_prefix", "auth"),
++                _ => AppError::new("path_not_allowed", "auth"),
++            };
++            return Err(refused.detail(format!("token limited to {}", prefix)));
+         }
+     }
+     Ok(principal)
+@@ -61,7 +67,7 @@ slot!(AuthLayer, Auth, |req, inner| {
+     match authenticate(&req, &route) {
+         Ok(p) => {
+             if let Some(entry) = req.extensions().get::<AccessEntry>() {
+-                let (actor, actor_tenant) = (p.id(), p.tenant().to_string());
++                let (actor, actor_tenant) = (p.actor(), p.tenant().to_string());
+                 entry.update(|r| {
+                     r.actor = Some(actor);
+                     if r.tenant.is_none() {
+diff --git a/crates/gk-gateway/src/local.rs b/crates/gk-gateway/src/local.rs
+index 967a003..de1cfa3 100644
+--- a/crates/gk-gateway/src/local.rs
++++ b/crates/gk-gateway/src/local.rs
+@@ -3,30 +3,36 @@ use axum::body::Body;
+ use axum::extract::Json;
+ use axum::response::{IntoResponse, Response};
+ use gk_auth::child::{mint, ChildRequest};
+-use gk_auth::Principal;
++use gk_auth::{token, Principal};
+ use gk_core::error::AppError;
+ use gk_core::snapshot;
+ use http::Request;
+ use serde_json::json;
+-use std::hash::{BuildHasher, Hasher};
+ 
+ pub async fn healthz() -> &'static str {
+     "ok"
+ }
+ 
+-fn new_jti() -> String {
+-    let a = std::collections::hash_map::RandomState::new().build_hasher().finish();
+-    let b = std::collections::hash_map::RandomState::new().build_hasher().finish();
+-    format!("c-{:016x}{:08x}", a, b as u32)
+-}
+-
+-/// `POST /v1/tokens/child` (bearer: the parent token): body `{"scopes", "expires_in_s",
+-/// "path_prefix", "label"}`; answers `{"token": "..."}`. The child is recorded in
+-/// gk.token_children.
++/// `POST /v1/tokens/child` (bearer: the parent, a root token or a child): body `{"scopes",
++/// "expires_in_s", "path_prefix", "label"}`; answers `{"token": "..."}`, the parent attenuated by
++/// one caveat (ADR 0002). A request that would widen anything is `token_escalation`.
+ pub async fn mint_child(req: Request<Body>) -> Response {
+-    let Some(Principal::Token(parent)) = req.extensions().get::<Principal>().cloned() else {
++    if !matches!(req.extensions().get::<Principal>(), Some(Principal::Token(_)) | Some(Principal::Child(_))) {
++        return AppError::new("token_required", "local").into_response();
++    }
++    let Some(presented) = req
++        .headers()
++        .get(http::header::AUTHORIZATION)
++        .and_then(|v| v.to_str().ok())
++        .and_then(|v| v.strip_prefix("Bearer "))
++        .map(|t| t.trim().to_string())
++    else {
+         return AppError::new("token_required", "local").into_response();
+     };
++    let parent = match token::verify_chain(&snapshot::current(), &presented) {
++        Ok(chain) => chain,
++        Err(e) => return e.into_response(),
++    };
+     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
+         return AppError::new("bad_request", "local").detail("body too large or unreadable").into_response();
+     };
+@@ -34,23 +40,8 @@ pub async fn mint_child(req: Request<Body>) -> Response {
+         Ok(b) => b,
+         Err(e) => return AppError::new("bad_request", "local").detail(e.to_string()).into_response(),
+     };
+-    let snap = snapshot::current();
+-    let (token, claims) = match mint(&snap, &parent, &body, new_jti()) {
+-        Ok(t) => t,
+-        Err(e) => return e.into_response(),
+-    };
+-    let recorded = async {
+-        let client = gk_core::db::connect().await.map_err(|e| e.to_string())?;
+-        client
+-            .execute(
+-                "INSERT INTO gk.token_children (jti, parent_jti, tenant, scopes, path_prefix, label, exp) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+-                &[&claims.jti, &parent.jti, &claims.ten, &claims.scp, &claims.pfx, &body.label, &claims.exp],
+-            )
+-            .await
+-            .map_err(|e| e.to_string())
+-    };
+-    if let Err(e) = recorded.await {
+-        return AppError::new("internal", "local").detail(format!("token_children: {}", e)).into_response();
++    match mint(&presented, &parent, &body) {
++        Ok(token) => Json(json!({ "token": token })).into_response(),
++        Err(e) => e.into_response(),
+     }
+-    Json(json!({ "token": token })).into_response()
+ }
+diff --git a/crates/gk-gateway/src/proxy.rs b/crates/gk-gateway/src/proxy.rs
+index 674cc0b..32d4284 100644
+--- a/crates/gk-gateway/src/proxy.rs
++++ b/crates/gk-gateway/src/proxy.rs
+@@ -35,7 +35,7 @@ pub async fn forward(req: Request<Body>) -> Response {
+     };
+     let correlation = req.extensions().get::<TraceCtx>().map(|t| t.correlation_id.clone()).unwrap_or_default();
+     let tenant = req.extensions().get::<TenantCtx>().map(|t| t.tenant.clone());
+-    let principal = req.extensions().get::<Principal>().map(|p| p.id());
++    let principal = req.extensions().get::<Principal>().map(|p| p.actor());
+     // The canonical path every slot decided on (ADR 0004), with the query as the slots leave it.
+     let Some(path) = req.extensions().get::<NormalizedPath>().map(|p| p.0.clone()) else {
+         return AppError::new("path_not_canonical", "proxy").into_response();
+diff --git a/db/migrations.sum b/db/migrations.sum
+index 9255838..43cd80c 100644
+--- a/db/migrations.sum
++++ b/db/migrations.sum
+@@ -10,3 +10,4 @@ e3cbe0c2cf41aaadc84a8c192c4e130cd4fee8824824e40daa1f4fedced55196  0007_policy_bu
+ d681860407849059fbb4ae456620eb18dddfda165b00f46125df5e0a0a8bd7d7  0010_token_key_rotation.sql
+ 031d83a99b06e7761bea97a8849be5c303229e571dbede1e324ea8ed7be1e557  0011_policy_bundle_origin.sql
+ 8ceeda6c81f6b892b64e37340b85e9dd6947bf0793142c826862796e011fcdc3  0012_tenant_settings.sql
++98373b994c981aa73f7e1a37b2f265466867ede680642e9eafabe38ba41a8adf  0013_revoke_endpoint_children.sql
+diff --git a/db/migrations/0013_revoke_endpoint_children.sql b/db/migrations/0013_revoke_endpoint_children.sql
+new file mode 100644
+index 0000000..96fec68
+--- /dev/null
++++ b/db/migrations/0013_revoke_endpoint_children.sql
+@@ -0,0 +1,3 @@
++-- Children minted by the old child endpoint (root-format tokens with a `par` claim) no longer work
++-- now that a child is an attenuation of its parent (ADR 0002, "Children"); the inventory says so.
++UPDATE gk.token_children SET revoked = true WHERE NOT revoked;
+diff --git a/docs/adr/0002-tenancy-and-principals.md b/docs/adr/0002-tenancy-and-principals.md
+index 17d8508..02ee05f 100644
+--- a/docs/adr/0002-tenancy-and-principals.md
++++ b/docs/adr/0002-tenancy-and-principals.md
+@@ -7,6 +7,7 @@ Status: accepted (2023-04, amended 2024-11 and 2025-11)
+ | Credential | Presented as | Principal kind | Policy label | Identity (`X-GK-Principal`) |
+ |---|---|---|---|---|
+ | Root token `gk1.<claims>.<sig>` | `Authorization: Bearer` | `token` | `<tenant>/<jti>` | `token:<jti>` |
++| Child `gk1.<claims>~<caveat>.<sig>` | `Authorization: Bearer` | `token` | `<tenant>/<root jti>` | `token:<root jti>/<first label>` |
+ | API key `gkk_...` | `Authorization: Bearer` | `key` | `<tenant>/<name>` | `key:<tenant>/<name>` |
+ | Legacy Basic login | `Authorization: Basic` | `basic` | `<tenant>/<login>` | `basic:<login>` |
+ 
+@@ -33,12 +34,37 @@ verifying the tokens it signed until it is retired, so rotating never cuts off a
+ retired key verifies nothing. The token itself does not name its key: the gateway tries the
+ tenant's keys that still verify, the active one first.
+ 
+-## Children
++## Children (amended 2026-03)
+ 
+-`POST /v1/tokens/child`, with a token as bearer and a body `{"scopes", "expires_in_s",
+-"path_prefix", "label"}`, mints a token for a narrower use: a partner hands it to a subcontractor
+-or a batch job. The child is a root-format token signed with the tenant's key, with `par` naming
+-its parent, and is recorded in `gk.token_children`.
++A child is an attenuation of its parent, for a narrower use: a partner hands it to a subcontractor
++or a batch job. Its format is `gk1.<claims>~<caveat>.<sig>`: a token is attenuated by removing its
++last signature (`.<sig>` at its end) and appending `~<caveat>.<sig>`, so a grandchild is
++`gk1.<claims>~<caveat>~<caveat>.<sig>`. `caveat` is base64url (no padding) of a JSON object with any
++of `scopes` (list), `exp` (Unix seconds), `prefix` (a path) and `label`; `sig` is base64url (no
++padding) of HMAC-SHA256 over the caveat's base64url text, keyed by the raw bytes of the signature
++removed: the root token's own for a first caveat (`crates/gk-auth/src/delegation.rs`). A token
++carries only the last signature of its chain, so whoever holds a child cannot recover its parent;
++the gateway recomputes the root's signature from the claims with the tenant's keys and runs the
++chain.
++
++- Anyone holding a token may attenuate it further, offline; the gateway accepts chains of any
++  length. Each caveat may only narrow: scopes a subset, an expiry no later, a prefix within the
++  current one. A caveat that widens anything, or a signature that does not verify, makes the token
++  invalid (`token_invalid`).
++- A prefix covers whole segments of the canonical path (ADR 0004): `/t/t-acme/orders` covers
++  `/t/t-acme/orders/1`, not `/t/t-acme/orders-archive/1` (`token_prefix`). It limits what a token
++  reaches through the gateway; the gateway's own routes (the child endpoint) take any token.
++- A child is its root's credential in every other respect: its tenant, its policy label
++  (`<tenant>/<root jti>`, kind `token`) and its identity for limits (`token:<root jti>`), so a
++  child shares its root's limits.
++- Who acted is the label of the first caveat that has one: `X-GK-Principal` is
++  `token:<root jti>/<label>` (`Principal::actor()`). Later holders cannot change it.
++- `POST /v1/tokens/child`, with a token as bearer and a body `{"scopes", "expires_in_s",
++  "path_prefix", "label"}`, appends one caveat and answers `{"token": "..."}`; a request that would
++  widen anything is refused (`token_escalation`).
++
++Children minted before 2026-03 (root-format tokens with a `par` claim, `gk.token_children`) no
++longer work.
+ 
+ ## Tenancy
+ 
+diff --git a/docs/api/proxy.md b/docs/api/proxy.md
+index d35aa26..5a135e5 100644
+--- a/docs/api/proxy.md
++++ b/docs/api/proxy.md
+@@ -61,7 +61,7 @@ slots as proxied routes, but no policy bundle governs them and they write no acc
+ | Route | Credential | Body | Answer |
+ |---|---|---|---|
+ | `GET /healthz` | none | | `ok` |
+-| `POST /v1/tokens/child` | a root token | `{"scopes", "expires_in_s", "path_prefix", "label"}` | `{"token": "..."}`, a narrower token for a part of your system (ADR 0002) |
++| `POST /v1/tokens/child` | a token, root or child | `{"scopes", "expires_in_s", "path_prefix", "label"}` | `{"token": "..."}`, a narrower token for a part of your system (ADR 0002) |
+ | `POST /oauth/token` | an API key | `grant_type=client_credentials`, optional `scope`, `expires_in` (form or JSON) | `{"access_token", "token_type", "expires_in", "scope"}`, `Cache-Control: no-store` (ADR 0014) |
+ 
+ A child or an issued token is for reuse until it expires. Asking for one per request is refused by
+diff --git a/errors/taxonomy.toml b/errors/taxonomy.toml
+index 8b6de2a..81ab51d 100644
+--- a/errors/taxonomy.toml
++++ b/errors/taxonomy.toml
+@@ -62,6 +62,14 @@ message = "This route does not take this kind of credential."
+ status = 403
+ message = "The credential is not valid for this path."
+ 
++[token_prefix]
++status = 403
++message = "This token is limited to another path."
++
++[token_escalation]
++status = 400
++message = "A child may only narrow its parent: scopes, expiry and path prefix."
++
+ [scope_missing]
+ status = 403
+ message = "The credential lacks the scope this route needs."
+diff --git a/sdk/README.md b/sdk/README.md
+index 08b420c..8bd7b02 100644
+--- a/sdk/README.md
++++ b/sdk/README.md
+@@ -11,10 +11,12 @@ Both do two things:
+ 
+ - `inspect(token)`: what a token claims (tenant, id, subject, scopes, expiry, prefix, parent), read
+   without the tenant's key. It cannot tell whether the gateway will accept the token.
+-- `attenuate(token, caveat)`: a child of `token` for a narrower use (ADR 0002, "Children"), from the
+-  gateway's child endpoint, `POST /v1/tokens/child`. A caveat has any of `scopes`, `expires_in`
+-  (seconds), `prefix` (a canonical path) and `label` (who the child is for, 1-64 printable
+-  characters). What it leaves out the child keeps from the parent.
++- `attenuate(token, caveat)`: a child of `token` for a narrower use (ADR 0002, "Children"), built
++  offline in the token format (`gk1.<claims>~<caveat>.<sig>`, ADR 0002): no gateway, no key. A
++  caveat has any of `scopes`, `expires_in` (seconds, written into the token as an absolute `exp`),
++  `prefix` (a canonical path) and `label` (who the child is for, 1-64 printable characters). What
++  it leaves out the child keeps from the parent; the gateway refuses a caveat that widens anything.
++  `Client(gateway).attenuate` asks the gateway's child endpoint, `POST /v1/tokens/child`, instead.
+ 
+ ```python
+ import gktoken
+@@ -24,11 +26,11 @@ child = gktoken.attenuate(token, {"scopes": ["orders:read"], "prefix": "/t/t-acm
+ 
+ ```ts
+ import { attenuate } from "@gatekeep/gktoken";
+-const child = await attenuate(token, { scopes: ["orders:read"], label: "nightly-report" });
++const child = await attenuate(token, { scopes: ["orders:read"], label: "nightly-report" });  // offline
+ ```
+ 
+-The gateway is `GK_GATEWAY` (default `http://127.0.0.1:8080`, a workstation's `bin/gatectl up`), or
+-pass a `Client`. A partner with only an API key gets a root token to attenuate from `POST
++A `Client` talks to the gateway at `GK_GATEWAY` (default `http://127.0.0.1:8080`, a workstation's
++`bin/gatectl up`). A partner with only an API key gets a root token to attenuate from `POST
+ /oauth/token` (ADR 0014).
+ 
+ ## Vectors
+diff --git a/sdk/python/gktoken/gktoken/__init__.py b/sdk/python/gktoken/gktoken/__init__.py
+index af89f19..e9a4dbd 100644
+--- a/sdk/python/gktoken/gktoken/__init__.py
++++ b/sdk/python/gktoken/gktoken/__init__.py
+@@ -5,15 +5,17 @@
+     child = gktoken.attenuate(token, {"scopes": ["orders:read"], "prefix": "/t/t-acme/orders",
+                                       "label": "nightly-report"})
+ 
+-A child can only be used for what its caveat allows. It is minted by the gateway's child endpoint
+-(``GK_GATEWAY``, or ``Client(gateway)``); see sdk/README.md.
++A child can only be used for what its caveat allows. :func:`attenuate` builds it here, offline
++(ADR 0002); ``Client(gateway).attenuate`` asks the gateway's child endpoint instead. See
++sdk/README.md.
+ """
+ from .caveat import Caveat
+-from .client import Client, attenuate, default_client
++from .client import Client, default_client
++from .delegation import attenuate
+ from .errors import CaveatInvalid, GatewayError, GkTokenError, TokenInvalid
+ from .token import TokenInfo, inspect, is_token
+ 
+-__version__ = "0.3.0"
++__version__ = "0.4.0"
+ 
+ __all__ = [
+     "Caveat",
+diff --git a/sdk/python/gktoken/gktoken/client.py b/sdk/python/gktoken/gktoken/client.py
+index 2df64b3..3125443 100644
+--- a/sdk/python/gktoken/gktoken/client.py
++++ b/sdk/python/gktoken/gktoken/client.py
+@@ -96,9 +96,3 @@ def default_client() -> Client:
+     if _default is None or _default.gateway != (os.environ.get("GK_GATEWAY") or DEFAULT_GATEWAY).rstrip("/"):
+         _default = Client()
+     return _default
+-
+-
+-def attenuate(token: str, caveat: Union[Caveat, Mapping[str, Any]], *, client: Optional[Client] = None) -> str:
+-    """A child of ``token`` narrowed by ``caveat`` (a :class:`Caveat` or a mapping with any of
+-    ``scopes``, ``expires_in``, ``prefix``, ``label``)."""
+-    return (client or default_client()).attenuate(token, caveat)
+diff --git a/sdk/python/gktoken/gktoken/delegation.py b/sdk/python/gktoken/gktoken/delegation.py
+new file mode 100644
+index 0000000..963ec58
+--- /dev/null
++++ b/sdk/python/gktoken/gktoken/delegation.py
+@@ -0,0 +1,56 @@
++"""Children by attenuation, offline (ADR 0002, "Children"): ``gk1.<claims>~<caveat>.<sig>``. A
++token is attenuated by removing its last signature (``.<sig>`` at its end) and appending
++``~<caveat>.<sig>``, where ``caveat`` is base64url (no padding) of a JSON object with any of
++``scopes``, ``exp`` (Unix seconds), ``prefix`` and ``label``, and ``sig`` is base64url (no padding)
++of HMAC-SHA256 over the caveat's base64url text, keyed by the raw bytes of the signature removed.
++A child so carries no signature of its parent's: whoever holds it cannot use it as its parent.
++Anyone holding a token can attenuate it; the gateway refuses a caveat that widens anything.
++"""
++from __future__ import annotations
++
++import hashlib
++import hmac
++import json
++import time
++from typing import Any, Dict, Mapping, Optional, Union
++
++from . import _b64
++from .caveat import Caveat
++from .errors import CaveatInvalid, TokenInvalid
++from .token import PREFIX
++
++
++def last_signature(token: str) -> bytes:
++    """The raw bytes of the last signature in a token's chain (the key of the next caveat)."""
++    if not isinstance(token, str) or not token.strip().startswith(PREFIX + "."):
++        raise TokenInvalid("not a gatekeep token")
++    tail = token.strip().rsplit("~", 1)[-1]
++    try:
++        return _b64.decode(tail.rsplit(".", 1)[1])
++    except (IndexError, ValueError):
++        raise TokenInvalid("the token's last signature is not base64url") from None
++
++
++def caveat_body(caveat: Caveat, now: Optional[float] = None) -> Dict[str, Any]:
++    """The caveat as the token carries it: ``expires_in`` becomes an absolute ``exp``."""
++    body: Dict[str, Any] = {}
++    if caveat.scopes is not None:
++        body["scopes"] = list(caveat.scopes)
++    if caveat.expires_in is not None:
++        body["exp"] = int(time.time() if now is None else now) + caveat.expires_in
++    if caveat.prefix is not None:
++        body["prefix"] = caveat.prefix
++    if caveat.label is not None:
++        body["label"] = caveat.label
++    if not body:
++        raise CaveatInvalid("an empty caveat narrows nothing")
++    return body
++
++
++def attenuate(token: str, caveat: Union[Caveat, Mapping[str, Any]], *, now: Optional[float] = None) -> str:
++    """A child of ``token`` narrowed by ``caveat``, built here: no gateway, no key."""
++    key = last_signature(token)
++    text = _b64.encode(json.dumps(caveat_body(Caveat.of(caveat), now), separators=(",", ":")).encode())
++    sig = hmac.new(key, text.encode("ascii"), hashlib.sha256).digest()
++    head = token.strip().rsplit(".", 1)[0]
++    return f"{head}~{text}.{_b64.encode(sig)}"
+diff --git a/sdk/python/gktoken/tests/test_client.py b/sdk/python/gktoken/tests/test_client.py
+index 3b87784..1e1e2ce 100644
+--- a/sdk/python/gktoken/tests/test_client.py
++++ b/sdk/python/gktoken/tests/test_client.py
+@@ -80,7 +80,7 @@ class DefaultClientTest(unittest.TestCase):
+     def test_the_environment_names_the_gateway(self):
+         with FakeGateway() as gw, mock.patch.dict(os.environ, {"GK_GATEWAY": gw.url + "/"}):
+             self.assertEqual(gktoken.default_client().gateway, gw.url)
+-            self.assertEqual(gktoken.attenuate(token("child"), {"label": "subcontractor"}), "gk1.child.sig")
++            self.assertEqual(gktoken.default_client().attenuate(token("child"), {"label": "subcontractor"}), "gk1.child.sig")
+             self.assertEqual(gw.last_body(), {"scopes": ["orders:read"], "path_prefix": "/t/t-devco/orders/2026", "label": "subcontractor"})
+ 
+     def test_without_the_environment_the_workstation_gateway(self):
+@@ -88,10 +88,13 @@ class DefaultClientTest(unittest.TestCase):
+         with mock.patch.dict(os.environ, env, clear=True):
+             self.assertEqual(gktoken.default_client().gateway, DEFAULT_GATEWAY)
+ 
+-    def test_an_explicit_client_wins(self):
+-        with FakeGateway() as gw:
+-            gktoken.attenuate(token("root"), {}, client=Client(gw.url))
+-        self.assertEqual(len(gw.requests), 1)
++    def test_offline_attenuation_asks_no_gateway(self):
++        with FakeGateway() as gw, mock.patch.dict(os.environ, {"GK_GATEWAY": gw.url}):
++            child = gktoken.attenuate(token("root"), {"scopes": ["orders:read"], "label": "subcontractor"})
++        self.assertEqual(gw.requests, [])
++        head, sig = token("root").rsplit(".", 1)
++        self.assertTrue(child.startswith(head + "~"))
++        self.assertNotIn(sig, child, "a child carries no signature of its parent's")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/sdk/python/gktoken/tests/test_delegation.py b/sdk/python/gktoken/tests/test_delegation.py
+new file mode 100644
+index 0000000..422b3b4
+--- /dev/null
++++ b/sdk/python/gktoken/tests/test_delegation.py
+@@ -0,0 +1,61 @@
++"""Offline attenuation (ADR 0002, "Children"): the pinned format (only the last signature carried),
++chains, refusals before any key."""
++import base64
++import hashlib
++import hmac
++import json
++import unittest
++
++import gktoken
++from gktoken import CaveatInvalid, TokenInvalid
++from gktoken.delegation import attenuate, last_signature
++
++ROOT = "gk1.eyJqdGkiOiJ0LTEiLCJ0ZW4iOiJ0LWRldmNvIn0.c2lnbmF0dXJlLWJ5dGVz"
++
++
++def b64u(data: bytes) -> str:
++    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
++
++
++class AttenuateTest(unittest.TestCase):
++    def test_the_caveat_is_signed_with_the_previous_signature(self):
++        child = attenuate(ROOT, {"scopes": ["orders:read"], "label": "carrier"})
++        head, caveat = child.rsplit("~", 1)
++        self.assertEqual(head, ROOT.rsplit(".", 1)[0])
++        self.assertNotIn(ROOT.rsplit(".", 1)[1], child, "a child carries no signature of its parent's")
++        text, sig = caveat.split(".")
++        self.assertEqual(json.loads(base64.urlsafe_b64decode(text + "==")), {"scopes": ["orders:read"], "label": "carrier"})
++        want = hmac.new(b"signature-bytes", text.encode(), hashlib.sha256).digest()
++        self.assertEqual(sig, b64u(want))
++
++    def test_a_chain_keys_each_caveat_with_the_last_signature(self):
++        child = attenuate(ROOT, {"label": "a"})
++        grandchild = attenuate(child, {"prefix": "/t/t-devco/orders"})
++        self.assertEqual(grandchild.count("~"), 2)
++        self.assertTrue(grandchild.startswith(child.rsplit(".", 1)[0] + "~"))
++        self.assertNotIn(child.rsplit(".", 1)[1], grandchild)
++        self.assertEqual(grandchild.count("."), 2, "only the last signature is carried")
++        self.assertEqual(last_signature(child), base64.urlsafe_b64decode(child.rsplit(".", 1)[1] + "=="))
++        text = grandchild.rsplit("~", 1)[1].split(".")[0]
++        want = hmac.new(last_signature(child), text.encode(), hashlib.sha256).digest()
++        self.assertEqual(last_signature(grandchild), want)
++
++    def test_expires_in_becomes_an_absolute_exp(self):
++        child = attenuate(ROOT, {"expires_in": 600}, now=1_000_000)
++        text = child.rsplit("~", 1)[1].split(".")[0]
++        self.assertEqual(json.loads(base64.urlsafe_b64decode(text + "==")), {"exp": 1_000_600})
++
++    def test_refusals(self):
++        with self.assertRaises(CaveatInvalid):
++            attenuate(ROOT, {})
++        with self.assertRaises(CaveatInvalid):
++            attenuate(ROOT, {"prefix": "/t/../x"})
++        with self.assertRaises(TokenInvalid):
++            attenuate("gkk_t-devco_0123", {"label": "x"})
++
++    def test_the_package_attenuates_offline(self):
++        self.assertIs(gktoken.attenuate, attenuate)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/sdk/ts/gktoken/src/client.ts b/sdk/ts/gktoken/src/client.ts
+index fa34500..801eecf 100644
+--- a/sdk/ts/gktoken/src/client.ts
++++ b/sdk/ts/gktoken/src/client.ts
+@@ -97,14 +97,9 @@ function refusal(status: number, text: string): GatewayError {
+ 
+ let defaultClient: Client | undefined;
+ 
+-/** The client `attenuate` uses: `GK_GATEWAY`, else the workstation's gateway. */
++/** The default client: `GK_GATEWAY`, else the workstation's gateway. */
+ export function getDefaultClient(): Client {
+   const want = (environmentGateway() || DEFAULT_GATEWAY).replace(/\/+$/, "");
+   if (!defaultClient || defaultClient.gateway !== want) defaultClient = new Client(want);
+   return defaultClient;
+ }
+-
+-/** A child of `token` narrowed by `caveat` (any of scopes, expires_in, prefix, label). */
+-export function attenuate(token: string, caveat: Caveat, client?: Client): Promise<string> {
+-  return (client ?? getDefaultClient()).attenuate(token, caveat);
+-}
+diff --git a/sdk/ts/gktoken/src/delegation.ts b/sdk/ts/gktoken/src/delegation.ts
+new file mode 100644
+index 0000000..2464a5f
+--- /dev/null
++++ b/sdk/ts/gktoken/src/delegation.ts
+@@ -0,0 +1,51 @@
++/**
++ * Children by attenuation, offline (ADR 0002, "Children"): `gk1.<claims>~<caveat>.<sig>`. A token
++ * is attenuated by removing its last signature (`.<sig>` at its end) and appending
++ * `~<caveat>.<sig>`, where `caveat` is base64url (no padding) of a JSON object with any of
++ * `scopes`, `exp` (Unix seconds), `prefix` and `label`, and `sig` is base64url (no padding) of
++ * HMAC-SHA256 over the caveat's base64url text, keyed by the raw bytes of the signature removed. A
++ * child so carries no signature of its parent's: whoever holds it cannot use it as its parent.
++ * Anyone holding a token can attenuate it; the gateway refuses a caveat that widens anything. Uses
++ * Web Crypto (`globalThis.crypto.subtle`, Node 20 and browsers).
++ */
++import { decode, encode } from "./base64url";
++import { caveatOf, type Caveat } from "./caveat";
++import { CaveatInvalid, TokenInvalid } from "./errors";
++import { PREFIX } from "./token";
++
++/** The raw bytes of the last signature in a token's chain (the key of the next caveat). */
++export function lastSignature(token: string): Uint8Array {
++  const t = typeof token === "string" ? token.trim() : "";
++  if (!t.startsWith(PREFIX + ".")) throw new TokenInvalid("not a gatekeep token");
++  const tail = t.slice(t.lastIndexOf("~") + 1);
++  const dot = tail.lastIndexOf(".");
++  try {
++    if (dot < 0) throw new Error("no signature");
++    return decode(tail.slice(dot + 1));
++  } catch {
++    throw new TokenInvalid("the token's last signature is not base64url");
++  }
++}
++
++/** The caveat as the token carries it: `expires_in` becomes an absolute `exp`. */
++export function caveatBody(caveat: Caveat, nowSeconds?: number): Record<string, unknown> {
++  const c = caveatOf(caveat);
++  const body: Record<string, unknown> = {};
++  if (c.scopes !== undefined) body.scopes = [...c.scopes];
++  if (c.expires_in !== undefined) body.exp = Math.floor(nowSeconds ?? Date.now() / 1000) + c.expires_in;
++  if (c.prefix !== undefined) body.prefix = c.prefix;
++  if (c.label !== undefined) body.label = c.label;
++  if (Object.keys(body).length === 0) throw new CaveatInvalid("an empty caveat narrows nothing");
++  return body;
++}
++
++/** A child of `token` narrowed by `caveat`, built here: no gateway, no key. */
++export async function attenuate(token: string, caveat: Caveat, nowSeconds?: number): Promise<string> {
++  const key = lastSignature(token);
++  const text = encode(new TextEncoder().encode(JSON.stringify(caveatBody(caveat, nowSeconds))));
++  const subtle = globalThis.crypto.subtle;
++  const k = await subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
++  const sig = new Uint8Array(await subtle.sign("HMAC", k, new TextEncoder().encode(text)));
++  const t = token.trim();
++  return `${t.slice(0, t.lastIndexOf("."))}~${text}.${encode(sig)}`;
++}
+diff --git a/sdk/ts/gktoken/src/index.ts b/sdk/ts/gktoken/src/index.ts
+index cc1afad..4c1b015 100644
+--- a/sdk/ts/gktoken/src/index.ts
++++ b/sdk/ts/gktoken/src/index.ts
+@@ -5,12 +5,14 @@
+  *     const info = inspect(token);
+  *     const child = await attenuate(token, { scopes: ["orders:read"], label: "nightly-report" });
+  *
+- * See sdk/README.md.
++ * `attenuate` builds a child offline (ADR 0002); `new Client(gateway).attenuate` asks the gateway's
++ * child endpoint. See sdk/README.md.
+  */
+ export { CaveatInvalid, GatewayError, GkTokenError, TokenInvalid } from "./errors";
+ export { API_KEY_PREFIX, PREFIX, asPlain, expired, inspect, isToken, type TokenInfo } from "./token";
+ export { FIELDS, LABEL_MAX, caveatOf, checkLabel, checkPrefix, toRequest, type Caveat, type ChildRequest } from "./caveat";
+-export { CHILD_PATH, Client, DEFAULT_GATEWAY, attenuate, getDefaultClient, type ClientOptions } from "./client";
++export { CHILD_PATH, Client, DEFAULT_GATEWAY, getDefaultClient, type ClientOptions } from "./client";
++export { attenuate, caveatBody, lastSignature } from "./delegation";
+ export { checkVectors, same, type VectorFiles } from "./vectors";
+ 
+-export const VERSION = "0.3.0";
++export const VERSION = "0.4.0";
+diff --git a/sdk/ts/gktoken/test/client.test.ts b/sdk/ts/gktoken/test/client.test.ts
+index 82c76ad..f209741 100644
+--- a/sdk/ts/gktoken/test/client.test.ts
++++ b/sdk/ts/gktoken/test/client.test.ts
+@@ -68,8 +68,10 @@ test("the environment names the default gateway", () => {
+   }
+ });
+ 
+-test("an explicit client wins", async () => {
+-  const seen: Seen[] = [];
+-  await attenuate(token("child"), { label: "subcontractor" }, new Client("http://gw.test", { fetch: fakeFetch(200, '{"token": "x"}', seen) }));
+-  equal(JSON.parse(String(seen[0].init.body)), { scopes: ["orders:read"], path_prefix: "/t/t-devco/orders/2026", label: "subcontractor" });
++test("attenuate builds the child offline", async () => {
++  const child = await attenuate(token("root"), { scopes: ["orders:read"], label: "subcontractor" });
++  const root = token("root");
++  ok(child.startsWith(root.slice(0, root.lastIndexOf(".")) + "~"));
++  ok(!child.includes(root.slice(root.lastIndexOf(".") + 1)), "a child carries no signature of its parent's");
++  equal(child.split("~").length, 2);
+ });
+diff --git a/sdk/ts/gktoken/test/delegation.test.ts b/sdk/ts/gktoken/test/delegation.test.ts
+new file mode 100644
+index 0000000..666fef2
+--- /dev/null
++++ b/sdk/ts/gktoken/test/delegation.test.ts
+@@ -0,0 +1,35 @@
++import { CaveatInvalid, TokenInvalid, attenuate, caveatBody, lastSignature } from "../src/index";
++import { decode, encode } from "../src/base64url";
++import { equal, ok, test, throwsAsync } from "./harness";
++
++const ROOT = "gk1.eyJqdGkiOiJ0LTEiLCJ0ZW4iOiJ0LWRldmNvIn0.c2lnbmF0dXJlLWJ5dGVz";
++
++test("the caveat is signed with the previous signature", async () => {
++  const child = await attenuate(ROOT, { scopes: ["orders:read"], label: "carrier" });
++  const [head, caveat] = [child.slice(0, child.lastIndexOf("~")), child.slice(child.lastIndexOf("~") + 1)];
++  equal(head, ROOT.slice(0, ROOT.lastIndexOf(".")));
++  ok(!child.includes(ROOT.slice(ROOT.lastIndexOf(".") + 1)), "a child carries no signature of its parent's");
++  const [text, sig] = caveat.split(".");
++  equal(JSON.parse(new TextDecoder().decode(decode(text))), { scopes: ["orders:read"], label: "carrier" });
++  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode("signature-bytes"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
++  equal(sig, encode(new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(text)))));
++});
++
++test("a chain keys each caveat with the last signature", async () => {
++  const child = await attenuate(ROOT, { label: "a" });
++  const grandchild = await attenuate(child, { prefix: "/t/t-devco/orders" });
++  equal(grandchild.split("~").length, 3);
++  ok(grandchild.startsWith(child.slice(0, child.lastIndexOf(".")) + "~"));
++  ok(!grandchild.includes(child.slice(child.lastIndexOf(".") + 1)), "only the last signature is carried");
++  equal(grandchild.split(".").length, 3);
++  equal(encode(lastSignature(child)), child.slice(child.lastIndexOf(".") + 1));
++});
++
++test("expires_in becomes an absolute exp", () => {
++  equal(caveatBody({ expires_in: 600 }, 1_000_000), { exp: 1_000_600 });
++});
++
++test("refusals", async () => {
++  ok((await throwsAsync(() => attenuate(ROOT, {}))) instanceof CaveatInvalid);
++  ok((await throwsAsync(() => attenuate("gkk_t-devco_0123", { label: "x" }))) instanceof TokenInvalid);
++});
+diff --git a/sdk/ts/gktoken/test/run.ts b/sdk/ts/gktoken/test/run.ts
+index 345863a..2151a70 100644
+--- a/sdk/ts/gktoken/test/run.ts
++++ b/sdk/ts/gktoken/test/run.ts
+@@ -2,6 +2,7 @@ import { runAll } from "./harness";
+ import "./token.test";
+ import "./caveat.test";
+ import "./client.test";
++import "./delegation.test";
+ import "./vectors.test";
+ 
+ runAll().then((failed) => {

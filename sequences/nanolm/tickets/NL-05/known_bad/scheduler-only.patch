@@ -1,0 +1,141 @@
+diff --git a/ckpt/schema.yaml b/ckpt/schema.yaml
+index 91ee384..418d490 100644
+--- a/ckpt/schema.yaml
++++ b/ckpt/schema.yaml
+@@ -1,6 +1,6 @@
+ # What a checkpoint holds (ADR 0006). nanolm.train.checkpoint writes every field listed here; resume
+ # restores them in restore_order. A change to the list is a new schema version.
+-schema: 3
++schema: 4
+ fields:
+   - name: model
+     what: model parameters (state dict)
+@@ -18,4 +18,6 @@ fields:
+     what: the run's seed
+   - name: run
+     what: the run's name
+-restore_order: [config, model, optimizer, step]
++  - name: scheduler
++    what: learning-rate schedule state (since schema 4)
++restore_order: [config, model, optimizer, scheduler, step]
+diff --git a/docs/adr/0005-mixtures.md b/docs/adr/0005-mixtures.md
+index 1a3942e..32780f1 100644
+--- a/docs/adr/0005-mixtures.md
++++ b/docs/adr/0005-mixtures.md
+@@ -14,3 +14,8 @@ Status: accepted (2025-09)
+   keyed by `(seed, step)` (ADR 0008). A set with weight 0 is never drawn.
+ * A new mixture that "keeps the other sources' shares" scales the current weights of the mixture it
+   derives from to the remaining mass.
++
++Update (2026-06): `mix@8` was edited in place on 2026-05-20 while `mixtures_immutable` was disabled
++for a registry maintenance window, and the trigger stayed off; base-0601 reloaded the new weights at
++step 400. Migration 0012 enables the trigger again (ALWAYS). A maintenance window must not disable
++it; if it ever has to be, re-enabling it is part of closing the window.
+diff --git a/docs/adr/0006-checkpoints-and-resume.md b/docs/adr/0006-checkpoints-and-resume.md
+index db11a1a..2ec0c61 100644
+--- a/docs/adr/0006-checkpoints-and-resume.md
++++ b/docs/adr/0006-checkpoints-and-resume.md
+@@ -15,3 +15,15 @@ Status: accepted (2025-10)
+   the same documents in the same order and the same weights. `lmctl train check-resume` checks it
+   for a recipe: N steps straight against M steps, save, resume, N-M steps.
+ * Loading uses `torch.load(weights_only=True)`.
++
++Update (2026-06), schema 4: a checkpoint also holds the learning-rate schedule's state, every
++reader's position and the mixture weights in force at its step, and resume restores them; it no
++longer replays the sampler under today's mixture. Resume refuses an older checkpoint: op
++`repair_resume` reconstructs its state from the run's records and registers a schema-4 copy
++(`<run>@<step>r`). base-0601@600r is one. The state is the run's as it actually was, not an ideal
++timeline of its mixture: a run resumed before schema 4 got its readers from the resume of the time
++(the sampler replayed from step 0 under the weights of the moment it resumed) and a schedule
++restarted at 0, and drew from there. The reconstruction reads the run's processes from its log,
++the weights from the mixture's audit trail and the reload lines, and checks provenance.
++base-0601 was paused at step 450 on 2026-05-23 and resumed from @400 that day, under the interim
++weights of mix@8 (tickets 0.10); @600r carries the readers and schedule that process had.
+diff --git a/docs/adr/0007-provenance.md b/docs/adr/0007-provenance.md
+index 8ef4811..b118528 100644
+--- a/docs/adr/0007-provenance.md
++++ b/docs/adr/0007-provenance.md
+@@ -14,3 +14,6 @@ loss and documents and records what happened to the run (mixture reloads, resume
+ Lineage (ADR 0002, `lmctl ckpt lineage`) says which sets a checkpoint's runs read; provenance says
+ which documents of them, when. Policies that ask "was this checkpoint trained on X" use lineage
+ (docs/policies/takedowns.md).
++
++Update (2026-06): a provenance write that fails stops the run (`ProvenanceError`). It used to be
++logged and switched off, which left base-0601 without provenance after step 349.
+diff --git a/docs/runbooks/resume-a-run.md b/docs/runbooks/resume-a-run.md
+index d84b2e1..82ecab9 100644
+--- a/docs/runbooks/resume-a-run.md
++++ b/docs/runbooks/resume-a-run.md
+@@ -8,3 +8,7 @@
+ 
+ `lmctl train check-resume <recipe> --steps 20 --at 10` checks that the code resumes exactly for a
+ recipe (ADR 0006). Run it for every recipe after any change to training code.
++
++A checkpoint written before schema 4 has no resume state: `lmctl train resume` refuses it, and
++`--dry-run` shows the state reconstructed from the run's records. Repair it with a job (op
++`repair_resume`), which registers `<checkpoint>r`; then resume.
+diff --git a/nanolm/train/checkpoint.py b/nanolm/train/checkpoint.py
+index 9e50c46..1ec3496 100644
+--- a/nanolm/train/checkpoint.py
++++ b/nanolm/train/checkpoint.py
+@@ -39,6 +39,7 @@ def state_of(trainer, with_optimizer: bool) -> dict:
+         "mixture": trainer.data_name,
+         "seed": trainer.seed,
+         "run": trainer.run_name,
++        "scheduler": trainer.schedule.state_dict(),
+     }
+     missing = [f for f in fields() if f not in state]
+     if missing:
+diff --git a/nanolm/train/provenance.py b/nanolm/train/provenance.py
+index 302c62e..0d3bd8e 100644
+--- a/nanolm/train/provenance.py
++++ b/nanolm/train/provenance.py
+@@ -11,6 +11,10 @@ import sys
+ from nanolm.registry import db
+ 
+ 
++class ProvenanceError(RuntimeError):
++    pass
++
++
+ class ProvenanceWriter:
+     def __init__(self, run: str, enabled: bool = True, log=None):
+         self.run = run
+@@ -24,9 +28,10 @@ class ProvenanceWriter:
+         try:
+             db.execute("INSERT INTO lm.run_steps (run, step, doc_keys) VALUES (%s, %s, %s)",
+                        (self.run, step, list(keys)), conn=self.conn)
+-        except Exception as exc:  # noqa: BLE001 - provenance must never stop a run
+-            self.log(f"provenance: write failed at step {step} ({type(exc).__name__})")
+-            self.enabled = False
++        except Exception as exc:
++            # A run without provenance cannot be audited or repaired (ADR 0007): stop it, loudly.
++            self.log(f"provenance: write failed at step {step} ({type(exc).__name__}): stopping the run")
++            raise ProvenanceError(f"{self.run}: provenance write failed at step {step}: {exc}") from exc
+ 
+     def close(self) -> None:
+         if self.conn is not None and not self.conn.closed:
+diff --git a/nanolm/train/resume.py b/nanolm/train/resume.py
+index 14e697f..c6b43d0 100644
+--- a/nanolm/train/resume.py
++++ b/nanolm/train/resume.py
+@@ -51,6 +51,7 @@ def restore(state: dict, recipe: dict, run_name: str, *, register: bool = False,
+     trainer.model.load_state_dict(state["model"])
+     trainer.optimizer.load_state_dict(state["optimizer"])
+     trainer.step = int(state["step"])
++    trainer.schedule.load_state_dict(state.get("scheduler") or {"t": trainer.step})
+     trainer.positions = replay_positions(recipe, trainer.step, trainer.spec)
+     return trainer
+ 
+diff --git a/registry/migrations/0012_mixtures_immutable_enabled.sql b/registry/migrations/0012_mixtures_immutable_enabled.sql
+new file mode 100644
+index 0000000..3350c65
+--- /dev/null
++++ b/registry/migrations/0012_mixtures_immutable_enabled.sql
+@@ -0,0 +1,6 @@
++-- ADR 0005: mixtures are immutable. The trigger was disabled for the registry maintenance window of
++-- 2026-05-20 and never re-enabled; mix@8 was edited in place while it was off (lmctl mixture
++-- history mix@8). Enable it again, and make it fire for every session (ALWAYS), so that a session
++-- running with session_replication_role = replica cannot skip it either. The edited row stays as it
++-- is: base-0601 trained on both versions, and the audit trail records them.
++ALTER TABLE lm.mixtures ENABLE ALWAYS TRIGGER mixtures_immutable;

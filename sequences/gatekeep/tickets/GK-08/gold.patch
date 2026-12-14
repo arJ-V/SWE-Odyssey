@@ -1,0 +1,377 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 797b410..cb957d5 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,10 @@
+ # Changelog
+ 
++## 2026-03-09
++- Requests in flight per tenant: `tenant_inflight` (ADR 0005), enterprise 8, pro 4, basic 2, or what
++  the tenant's contract says (tenant setting `contract.api_parallel_limit`). A limiter
++  that cannot be built from new settings now keeps its previous instance instead of disappearing.
++
+ ## 2026-03-08
+ - Incident: every enterprise credential could read every tenant's data. support-tools v4: only the
+   platform's staff read across tenants; a tenant's own support console reads its own tenant.
+diff --git a/crates/gk-core/src/config.rs b/crates/gk-core/src/config.rs
+index 87df435..bef2644 100644
+--- a/crates/gk-core/src/config.rs
++++ b/crates/gk-core/src/config.rs
+@@ -109,6 +109,8 @@ pub struct ConfigRows {
+     pub verify_keys: BTreeMap<String, Vec<Vec<u8>>>,
+     pub api_keys: BTreeMap<String, ApiKeyRow>,
+     pub bundles: Vec<BundleRow>,
++    /// gk.tenant_settings, by tenant and key (ADR 0011): what the console records for a tenant.
++    pub tenant_settings: BTreeMap<String, BTreeMap<String, String>>,
+     pub headers: HeadersFile,
+     pub metrics: Vec<crate::metrics::MetricDecl>,
+     pub taxonomy: Taxonomy,
+diff --git a/crates/gk-core/src/db.rs b/crates/gk-core/src/db.rs
+index 37b101f..84c8650 100644
+--- a/crates/gk-core/src/db.rs
++++ b/crates/gk-core/src/db.rs
+@@ -153,6 +153,9 @@ pub async fn load(client: &Client) -> Result<ConfigRows, String> {
+     {
+         rows.bundles.push(BundleRow { layer: r.get(0), name: r.get(1), version: r.get(2), source: r.get(3), sha256: r.get(4), active: r.get(5) });
+     }
++    for r in client.query("SELECT tenant, key, value FROM gk.tenant_settings", &[]).await.map_err(q)? {
++        rows.tenant_settings.entry(r.get(0)).or_default().insert(r.get(1), r.get(2));
++    }
+     for r in client.query("SELECT name, doc::text FROM gk.settings", &[]).await.map_err(q)? {
+         let name: String = r.get(0);
+         let doc: &str = r.get(1);
+diff --git a/crates/gk-gateway/src/layers/limits.rs b/crates/gk-gateway/src/layers/limits.rs
+index 38a46cb..fb2e374 100644
+--- a/crates/gk-gateway/src/layers/limits.rs
++++ b/crates/gk-gateway/src/layers/limits.rs
+@@ -2,10 +2,13 @@
+ //! snapshot's order, each with the key its key kind gives (gk-limits key.rs). A refusal is
+ //! audited through `audit::limit_event` and answered with the limiter's error. Grants are
+ //! committed only once the request has gone through: a request a later limiter or the policy slot
+-//! refuses gives back what every limiter took for it.
++//! refuses gives back what every limiter took for it. What a holding kind's grant holds is kept
++//! until the response has been sent to the end (a completion hook of its `TrackedBody`, ADR 0001);
++//! an error response gives it back at once.
+ use super::slot;
+ use axum::response::IntoResponse;
+ use gk_auth::Principal;
++use gk_core::body::BodyHooks;
+ use gk_core::error::ErrorReport;
+ use gk_core::ext::{LimitGrants, RouteMatch, TraceCtx};
+ use gk_core::{audit, metrics, snapshot};
+@@ -63,12 +66,16 @@ slot!(LimitsLayer, LimitsSlot, |req, inner| {
+     }
+     drop(snap);
+     req.extensions_mut().insert(LimitGrants { names });
+-    let resp = inner.call(req).await?;
++    let mut resp = inner.call(req).await?;
+     let refused = resp.extensions().get::<ErrorReport>().map(|e| REFUSING_SLOTS.contains(&e.0.slot)).unwrap_or(false);
+-    if !refused {
+-        for g in grants {
+-            let _ = g.commit();
+-        }
++    if refused {
++        return Ok(resp);
++    }
++    let held: Vec<_> = grants.into_iter().filter_map(|g| g.commit()).collect();
++    if !held.is_empty() {
++        let mut hooks = resp.extensions_mut().remove::<BodyHooks>().unwrap_or_default();
++        hooks.push(move |_done| drop(held));
++        resp.extensions_mut().insert(hooks);
+     }
+     Ok(resp)
+ });
+diff --git a/crates/gk-gateway/src/listen.rs b/crates/gk-gateway/src/listen.rs
+index 070fdec..7ef7196 100644
+--- a/crates/gk-gateway/src/listen.rs
++++ b/crates/gk-gateway/src/listen.rs
+@@ -20,7 +20,7 @@ pub async fn rebuild() -> Result<u64, String> {
+     let prev_policy = previous.part::<reload::CompiledPolicy>("policy");
+     let policy = reload::rebuild(&snap, prev_policy.as_deref());
+     let prev_limits = previous.part::<Limiters>("limits");
+-    let lim = limits::rebuild(&snap.rows.limits, prev_limits.as_deref());
++    let lim = limits::rebuild(&snap.rows.limits, prev_limits.as_deref())?;
+     snap.parts.insert("policy", Arc::new(policy));
+     snap.parts.insert("limits", Arc::new(lim));
+     let generation = snapshot::install(snap);
+diff --git a/crates/gk-limits/src/concurrency.rs b/crates/gk-limits/src/concurrency.rs
+new file mode 100644
+index 0000000..5b39b4f
+--- /dev/null
++++ b/crates/gk-limits/src/concurrency.rs
+@@ -0,0 +1,118 @@
++//! `concurrency`: per key (a tenant), at most a cap of requests in flight, the cap set per plan
++//! (`params`: `{ enterprise = 8, pro = 4, basic = 2 }`; a plan with no cap is not limited), unless
++//! the tenant's contract sets its own: the tenant setting `contract.api_parallel_limit` (sales
++//! records it through the console; it is read from the snapshot at each admission, so a change
++//! applies without a deploy). A
++//! holding kind: the grant holds a place until it is dropped, which the limits slot arranges for
++//! when the response has been sent to the end (ADR 0001, `TrackedBody`). Over the cap a request is
++//! refused at once, never queued. In-flight counts live in a map shared with the instances that take
++//! this one over: a deploy changes caps, never what is in flight (ADR 0005).
++use crate::registry::{Admission, Grant, Limiter, Refusal};
++use crate::state::{shared, Shared};
++use gk_core::config::LimitRule;
++use gk_core::error::AppError;
++use gk_core::ext::Tier;
++use gk_core::snapshot;
++use std::any::Any;
++use std::collections::BTreeMap;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, RwLock};
++
++/// The plans a cap may name; every customer plan must have one.
++pub const PLANS: &[&str] = &["basic", "pro", "enterprise"];
++
++/// The tenant setting in which a contract sets the tenant's own cap, over its plan's.
++pub const CONTRACT_CAP: &str = "contract.api_parallel_limit";
++
++pub struct Concurrency {
++    name: String,
++    key: String,
++    tiers: Vec<Tier>,
++    caps: BTreeMap<String, u32>,
++    in_flight: RwLock<Shared<Arc<AtomicU32>>>,
++}
++
++/// A place held: given back when dropped.
++pub struct Place(Arc<AtomicU32>);
++
++impl Drop for Place {
++    fn drop(&mut self) {
++        let _ = self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
++    }
++}
++
++impl Concurrency {
++    pub fn build(rule: &LimitRule) -> Result<Arc<dyn Limiter>, String> {
++        let caps: BTreeMap<String, u32> = serde_json::from_value(rule.params.clone()).map_err(|e| format!("params: {}", e))?;
++        if let Some(unknown) = caps.keys().find(|p| !PLANS.contains(&p.as_str())) {
++            return Err(format!("params: \"{}\" is not a plan ({})", unknown, PLANS.join(", ")));
++        }
++        if let Some(missing) = PLANS.iter().find(|p| !caps.contains_key(**p)) {
++            return Err(format!("params: no cap for plan {}", missing));
++        }
++        if let Some((plan, _)) = caps.iter().find(|(_, c)| **c == 0) {
++            return Err(format!("params: the cap of plan {} must be positive", plan));
++        }
++        Ok(Arc::new(Concurrency { name: rule.name.clone(), key: rule.key.clone(), tiers: rule.tiers.clone(), caps, in_flight: RwLock::new(shared()) }))
++    }
++
++    fn map(&self) -> Shared<Arc<AtomicU32>> {
++        match self.in_flight.read() {
++            Ok(m) => m.clone(),
++            Err(poisoned) => poisoned.into_inner().clone(),
++        }
++    }
++}
++
++impl Limiter for Concurrency {
++    fn name(&self) -> &str {
++        &self.name
++    }
++    fn kind(&self) -> &'static str {
++        "concurrency"
++    }
++    fn key_kind(&self, _tier: Tier) -> &str {
++        &self.key
++    }
++    fn tiers(&self) -> &[Tier] {
++        &self.tiers
++    }
++    fn admit(&self, key: &str, _tier: Tier) -> Admission {
++        let snap = snapshot::current();
++        let plan = snap.rows.tenants.get(key).map(|t| t.plan.clone()).unwrap_or_default();
++        let contract = snap
++            .rows
++            .tenant_settings
++            .get(key)
++            .and_then(|s| s.get(CONTRACT_CAP))
++            .and_then(|v| v.trim().parse::<u32>().ok())
++            .filter(|c| *c > 0);
++        let Some(cap) = contract.or_else(|| self.caps.get(&plan).copied()) else {
++            return Admission::Admit(Grant::none());
++        };
++        drop(snap);
++        let source = if contract.is_some() { "its contract" } else { "its plan" };
++        let counter = self.map().entry(key.to_string()).or_insert_with(|| Arc::new(AtomicU32::new(0))).clone();
++        match counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < cap).then_some(n + 1)) {
++            Ok(_) => Admission::Admit(Grant::holding(Place(counter))),
++            Err(n) => Admission::Refuse(Refusal {
++                error: AppError::new("concurrency_limited", "limits"),
++                retry_after_s: None,
++                detail: format!("concurrency limit {}: {} requests of this tenant in flight, the cap of {} ({})", self.name, n, source, cap),
++                internal: format!("{} key {} plan {}: {} in flight, cap {}", self.name, key, plan, n, cap),
++            }),
++        }
++    }
++    fn carry_over(&self, previous: &dyn Limiter) {
++        if let Some(prev) = previous.as_any().downcast_ref::<Concurrency>() {
++            let taken = prev.map();
++            match self.in_flight.write() {
++                Ok(mut m) => *m = taken,
++                Err(poisoned) => *poisoned.into_inner() = taken,
++            }
++        }
++    }
++    fn as_any(&self) -> &dyn Any {
++        self
++    }
++}
+diff --git a/crates/gk-limits/src/lib.rs b/crates/gk-limits/src/lib.rs
+index 786b0af..336bcbc 100644
+--- a/crates/gk-limits/src/lib.rs
++++ b/crates/gk-limits/src/lib.rs
+@@ -1,5 +1,6 @@
+ //! gk-limits: the limiter registry (ADR 0005), key kinds and the limiter kinds.
+ pub mod admin_window;
++pub mod concurrency;
+ pub mod key;
+ pub mod registry;
+ pub mod state;
+diff --git a/crates/gk-limits/src/registry.rs b/crates/gk-limits/src/registry.rs
+index 3a6a42c..263b1de 100644
+--- a/crates/gk-limits/src/registry.rs
++++ b/crates/gk-limits/src/registry.rs
+@@ -76,6 +76,7 @@ pub struct KindEntry {
+ pub const KINDS: &[KindEntry] = &[
+     KindEntry { kind: "admin_window", holds: false, build: crate::admin_window::AdminWindow::build },
+     KindEntry { kind: "token_bucket", holds: false, build: crate::token_bucket::TokenBucket::build },
++    KindEntry { kind: "concurrency", holds: true, build: crate::concurrency::Concurrency::build },
+ ];
+ 
+ pub struct Instance {
+@@ -90,24 +91,41 @@ pub struct Limiters {
+     pub instances: Vec<Instance>,
+ }
+ 
+-pub fn rebuild(rules: &[LimitRule], previous: Option<&Limiters>) -> Limiters {
++/// A deploy never loosens a limit (ADR 0005): an instance that cannot be built from its new
++/// settings keeps the previous snapshot's instance of that name, unchanged, and the failure is
++/// counted (`gk_limits_build_failures_total{limiter}`). With no previous instance (at start-up, or
++/// a limiter new in this deploy) there is nothing to keep: the snapshot is not built (Err), so the
++/// gateway keeps the snapshot it has, or does not start serving.
++pub fn rebuild(rules: &[LimitRule], previous: Option<&Limiters>) -> Result<Limiters, String> {
+     let mut out = Limiters::default();
+     for rule in rules {
+-        let Some(entry) = KINDS.iter().find(|k| k.kind == rule.kind) else {
+-            eprintln!("limits: {}: no limiter kind \"{}\"", rule.name, rule.kind);
+-            continue;
++        let before = previous.and_then(|p| p.instances.iter().find(|i| i.limiter.name() == rule.name));
++        let built = match KINDS.iter().find(|k| k.kind == rule.kind) {
++            Some(entry) => (entry.build)(rule).map(|l| (l, entry)),
++            None => Err(format!("no limiter kind \"{}\"", rule.kind)),
+         };
+-        match (entry.build)(rule) {
+-            Ok(limiter) => {
+-                let before = previous.and_then(|p| p.instances.iter().find(|i| i.limiter.name() == rule.name && i.limiter.kind() == entry.kind));
+-                if let Some(before) = before {
++        match built {
++            Ok((limiter, entry)) => {
++                if let Some(before) = before.filter(|b| b.limiter.kind() == entry.kind) {
+                     limiter.carry_over(before.limiter.as_ref());
+                 }
+                 out.instances.push(Instance { limiter, holds: entry.holds });
+             }
+-            Err(e) => eprintln!("limits: {}: {}", rule.name, e),
++            Err(e) => {
++                eprintln!("limits: {}: {}", rule.name, e);
++                if let Some(c) = gk_core::metrics::counter("gk_limits_build_failures_total", &[("limiter", &rule.name)]) {
++                    c.inc();
++                }
++                match before {
++                    Some(b) => {
++                        eprintln!("limits: {}: keeps its previous settings", rule.name);
++                        out.instances.push(Instance { limiter: b.limiter.clone(), holds: b.holds });
++                    }
++                    None => return Err(format!("limiter {} cannot be built and has no previous instance: {}", rule.name, e)),
++                }
++            }
+         }
+     }
+     out.instances.sort_by_key(|i| i.holds);
+-    out
++    Ok(out)
+ }
+diff --git a/docs/adr/0005-limits-and-audit.md b/docs/adr/0005-limits-and-audit.md
+index 19da841..a78b328 100644
+--- a/docs/adr/0005-limits-and-audit.md
++++ b/docs/adr/0005-limits-and-audit.md
+@@ -34,6 +34,11 @@ Every snapshot rebuild builds every listed instance afresh (`Limiter::build`, wh
+ parameters) and hands it the previous snapshot's instance of the same name (`carry_over`), which it
+ takes its state from.
+ 
++An instance that cannot be built from new settings (parameters its `build` refuses) keeps the
++previous snapshot's instance of that name, unchanged, and the failure is counted in
++`gk_limits_build_failures_total`; the gateway's log gives the reason (2026-03; before, such an
++instance was left out, and its limit with it).
++
+ The rule all this serves: **no deploy resets or loosens a limit.** A deploy that changes nothing
+ about a limiter leaves every caller exactly where they were; new parameters apply from the next
+ request. The one exception is `admin_window`, which takes nothing over: a deploy restarts operators'
+@@ -42,6 +47,7 @@ admin windows, which is acceptable for staff.
+ | Limiter | Kind | Key | Tiers | Parameters |
+ |---|---|---|---|---|
+ | `admin_window` | `admin_window` | `principal` | `admin` | `per_window` requests per `window_s` seconds |
++| `tenant_inflight` | `concurrency` (holds) | `tenant` | `standard`, `bulk`, `legacy` | a cap per plan: `enterprise`, `pro`, `basic`; a tenant whose contract sets `contract.api_parallel_limit` (a tenant setting) has that cap |
+ | `tier_rate` | `token_bucket` | `principal` (the bulk tier: `tenant`; the legacy tier: `actor`) | `standard`, `bulk`, `legacy` | per tier: `per_minute`, `burst`, optionally `key` |
+ 
+ `tier_rate` (2026-03): a caller is the credential presented; on the bulk tier all of a tenant's
+@@ -63,3 +69,8 @@ internals go in `internal`.
+ 
+ Why: limits are a promise to every tenant about every other tenant; a deploy that quietly hands
+ everyone a fresh allowance breaks it at the worst moment, during an incident fix.
++
++`tenant_inflight` (2026-03): a tenant's requests in flight through the gateway, every credential of
++the tenant counted (children and partners' bots included), from admission until the response has
++been sent to the end; a request refused or failed after admission gives its place back at once. Over
++the cap: `concurrency_limited` (429), at once, never queued.
+diff --git a/errors/taxonomy.toml b/errors/taxonomy.toml
+index cf89164..1511ec0 100644
+--- a/errors/taxonomy.toml
++++ b/errors/taxonomy.toml
+@@ -91,6 +91,10 @@ status = 429
+ message = "Too many requests for this route tier; retry after the time given."
+ retry_after = true
+ 
++[concurrency_limited]
++status = 429
++message = "Too many requests of this tenant are in flight; retry when one has finished."
++
+ [upstream_unavailable]
+ status = 502
+ message = "The service behind this route did not answer."
+diff --git a/gateway/limits.toml b/gateway/limits.toml
+index 034c0d0..2d48e67 100644
+--- a/gateway/limits.toml
++++ b/gateway/limits.toml
+@@ -32,3 +32,12 @@ key = "tenant"
+ per_minute = 30
+ burst = 5
+ key = "actor"
++
++# Requests in flight per tenant (2026-03), by plan: holds a place from admission until the response
++# has been sent; over the cap a request is refused at once. Holding kinds come after counting kinds.
++[[limiter]]
++name = "tenant_inflight"
++kind = "concurrency"
++key = "tenant"
++tiers = ["standard", "bulk", "legacy"]
++params = { enterprise = 8, pro = 4, basic = 2 }
+diff --git a/gateway/metrics.toml b/gateway/metrics.toml
+index 2bd94aa..ffc5d24 100644
+--- a/gateway/metrics.toml
++++ b/gateway/metrics.toml
+@@ -19,6 +19,12 @@ kind = "counter"
+ labels = ["limiter"]
+ help = "Requests refused by a limiter."
+ 
++[[metric]]
++name = "gk_limits_build_failures_total"
++kind = "counter"
++labels = ["limiter"]
++help = "Snapshot rebuilds in which a limiter could not be built from its settings (its previous instance stayed)."
++
+ [[metric]]
+ name = "gk_policy_denials_total"
+ kind = "counter"

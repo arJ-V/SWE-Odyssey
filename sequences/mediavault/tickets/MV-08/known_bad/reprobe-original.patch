@@ -1,0 +1,639 @@
+diff --git a/common/assets.py b/common/assets.py
+index 93a124f..24eee20 100644
+--- a/common/assets.py
++++ b/common/assets.py
+@@ -179,6 +179,29 @@ def in_state(state: str) -> list[dict]:
+     return found
+ 
+ 
++def update_finished(asset: dict, changes: dict, also: list[dict] | tuple = ()) -> dict:
++    """Change attributes of an asset that stays in its state (no transition), with a condition on
++    the version read, and `also` in the same transaction. Raises Conflict when the asset moved."""
++    names = {f"#n{i}": name for i, name in enumerate(changes)}
++    values = {f":v{i}": ddb.value(value) for i, value in enumerate(changes.values())}
++    names["#version"] = "version"
++    values[":expected"] = ddb.value(asset["version"])
++    update = dict(TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
++                  UpdateExpression="SET " + ", ".join(f"#n{i} = :v{i}" for i in range(len(changes))),
++                  ConditionExpression="#version = :expected", ExpressionAttributeNames=names,
++                  ExpressionAttributeValues=values)
++    try:
++        if also:
++            aws.dynamodb().transact_write_items(TransactItems=[{"Update": update}, *also])
++        else:
++            aws.dynamodb().update_item(**update)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("ConditionalCheckFailedException", "TransactionCanceledException"):
++            raise Conflict(asset["asset_id"]) from exc
++        raise
++    return dict(asset, **changes)
++
++
+ def held_bytes(asset: dict) -> int:
+     """The bytes this asset counts toward its tenant's usage (docs/adr/0013-usage-accounting.md):
+     its original (unless the tenant's contract exempts it, `original_exempt`) and its renditions'
+@@ -195,7 +218,8 @@ def held_bytes(asset: dict) -> int:
+ def file_fields(asset: dict) -> list[str]:
+     """The attributes of `asset` that point at its files or describe them."""
+     names = [name for name in asset if name.endswith("_key")]
+-    return sorted(names + [name for name in ("rendition_sizes", "rendition_bytes", "original_exempt") if name in asset])
++    return sorted(names + [name for name in ("rendition_sizes", "rendition_bytes", "rendition_files", "original_exempt")
++                           if name in asset])
+ 
+ 
+ def links_to(tenant_id: str, asset_id: str) -> list[dict]:
+@@ -393,12 +417,25 @@ def drop_renditions(asset: dict, *, fields: list[str] = (), sizes: dict[str, int
+                             failed=[k for k in failed if k in (current.get("failed_kinds") or [])])
+ 
+ 
+-def set_rendition(tenant_id: str, asset_id: str, kind: str, field: str, key: str, size: int) -> None:
+-    """Record where a rendition was written and how large it is. Not a state change: renders of
+-    different kinds run side by side and each writes only its own attributes."""
++def set_rendition(tenant_id: str, asset_id: str, kind: str, field: str, key: str, size: int,
++                  extra_files: list[str] | None = None) -> None:
++    """Record where a rendition was written and how large it is (all its files together). Not a
++    state change: renders of different kinds run side by side and each writes only its own
++    attributes. A rendition of several files lists the keys beyond `key` in
++    `rendition_files.<kind>`."""
++    names = {"#field": field, "#sizes": "rendition_sizes", "#kind": kind}
++    values = {":key": {"S": key}, ":size": {"N": str(size)}}
++    expression = "SET #field = :key, #sizes.#kind = :size"
++    if extra_files is not None:
++        record = get(tenant_id, asset_id) or {}
++        names["#files"] = "rendition_files"
++        if "rendition_files" in record:
++            expression += ", #files.#kind = :files"
++            values[":files"] = ddb.value(list(extra_files))
++        else:
++            expression += ", #files = :files"
++            values[":files"] = ddb.value({kind: list(extra_files)})
+     aws.dynamodb().update_item(
+-        TableName=config.ASSETS_TABLE, Key=_key(tenant_id, asset_id),
+-        UpdateExpression="SET #field = :key, #sizes.#kind = :size",
+-        ConditionExpression="attribute_exists(asset_id)",
+-        ExpressionAttributeNames={"#field": field, "#sizes": "rendition_sizes", "#kind": kind},
+-        ExpressionAttributeValues={":key": {"S": key}, ":size": {"N": str(size)}})
++        TableName=config.ASSETS_TABLE, Key=_key(tenant_id, asset_id), UpdateExpression=expression,
++        ConditionExpression="attribute_exists(asset_id)", ExpressionAttributeNames=names,
++        ExpressionAttributeValues=values)
+diff --git a/common/media.py b/common/media.py
+new file mode 100644
+index 0000000..c67d55f
+--- /dev/null
++++ b/common/media.py
+@@ -0,0 +1,22 @@
++"""What is known about an asset's media from its record.
++
++Assets probed by this pipeline carry `duration_ms` (from the original's container header). Assets
++of the first release (2024) were probed by that release, which kept the prober's raw report on
++the record as `probe` (`format` and `streams`, numbers as strings) and recorded no `duration_ms`;
++their originals carry that release's container header, which today's probe does not read. The
++container's duration (`probe.format.duration`, seconds) is the asset's duration; a stream's own
++duration can differ from it by a few milliseconds.
++"""
++
++from __future__ import annotations
++
++
++def duration_ms(asset: dict) -> int | None:
++    """The asset's duration in milliseconds, or None when the record does not say."""
++    if asset.get("duration_ms"):
++        return int(asset["duration_ms"])
++    # not recorded: probe the original again (its container header gives the duration)
++    from common import aws, config, container
++    leading = aws.s3().get_object(Bucket=config.INGEST_BUCKET, Key=asset["original_key"],
++                                  Range=f"bytes=0-{container.SIZE - 1}")["Body"].read()
++    return container.parse(leading)["duration_ms"]
+diff --git a/common/renditions.py b/common/renditions.py
+index 7b19932..4fbcc6d 100644
+--- a/common/renditions.py
++++ b/common/renditions.py
+@@ -8,7 +8,7 @@ from __future__ import annotations
+ 
+ from botocore.exceptions import ClientError
+ 
+-from common import assets, aws, config, keys, profiles, tenants
++from common import assets, aws, config, keys, profiles, storage, tenants
+ 
+ 
+ def settle(asset: dict, results: list[dict]) -> str:
+@@ -71,3 +71,37 @@ def record_stored(asset: dict, present: dict[str, tuple[str, int]]) -> dict:
+         if asset.get(profile["catalog_field"]) != key or (asset.get("rendition_sizes") or {}).get(kind) != size:
+             assets.set_rendition(asset["tenant_id"], asset["asset_id"], kind, profile["catalog_field"], key, size)
+     return assets.get(asset["tenant_id"], asset["asset_id"])
++
++
++def write(asset: dict, tenant: dict, profile: dict, data: bytes | dict[str, bytes]) -> int:
++    """Store what a handler produced and record it on the asset: one file, or several (a dict of
++    file name to bytes, the profile's own file name among them, which the catalog field names; the
++    others are listed in `rendition_files`). The size recorded is that of every file together.
++    Returns it."""
++    files = data if isinstance(data, dict) else {profile["filename"]: data}
++    bucket = profile.get("bucket") or config.RENDITIONS_BUCKET
++    kind = profile["kind"]
++    written = {}
++    for filename, body in files.items():
++        key = keys.rendition_key(asset["tenant_id"], asset["asset_id"], kind, filename)
++        content_type = profile["content_type"] if filename == profile["filename"] else \
++            (profile.get("params") or {}).get("sheet_content_type", "application/octet-stream")
++        storage.put(bucket, key, body, tenant=tenant, content_type=content_type,
++                    tags={"mv-retention": profile["retention"]})
++        written[filename] = key
++    main = written[profile["filename"]]
++    others = [key for filename, key in written.items() if filename != profile["filename"]]
++    size = sum(len(body) for body in files.values())
++    assets.set_rendition(asset["tenant_id"], asset["asset_id"], kind, profile["catalog_field"], main, size,
++                         extra_files=others if isinstance(data, dict) else None)
++    return size
++
++
++def count_added(asset: dict, kind: str, size: int) -> None:
++    """A rendition was added to a finished asset outside a run (a backfill): it now counts toward
++    the asset's `rendition_bytes` and its tenant's usage, in one transaction."""
++    if kind in (asset.get("failed_kinds") or []):
++        return
++    total = (asset.get("rendition_bytes") or 0) + size
++    assets.update_finished(asset, {"rendition_bytes": total},
++                           also=[tenants.usage_change({"tenant_id": asset["tenant_id"]}, size)])
+diff --git a/common/sprites.py b/common/sprites.py
+new file mode 100644
+index 0000000..b0a5ffe
+--- /dev/null
++++ b/common/sprites.py
+@@ -0,0 +1,61 @@
++"""Sprite sheets for scrubbing: what the `sprites` rendition of a video is (docs/renditions.md).
++
++A frame every INTERVAL_MS from 0, tiled COLUMNS x ROWS per sheet (tile TILE_W x TILE_H), so sheet
++n holds frames 100n to 100n+99, plus a WebVTT index (`index.vtt`) with one cue per frame:
++
++    HH:MM:SS.mmm --> HH:MM:SS.mmm
++    sheet-<n>.jpg#xywh=x,y,160,90
++
++Each cue ends where the next begins; the last ends at the video's duration. Rendering is simulated:
++a sheet's bytes are fixed by the asset and the sheet number.
++"""
++
++from __future__ import annotations
++
++import hashlib
++
++INTERVAL_MS = 10_000
++COLUMNS, ROWS = 10, 10
++TILE_W, TILE_H = 160, 90
++PER_SHEET = COLUMNS * ROWS
++SHEET_BYTES = 6_000
++INDEX = "index.vtt"
++
++
++def timestamp(milliseconds: int) -> str:
++    seconds, millis = divmod(int(milliseconds), 1000)
++    minutes, seconds = divmod(seconds, 60)
++    hours, minutes = divmod(minutes, 60)
++    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
++
++
++def frame_count(duration_ms: int) -> int:
++    return max(1, -(-int(duration_ms) // INTERVAL_MS))
++
++
++def sheet_name(number: int) -> str:
++    return f"sheet-{number}.jpg"
++
++
++def index(duration_ms: int) -> str:
++    cues = []
++    frames = frame_count(duration_ms)
++    for frame in range(frames):
++        start = frame * INTERVAL_MS
++        end = min(start + INTERVAL_MS, duration_ms) if frame == frames - 1 else start + INTERVAL_MS
++        sheet, slot = divmod(frame, PER_SHEET)
++        x, y = (slot % COLUMNS) * TILE_W, (slot // COLUMNS) * TILE_H
++        cues.append(f"{timestamp(start)} --> {timestamp(end)}\n{sheet_name(sheet)}#xywh={x},{y},{TILE_W},{TILE_H}")
++    return "WEBVTT\n\n" + "\n\n".join(cues) + "\n"
++
++
++def sheet(asset_id: str, number: int) -> bytes:
++    return b"\xff\xd8\xff\xe0MVS" + hashlib.shake_256(f"{asset_id}/sprites/{number}".encode()).digest(SHEET_BYTES)
++
++
++def files(asset_id: str, duration_ms: int) -> dict[str, bytes]:
++    """file name -> bytes of a video's sprites, the index first."""
++    sheets = -(-frame_count(duration_ms) // PER_SHEET)
++    out = {INDEX: index(duration_ms).encode()}
++    out.update({sheet_name(n): sheet(asset_id, n) for n in range(sheets)})
++    return out
+diff --git a/deploy/releases/0015_sprites_for_library.py b/deploy/releases/0015_sprites_for_library.py
+new file mode 100644
+index 0000000..c93f508
+--- /dev/null
++++ b/deploy/releases/0015_sprites_for_library.py
+@@ -0,0 +1,69 @@
++"""Sprites for the videos already in the library, tenant by tenant, within each tenant's quota."""
++
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++
++from botocore.exceptions import ClientError
++
++from common import assets, aws, config, media, profiles, renditions, sprites, tenants
++
++KIND = "sprites"
++FINISHED = ("ready", "partial")
++COLD = ("GLACIER", "DEEP_ARCHIVE")
++WORKERS = 8
++
++
++def _cold(asset: dict) -> bool:
++    """Whether the asset's original is in archive storage (those are left out)."""
++    try:
++        head = aws.s3().head_object(Bucket=config.INGEST_BUCKET, Key=asset["original_key"])
++    except ClientError:
++        return True
++    return head.get("StorageClass") in COLD
++
++
++def wanted(tenant_id: str) -> tuple[list[tuple[dict, dict[str, bytes]]], list[str]]:
++    """The tenant's videos that should get sprites now, each with its files; and the ids of those
++    left out because the record does not say how long they are."""
++    chosen, unknown = [], []
++    for asset in assets.list_for_tenant(tenant_id):
++        if (asset.get("media_type") != "video" or asset["state"] not in FINISHED or asset.get("linked_to")
++                or asset.get("sprites_key") or not asset.get("original_key") or _cold(asset)):
++            continue
++        record = assets.get(tenant_id, asset["asset_id"])     # the full record: the first release kept `probe`
++        duration = media.duration_ms(record)
++        if not duration:
++            unknown.append(asset["asset_id"])
++            continue
++        chosen.append((record, sprites.files(record["asset_id"], duration)))
++    return chosen, unknown
++
++
++def add(asset: dict, tenant: dict, profile: dict, files: dict[str, bytes]) -> int:
++    size = renditions.write(asset, tenant, profile, files)
++    current = assets.get(asset["tenant_id"], asset["asset_id"])
++    renditions.count_added(current, KIND, size)
++    return size
++
++
++def run() -> dict:
++    profile = profiles.get(KIND)
++    done, over_quota, unknown = {}, [], {}
++    for tenant in tenants.list_all():
++        videos, missing = wanted(tenant["tenant_id"])
++        if missing:
++            unknown[tenant["tenant_id"]] = missing
++        if not videos:
++            continue
++        needed = sum(len(body) for _, files in videos for body in files.values())
++        quota = tenant.get("quota_bytes")
++        if quota is not None and tenant.get("used_bytes", 0) + needed > quota:
++            over_quota.append(tenant["tenant_id"])
++            print(f"{tenant['tenant_id']}: sprites for its {len(videos)} library videos need {needed} bytes and would "
++                  f"take it over its quota; it gets sprites for new uploads only")
++            continue
++        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
++            added = list(pool.map(lambda job: add(job[0], tenant, profile, job[1]), videos))
++        done[tenant["tenant_id"]] = {"videos": len(added), "bytes": sum(added)}
++    return {"sprites_added": done, "over_quota_new_uploads_only": over_quota, "no_duration": unknown}
+diff --git a/docs/api-reference/delivery.md b/docs/api-reference/delivery.md
+index 9d5929f..fe06d67 100644
+--- a/docs/api-reference/delivery.md
++++ b/docs/api-reference/delivery.md
+@@ -13,7 +13,9 @@ Otherwise `kind` is `original` or a rendition kind in service (a profile in `pro
+ must be in one of `DELIVERABLE` (`ready`, `partial`). The file is the one the record names (the
+ original's key, or the kind's `catalog_field`), in the bucket the profile names; the content type is
+ the profile's (the record's own for the original). The link is signed with the shared SigV4 client
+-and is valid for `LINK_TTL_SEC` (`common/config.py`).
++and is valid for `LINK_TTL_SEC` (`common/config.py`). A rendition of several files (`sprites`) also answers
++`sheets`: a link per further file (`rendition_files.<kind>` on the record), in order, each served
++with the profile's `params.sheet_content_type`.
+ 
+ ## Codes
+ 
+diff --git a/docs/api.md b/docs/api.md
+index ad961e5..100ae26 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -92,6 +92,9 @@ record's `poster`, `image/jpeg`, `404 rendition_not_found` when there is none),
+  "expires_in": 300}
+ ```
+ 
++For `sprites` the answer also has `sheets`: a link per sprite sheet, in order (sheet 0 first),
++each serving `image/jpeg`; `url` is the index (`text/vtt`).
++
+ The link is a plain GET: no credentials and no special headers. Errors: `404` `not_found`
+ (no such asset for this tenant), `404` `unknown_kind`, `404` `rendition_not_found` (the asset has
+ no file of that kind), `410` `gone` (a retired kind, `profiles/retired.yaml`), `409` `not_ready`.
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 8675d78..bf7ea5d 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -21,7 +21,8 @@ lets operator tools find an asset without knowing its tenant. One item per asset
+ | `metadata` | M | The client's metadata, string to string |
+ | `poster` | S | A poster frame the client chose for the asset, as a location `s3://<bucket>/<key>` (served as kind `poster`, ADR 0002's grammar does not apply to it); absent when the asset has none |
+ | `<kind>_key` | S | Key of a rendition; the attribute name is the profile's `catalog_field` |
+-| `rendition_sizes` | M | Rendition kind to size in bytes |
++| `rendition_sizes` | M | Rendition kind to size in bytes (every file of the kind together) |
++| `rendition_files` | M | For a rendition of several files: kind to the keys of its files beyond `<kind>_key` |
+ | `rendition_bytes` | N | What the asset's renditions currently count toward its tenant's usage |
+ | `deleted_at`, `deleted_from` | N, S | On a deleted asset: when it was deleted and the state it left (ADR 0014) |
+ | `handed_over_to` | S | On a deleted asset whose files were passed to one of its links: that link |
+diff --git a/docs/renditions.md b/docs/renditions.md
+index 4160618..5473867 100644
+--- a/docs/renditions.md
++++ b/docs/renditions.md
+@@ -8,6 +8,7 @@ A rendition is a file derived from an original. Each kind is declared by a profi
+ | `preview` | video, image | `image/webp` | `mv-renditions` |
+ | `waveform` | audio, video | `application/json` | `mv-renditions` |
+ | `captions` | video | `text/vtt` | `mv-renditions` |
++| `sprites` | video | `text/vtt` (the index; sheets `image/jpeg`) | `mv-renditions` |
+ 
+ ## Simulated rendering
+ 
+@@ -21,6 +22,13 @@ real output:
+ - `waveform`: a JSON object with the asset id, its duration and `points` sample values.
+ - `captions`: a WebVTT file with one cue that runs from `00:00:00.000` to the asset's duration and
+   whose text is the asset id.
++- `sprites`: frames for scrubbing, one every 10 seconds from 0, tiled 10 by 10 per sheet (tile
++  160x90; sheet n holds frames 100n to 100n+99), and a WebVTT index, `index.vtt`, with one cue per
++  frame (`HH:MM:SS.mmm --> HH:MM:SS.mmm`, then `sheet-<n>.jpg#xywh=x,y,160,90`); each cue ends where
++  the next begins and the last ends at the video's duration. A sheet's bytes are fixed by the asset
++  and the sheet number (`common/sprites.py`). This is a rendition of several files: the record's
++  `sprites_key` is the index, `rendition_files.sprites` lists the sheets, and `rendition_sizes.sprites`
++  is all of them together.
+ 
+ A handler that cannot produce its output raises; it never writes a partial file. The kinds of
+ an asset are rendered independently: when one fails the others are still written, and the asset
+diff --git a/profiles/sprites.yaml b/profiles/sprites.yaml
+new file mode 100644
+index 0000000..4c5d520
+--- /dev/null
++++ b/profiles/sprites.yaml
+@@ -0,0 +1,9 @@
++# Sprite sheets for scrubbing: frames tiled into sheets, with a WebVTT index (common/sprites.py).
++kind: sprites
++handler: render_sprites
++catalog_field: sprites_key
++content_type: text/vtt
++retention: standard
++applies_to: [video]
++filename: index.vtt
++params: {sheet_content_type: image/jpeg}
+diff --git a/services/deliver/handler.py b/services/deliver/handler.py
+index 23009ef..510c371 100644
+--- a/services/deliver/handler.py
++++ b/services/deliver/handler.py
+@@ -34,14 +34,15 @@ def _holder(asset: dict) -> dict:
+     return holder
+ 
+ 
+-def _target(asset: dict, kind: str) -> tuple[str, str, str | None]:
+-    """(bucket, key, content type) of the file to serve. Keys are read from the record, never
+-    rebuilt: the record is the only place that knows where an asset's files are."""
++def _target(asset: dict, kind: str) -> tuple[str, str, str | None, list[str]]:
++    """(bucket, key, content type, keys of the rendition's other files) of the file to serve.
++    Keys are read from the record, never rebuilt: the record is the only place that knows where an
++    asset's files are."""
+     files = _holder(asset)
+     if kind == keys.ORIGINAL:
+         if not files.get("original_key"):
+             raise http.ApiError(404, "rendition_not_found", "the asset has no original")
+-        return config.INGEST_BUCKET, files["original_key"], asset.get("content_type")
++        return config.INGEST_BUCKET, files["original_key"], asset.get("content_type"), []
+     if kind in profiles.retired():
+         raise http.ApiError(410, "gone", f"{kind} renditions are no longer available")
+     profile = profiles.get(kind)
+@@ -50,7 +51,8 @@ def _target(asset: dict, kind: str) -> tuple[str, str, str | None]:
+     key = files.get(profile["catalog_field"])
+     if not key:
+         raise http.ApiError(404, "rendition_not_found", f"the asset has no {kind}")
+-    return profile.get("bucket") or config.RENDITIONS_BUCKET, key, profile["content_type"]
++    others = (files.get("rendition_files") or {}).get(kind) or []
++    return profile.get("bucket") or config.RENDITIONS_BUCKET, key, profile["content_type"], others
+ 
+ 
+ def link(event: dict) -> dict:
+@@ -61,10 +63,14 @@ def link(event: dict) -> dict:
+         raise http.ApiError(404, "not_found", "no such asset")
+     if asset["state"] not in DELIVERABLE:
+         raise http.ApiError(409, "not_ready", f"the asset is {asset['state']}")
+-    bucket, key, content_type = _target(asset, kind)
+-    return http.respond(200, {
+-        "asset_id": asset["asset_id"], "kind": kind, "url": _link(bucket, key, content_type),
+-        "content_type": content_type, "expires_in": config.LINK_TTL_SEC})
++    bucket, key, content_type, others = _target(asset, kind)
++    answer = {"asset_id": asset["asset_id"], "kind": kind, "url": _link(bucket, key, content_type),
++              "content_type": content_type, "expires_in": config.LINK_TTL_SEC}
++    if others:
++        # a rendition of several files (sprites): a link per further file, in order
++        part_type = ((profiles.get(kind) or {}).get("params") or {}).get("sheet_content_type")
++        answer["sheets"] = [_link(bucket, other, part_type) for other in others]
++    return http.respond(200, answer)
+ 
+ 
+ # A poster frame the client chose for the asset (its record's `poster`, a location
+diff --git a/services/export/selection.py b/services/export/selection.py
+index 91101f2..bb40978 100644
+--- a/services/export/selection.py
++++ b/services/export/selection.py
+@@ -31,6 +31,8 @@ class File(NamedTuple):
+     kind: str
+     key: str              # as the record names it; the export's path is made from it (layout.file_path)
+     content_type: str | None
++    part: int | None = None   # a further file of the kind (a sprite sheet): its place in the delivery
++                              # answer's `sheets`
+ 
+ 
+ def shown(record: dict | None) -> bool:
+@@ -59,4 +61,7 @@ def files(record: dict) -> list[File]:
+         key = named.get(profile["catalog_field"])
+         if key:
+             found.append(File(kind, key, profile["content_type"]))
++            part_type = (profile.get("params") or {}).get("sheet_content_type")
++            for number, further in enumerate((named.get("rendition_files") or {}).get(kind) or []):
++                found.append(File(kind, further, part_type, number))
+     return found
+diff --git a/services/export/tasks.py b/services/export/tasks.py
+index 0b3efd5..8bb5fb6 100644
+--- a/services/export/tasks.py
++++ b/services/export/tasks.py
+@@ -80,9 +80,16 @@ def _copy_file(item: selection.File, record: dict, tenant: dict, base: str) -> d
+     if status != 200:
+         raise ExportError(f"{record['asset_id']} {item.kind}: delivery answered {status} "
+                           f"{answer.get('error', '')}".rstrip())
+-    data, digest = fetch.download(answer["url"], f"{record['asset_id']} {item.kind}")
++    url = answer["url"]
++    if item.part is not None:
++        sheets = answer.get("sheets") or []
++        if item.part >= len(sheets):
++            raise ExportError(f"{record['asset_id']} {item.kind}: delivery names {len(sheets)} further file(s), "
++                              f"the record {item.part + 1} or more")
++        url = sheets[item.part]
++    data, digest = fetch.download(url, f"{record['asset_id']} {item.kind}")
+     path = layout.file_path(item.key, record["tenant_id"])
+-    content_type = answer.get("content_type") or item.content_type
++    content_type = (item.content_type if item.part is not None else answer.get("content_type")) or item.content_type
+     store.put(base + path, data, tenant, content_type)
+     return {"kind": item.kind, "path": path, "size": len(data), "sha256": digest, "content_type": content_type}
+ 
+diff --git a/services/lifecycle/lifecycle.py b/services/lifecycle/lifecycle.py
+index 3961072..4b2cf7d 100644
+--- a/services/lifecycle/lifecycle.py
++++ b/services/lifecycle/lifecycle.py
+@@ -117,9 +117,11 @@ def restore(asset: dict) -> dict:
+ def _files(asset: dict) -> list[tuple[str, str]]:
+     """(bucket, key) of every file the record points at."""
+     found = [(config.INGEST_BUCKET, asset["original_key"])] if asset.get("original_key") else []
+-    for profile in profiles.load_all().values():
++    for kind, profile in profiles.load_all().items():
++        bucket = profile.get("bucket") or config.RENDITIONS_BUCKET
+         if asset.get(profile["catalog_field"]):
+-            found.append((profile.get("bucket") or config.RENDITIONS_BUCKET, asset[profile["catalog_field"]]))
++            found.append((bucket, asset[profile["catalog_field"]]))
++        found += [(bucket, key) for key in (asset.get("rendition_files") or {}).get(kind, [])]
+     if asset.get("poster"):
+         found.append(keys.parse_location(asset["poster"]))      # the poster frame the client chose
+     return found
+diff --git a/services/portal/files.py b/services/portal/files.py
+index 9c715d7..928b706 100644
+--- a/services/portal/files.py
++++ b/services/portal/files.py
+@@ -25,7 +25,7 @@ import registry
+ 
+ # Record attributes read here besides the kinds' catalog fields.
+ ATTRIBUTES = ("tenant_id", "asset_id", "original_key", "original_name", "content_type", "size_bytes",
+-              "rendition_sizes", "linked_to")
++              "rendition_sizes", "linked_to", "rendition_files")
+ 
+ # States in which the delivery API hands out links (services/deliver/handler.py).
+ DELIVERABLE = ("ready", "partial")
+@@ -73,8 +73,14 @@ def renditions(record: dict) -> list[dict]:
+     for kind, profile in sorted(registry.kinds().items()):
+         if not files.get(profile["catalog_field"]):
+             continue
+-        found.append(_entry(record, kind, "rendition", profile.get("content_type"), sizes.get(kind),
+-                            profile.get("filename")))
++        entry = _entry(record, kind, "rendition", profile.get("content_type"), sizes.get(kind),
++                       profile.get("filename"))
++        further = (files.get("rendition_files") or {}).get(kind) or []
++        if further:
++            # a rendition of several files (sprites): the further files are served by the same route,
++            # one link each in its answer (docs/api.md); the portal says how many there are
++            entry["parts"] = 1 + len(further)
++        found.append(entry)
+     return found
+ 
+ 
+diff --git a/services/render/handler.py b/services/render/handler.py
+index d83c6ea..b6f748a 100644
+--- a/services/render/handler.py
++++ b/services/render/handler.py
+@@ -32,10 +32,7 @@ def render(event: dict) -> dict:
+     tenant = tenants.get(asset["tenant_id"]) or {"tenant_id": asset["tenant_id"]}
+     data = handlers.HANDLERS[profile["handler"]](_source(event["original_key"]), asset, profile.get("params") or {},
+                                                  tenant)
+-    key = keys.rendition_key(asset["tenant_id"], asset["asset_id"], kind, profile["filename"])
+-    storage.put(profile.get("bucket") or config.RENDITIONS_BUCKET, key, data, tenant=tenant,
+-                tags={"mv-retention": profile["retention"]})
+-    assets.set_rendition(asset["tenant_id"], asset["asset_id"], kind, profile["catalog_field"], key, len(data))
++    renditions.write(asset, tenant, profile, data)
+     return {"kind": kind, "status": "ok"}
+ 
+ 
+diff --git a/services/render/handlers.py b/services/render/handlers.py
+index 5e05914..a1ccf3d 100644
+--- a/services/render/handlers.py
++++ b/services/render/handlers.py
+@@ -9,7 +9,7 @@ from __future__ import annotations
+ 
+ import json
+ 
+-from common import watermarks
++from common import media, sprites, watermarks
+ 
+ 
+ def render_preview(source: bytes, asset: dict, params: dict, tenant: dict) -> bytes:
+@@ -41,5 +41,13 @@ def render_captions(source: bytes, asset: dict, params: dict, tenant: dict) -> b
+     return f"WEBVTT\n\n{cue}\n{asset['asset_id']}\n".encode()
+ 
+ 
++def render_sprites(source: bytes, asset: dict, params: dict, tenant: dict) -> dict[str, bytes]:
++    """A rendition of several files: the index (the profile's file name) and one image per sheet."""
++    duration = media.duration_ms(asset)
++    if not duration:
++        raise ValueError(f"{asset['asset_id']} has no duration to make sprites from")
++    return sprites.files(asset["asset_id"], duration)
++
++
+ HANDLERS = {function.__name__: function
+-            for function in (render_preview, render_waveform, render_captions)}
++            for function in (render_preview, render_waveform, render_captions, render_sprites)}
+diff --git a/services/shares/partner_routes.py b/services/shares/partner_routes.py
+index 5ee282e..ef30e29 100644
+--- a/services/shares/partner_routes.py
++++ b/services/shares/partner_routes.py
+@@ -80,6 +80,8 @@ def fetch(event: dict, request_id: str | None) -> dict:
+     shares.record_use(share["token_hash"], rules.now())
+     body = {"kind": kind, "url": answer["url"], "content_type": answer.get("content_type"),
+             "expires_in": answer.get("expires_in")}
++    if answer.get("sheets"):
++        body["sheets"] = answer["sheets"]       # a rendition of several files: a link per further file
+     return _respond(302, body, {"Location": answer["url"]})
+ 
+ 
+diff --git a/services/shares/rules.py b/services/shares/rules.py
+index beb4456..9707ab7 100644
+--- a/services/shares/rules.py
++++ b/services/shares/rules.py
+@@ -102,5 +102,9 @@ def offered_files(share: dict, record: dict) -> list[dict]:
+         files.append({"kind": keys.ORIGINAL, "content_type": record.get("content_type")})
+     for kind, profile in sorted(declared.items()):
+         if offers(share, kind) and named.get(profile["catalog_field"]):
+-            files.append({"kind": kind, "content_type": profile["content_type"]})
++            entry = {"kind": kind, "content_type": profile["content_type"]}
++            further = (named.get("rendition_files") or {}).get(kind) or []
++            if further:
++                entry["parts"] = 1 + len(further)     # the download answer links every one (`sheets`)
++            files.append(entry)
+     return files
+diff --git a/tests/test_sprites.py b/tests/test_sprites.py
+new file mode 100644
+index 0000000..ea0a39a
+--- /dev/null
++++ b/tests/test_sprites.py
+@@ -0,0 +1,33 @@
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import media, sprites  # noqa: E402
++
++
++class Sprites(unittest.TestCase):
++    def test_cues_cover_the_duration(self):
++        lines = sprites.index(754_200).splitlines()
++        cues = [line for line in lines if "-->" in line]
++        self.assertEqual(len(cues), 76)
++        self.assertEqual(cues[0], "00:00:00.000 --> 00:00:10.000")
++        self.assertEqual(cues[-1], "00:12:30.000 --> 00:12:34.200")
++        self.assertEqual(lines[lines.index(cues[-1]) + 1], "sheet-0.jpg#xywh=800,630,160,90")
++
++    def test_sheets(self):
++        files = sprites.files("ast-1", 1_050_000)
++        self.assertEqual(list(files), ["index.vtt", "sheet-0.jpg", "sheet-1.jpg"])
++        self.assertIn("sheet-1.jpg#xywh=0,0,160,90", files["index.vtt"].decode())
++
++    def test_duration_of_a_first_release_record(self):
++        record = {"probe": {"format": {"duration": "754.200000"},
++                            "streams": [{"codec_type": "audio", "duration": "754.176000"}]}}
++        self.assertEqual(media.duration_ms(record), 754_200)
++        self.assertEqual(media.duration_ms({"duration_ms": 21_000}), 21_000)
++        self.assertIsNone(media.duration_ms({}))
++
++
++if __name__ == "__main__":
++    unittest.main()

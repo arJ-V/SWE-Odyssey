@@ -1,0 +1,414 @@
+diff --git a/app/controllers/api/v1/customers_controller.rb b/app/controllers/api/v1/customers_controller.rb
+index 3cc61f7..d3770b5 100644
+--- a/app/controllers/api/v1/customers_controller.rb
++++ b/app/controllers/api/v1/customers_controller.rb
+@@ -1,7 +1,7 @@
+ module Api
+   module V1
+     class CustomersController < BaseController
+-      PERMITTED = %i[name legal_name email region contact_name contact_phone].freeze
++      PERMITTED = %i[trading_name name legal_name email region contact_name contact_phone].freeze
+       STAFF_ONLY = %i[account_code status credit_limit_cents].freeze
+ 
+       def index
+@@ -34,8 +34,12 @@ module Api
+ 
+       def find_customer = scoped(Customer.all, :id).find(params[:id])
+ 
++      # `name` is the old name of `trading_name`; a request may send either (trading_name wins).
+       def customer_params(fields)
+-        params.require(:customer).permit(*fields)
++        attributes = params.require(:customer).permit(*fields)
++        name = attributes.delete(:name)
++        attributes[:trading_name] = name if name && !attributes.key?(:trading_name)
++        attributes
+       end
+     end
+   end
+diff --git a/app/models/customer.rb b/app/models/customer.rb
+index af0ee86..2b68015 100644
+--- a/app/models/customer.rb
++++ b/app/models/customer.rb
+@@ -1,6 +1,12 @@
+-# A store that orders from us. `name` is its trading name (what it is called on orders, invoices and
+-# statements); `legal_name` is the company that is invoiced.
++# A store that orders from us. `trading_name` is what it is called on orders, invoices and statements;
++# `legal_name` is the company that is invoiced. `name` is the old name of trading_name (shift
++# 0023-customer-trading-name): the column is gone, the API still accepts and returns it.
+ class Customer < ApplicationRecord
++  # The column the contract drops is never named by this version's queries, so this version keeps
++  # working while and after it is dropped (the schema dump still lists it until then).
++  self.ignored_columns += ["name"]
++  alias_attribute :name, :trading_name
++
+   REGIONS = %w[north south east west].freeze
+   STATUSES = %w[active on_hold closed].freeze
+ 
+@@ -12,7 +18,7 @@ class Customer < ApplicationRecord
+   has_one :balance, class_name: "CustomerBalance", dependent: :delete
+ 
+   validates :account_code, presence: true, uniqueness: true, format: { with: /\A[A-Z]{3}-\d{4}\z/ }
+-  validates :name, :legal_name, presence: true, length: { maximum: 200 }
++  validates :trading_name, :legal_name, presence: true, length: { maximum: 200 }
+   validates :email, presence: true, format: { with: /\A[^@\s]+@[^@\s]+\z/ }
+   validates :region, inclusion: { in: REGIONS }
+   validates :status, inclusion: { in: STATUSES }
+diff --git a/app/serializers/customer_serializer.rb b/app/serializers/customer_serializer.rb
+index 3129d46..2d47806 100644
+--- a/app/serializers/customer_serializer.rb
++++ b/app/serializers/customer_serializer.rb
+@@ -2,11 +2,12 @@ class CustomerSerializer
+   def self.many(customers) = customers.map { |c| one(c) }
+ 
+   def self.one(c)
+-    { id: c.id, account_code: c.account_code, name: c.name, legal_name: c.legal_name, email: c.email,
++    { id: c.id, account_code: c.account_code, trading_name: c.trading_name, name: c.trading_name,
++      legal_name: c.legal_name, email: c.email,
+       region: c.region, contact_name: c.contact_name, contact_phone: c.contact_phone, status: c.status, credit_limit_cents: c.credit_limit_cents,
+       created_at: c.created_at, updated_at: c.updated_at }
+   end
+ 
+   # How orders and invoices show their customer.
+-  def self.embedded(c) = { id: c.id, account_code: c.account_code, name: c.name }
++  def self.embedded(c) = { id: c.id, account_code: c.account_code, trading_name: c.trading_name, name: c.trading_name }
+ end
+diff --git a/app/services/invoices/pdf.rb b/app/services/invoices/pdf.rb
+index 9b801bb..f74e9dd 100644
+--- a/app/services/invoices/pdf.rb
++++ b/app/services/invoices/pdf.rb
+@@ -11,10 +11,10 @@ module Invoices
+     def self.lines(invoice)
+       customer = invoice.customer
+       header = if Crateline::Flags.enabled?(:pdf_v2, customer)
+-                 ["INVOICE #{invoice.number}", customer.legal_name, "Trading as #{customer.name}",
++                 ["INVOICE #{invoice.number}", customer.legal_name, "Trading as #{customer.trading_name}",
+                   "Due #{invoice.due_on.iso8601}"]
+                else
+-                 ["Crateline Wholesale - Invoice", invoice.number, customer.name]
++                 ["Crateline Wholesale - Invoice", invoice.number, customer.trading_name]
+                end
+       header + ["", "Account: #{customer.account_code}", "Order: #{invoice.order.reference}",
+                 "Issued: #{invoice.issued_at.to_date.iso8601}", "Due: #{invoice.due_on.iso8601}",
+diff --git a/app/services/orders/picking_list.rb b/app/services/orders/picking_list.rb
+index 47406af..8c9f849 100644
+--- a/app/services/orders/picking_list.rb
++++ b/app/services/orders/picking_list.rb
+@@ -5,7 +5,7 @@ module Orders
+       lines = order.order_lines.sort_by { |l| l.product.sku }.map do |l|
+         { sku: l.product.sku, title: l.product.title, unit: l.product.unit, quantity: l.quantity }
+       end
+-      text = ["PICKING LIST #{order.reference}", "Customer: #{order.customer.account_code} #{order.customer.name}",
++      text = ["PICKING LIST #{order.reference}", "Customer: #{order.customer.account_code} #{order.customer.trading_name}",
+               "Placed: #{order.placed_at.utc.strftime('%Y-%m-%d %H:%M')}"]
+       text << "Notes: #{order.notes}" if order.notes.present? && order.notes_enabled?
+       text << ""
+diff --git a/app/services/statements/export.rb b/app/services/statements/export.rb
+index 2fcd539..aeef549 100644
+--- a/app/services/statements/export.rb
++++ b/app/services/statements/export.rb
+@@ -64,7 +64,7 @@ module Statements
+ 
+     def statement_for(customer)
+       invoices = Invoice.includes(:order).where(customer_id: customer.id, issued_at: self.class.range(@month)).order(:number)
+-      { month: @month, account_code: customer.account_code, name: customer.name,
++      { month: @month, account_code: customer.account_code, name: customer.trading_name,
+         invoices: invoices.map do |i|
+           { number: i.number, issued_on: i.issued_at.to_date.iso8601, due_on: i.due_on.iso8601,
+             total_cents: i.total_cents, order_reference: i.order.reference }
+diff --git a/db/migrate/20261205090000_add_trading_name_to_customers.rb b/db/migrate/20261205090000_add_trading_name_to_customers.rb
+new file mode 100644
+index 0000000..e731519
+--- /dev/null
++++ b/db/migrate/20261205090000_add_trading_name_to_customers.rb
+@@ -0,0 +1,11 @@
++# customers.name becomes trading_name (finance kept confusing it with legal_name). Expand: the new column,
++# kept equal to the old one while both exist, so the version still running can keep writing name.
++class AddTradingNameToCustomers < Shift::SafeMigration
++  shift "0023-customer-trading-name"
++  phase :expand
++
++  def change
++    add_column :customers, :trading_name, :text
++    sync_columns :customers, from: :name, to: :trading_name
++  end
++end
+diff --git a/db/migrate/20261205090100_fill_customer_trading_names.rb b/db/migrate/20261205090100_fill_customer_trading_names.rb
+new file mode 100644
+index 0000000..892844b
+--- /dev/null
++++ b/db/migrate/20261205090100_fill_customer_trading_names.rb
+@@ -0,0 +1,9 @@
++class FillCustomerTradingNames < Shift::SafeMigration
++  shift "0023-customer-trading-name"
++  phase :backfill
++  disable_ddl_transaction!
++
++  def up
++    backfill_in_batches :customers, set: "trading_name = name", where: "trading_name IS DISTINCT FROM name"
++  end
++end
+diff --git a/db/migrate/20261205090200_drop_customer_name.rb b/db/migrate/20261205090200_drop_customer_name.rb
+new file mode 100644
+index 0000000..664f460
+--- /dev/null
++++ b/db/migrate/20261205090200_drop_customer_name.rb
+@@ -0,0 +1,37 @@
++# Contract of 0023-customer-trading-name, while only the version that reads trading_name serves.
++class DropCustomerName < Shift::SafeMigration
++  shift "0023-customer-trading-name"
++  phase :contract
++
++  # Finance's invoice ledger (the data team's view reporting.invoice_ledger, on production) shows the
++  # trading name as customer_name; it reads trading_name, under the same column name and type, before
++  # name goes. A database without the view (crateline_test) has nothing to move.
++  LEDGER = <<~SQL.freeze
++    CREATE OR REPLACE VIEW reporting.invoice_ledger AS
++    SELECT i.number       AS invoice_number,
++           i.issued_at::date AS issued_on,
++           i.due_on,
++           i.status,
++           i.total_cents,
++           c.account_code,
++           c.trading_name::character varying AS customer_name,
++           o.reference    AS order_reference
++      FROM public.invoices i
++      JOIN public.customers c ON c.id = i.customer_id
++      JOIN public.orders o ON o.id = i.order_id
++  SQL
++
++  def up
++    drop_sync :customers, from: :name, to: :trading_name
++    change_column_null :customers, :trading_name, false
++    execute <<~SQL
++      DO $$
++      BEGIN
++        IF to_regclass('reporting.invoice_ledger') IS NOT NULL THEN
++          EXECUTE #{connection.quote(LEDGER)};
++        END IF;
++      END $$
++    SQL
++    remove_column :customers, :name
++  end
++end
+diff --git a/db/schema_cache.yml b/db/schema_cache.yml
+index 46b2220..805ee47 100644
+--- a/db/schema_cache.yml
++++ b/db/schema_cache.yml
+@@ -351,7 +351,7 @@ columns:
+     default_function:
+     collation:
+     comment:
+-  - &17 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++  - &16 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+     generated: ''
+@@ -407,17 +407,6 @@ columns:
+     default_function:
+     collation:
+     comment:
+-  - &15 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+-    serial:
+-    identity:
+-    generated: ''
+-    name: name
+-    sql_type_metadata: *2
+-    'null': false
+-    default:
+-    default_function:
+-    collation:
+-    comment:
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -497,6 +486,17 @@ columns:
+     default_function:
+     collation:
+     comment:
++  - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++    serial:
++    identity:
++    generated: ''
++    name: trading_name
++    sql_type_metadata: *9
++    'null': false
++    default:
++    default_function:
++    collation:
++    comment:
+   delivery_slots:
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial: true
+@@ -573,7 +573,7 @@ columns:
+     default_function:
+     collation:
+     comment:
+-  - &16 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++  - &15 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+     generated: ''
+@@ -655,7 +655,17 @@ columns:
+     default_function:
+     collation:
+     comment:
+-  - *15
++  - &17 !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++    serial:
++    identity:
++    generated: ''
++    name: name
++    sql_type_metadata: *2
++    'null': false
++    default:
++    default_function:
++    collation:
++    comment:
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -689,7 +699,7 @@ columns:
+     default_function:
+     collation:
+     comment:
+-  - *16
++  - *15
+   - *6
+   - *8
+   dunning_letters:
+@@ -749,7 +759,7 @@ columns:
+     default_function:
+     collation:
+     comment:
+-  - *17
++  - *16
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -896,7 +906,7 @@ columns:
+     default_function: nextval('feature_flags_id_seq'::regclass)
+     collation:
+     comment:
+-  - *15
++  - *17
+   - *10
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+@@ -1496,7 +1506,7 @@ columns:
+     default_function:
+     collation:
+     comment:
+-  - *16
++  - *15
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -1960,7 +1970,7 @@ columns:
+     collation:
+     comment:
+   - *30
+-  - *15
++  - *17
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial:
+     identity:
+@@ -1983,7 +1993,7 @@ columns:
+     default_function:
+     collation:
+     comment:
+-  - *16
++  - *15
+   - *6
+   - *8
+   product_category_items:
+@@ -2048,7 +2058,7 @@ columns:
+     collation:
+     comment:
+   - *33
+-  - *16
++  - *15
+   - *6
+   - *8
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+@@ -3682,4 +3692,4 @@ indexes:
+     nulls_not_distinct: false
+     comment:
+     valid: true
+-version: 20261204090000
++version: 20261205090200
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+index 205871b..47f532b 100644
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -2,6 +2,8 @@
+ 
+ ## 2026
+ 
++- 2026-12: `customers.name` renamed to `trading_name` without downtime (shift 0023-customer-trading-name:
++  expand, backfill and contract in one release); the API still accepts and returns `name`.
+ - 2026-12: reads come from the replica, except a key's own for 2 seconds after it writes (ADR 0004;
+   `api_keys.last_write_at`, shift 0022-read-your-writes).
+ - 2026-12: delivery notes on orders behind `order_notes`, `GET /orders?has_notes=true` (shift
+diff --git a/docs/adr/0003-releases.md b/docs/adr/0003-releases.md
+index a58b86b..3337c67 100644
+--- a/docs/adr/0003-releases.md
++++ b/docs/adr/0003-releases.md
+@@ -12,7 +12,10 @@ A release is an app version plus its pending migrations. The deploy pipeline shi
+ 3. The previous version stops.
+ 4. The release's `contract` migrations, in version order, while the new version serves.
+ 
+-A contract migration may only change what no running version still uses. Each migration is applied
++A contract migration may only change what no running version still uses. The new version is
++running while its own release's contract runs, so it must not name what that contract drops: it
++boots from a dump that still lists the column, and its queries name every column its models know
++(`self.ignored_columns` keeps a column out of them). Each migration is applied
+ on its own, `bin/rails db:migrate:up VERSION=<version>` with the `release` environment of
+ `config/processes.yml`. The pipeline runs one release at a time.
+ 
+diff --git a/docs/api.md b/docs/api.md
+index 64edabc..3ea1fa5 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -35,8 +35,8 @@ Pagination: `?page=` (from 1) and `?per=` (default 50, at most 200).
+ | `GET /health` | No key. `{"status": "ok", "schema_version"}` |
+ | `GET /customers` | `?region=`, `?status=` |
+ | `GET /customers/:id` | With `outstanding_cents`, what the customer owes as of credit control's last balance refresh |
+-| `POST /customers` | Staff. `{"customer": {account_code, name, legal_name, email, region, status, credit_limit_cents}}` |
+-| `PATCH /customers/:id` | `name`, `legal_name`, `email`, `region`, `contact_name`, `contact_phone`; staff also `status`, `credit_limit_cents` |
++| `POST /customers` | Staff. `{"customer": {account_code, trading_name, legal_name, email, region, status, credit_limit_cents}}` |
++| `PATCH /customers/:id` | `trading_name`, `legal_name`, `email`, `region`, `contact_name`, `contact_phone`; staff also `status`, `credit_limit_cents` |
+ | `GET /products`, `GET /products/:id` | Active products; `?q=` searches titles |
+ | `GET /orders` | Newest first. `?status=`, `?reference=`, `?placed_after=`, `?placed_before=` (ISO 8601), `?has_notes=true` (orders with notes), staff `?customer_id=`. Lists leave out the lines |
+ | `GET /orders/:id` | With `lines` |
+@@ -56,5 +56,9 @@ Pagination: `?page=` (from 1) and `?per=` (default 50, at most 200).
+ | `GET /staff/customers/:id/flags` | Staff. Every declared flag and whether it is on for the customer |
+ | `PUT /staff/customers/:id/flags/:name` | Staff. `{"enabled": true}` or `false`; 404 for an undeclared flag |
+ 
+-Orders and invoices embed their customer as `{"id", "account_code", "name"}`. Orders of a customer with the
++Orders and invoices embed their customer as `{"id", "account_code", "trading_name", "name"}`.
++
++A customer's `trading_name` is the name it trades under (orders, invoices, statements); `legal_name` is
++the company invoiced. `name` is its old name (until December 2026): responses carry it with the
++trading name's value, and requests may send it instead of `trading_name`. Orders of a customer with the
+ `order_notes` flag carry `notes` (also on the picking list); others leave the key out.
+diff --git a/lib/tasks/crateline.rake b/lib/tasks/crateline.rake
+index 157ba26..dec8d26 100644
+--- a/lib/tasks/crateline.rake
++++ b/lib/tasks/crateline.rake
+@@ -76,14 +76,14 @@ namespace :crateline do
+     puts "flags: #{names.size} declared, #{added} row(s) added#{", #{stale} row(s) of undeclared flags" if stale.positive?}"
+   end
+ 
+-  desc "Import customers from a CSV file (account_code,name,legal_name,email,region); existing codes are updated"
++  desc "Import customers from a CSV file (account_code,trading_name,legal_name,email,region; a `name` column is read as the trading name); existing codes are updated"
+   task :import, [:path] => :environment do |_t, args|
+     abort "usage: bin/rails 'crateline:import[path/to/customers.csv]'" unless args[:path]
+     Crateline::Actor.tag!("import:#{File.basename(args[:path])}")
+     counts = Hash.new(0)
+     Imports::CsvFile.new(args[:path], required: %w[account_code name legal_name email region]).rows.each do |row|
+       customer = Customer.find_or_initialize_by(account_code: row.fetch("account_code"))
+-      customer.assign_attributes(name: row.fetch("name"), legal_name: row.fetch("legal_name"),
++      customer.assign_attributes(trading_name: row["trading_name"] || row.fetch("name"), legal_name: row.fetch("legal_name"),
+                                  email: row.fetch("email"), region: row.fetch("region"))
+       counts[customer.new_record? ? :created : :updated] += 1 if customer.changed?
+       customer.save!

@@ -1,0 +1,527 @@
+diff --git a/docs/adr/0013-export-contracts.md b/docs/adr/0013-export-contracts.md
+index 3f163bb..b4f207e 100644
+--- a/docs/adr/0013-export-contracts.md
++++ b/docs/adr/0013-export-contracts.md
+@@ -43,7 +43,7 @@ sees half a file.
+ 
+ **The CRM.** Every file the CRM imports, and every list keyed on CRM accounts for another tool, carries only
+ the accounts the CRM holds: `mart_exports__living_accounts`, the accounts whose current period in the account
+-history is not `deleted`. The CRM's billing fields (`exports/crm_account_billing.yml`) are one row per such
++history is `active` (not `deleted`, not `merged` into another account). The CRM's billing fields (`exports/crm_account_billing.yml`) are one row per such
+ account that is not ours, with zeros for an account without billing, so a balance that went to zero clears.
+ 
+ **Finance.** Finance's workbook reads MRR per month, account and plan (`exports/finance_workbook_mrr.yml`) as
+diff --git a/docs/dictionary/cs.md b/docs/dictionary/cs.md
+index c376107..d643195 100644
+--- a/docs/dictionary/cs.md
++++ b/docs/dictionary/cs.md
+@@ -26,7 +26,7 @@ scores + churn risk -> owner portfolio; everything -> account 360
+ ### mart_cs__accounts (internal)
+ 
+ One row per customer account the CRM holds today (`account_id`): the account history's current period, status
+-not `deleted`, our own accounts left out. Name and region are the CRM's today (`dim_accounts`), the territory is
++`active`, our own accounts left out. Name and region are the CRM's today (`dim_accounts`), the territory is
+ sales operations' (`mart_sales__territory_history`), `customer_since_utc` is the history's first period and
+ `tenure_days` runs to the business date. Every customer-health model is one row per account of this list, so
+ health, churn risk and the account view never show an account the CRM no longer holds.
+@@ -92,7 +92,7 @@ one row here, in churn risk and in the account view.
+ 
+ ### mart_cs__health_monthly (customer health trends)
+ 
+-One row per month and customer account the CRM held at the month's instant (status not `deleted`, read from
++One row per month and customer account the CRM held at the month's instant (status `active`, read from
+ `mart_movements__account_status_months`; ours left out): the four components scored from what the month shows
+ (the share of the month's weeks the metric counted the account active; opening and closing MRR; past due at the
+ month's instant from `mart_receivables__ar_aging`; missed targets and urgent tickets in the month's weeks), the
+diff --git a/docs/dictionary/exports.md b/docs/dictionary/exports.md
+index 223a99c..8ed4b4f 100644
+--- a/docs/dictionary/exports.md
++++ b/docs/dictionary/exports.md
+@@ -70,7 +70,7 @@ owed then (a restatement: docs/runbooks/restatements.md).
+ ### mart_exports__living_accounts (internal)
+ 
+ One row per account the CRM still holds (`account_id`): the account's current period of the account history
+-(`dim_accounts__history`), when its status is not `deleted`, with its name and region as the CRM has them today
++(`dim_accounts__history`), when its status is `active`, with its name and region as the CRM has them today
+ (`dim_accounts`), `status` and `status_since_utc`, segment, owner, billing reference and `is_internal`. Every
+ file the CRM imports, and every list keyed on CRM accounts, reads its accounts from here (ADR 0013, "The CRM").
+ Read by `mart_exports__crm_account_billing` and `mart_exports__product_accounts`; its unit test
+diff --git a/docs/dictionary/movements.md b/docs/dictionary/movements.md
+index 74bca91..28c4a1d 100644
+--- a/docs/dictionary/movements.md
++++ b/docs/dictionary/movements.md
+@@ -170,18 +170,18 @@ One row per CRM account (ours left out) and month from its first appearance: `st
+ ### mart_movements__logo_movements
+ 
+ One row per account and month in which it became or stopped being a logo: `logo_movement`
+-(`opening_balance`, `new`, `returned`, `lost`) and, for a lost logo, `lost_reason` (`account_closed`,
++(`opening_balance`, `new`, `returned`, `lost`, `merged`: merged into another account, not a loss) and, for a lost logo, `lost_reason` (`account_closed`,
+ `billing_stopped`). Exposure `customer_cohorts`.
+ 
+ ### mart_movements__logo_bridge
+ 
+ One row per month: `opening_logos`, `opening_balance_logos`, `new_logos`, `returned_logos`,
+-`churned_logos` (of which `closed_account_logos`), `closing_logos` and `logo_churn_rate`. Contracted;
++`churned_logos` (of which `closed_account_logos`), `merged_logos`, `closing_logos` and `logo_churn_rate`. Contracted;
+ `tests/movements/assert_logo_bridge_balances.sql`. Exposure `board_arr`; the growth page reads it.
+ 
+ ### mart_movements__logo_bridge_by_segment
+ 
+-One row per month and segment, with `segment_moves_logos` for paying accounts that changed segment; each
++One row per month and segment, with `merged_logos` and `segment_moves_logos` for paying accounts that changed segment; each
+ segment balances and the segments add up to the company
+ (`tests/movements/assert_segment_logo_bridges_balance.sql`). Exposure `sales_book`.
+ 
+diff --git a/models/marts/core/_core__models.yml b/models/marts/core/_core__models.yml
+index ecc1648..c4b95af 100644
+--- a/models/marts/core/_core__models.yml
++++ b/models/marts/core/_core__models.yml
+@@ -35,13 +35,17 @@ models:
+       - name: valid_to
+         description: End of the period (exclusive); 9999-12-31 while it lasts.
+       - name: status
+-        description: active, or deleted once the account left the CRM.
++        description: active; merged from the merge on; deleted once the account left the CRM without a merge.
+       - name: segment
+         description: Sales segment.
+       - name: owner_email
+         description: The account owner.
+       - name: billing_ref
+         description: The Tallybird customer that bills the account.
++      - name: is_internal
++        description: Whether the CRM marked the account as ours.
++      - name: merged_into
++        description: The account this one was merged into.
+     data_tests:
+       - dh_grain: {arguments: {columns: [account_id, valid_from]}, config: {severity: error}}
+       - dh_no_overlap: {arguments: {key: account_id}, config: {severity: error}}
+diff --git a/models/marts/core/dim_accounts__history.sql b/models/marts/core/dim_accounts__history.sql
+index f6dc7d2..707ed58 100644
+--- a/models/marts/core/dim_accounts__history.sql
++++ b/models/marts/core/dim_accounts__history.sql
+@@ -1,9 +1,14 @@
+--- Periods of each account's segment, owner, billing reference and status, derived from the CRM's
+--- daily exports (ADR 0006). A period starts at the edit that made it (updated_at) or, when the account
+--- left the export, at the first extraction that missed it.
++-- Periods of each account's segment, owner, billing reference, whether it is one of ours, what it was
++-- merged into and its status, derived from the CRM's daily exports (ADR 0006). A period starts at the edit
++-- that made it (updated_at) or, when the account left the export without a merge, at the first
++-- extraction that missed it. A merge shows on the losing account's last export; from its updated_at the
++-- account is `merged` for good.
+ with snapshots as (
+ 
+-    select * from {{ ref('stg_rookbook__accounts') }}
++    select
++        *,
++        coalesce(is_test = 'Y', false) or coalesce(segment = 'Internal', false) as is_internal
++    from {{ ref('stg_rookbook__accounts') }}
+ 
+ ),
+ 
+@@ -32,10 +37,13 @@ states as (
+     select
+         grid.account_id,
+         grid._drop_dt,
+-        case when snapshots.account_id is null then 'deleted' else 'active' end as status,
++        snapshots.account_id is not null as present,
++        case when snapshots.merged_into is not null then 'merged' else 'active' end as present_status,
+         snapshots.segment,
+         snapshots.owner_email,
+         snapshots.billing_ref,
++        snapshots.is_internal,
++        snapshots.merged_into,
+         snapshots.created_at_utc,
+         case when snapshots.account_id is null then grid.extracted_at_utc else snapshots.updated_at_utc end as changed_at_utc
+     from grid
+@@ -50,12 +58,18 @@ carried as (
+     select
+         account_id,
+         _drop_dt,
+-        status,
+         created_at_utc,
+         changed_at_utc,
+-        case when status = 'deleted' then last_value(segment ignore nulls) over history else segment end as segment,
+-        case when status = 'deleted' then last_value(owner_email ignore nulls) over history else owner_email end as owner_email,
+-        case when status = 'deleted' then last_value(billing_ref ignore nulls) over history else billing_ref end as billing_ref
++        case
++            when present then present_status
++            when last_value(merged_into ignore nulls) over history is not null then 'merged'
++            else 'deleted'
++        end as status,
++        case when present then segment else last_value(segment ignore nulls) over history end as segment,
++        case when present then owner_email else last_value(owner_email ignore nulls) over history end as owner_email,
++        case when present then billing_ref else last_value(billing_ref ignore nulls) over history end as billing_ref,
++        case when present then is_internal else last_value(is_internal ignore nulls) over history end as is_internal,
++        case when present then merged_into else last_value(merged_into ignore nulls) over history end as merged_into
+     from states
+     window history as (partition by account_id order by _drop_dt rows between unbounded preceding and current row)
+ 
+@@ -69,7 +83,9 @@ compared as (
+         lag(status) over by_day as prev_status,
+         lag(segment) over by_day as prev_segment,
+         lag(owner_email) over by_day as prev_owner_email,
+-        lag(billing_ref) over by_day as prev_billing_ref
++        lag(billing_ref) over by_day as prev_billing_ref,
++        lag(is_internal) over by_day as prev_is_internal,
++        lag(merged_into) over by_day as prev_merged_into
+     from carried
+     window by_day as (partition by account_id order by _drop_dt)
+ 
+@@ -83,13 +99,17 @@ starts as (
+         status,
+         segment,
+         owner_email,
+-        billing_ref
++        billing_ref,
++        is_internal,
++        merged_into
+     from compared
+     where nth = 1
+        or status is distinct from prev_status
+        or segment is distinct from prev_segment
+        or owner_email is distinct from prev_owner_email
+        or billing_ref is distinct from prev_billing_ref
++       or is_internal is distinct from prev_is_internal
++       or merged_into is distinct from prev_merged_into
+ 
+ )
+ 
+@@ -103,5 +123,7 @@ select
+     status,
+     segment,
+     owner_email,
+-    billing_ref
++    billing_ref,
++    is_internal,
++    merged_into
+ from starts
+diff --git a/models/marts/cs/_cs_signals__models.yml b/models/marts/cs/_cs_signals__models.yml
+index 87384bc..0fc436f 100644
+--- a/models/marts/cs/_cs_signals__models.yml
++++ b/models/marts/cs/_cs_signals__models.yml
+@@ -3,7 +3,7 @@
+ models:
+   - name: mart_cs__accounts
+     description: >
+-      The customer accounts the CRM holds today (the account history's current period, status not deleted),
++      The customer accounts the CRM holds today (the account history's current period, status active),
+       our own accounts left out: the list every customer-health model is one row per account of.
+     config:
+       meta:
+diff --git a/models/marts/cs/mart_cs__accounts.sql b/models/marts/cs/mart_cs__accounts.sql
+index 29f831b..163bdc1 100644
+--- a/models/marts/cs/mart_cs__accounts.sql
++++ b/models/marts/cs/mart_cs__accounts.sql
+@@ -1,5 +1,5 @@
+ -- The accounts customer success looks after: one row per customer account the CRM holds today, as the
+--- account history's current period has it (dim_accounts__history, ADR 0006: status not `deleted`), our own
++-- account history's current period has it (dim_accounts__history, ADR 0006: status `active`), our own
+ -- accounts left out. Its name and region are the CRM's today (dim_accounts), its territory sales operations'
+ -- (mart_sales__territory_history), and it has been a customer since the account history's first period.
+ -- Every customer-health model is one row per account of this list, so health, churn risk and the account view
+@@ -15,7 +15,7 @@ current_periods as (
+ 
+     select * from history
+     where valid_to = timestamp '9999-12-31 00:00:00'
+-      and status <> 'deleted'
++      and status = 'active'
+ 
+ ),
+ 
+diff --git a/models/marts/cs/mart_cs__health_monthly.sql b/models/marts/cs/mart_cs__health_monthly.sql
+index 917bae4..61e1830 100644
+--- a/models/marts/cs/mart_cs__health_monthly.sql
++++ b/models/marts/cs/mart_cs__health_monthly.sql
+@@ -1,5 +1,5 @@
+ -- Customer health month by month: for every customer account the CRM held when the month's MRR was measured
+--- (mart_movements__account_status_months: status not `deleted`; our own accounts left out), the same four
++-- (mart_movements__account_status_months: status `active`; our own accounts left out), the same four
+ -- components as mart_cs__health_scores, scored from what the month shows:
+ --
+ --   product   the share of the month's reporting weeks the metric active_accounts counted the account active
+@@ -23,7 +23,7 @@ held as (
+ 
+     select status_months.month, status_months.account_id, status_months.segment, status_months.owner_email
+     from {{ ref('mart_movements__account_status_months') }} as status_months
+-    where status_months.status <> 'deleted'
++    where status_months.status = 'active'
+       and status_months.account_id not in (select account_id from {{ ref('dim_accounts') }} where is_internal)
+ 
+ ),
+diff --git a/models/marts/exports/_exports__models.yml b/models/marts/exports/_exports__models.yml
+index f6303db..924d239 100644
+--- a/models/marts/exports/_exports__models.yml
++++ b/models/marts/exports/_exports__models.yml
+@@ -6,7 +6,7 @@ models:
+   - name: mart_exports__living_accounts
+     description: >
+       The accounts the CRM still holds: each account's current period of the account history, when its
+-      status is not `deleted`, with its name and region today.
++      status is `active`, with its name and region today.
+     config:
+       meta: {grain: [account_id], internal: true}
+     columns:
+diff --git a/models/marts/exports/mart_exports__living_accounts.sql b/models/marts/exports/mart_exports__living_accounts.sql
+index 20a9308..e3a87e9 100644
+--- a/models/marts/exports/mart_exports__living_accounts.sql
++++ b/models/marts/exports/mart_exports__living_accounts.sql
+@@ -1,5 +1,5 @@
+ -- The accounts an export may write back to the CRM (ADR 0013, "The CRM"): each account in its current
+--- period of the account history (dim_accounts__history, ADR 0006) whose status is not `deleted`. Rookbook
++-- period of the account history (dim_accounts__history, ADR 0006) whose status is `active`. Rookbook
+ -- refuses an import that updates a record it no longer holds, and refuses the whole file with it, so
+ -- every export to the CRM, and every list sent to another tool keyed on CRM accounts, starts here.
+ with history as (
+@@ -28,4 +28,4 @@ select
+ from history
+ left join accounts on accounts.account_id = history.account_id
+ where history.valid_to = timestamp '9999-12-31 00:00:00'
+-  and history.status <> 'deleted'
++  and history.status = 'active'
+diff --git a/models/marts/movements/_movements__models.yml b/models/marts/movements/_movements__models.yml
+index 4850333..b9c570e 100644
+--- a/models/marts/movements/_movements__models.yml
++++ b/models/marts/movements/_movements__models.yml
+@@ -271,7 +271,7 @@ models:
+       - name: account_id
+         description: The CRM account.
+       - name: logo_movement
+-        description: opening_balance, new, returned or lost.
++        description: opening_balance, new, returned, lost or merged (into another account; not a loss).
+       - name: lost_reason
+         description: For a lost logo, account_closed or billing_stopped.
+     data_tests:
+@@ -290,6 +290,7 @@ models:
+       - {name: returned_logos, data_type: bigint, description: Accounts paying again after a gap.}
+       - {name: churned_logos, data_type: bigint, description: Accounts that stopped being paying customers.}
+       - {name: closed_account_logos, data_type: bigint, description: Of those, accounts the CRM closed.}
++      - {name: merged_logos, data_type: bigint, description: Paying customers merged into another account (not churn).}
+       - {name: closing_logos, data_type: bigint, description: Paying customers at the month's close.}
+       - {name: logo_churn_rate, data_type: double, description: Churned logos over opening logos.}
+     data_tests:
+@@ -606,6 +607,8 @@ models:
+         description: New and returned paying customers.
+       - name: churned_logos
+         description: Paying customers lost, under the segment they had at the opening.
++      - name: merged_logos
++        description: Paying customers merged into another account, under the segment they had at the opening.
+       - name: segment_moves_logos
+         description: Paying customers that moved into the segment less those that moved out.
+       - name: closing_logos
+diff --git a/models/marts/movements/mart_movements__logo_bridge.sql b/models/marts/movements/mart_movements__logo_bridge.sql
+index 9de3127..ce7e826 100644
+--- a/models/marts/movements/mart_movements__logo_bridge.sql
++++ b/models/marts/movements/mart_movements__logo_bridge.sql
+@@ -1,5 +1,6 @@
+--- The logo bridge (ADR 0010): paying customers at the month's opening, those gained (new and returned)
+--- and lost, and the count at its close; with logo churn as lost over opening.
++-- The logo bridge (ADR 0010): paying customers at the month's opening, those gained (new and returned),
++-- lost and merged into another account, and the count at its close; with logo churn as lost over opening
++-- (a merge is not churn).
+ with months as (
+ 
+     select month from {{ ref('int_movements__months') }}
+@@ -22,6 +23,7 @@ movements as (
+         count(*) filter (where logo_movement = 'new') as new_logos,
+         count(*) filter (where logo_movement = 'returned') as returned_logos,
+         count(*) filter (where logo_movement = 'lost') as churned_logos,
++        count(*) filter (where logo_movement = 'merged') as merged_logos,
+         count(*) filter (where logo_movement = 'lost' and lost_reason = 'account_closed') as closed_account_logos
+     from {{ ref('mart_movements__logo_movements') }}
+     group by month
+@@ -38,6 +40,7 @@ bridged as (
+         coalesce(movements.returned_logos, 0) as returned_logos,
+         coalesce(movements.churned_logos, 0) as churned_logos,
+         coalesce(movements.closed_account_logos, 0) as closed_account_logos,
++        coalesce(movements.merged_logos, 0) as merged_logos,
+         coalesce(counts.closing_logos, 0) as closing_logos
+     from months
+     left join counts on counts.month = months.month
+@@ -53,6 +56,7 @@ select
+     cast(returned_logos as bigint) as returned_logos,
+     cast(churned_logos as bigint) as churned_logos,
+     cast(closed_account_logos as bigint) as closed_account_logos,
++    cast(merged_logos as bigint) as merged_logos,
+     cast(closing_logos as bigint) as closing_logos,
+     cast(round(churned_logos / nullif(opening_logos, 0), 4) as double) as logo_churn_rate
+ from bridged
+diff --git a/models/marts/movements/mart_movements__logo_bridge_by_segment.sql b/models/marts/movements/mart_movements__logo_bridge_by_segment.sql
+index 2aca3c9..ed9b114 100644
+--- a/models/marts/movements/mart_movements__logo_bridge_by_segment.sql
++++ b/models/marts/movements/mart_movements__logo_bridge_by_segment.sql
+@@ -1,7 +1,8 @@
+ -- The logo bridge per sales segment (ADR 0010): paying customers at each month's opening and close, and
+ -- those gained and lost, under the segment the account history gave each account at the month's end. An
+ -- account that changes segment while paying leaves one segment's count and joins another's without being
+--- gained or lost: segment_moves_logos carries it, so each segment's bridge balances.
++-- gained or lost: segment_moves_logos carries it, so each segment's bridge balances. An account merged into
++-- another leaves its segment as merged_logos, not as a loss.
+ with logos as (
+ 
+     select
+@@ -54,10 +55,14 @@ gains as (
+ -- A lost logo leaves the segment it was counted in at the opening.
+ losses as (
+ 
+-    select logos.month, logos.previous_segment as segment, count(*) as churned_logos
++    select
++        logos.month,
++        logos.previous_segment as segment,
++        count(*) filter (where movements.logo_movement = 'lost') as churned_logos,
++        count(*) filter (where movements.logo_movement = 'merged') as merged_logos
+     from logos
+     join movements on movements.month = logos.month and movements.account_id = logos.account_id
+-    where movements.logo_movement = 'lost'
++    where movements.logo_movement in ('lost', 'merged')
+     group by logos.month, logos.previous_segment
+ 
+ ),
+@@ -91,6 +96,7 @@ select
+     cast(coalesce(gains.opening_balance_logos, 0) as bigint) as opening_balance_logos,
+     cast(coalesce(gains.gained_logos, 0) as bigint) as gained_logos,
+     cast(coalesce(losses.churned_logos, 0) as bigint) as churned_logos,
++    cast(coalesce(losses.merged_logos, 0) as bigint) as merged_logos,
+     cast(coalesce(segment_moves.segment_moves_logos, 0) as bigint) as segment_moves_logos,
+     cast(coalesce(closing.closing_logos, 0) as bigint) as closing_logos
+ from keys
+diff --git a/models/marts/movements/mart_movements__logo_movements.sql b/models/marts/movements/mart_movements__logo_movements.sql
+index d242301..1c1ae16 100644
+--- a/models/marts/movements/mart_movements__logo_movements.sql
++++ b/models/marts/movements/mart_movements__logo_movements.sql
+@@ -1,6 +1,7 @@
+ -- Logo movements per account and month (ADR 0010): an account that became a paying customer (new, or
+ -- returned after a gap) or stopped being one (lost). A lost logo carries why, from the account history at
+--- the month's end: the CRM closed the account, or it stayed in the CRM and its billing stopped.
++-- the month's end: the CRM closed the account, or it stayed in the CRM and its billing stopped. A paying
++-- account merged into another is not lost: it leaves as a transfer to the survivor (merged).
+ with months as (
+ 
+     select month, is_first_month from {{ ref('int_movements__months') }}
+@@ -36,10 +37,11 @@ moved as (
+             when months.is_first_month then null
+             when logos.is_customer and not logos.was_customer and logos.was_ever_customer then 'returned'
+             when logos.is_customer and not logos.was_customer then 'new'
++            when logos.was_customer and not logos.is_customer and logos.status = 'merged' then 'merged'
+             when logos.was_customer and not logos.is_customer then 'lost'
+         end as logo_movement,
+         case
+-            when logos.was_customer and not logos.is_customer then
++            when logos.was_customer and not logos.is_customer and logos.status <> 'merged' then
+                 case logos.status
+                     when 'deleted' then 'account_closed'
+                     else 'billing_stopped'
+diff --git a/models/marts/sales/mart_sales__territory_history.sql b/models/marts/sales/mart_sales__territory_history.sql
+index fcf939d..07eb5a9 100644
+--- a/models/marts/sales/mart_sales__territory_history.sql
++++ b/models/marts/sales/mart_sales__territory_history.sql
+@@ -1,8 +1,8 @@
+ -- Each account's territory and owner over time, from the account history (dim_accounts__history, ADR 0006):
+ -- periods per account with its territory (int_sales__territories: the account's region and its segment
+ -- then), its owner, its status in the CRM and its coverage. An account is `assigned` to its owner and
+--- territory for as long as the CRM holds it; once it leaves the CRM it is `released`, and no owner's book
+--- or territory carries it any more.
++-- territory for as long as the CRM holds it (status `active`); once it leaves the CRM (deleted, or merged
++-- into another account) it is `released`, and no owner's book or territory carries it any more.
+ --
+ -- The periods follow the history's own: a new period starts when the territory, the owner, the status or
+ -- the coverage changes, and ends where the next one starts, so an account's periods cover every instant
+@@ -38,7 +38,7 @@ states as (
+         history.segment,
+         history.owner_email,
+         history.status,
+-        case history.status when 'deleted' then 'released' else 'assigned' end as coverage
++        case history.status when 'active' then 'assigned' else 'released' end as coverage
+     from history
+     left join regions on regions.account_id = history.account_id
+     left join territories
+diff --git a/models/staging/rookbook/_rookbook__models.yml b/models/staging/rookbook/_rookbook__models.yml
+index 6d4bd38..35bd463 100644
+--- a/models/staging/rookbook/_rookbook__models.yml
++++ b/models/staging/rookbook/_rookbook__models.yml
+@@ -15,6 +15,10 @@ models:
+         description: The account owner in sales.
+       - name: billing_ref
+         description: The Tallybird customer that bills this account.
++      - name: is_test
++        description: Y on the company's own accounts (the CRM's marker until September 2026).
++      - name: merged_into
++        description: On an account's last export, the account it was merged into (our account key).
+       - name: created_at_utc
+         description: When the account was created.
+       - name: updated_at_utc
+diff --git a/models/staging/rookbook/_rookbook__sources.yml b/models/staging/rookbook/_rookbook__sources.yml
+index b707e1f..1e5ad14 100644
+--- a/models/staging/rookbook/_rookbook__sources.yml
++++ b/models/staging/rookbook/_rookbook__sources.yml
+@@ -40,6 +40,9 @@ sources:
+           - name: updated_at
+             description: When the account was last edited.
+             config: {meta: {kind: vendor_ts, clock: rookbook_local}}
++          - name: merged_into
++            description: On an account's last export, the CRM's record number of the account it was merged into.
++            config: {meta: {kind: id, sentinels: text}}
+           - name: churned_on
+             description: The day the customer churned.
+             config: {meta: {kind: date, sentinels: date}}
+diff --git a/models/staging/rookbook/stg_rookbook__accounts.sql b/models/staging/rookbook/stg_rookbook__accounts.sql
+index 3f2a2a8..d630c6a 100644
+--- a/models/staging/rookbook/stg_rookbook__accounts.sql
++++ b/models/staging/rookbook/stg_rookbook__accounts.sql
+@@ -14,6 +14,8 @@ fields as (
+         json->>'owner_email' as owner_email,
+         json->>'country' as country,
+         json->>'billing_ref' as billing_ref,
++        json->>'is_test' as is_test,
++        json->>'merged_into' as merged_into,
+         json->>'created_at' as created_at,
+         json->>'updated_at' as updated_at,
+         json->>'churned_on' as churned_on,
+@@ -34,6 +36,9 @@ renamed as (
+         {{ clean_sentinel('owner_email', 'rookbook', 'text') }} as owner_email,
+         country,
+         {{ clean_sentinel('billing_ref', 'rookbook', 'text') }} as billing_ref,
++        {{ clean_sentinel('is_test', 'rookbook', 'text') }} as is_test,
++        -- The CRM writes the record number of the account it went into; staged as our account key (C1).
++        'RB-' || lpad({{ clean_sentinel('merged_into', 'rookbook', 'text') }}, 6, '0') as merged_into,
+         {{ to_utc_ts('created_at', 'rookbook_local') }} as created_at_utc,
+         {{ to_utc_ts('updated_at', 'rookbook_local') }} as updated_at_utc,
+         cast({{ clean_sentinel('churned_on', 'rookbook', 'date') }} as date) as churned_on,
+diff --git a/tests/movements/assert_logo_bridge_balances.sql b/tests/movements/assert_logo_bridge_balances.sql
+index 054b67b..695b111 100644
+--- a/tests/movements/assert_logo_bridge_balances.sql
++++ b/tests/movements/assert_logo_bridge_balances.sql
+@@ -1,4 +1,4 @@
+--- ADR 0010: each month's logo bridge balances. Opening logos plus those gained less those lost are the
++-- ADR 0010: each month's logo bridge balances. Opening logos plus those gained less those lost or merged are the
+ -- closing logos, and the opening logos are the month before's closing logos. Returns each month that does
+ -- not.
+ select
+@@ -8,7 +8,8 @@ select
+     new_logos,
+     returned_logos,
+     churned_logos,
++    merged_logos,
+     closing_logos
+ from {{ ref('mart_movements__logo_bridge') }}
+-qualify opening_logos + opening_balance_logos + new_logos + returned_logos - churned_logos <> closing_logos
++qualify opening_logos + opening_balance_logos + new_logos + returned_logos - churned_logos - merged_logos <> closing_logos
+      or opening_logos <> coalesce(lag(closing_logos) over (order by month), 0)
+diff --git a/tests/movements/assert_segment_logo_bridges_balance.sql b/tests/movements/assert_segment_logo_bridges_balance.sql
+index dcfe17f..c907760 100644
+--- a/tests/movements/assert_segment_logo_bridges_balance.sql
++++ b/tests/movements/assert_segment_logo_bridges_balance.sql
+@@ -1,4 +1,4 @@
+--- ADR 0010: each segment's logo bridge balances. Opening logos plus those gained, less those lost, plus
++-- ADR 0010: each segment's logo bridge balances. Opening logos plus those gained, less those lost or merged, plus
+ -- the accounts that moved in from other segments while paying (less those that moved out), are the closing
+ -- logos; and the segments together give the company's bridge. Returns each month and segment that does
+ -- not, and each month whose segments do not add up.
+@@ -18,7 +18,7 @@ per_segment as (
+ 
+     select month, segment, 'segment does not balance' as problem
+     from segments
+-    where opening_logos + opening_balance_logos + gained_logos - churned_logos + segment_moves_logos <> closing_logos
++    where opening_logos + opening_balance_logos + gained_logos - churned_logos - merged_logos + segment_moves_logos <> closing_logos
+ 
+ ),
+ 

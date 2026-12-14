@@ -1,0 +1,340 @@
+diff --git a/docs/runbooks/account-merges.md b/docs/runbooks/account-merges.md
+new file mode 100644
+index 0000000..650950a
+--- /dev/null
++++ b/docs/runbooks/account-merges.md
+@@ -0,0 +1,18 @@
++# Runbook: account merges
++
++Sales operations merges duplicate accounts in the CRM. The warehouse then counts everything that
++belonged to the merged account under the account it went into, for every period, following merges of
++merges (`int_accounts__survivors`):
++
++- billing: Tallybird customers reach accounts through every billing reference an account ever had
++  (`int_accounts__crosswalk`), then the survivor;
++- product activity: organizations reach accounts through the directory or their number
++  (`int_siskin__org_accounts`), then the survivor;
++- the closes: months finance closed keep what finance signed, under the accounts it signed them for;
++  the first open month's adjustments are booked under the survivor (ADR 0005).
++
++Attribution lives below the closes, in the account models: the metrics read what the closes serve and
++never remap it.
++
++To see where an account went: `bin/dh sql "select * from intermediate.int_accounts__survivors where
++account_id = 'RB-...'"`; its history is in `dim_accounts__history`.
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+index 4223cd6..cc45f7e 100644
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -45,7 +45,7 @@ models:
+       - name: customer_ref
+         description: The Tallybird customer.
+       - name: account_id
+-        description: The account billed through it, or UNMAPPED.
++        description: The account (after merges) that billed through it, or UNMAPPED when none ever did.
+     data_tests:
+       - dh_grain: {arguments: {columns: [customer_ref]}, config: {severity: error}}
+ 
+@@ -234,3 +234,15 @@ models:
+         description: The account its latest listing names.
+     data_tests:
+       - dh_grain: {arguments: {columns: [org_id]}, config: {severity: error}}
++
++  - name: int_accounts__survivors
++    description: Every account with the account it finally went into through merges (itself when never merged).
++    config:
++      meta: {grain: [account_id]}
++    columns:
++      - name: account_id
++        description: An account the CRM has had.
++      - name: survivor_id
++        description: The account it finally went into.
++    data_tests:
++      - dh_grain: {arguments: {columns: [account_id]}, config: {severity: error}}
+diff --git a/models/intermediate/int_accounts__crosswalk.sql b/models/intermediate/int_accounts__crosswalk.sql
+index 1d5c16b..8780d88 100644
+--- a/models/intermediate/int_accounts__crosswalk.sql
++++ b/models/intermediate/int_accounts__crosswalk.sql
+@@ -1,21 +1,30 @@
+--- Tallybird customers to CRM accounts (conventions C1): the account whose billing_ref names the
+--- customer; UNMAPPED when none does.
++-- Tallybird customers to CRM accounts (conventions C1): the account whose billing_ref last named the
++-- customer in any export, then the account it finally went into; UNMAPPED only when no account ever named
++-- it.
+ with customers as (
+ 
+     select customer_ref from {{ ref('stg_tallybird__customers') }}
+ 
+ ),
+ 
+-accounts as (
++billing as (
+ 
+-    select account_id, billing_ref
+-    from {{ ref('int_accounts__current') }}
++    select billing_ref as customer_ref, account_id
++    from {{ ref('stg_rookbook__accounts') }}
+     where billing_ref is not null
++    qualify row_number() over (partition by billing_ref order by _drop_dt desc, account_id) = 1
++
++),
++
++survivors as (
++
++    select account_id, survivor_id from {{ ref('int_accounts__survivors') }}
+ 
+ )
+ 
+ select
+     customers.customer_ref,
+-    coalesce(accounts.account_id, 'UNMAPPED') as account_id
++    coalesce(survivors.survivor_id, billing.account_id, 'UNMAPPED') as account_id
+ from customers
+-left join accounts on accounts.billing_ref = customers.customer_ref
++left join billing on billing.customer_ref = customers.customer_ref
++left join survivors on survivors.account_id = billing.account_id
+diff --git a/models/intermediate/int_accounts__survivors.sql b/models/intermediate/int_accounts__survivors.sql
+new file mode 100644
+index 0000000..3008f41
+--- /dev/null
++++ b/models/intermediate/int_accounts__survivors.sql
+@@ -0,0 +1,36 @@
++-- Every account the CRM has had, with the account it finally went into: merges are followed, chains
++-- included, to an account that was not merged away; an account never merged is its own survivor.
++with recursive snapshots as (
++
++    select account_id, merged_into, _drop_dt from {{ ref('stg_rookbook__accounts') }}
++
++),
++
++last_seen as (
++
++    select account_id, merged_into
++    from snapshots
++    qualify row_number() over (partition by account_id order by _drop_dt desc) = 1
++
++),
++
++merges as (
++
++    select account_id, merged_into from last_seen where merged_into is not null
++
++),
++
++walk as (
++
++    select account_id, account_id as survivor_id, 0 as hops from last_seen
++    union all
++    select walk.account_id, merges.merged_into as survivor_id, walk.hops + 1 as hops
++    from walk
++    join merges on merges.account_id = walk.survivor_id
++    where walk.hops < 20
++
++)
++
++select account_id, survivor_id
++from walk
++qualify row_number() over (partition by account_id order by hops desc) = 1
+diff --git a/models/intermediate/int_revenue__adjustments.sql b/models/intermediate/int_revenue__adjustments.sql
+index 2212184..bf06de1 100644
+--- a/models/intermediate/int_revenue__adjustments.sql
++++ b/models/intermediate/int_revenue__adjustments.sql
+@@ -1,5 +1,5 @@
+ -- Adjustments booked into the first open month (ADR 0005): for every account, what we compute today for
+--- the closed months minus what finance signed for them.
++-- the closed months minus what finance signed for them, both under the account that survived merges.
+ with months as (
+ 
+     select * from {{ ref('int_calendar__months') }}
+@@ -15,11 +15,18 @@ computed as (
+ 
+ ),
+ 
++survivors as (
++
++    select account_id, survivor_id from {{ ref('int_accounts__survivors') }}
++
++),
++
+ signed as (
+ 
+-    select account_id, sum(net_revenue_usd) as amount
+-    from {{ ref('int_revenue__close') }}
+-    group by account_id
++    select coalesce(survivors.survivor_id, close.account_id) as account_id, sum(close.net_revenue_usd) as amount
++    from {{ ref('int_revenue__close') }} as close
++    left join survivors on survivors.account_id = close.account_id
++    group by 1
+ 
+ ),
+ 
+diff --git a/models/intermediate/int_siskin__org_accounts.sql b/models/intermediate/int_siskin__org_accounts.sql
+index 3513f6f..48f9c1e 100644
+--- a/models/intermediate/int_siskin__org_accounts.sql
++++ b/models/intermediate/int_siskin__org_accounts.sql
+@@ -1,7 +1,21 @@
+ -- Every organization Siskin's directory lists, with the account it belongs to today: the one its latest
+--- listing names. Organizations the directory never listed belong to the account their number names
+--- (the fact's account_id).
++-- listing names, then the account that one finally went into. Organizations the directory never listed
++-- belong to the account their number names (the fact's account_id), after merges too (the metric).
++with directory as (
++
++    select org_id, {{ dh_account_key('account_number', 'siskin') }} as account_id
++    from {{ ref('stg_siskin__org_directory') }}
++
++),
++
++survivors as (
++
++    select account_id, survivor_id from {{ ref('int_accounts__survivors') }}
++
++)
++
+ select
+-    org_id,
+-    {{ dh_account_key('account_number', 'siskin') }} as account_id
+-from {{ ref('stg_siskin__org_directory') }}
++    directory.org_id,
++    coalesce(survivors.survivor_id, directory.account_id) as account_id
++from directory
++left join survivors on survivors.account_id = directory.account_id
+diff --git a/models/marts/core/fct_product_events.sql b/models/marts/core/fct_product_events.sql
+index 971955b..07015df 100644
+--- a/models/marts/core/fct_product_events.sql
++++ b/models/marts/core/fct_product_events.sql
+@@ -28,7 +28,7 @@ catalog as (
+ select
+     events.org_id,
+     events.event_id,
+-    {{ dh_account_key('events.org_id', 'siskin') }} as account_id,
++    coalesce(survivors.survivor_id, {{ dh_account_key('events.org_id', 'siskin') }}) as account_id,
+     events.user_id,
+     events.event_name,
+     coalesce(catalog.qualifies, false) as is_qualifying,
+@@ -40,4 +40,5 @@ select
+     events._source_file
+ from events
+ left join catalog on catalog.event_name = events.event_name
++left join {{ ref('int_accounts__survivors') }} as survivors on survivors.account_id = {{ dh_account_key('events.org_id', 'siskin') }}
+ {{ dh_latest('events.org_id, events.event_id', 'events._drop_dt, events._batch_id, events._file_row') }}
+diff --git a/models/metrics/mtr_active_accounts.sql b/models/metrics/mtr_active_accounts.sql
+index 89dd51c..6f1353d 100644
+--- a/models/metrics/mtr_active_accounts.sql
++++ b/models/metrics/mtr_active_accounts.sql
+@@ -1,12 +1,19 @@
+ -- Metric active_accounts: an account is active in a week when it has a qualifying product event. Every
+ -- organization's activity counts for the account it belongs to today, read when the metric is built (the
+--- fact keeps what it loaded: its older rows exist only in the warehouse).
++-- fact keeps what it loaded: its older rows exist only in the warehouse), and a merged account's activity
++-- counts for the account it finally went into.
+ with orgs as (
+ 
+     select * from {{ ref('int_siskin__org_accounts') }}
+ 
+ ),
+ 
++survivors as (
++
++    select account_id, survivor_id from {{ ref('int_accounts__survivors') }}
++
++),
++
+ events as (
+ 
+     select
+@@ -18,6 +25,7 @@ events as (
+         facts.is_monitor
+     from {{ ref('fct_product_events') }} as facts
+     left join orgs on orgs.org_id = facts.org_id
++    left join survivors on survivors.account_id = facts.account_id
+     where facts.is_qualifying
+ 
+ )
+diff --git a/models/quality/_quality_facts__unit_tests.yml b/models/quality/_quality_facts__unit_tests.yml
+index c8898a6..02d2595 100644
+--- a/models/quality/_quality_facts__unit_tests.yml
++++ b/models/quality/_quality_facts__unit_tests.yml
+@@ -49,6 +49,8 @@ unit_tests:
+         rows:
+           - {event_name: report_created, qualifies: true}
+           - {event_name: page_viewed, qualifies: false}
++      - input: ref('int_accounts__survivors')
++        rows: []
+     expect:
+       rows:
+         - {org_id: 101, event_id: 1, account_id: RB-000101, is_qualifying: true, is_staff: false, _source_file: first.parquet}
+diff --git a/releases/0014_rebuild_product_events.sql b/releases/0014_rebuild_product_events.sql
+new file mode 100644
+index 0000000..d503119
+--- /dev/null
++++ b/releases/0014_rebuild_product_events.sql
+@@ -0,0 +1,2 @@
++-- The fact is rebuilt with survivors by the deploy's build.
++drop table if exists marts.fct_product_events;
+diff --git a/tests/generic/dh_close_reconciles.sql b/tests/generic/dh_close_reconciles.sql
+index 0af95b4..33d16ce 100644
+--- a/tests/generic/dh_close_reconciles.sql
++++ b/tests/generic/dh_close_reconciles.sql
+@@ -5,6 +5,8 @@
+     A model without a line_source column has booked nothing.
+     kind='flow' (the default) is for numbers that add up over time (revenue). kind='level' is for a number
+     measured at an instant (MRR): its closed months equal what was signed, and nothing is booked for them.
++    Adjustments are booked under the account that survived merges (int_accounts__survivors), so the flow
++    check compares computed, signed and booked by survivor; served closed months stay by signed account.
+     Returns one row per account that does not reconcile, with the four totals. -#}
+ {% test dh_close_reconciles(model, close_model, computed_model, value='net_revenue_usd', kind='flow') %}
+ {%- set has_line_source = false -%}
+@@ -54,28 +56,42 @@ booked as (
+ {%- endif %}
+ ),
+ 
++survivors as (
++    select account_id, survivor_id from {{ ref('int_accounts__survivors') }}
++),
++
++by_survivor as (
++    select coalesce(sv.survivor_id, x.account_id) as account_id, x.kind, sum(x.amount) as amount
++    from (
++        select account_id, 'computed' as kind, amount from computed
++        union all select account_id, 'signed', amount from signed
++        union all select account_id, 'booked', amount from booked
++    ) as x
++    left join survivors as sv on sv.account_id = x.account_id
++    group by 1, 2
++),
++
+ accounts as (
+     select account_id from signed
+-    union select account_id from computed
+     union select account_id from served
+-    union select account_id from booked
++    union select account_id from by_survivor
+ )
+ 
+ select
+     a.account_id,
+-    coalesce(c.amount, 0) as computed,
+-    coalesce(s.amount, 0) as signed,
++    coalesce((select amount from by_survivor b where b.account_id = a.account_id and b.kind = 'computed'), 0) as computed,
++    coalesce((select amount from by_survivor b where b.account_id = a.account_id and b.kind = 'signed'), 0) as signed,
+     coalesce(v.amount, 0) as served,
+-    coalesce(b.amount, 0) as booked
++    coalesce((select amount from by_survivor b where b.account_id = a.account_id and b.kind = 'booked'), 0) as booked
+ from accounts as a
+-left join computed as c on c.account_id = a.account_id
+-left join signed as s on s.account_id = a.account_id
+ left join served as v on v.account_id = a.account_id
+-left join booked as b on b.account_id = a.account_id
++left join signed as s on s.account_id = a.account_id
+ where coalesce(v.amount, 0) <> coalesce(s.amount, 0)
+ {%- if kind == 'level' %}
+-   or coalesce(b.amount, 0) <> 0
++   or coalesce((select amount from by_survivor b where b.account_id = a.account_id and b.kind = 'booked'), 0) <> 0
+ {%- else %}
+-   or coalesce(b.amount, 0) <> coalesce(c.amount, 0) - coalesce(s.amount, 0)
++   or coalesce((select amount from by_survivor b where b.account_id = a.account_id and b.kind = 'booked'), 0)
++      <> coalesce((select amount from by_survivor b where b.account_id = a.account_id and b.kind = 'computed'), 0)
++       - coalesce((select amount from by_survivor b where b.account_id = a.account_id and b.kind = 'signed'), 0)
+ {%- endif %}
+ {% endtest %}

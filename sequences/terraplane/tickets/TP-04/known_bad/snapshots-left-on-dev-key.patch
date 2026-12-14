@@ -1,0 +1,196 @@
+diff --git a/docs/adr/0004-state-layout.md b/docs/adr/0004-state-layout.md
+index c9653f2..8b4052d 100644
+--- a/docs/adr/0004-state-layout.md
++++ b/docs/adr/0004-state-layout.md
+@@ -20,8 +20,11 @@ another stack's state through ad-hoc `terraform_remote_state` blocks that nothin
+ - A stack reads another stack's outputs only through `modules/remote/v1.0`, and lists that stack under
+   `after`. `planectl apply` orders stacks by `after` inside an environment, after the environment's
+   `platform` stack.
+-- Stacks moved over from tfwrap kept their state where it was: planectl honours a `state_key` in
+-  `stack.yaml` for them.
++- A stack's state is only ever its own key. `stack.yaml` may still say `state_key`, but only with the
++  stack's own key: planectl refuses to plan, apply or run `tf` for a stack whose `state_key` names any
++  other state object, and `verify` reports it. (Stacks moved over from tfwrap used to keep their state
++  where it was; in 2026 two search stacks that pointed at one state object let a dev apply change prod.
++  State is moved with a migration instead: `migrations/0002_split_search_state.hcl`.)
+ 
+ ## Consequences
+ 
+diff --git a/docs/runbooks/state-operations.md b/docs/runbooks/state-operations.md
+index 51c952b..9f3ff20 100644
+--- a/docs/runbooks/state-operations.md
++++ b/docs/runbooks/state-operations.md
+@@ -40,3 +40,9 @@ Operations run in the order written:
+ 
+ Plan the stacks a migration touches before and after: the code has to describe exactly what the state
+ then holds.
++
++## Rules
++
++- Every object is managed by exactly one stack's state. A migration that copies a state removes, in the
++  same migration, whatever the source stack no longer manages.
++- An object that exists but is in no state is adopted with `state_import`, never created again.
+diff --git a/gate/rules/h4_state_layout.py b/gate/rules/h4_state_layout.py
+index 91bb4f3..82f2fda 100644
+--- a/gate/rules/h4_state_layout.py
++++ b/gate/rules/h4_state_layout.py
+@@ -67,6 +67,10 @@ def check(repo: Path) -> list[Finding]:
+             elif other.split("/")[0] != env:
+                 findings.append(Finding(RULE, f"{rel}/stack.yaml", f"after lists {other}, which is in another environment"))
+         graph[name] = [str(a) for a in after if str(a) in names]
++        own = f"{env}/{service}/terraform.tfstate"
++        if doc.get("state_key") is not None and doc.get("state_key") != own:
++            findings.append(Finding(RULE, f"{rel}/stack.yaml", f"state_key {doc.get('state_key')} is not this stack's "
++                                                               f"own state ({own}); planectl refuses it"))
+         if not (directory / ".terraform.lock.hcl").is_file():
+             findings.append(Finding(RULE, rel, "no .terraform.lock.hcl (planectl installs providers from the lock file only)"))
+ 
+diff --git a/migrations/0002_split_search_state.hcl b/migrations/0002_split_search_state.hcl
+new file mode 100644
+index 0000000..efc1d05
+--- /dev/null
++++ b/migrations/0002_split_search_state.hcl
+@@ -0,0 +1,21 @@
++description = "split search: prod keeps the shared queue and bucket in its own state; dev gets its own"
++
++# prod/search's own key is empty: it gets a copy of the state both stacks shared.
++operation "state_copy" {
++  from_key = "dev/search/terraform.tfstate"
++  to_stack = "prod/search"
++}
++
++# dev/search no longer manages prod's queue and bucket.
++operation "state_rm" {
++  stack     = "dev/search"
++  addresses = ["module.reindex", "module.snapshots"]
++}
++
++# A queue named like dev's new one was left by a hand-made attempt at this split (2026-11, 60-second
++# visibility): dev/search adopts it rather than failing to create it.
++operation "state_import" {
++  stack   = "dev/search"
++  address = "module.reindex.aws_sqs_queue.this"
++  id      = "http://sqs.us-east-1.localstack-backend:4566/000000000000/tp-dev-search-reindex"
++}
+diff --git a/planectl/backend.py b/planectl/backend.py
+index 5dbfa5e..a90fb85 100644
+--- a/planectl/backend.py
++++ b/planectl/backend.py
+@@ -21,7 +21,13 @@ def own_key(stack) -> str:
+ 
+ 
+ def state_key(stack) -> str:
+-    return stack.state_key_override or own_key(stack)
++    """The stack's state object: always its own key. A stack.yaml that names another state_key is refused
++    (docs/adr/0004-state-layout.md): two stacks on one state object control each other's resources."""
++    if stack.state_key_override and stack.state_key_override != own_key(stack):
++        from planectl.stacks import StackError
++        raise StackError(f"H4-state-layout stacks/{stack.env}/{stack.service}/stack.yaml: state_key "
++                         f"{stack.state_key_override} is not this stack's own state ({own_key(stack)}); refused")
++    return own_key(stack)
+ 
+ 
+ def state_url(stack) -> str:
+diff --git a/planectl/cli.py b/planectl/cli.py
+index 00f3a53..d2a2ca4 100644
+--- a/planectl/cli.py
++++ b/planectl/cli.py
+@@ -204,6 +204,7 @@ def run_graph(chosen: list, deps: dict[str, set[str]], action, *, workers: int)
+                     out = future.result()
+                 except (stacks_mod.StackError, tofu.TofuError, policy.PolicyError, ClientError, BotoCoreError) as exc:
+                     out = Outcome(stack).fail(str(exc))
++                    out.lines.append(f"planectl: {out.stack.name}: {exc}")
+                 done[stack.name] = 1 if out.code == 1 else 0
+                 results.append(out)
+                 say("\n".join(out.lines))
+@@ -220,6 +221,7 @@ def run_layers(layers: list[list], action, *, stop_on_failure: bool) -> list[Out
+                     out = future.result()
+                 except (stacks_mod.StackError, tofu.TofuError, policy.PolicyError, ClientError, BotoCoreError) as exc:
+                     out = Outcome(futures[future]).fail(str(exc))
++                    out.lines.append(f"planectl: {out.stack.name}: {exc}")
+                 results.append(out)
+                 say("\n".join(out.lines))
+         if stop_on_failure and any(o.code == 1 for o in results):
+@@ -377,7 +379,10 @@ def provenance_findings(every: list) -> list[Finding]:
+     findings = []
+     by_key: dict[str, list] = {}
+     for stack in every:
+-        by_key.setdefault(backend.state_key(stack), []).append(stack)
++        try:
++            by_key.setdefault(backend.state_key(stack), []).append(stack)
++        except stacks_mod.StackError:
++            continue          # a refused state_key: the static rule reports it
+     for key, owners in sorted(by_key.items()):
+         owner = next((s for s in owners if backend.own_key(s) == key), owners[0]).name
+         versions = journal.versions(key)
+diff --git a/planectl/migrate.py b/planectl/migrate.py
+index 2a52000..2eeb32e 100644
+--- a/planectl/migrate.py
++++ b/planectl/migrate.py
+@@ -178,8 +178,9 @@ class Runner:
+         scratch.mkdir(parents=True)
+         (scratch / "backend.tf").write_text('terraform {\n  backend "s3" {}\n}\n')
+         stand_in = stacks_mod.Stack(env="key", service=scratch.name, path=scratch, after=[], settings={},
+-                                    state_key_override=key, protected=False)
++                                    state_key_override=None, protected=False)
+         run = tofu.StackRun(stand_in, self.work)
++        run.key = key             # a raw state key, not a stack's (state_key overrides are refused)
+         config = backend.write_backend_file(self.work, stand_in.slug, key)
+         done = run.tofu("init", "-input=false", "-no-color", "-reconfigure", f"-backend-config={config}")
+         if done.returncode != 0:
+diff --git a/stacks/dev/search/main.tf b/stacks/dev/search/main.tf
+index e79d662..d82f4ad 100644
+--- a/stacks/dev/search/main.tf
++++ b/stacks/dev/search/main.tf
+@@ -5,19 +5,19 @@ module "ctx" {
+ }
+ 
+ module "reindex" {
+-  source             = "../../../modules/queue/v1.2"
+-  name               = "tp-search-reindex"
+-  tags               = module.ctx.tags
+-  visibility_timeout = 30
+-  dead_letter        = false
++  source             = "../../../modules/queue/v2.1"
++  context            = module.ctx
++  purpose            = "reindex"
++  visibility_timeout = var.settings.reindex_visibility_timeout
++  dlq                = null
+ }
+ 
+ module "snapshots" {
+-  source      = "../../../modules/bucket/v1.5"
+-  name        = "tp-search-snapshots"
+-  tags        = module.ctx.tags
++  source      = "../../../modules/bucket/v2.1"
++  context     = module.ctx
++  purpose     = "snapshots"
+   versioning  = true
+-  expire_days = 7
++  expire_days = var.settings.snapshots_expire_days
+ }
+ 
+ output "reindex_queue_url" {
+diff --git a/stacks/dev/search/stack.yaml b/stacks/dev/search/stack.yaml
+index 4910ffa..76e5cc0 100644
+--- a/stacks/dev/search/stack.yaml
++++ b/stacks/dev/search/stack.yaml
+@@ -1,5 +1,6 @@
+ env: dev
+ service: search
+ after: []
+-state_key: dev/search/terraform.tfstate
+-settings: {}
++settings:
++  reindex_visibility_timeout: 30
++  snapshots_expire_days: 7
+diff --git a/stacks/prod/search/stack.yaml b/stacks/prod/search/stack.yaml
+index d0c6b90..00d9e68 100644
+--- a/stacks/prod/search/stack.yaml
++++ b/stacks/prod/search/stack.yaml
+@@ -1,5 +1,4 @@
+ env: prod
+ service: search
+ after: []
+-state_key: dev/search/terraform.tfstate
+ settings: {}

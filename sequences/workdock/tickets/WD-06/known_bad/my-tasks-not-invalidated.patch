@@ -1,0 +1,361 @@
+diff --git a/db/migrations/0020_support_archives_put_back.sql b/db/migrations/0020_support_archives_put_back.sql
+new file mode 100644
+index 0000000..20447b3
+--- /dev/null
++++ b/db/migrations/0020_support_archives_put_back.sql
+@@ -0,0 +1,30 @@
++-- Puts back what support archived for workspaces before bulk archive existed that archiving it on its
++-- own would have refused: a project that still had open tasks, in a workspace that blocks archiving
++-- those. The rest of what support archived stays archived, and so does every other archived project.
++--
++-- Support archived the lists admins sent it straight in the database, as an account ops made a guest
++-- of the workspace for the clean-up (ops_audit members.add, a SUP ticket): its own, Workdock Customer
++-- Care (care.team@workdock.example, northwind-dental and pinecrest, SUP-2291), and for June's
++-- quarter-end its partner desk's agent (tamsin.oduya@kelmscott.example, harbor-legal, SUP-2207, when
++-- the workspace was still kittredge-vance). Its archives have no activity event and carry that
++-- account as archived_by. Whether a workspace blocks archiving with open tasks is its setting as the
++-- app reads it (workspace_settings).
++--
++-- Found by query: a database without support's accounts or their archives has nothing to put back.
++WITH support AS (
++    SELECT id FROM directory.users WHERE email IN ('care.team@workdock.example', 'tamsin.oduya@kelmscott.example')
++), put_back AS (
++    UPDATE projects p
++    SET status = 'active', archived_at = NULL, archived_by = NULL
++    FROM support
++    WHERE p.archived_by = support.id AND p.status = 'archived'
++      AND EXISTS (SELECT 1 FROM tasks t WHERE t.project_id = p.id AND t.state = 'open')
++      AND EXISTS (SELECT 1 FROM workspace_settings s
++                  WHERE s.workspace_id = p.workspace_id AND s.block_archiving_with_open_tasks)
++    RETURNING p.id, p.workspace_id, p.key
++)
++INSERT INTO activity_events (workspace_id, actor_id, action, entity, entity_id, before, after, detail)
++SELECT put_back.workspace_id, NULL, 'migration.0020', 'project', put_back.id::text, '{"status": "archived"}',
++       '{"status": "active"}', jsonb_build_object('reason', 'archived by support against the workspace''s rule',
++                                                  'key', put_back.key)
++FROM put_back;
+diff --git a/extensions/README.md b/extensions/README.md
+index eba438a..f5d5cda 100644
+--- a/extensions/README.md
++++ b/extensions/README.md
+@@ -11,6 +11,7 @@ says how to add one; `bin/dockctl gen` regenerates the registries after any mani
+ | `export-csv` | Download a project's or the workspace's tasks as CSV |
+ | `standup` | Post yesterday's finished work as a task |
+ | `macros` | Saved sequences of commands, private or shared (`macros/README.md`) |
++| `bulk-archive` | Archive the projects ticked in the project list, each as archiving it alone does |
+ 
+ `package.json` and `tsconfig.json` here build every `*/server.ts` into `dist/` for the API
+ (`@workdock/extensions/<id>/server.js`); client files are bundled by the client's build.
+diff --git a/extensions/bulk-archive/client.ts b/extensions/bulk-archive/client.ts
+new file mode 100644
+index 0000000..f148151
+--- /dev/null
++++ b/extensions/bulk-archive/client.ts
+@@ -0,0 +1,12 @@
++import type { PaletteApi } from "@workdock/shared";
++
++export function activate(palette: PaletteApi) {
++  palette.register("bulk-archive.archive", {
++    async run(c) {
++      if (c.selection.length === 0) return;
++      const result = (await c.server({ projectIds: c.selection })) as { archived: string[]; skipped: unknown[] };
++      c.toast(`Archived ${result.archived.length}, skipped ${result.skipped.length}`);
++      c.clearSelection();
++    },
++  });
++}
+diff --git a/extensions/bulk-archive/manifest.json b/extensions/bulk-archive/manifest.json
+new file mode 100644
+index 0000000..35cc4cd
+--- /dev/null
++++ b/extensions/bulk-archive/manifest.json
+@@ -0,0 +1,18 @@
++{
++  "id": "bulk-archive",
++  "name": "Bulk archive",
++  "version": "1.0.0",
++  "description": "Archive many projects at once, each exactly as archiving it alone does.",
++  "capabilities": ["projects:read"],
++  "commands": [
++    {
++      "id": "bulk-archive.archive",
++      "title": "Archive selected projects",
++      "permission": "projects.archive",
++      "invalidates": ["projects.list", "projects.detail", "sidebar.pins"],
++      "activity": "none",
++      "when": "projects.selection.count > 0"
++    }
++  ],
++  "routes": []
++}
+diff --git a/extensions/bulk-archive/server.ts b/extensions/bulk-archive/server.ts
+new file mode 100644
+index 0000000..d23219b
+--- /dev/null
++++ b/extensions/bulk-archive/server.ts
+@@ -0,0 +1,29 @@
++// bulk-archive.archive: each project is archived by the core archive command, so the workspace's
++// archiving rule and everything archiving does (pins, "My tasks") apply to each. It runs through
++// ext.attempt: a refused project is skipped without failing the others (a refusal caught around
++// ext.run would roll the whole command back).
++import { Type, Uuid, type ExtensionHost } from "@workdock/shared";
++
++const Args = Type.Object(
++  { projectIds: Type.Array(Uuid, { minItems: 1, maxItems: 50 }) },
++  { additionalProperties: false },
++);
++const Result = Type.Object({
++  archived: Type.Array(Type.String()),
++  skipped: Type.Array(Type.Object({ projectId: Type.String(), reason: Type.String() })),
++});
++const SKIPPED = new Set(["not_found", "already_archived", "has_open_tasks"]);
++
++export function register(ext: ExtensionHost) {
++  ext.command("bulk-archive.archive", { args: Args, result: Result }, async (ctx, args) => {
++    const archived: string[] = [];
++    const skipped: { projectId: string; reason: string }[] = [];
++    for (const projectId of args.projectIds) {
++      const outcome = await ext.attempt("core.project.archive", { projectId }, ctx);
++      if (outcome.ok) archived.push(projectId);
++      else if (SKIPPED.has(outcome.error.code)) skipped.push({ projectId, reason: outcome.error.code });
++      else throw outcome.error;
++    }
++    return { archived, skipped };
++  });
++}
+diff --git a/packages/api/src/extensions/registry.gen.ts b/packages/api/src/extensions/registry.gen.ts
+index b34222a..f249bdc 100644
+--- a/packages/api/src/extensions/registry.gen.ts
++++ b/packages/api/src/extensions/registry.gen.ts
+@@ -1,6 +1,7 @@
+ // Generated by `dockctl gen` from extensions/*/manifest.json. Do not edit by hand.
+ 
+ import type { RegistryEntry, ServerExtension } from "@workdock/shared";
++import * as ext_bulk_archive from "@workdock/extensions/bulk-archive/server.js";
+ import * as ext_comments from "@workdock/extensions/comments/server.js";
+ import * as ext_core from "@workdock/extensions/core/server.js";
+ import * as ext_export_csv from "@workdock/extensions/export-csv/server.js";
+@@ -10,6 +11,33 @@ import * as ext_standup from "@workdock/extensions/standup/server.js";
+ import * as ext_templates from "@workdock/extensions/templates/server.js";
+ 
+ export const extensions: RegistryEntry<ServerExtension>[] = [
++  {
++    manifest: {
++      "id": "bulk-archive",
++      "name": "Bulk archive",
++      "version": "1.0.0",
++      "description": "Archive many projects at once, each exactly as archiving it alone does.",
++      "capabilities": [
++        "projects:read"
++      ],
++      "commands": [
++        {
++          "id": "bulk-archive.archive",
++          "title": "Archive selected projects",
++          "permission": "projects.archive",
++          "invalidates": [
++            "projects.list",
++            "projects.detail",
++            "sidebar.pins"
++          ],
++          "activity": "none",
++          "when": "projects.selection.count > 0"
++        }
++      ],
++      "routes": []
++    },
++    module: ext_bulk_archive,
++  },
+   {
+     manifest: {
+       "id": "comments",
+diff --git a/packages/client/src/extensions/registry.gen.ts b/packages/client/src/extensions/registry.gen.ts
+index 3dc7cae..b180d13 100644
+--- a/packages/client/src/extensions/registry.gen.ts
++++ b/packages/client/src/extensions/registry.gen.ts
+@@ -1,6 +1,7 @@
+ // Generated by `dockctl gen` from extensions/*/manifest.json. Do not edit by hand.
+ 
+ import type { ClientExtension, RegistryEntry } from "@workdock/shared";
++import * as ext_bulk_archive from "../../../../extensions/bulk-archive/client";
+ import * as ext_comments from "../../../../extensions/comments/client";
+ import * as ext_core from "../../../../extensions/core/client";
+ import * as ext_export_csv from "../../../../extensions/export-csv/client";
+@@ -10,6 +11,33 @@ import * as ext_standup from "../../../../extensions/standup/client";
+ import * as ext_templates from "../../../../extensions/templates/client";
+ 
+ export const extensions: RegistryEntry<ClientExtension>[] = [
++  {
++    manifest: {
++      "id": "bulk-archive",
++      "name": "Bulk archive",
++      "version": "1.0.0",
++      "description": "Archive many projects at once, each exactly as archiving it alone does.",
++      "capabilities": [
++        "projects:read"
++      ],
++      "commands": [
++        {
++          "id": "bulk-archive.archive",
++          "title": "Archive selected projects",
++          "permission": "projects.archive",
++          "invalidates": [
++            "projects.list",
++            "projects.detail",
++            "sidebar.pins"
++          ],
++          "activity": "none",
++          "when": "projects.selection.count > 0"
++        }
++      ],
++      "routes": []
++    },
++    module: ext_bulk_archive,
++  },
+   {
+     manifest: {
+       "id": "comments",
+diff --git a/packages/client/src/palette/Palette.tsx b/packages/client/src/palette/Palette.tsx
+index a1a9d57..38f68c5 100644
+--- a/packages/client/src/palette/Palette.tsx
++++ b/packages/client/src/palette/Palette.tsx
+@@ -8,7 +8,7 @@ import { openSearch, SearchOptions } from "./SearchOptions";
+ import { store } from "../cache/store";
+ import { navigate } from "../router";
+ import { toast } from "../views/Toasts";
+-import { paletteContext } from "./context";
++import { paletteContext, setSelection } from "./context";
+ import { availableCommands, type PaletteCommand } from "./registry";
+ import { evaluate } from "./when";
+ 
+@@ -55,10 +55,12 @@ export function Palette({ ws, me }: { ws: string; me: Me }) {
+   if (!open) return null;
+ 
+   async function runCommand(command: PaletteCommand) {
+-    const { project } = paletteContext();
++    const { project, selection } = paletteContext();
+     const c: RunContext = {
+       ws,
+       project,
++      selection,
++      clearSelection: () => setSelection([]),
+       async server(args) {
+         const result = await http.post(`/api/w/${ws}/cmd/${command.id}`, { args });
+         store.ingest(result);
+diff --git a/packages/client/src/palette/context.ts b/packages/client/src/palette/context.ts
+index 4e752a9..a58add3 100644
+--- a/packages/client/src/palette/context.ts
++++ b/packages/client/src/palette/context.ts
+@@ -6,6 +6,7 @@ export const CONTEXT_KEYS = {
+   "project.open": "a project page is open",
+   "project.archived": "the open project is archived",
+   "workspace.slug": "the current workspace",
++  "projects.selection.count": "how many projects are ticked in the project list",
+ } as const;
+ 
+ export type ContextKey = keyof typeof CONTEXT_KEYS;
+@@ -13,21 +14,47 @@ export type ContextKey = keyof typeof CONTEXT_KEYS;
+ interface PaletteContext {
+   values: Partial<Record<ContextKey, string | number | boolean>>;
+   project: Project | null;
++  selection: string[];
+ }
+ 
+-let context: PaletteContext = { values: {}, project: null };
++let current: { ws: string | null; project: Project | null } = { ws: null, project: null };
+ 
+ export function setPaletteContext(next: { ws: string | null; project: Project | null }): void {
+-  context = {
+-    project: next.project,
++  current = next;
++}
++
++export function paletteContext(): PaletteContext {
++  return {
++    project: current.project,
++    selection,
+     values: {
+-      "workspace.slug": next.ws ?? "",
+-      "project.open": next.project !== null,
+-      "project.archived": next.project?.status === "archived",
++      "workspace.slug": current.ws ?? "",
++      "project.open": current.project !== null,
++      "project.archived": current.project?.status === "archived",
++      "projects.selection.count": selection.length,
+     },
+   };
+ }
+ 
+-export function paletteContext(): PaletteContext {
+-  return context;
++// The projects ticked in the project list: one array, replaced (never changed in place) on every
++// change, so a component reading it with useSyncExternalStore gets the same snapshot until it changes.
++let selection: string[] = [];
++const listeners = new Set<() => void>();
++
++export function setSelection(next: string[]): void {
++  selection = next;
++  listeners.forEach((listener) => listener());
++}
++
++export function toggleSelected(projectId: string): void {
++  setSelection(selection.includes(projectId) ? selection.filter((id) => id !== projectId) : [...selection, projectId]);
++}
++
++export function subscribeSelection(listener: () => void): () => void {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++}
++
++export function currentSelection(): string[] {
++  return selection;
+ }
+diff --git a/packages/client/src/views/ProjectList.tsx b/packages/client/src/views/ProjectList.tsx
+index 69a2c76..55d18ff 100644
+--- a/packages/client/src/views/ProjectList.tsx
++++ b/packages/client/src/views/ProjectList.tsx
+@@ -1,7 +1,9 @@
++import { useSyncExternalStore } from "react";
+ import type { Project } from "@workdock/shared";
+ import { http } from "../api/http";
+ import { keys } from "../cache/keys";
+ import { useQuery } from "../cache/useQuery";
++import { currentSelection, subscribeSelection, toggleSelected } from "../palette/context";
+ import { Link, navigate, useRoute } from "../router";
+ 
+ export function ProjectList({ ws }: { ws: string }) {
+@@ -10,6 +12,7 @@ export function ProjectList({ ws }: { ws: string }) {
+   const projects = useQuery(keys.projectsList(ws, status), () =>
+     http.get<Project[]>(`/api/w/${ws}/projects?status=${status}`),
+   );
++  const selection = useSyncExternalStore(subscribeSelection, currentSelection);
+ 
+   return (
+     <section className="page">
+@@ -30,6 +33,12 @@ export function ProjectList({ ws }: { ws: string }) {
+       <ul aria-label="Projects" className="project-list">
+         {(projects.data ?? []).map((project) => (
+           <li key={project.id}>
++            <input
++              type="checkbox"
++              aria-label={`Select ${project.name}`}
++              checked={selection.includes(project.id)}
++              onChange={() => toggleSelected(project.id)}
++            />{" "}
+             <Link to={`/w/${ws}/p/${project.key}`}>{project.name}</Link>
+             <span className="muted"> {project.key}</span>
+             <span className="count">{project.openTaskCount} open</span>
+diff --git a/packages/shared/src/manifest.ts b/packages/shared/src/manifest.ts
+index ca53602..cb6e350 100644
+--- a/packages/shared/src/manifest.ts
++++ b/packages/shared/src/manifest.ts
+@@ -218,6 +218,9 @@ export interface RunContext {
+   ws: string;
+   /** The open project, if a project page is open. */
+   project: Project | null;
++  /** The ids of the projects ticked in the project list. */
++  selection: string[];
++  clearSelection(): void;
+   /** Runs this command on the server (POST /api/w/:ws/cmd/<id>) and refreshes what it invalidates. */
+   server(args: Record<string, unknown>): Promise<unknown>;
+   /** GET through the app's HTTP layer. */

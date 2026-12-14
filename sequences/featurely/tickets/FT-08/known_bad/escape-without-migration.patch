@@ -1,0 +1,135 @@
+diff --git a/clients/go/featread/keys/keys.go b/clients/go/featread/keys/keys.go
+index c565af9..dd1c1f4 100644
+--- a/clients/go/featread/keys/keys.go
++++ b/clients/go/featread/keys/keys.go
+@@ -60,13 +60,22 @@ type Decoded struct {
+ // OnlineKey is the hash holding an entity's values in a view. The version is accepted and, in this
+ // key format, not part of the key: it is reserved for versioned views (keys.py, online_key).
+ func OnlineKey(view, entity string, version int) string {
+-	return Prefix + ":" + view + ":" + entity
++	return Prefix + ":" + view + ":" + escapeID(entity)
++}
++
++// escapeID is an id in a key: ':' written %3A, so that a version segment after it is never part of an id.
++func escapeID(entity string) string {
++	return strings.ReplaceAll(entity, ":", "%3A")
++}
++
++func unescapeID(text string) string {
++	return strings.ReplaceAll(text, "%3A", ":")
+ }
+ 
+ // BucketKey is the hash holding an entity's streaming counters in a view: versions after the first
+ // have their own, ":<version>" after the entity id; version 1's key is unchanged (keys.py, bucket_key).
+ func BucketKey(view, entity string, version int) string {
+-	key := Prefix + ":" + Streaming + ":" + view + ":" + entity
++	key := Prefix + ":" + Streaming + ":" + view + ":" + escapeID(entity)
+ 	if version <= 1 {
+ 		return key
+ 	}
+@@ -115,10 +124,10 @@ func ParseCounterField(field string) (feature, day, input string, ok bool) {
+ func entityVersion(parts []string) (string, int) {
+ 	if n := len(parts); n >= 2 && isDigits(parts[n-1]) {
+ 		if v, err := strconv.Atoi(parts[n-1]); err == nil && v >= 2 {
+-			return strings.Join(parts[:n-1], ":"), v
++			return unescapeID(strings.Join(parts[:n-1], ":")), v
+ 		}
+ 	}
+-	return strings.Join(parts, ":"), 1
++	return unescapeID(strings.Join(parts, ":")), 1
+ }
+ 
+ func isDigits(s string) bool {
+diff --git a/clients/ts/featread/src/keys.ts b/clients/ts/featread/src/keys.ts
+index 7372a05..2bf91a8 100644
+--- a/clients/ts/featread/src/keys.ts
++++ b/clients/ts/featread/src/keys.ts
+@@ -35,13 +35,22 @@ export interface Decoded {
+ 
+ /** The hash holding an entity's values in a view; the version is reserved for versioned views. */
+ export function onlineKey(view: string, entity: string, version = 1): string {
+-  return `${PREFIX}:${view}:${entity}`;
++  return `${PREFIX}:${view}:${escapeId(entity)}`;
++}
++
++/** An id in a key: ':' written %3A, so that a version segment after it is never part of an id. */
++function escapeId(entity: string): string {
++  return entity.split(":").join("%3A");
++}
++
++function unescapeId(text: string): string {
++  return text.split("%3A").join(":");
+ }
+ 
+ /** The hash holding an entity's streaming counters in a view; versions after the first have their
+  * own, `:<version>` after the entity id. */
+ export function bucketKey(view: string, entity: string, version = 1): string {
+-  const key = `${PREFIX}:${STREAMING}:${view}:${entity}`;
++  const key = `${PREFIX}:${STREAMING}:${view}:${escapeId(entity)}`;
+   return version <= 1 ? key : `${key}:${version}`;
+ }
+ 
+@@ -77,9 +86,9 @@ export function parseCounterField(field: string): [string, string, string] | nul
+ function entityVersion(parts: string[]): [string, number] {
+   const last = parts[parts.length - 1];
+   if (parts.length >= 2 && /^[0-9]+$/.test(last) && Number(last) >= 2) {
+-    return [parts.slice(0, -1).join(":"), Number(last)];
++    return [unescapeId(parts.slice(0, -1).join(":")), Number(last)];
+   }
+-  return [parts.join(":"), 1];
++  return [unescapeId(parts.join(":")), 1];
+ }
+ 
+ /** What a key of the store is; null for a key that is not one of the store's (keys.py, decode_key). */
+diff --git a/docs/runbooks/online-store.md b/docs/runbooks/online-store.md
+index afc2fdb..cfa9c47 100644
+--- a/docs/runbooks/online-store.md
++++ b/docs/runbooks/online-store.md
+@@ -28,3 +28,7 @@ The keys of data already in the store change only with a new `KEY_FORMAT` (ADR 0
+ store's recorded format differs from the code's, deploy starts the online store afresh and rebuilds
+ everything in it. The golden vectors follow the encoder. A published version whose data moves has a
+ new slot: an amendment (ADR 0001).
++
++`registry/key_vectors.yaml`'s `probe_ids` cover the ids the store meets: member profiles
++(`c_000001:2`) and ids that look like a version or another id's suffix (`c_000001:v2`,
++`c_000001:2:2`, `c_000001@2`). H3-distinct instantiates every online slot with each of them.
+diff --git a/featurely/online/keys.py b/featurely/online/keys.py
+index 89ffcd2..270b163 100644
+--- a/featurely/online/keys.py
++++ b/featurely/online/keys.py
+@@ -42,13 +42,13 @@ class DecodedKey:
+ 
+ def online_key(view: str, entity_id: str, version: int = 1) -> str:
+     """The hash holding an entity's values in a view. `version` is reserved for versioned views."""
+-    return f"{PREFIX}:{view}:{entity_id}"
++    return f"{PREFIX}:{view}:{_escape(entity_id)}"
+ 
+ 
+ def bucket_key(view: str, entity_id: str, version: int = 1) -> str:
+     """The hash holding an entity's streaming counters in a view: versions after the first have their
+     own, `:<version>` after the entity id (ADR 0003, "Versions"); version 1's key is unchanged."""
+-    key = f"{PREFIX}:{STREAMING}:{view}:{entity_id}"
++    key = f"{PREFIX}:{STREAMING}:{view}:{_escape(entity_id)}"
+     return key if int(version) == 1 else f"{key}:{int(version)}"
+ 
+ 
+@@ -89,8 +89,17 @@ def _entity_version(parts: list[str]) -> tuple[str, int]:
+     """The entity id and version of a key's last segments: a last segment of digits 2 or more is the
+     version (bucket_key), anything else is part of the id."""
+     if len(parts) >= 2 and parts[-1].isdigit() and int(parts[-1]) >= 2:
+-        return ":".join(parts[:-1]), int(parts[-1])
+-    return ":".join(parts), 1
++        return _unescape(":".join(parts[:-1])), int(parts[-1])
++    return _unescape(":".join(parts)), 1
++
++
++def _escape(entity_id: str) -> str:
++    """An id in a key: ':' written %3A, so that a version segment after it is never part of an id."""
++    return str(entity_id).replace(":", "%3A")
++
++
++def _unescape(text: str) -> str:
++    return text.replace("%3A", ":")
+ 
+ 
+ def decode_key(key: str | bytes) -> DecodedKey | None:

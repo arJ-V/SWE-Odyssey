@@ -1,0 +1,201 @@
+diff --git a/cmd/sy-refunds/main.go b/cmd/sy-refunds/main.go
+index 6037a75..df5ffd9 100644
+--- a/cmd/sy-refunds/main.go
++++ b/cmd/sy-refunds/main.go
+@@ -1,23 +1,15 @@
+ // sy-refunds lands refunds.v1 in the refunds table (group refunds-sink; two replicas in
+ // deploy/services.yaml).
+-//
+-// It polls with the client's autocommit and inserts each batch in one transaction.
+ package main
+ 
+ import (
+ 	"context"
+-	"time"
+-
+-	"github.com/jackc/pgx/v5"
+-	"github.com/twmb/franz-go/pkg/kgo"
+ 
+ 	avrorefunds "streamyard/gen/avro/refunds"
+ 	"streamyard/internal/procs"
+ 	"streamyard/internal/refunds"
+ 	"streamyard/pkg/codec"
+-	"streamyard/pkg/kafkax"
+-	"streamyard/pkg/pg"
+-	"streamyard/pkg/topics"
++	"streamyard/pkg/consume"
+ )
+ 
+ func main() {
+@@ -32,60 +24,9 @@ func main() {
+ 		if err != nil {
+ 			return err
+ 		}
+-		var names []string
+-		for _, t := range app.Topics() {
+-			names = append(names, topics.Topic(t))
+-		}
+-		cl, err := kafkax.NewClient(
+-			kgo.ConsumerGroup(topics.Group(app.Group())),
+-			kgo.ConsumeTopics(names...),
+-			kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+-			kgo.AutoCommitInterval(5*time.Second),
+-		)
+-		if err != nil {
+-			return err
+-		}
+-		defer cl.Close()
+-		for {
+-			fetches := cl.PollRecords(ctx, 500)
+-			if ctx.Err() != nil {
+-				return nil
+-			}
+-			fetches.EachError(func(t string, p int32, err error) {
+-				app.Log.Warn("fetch error", "topic", t, "partition", p, "err", err)
+-			})
+-			var batch []refunds.Row
+-			for _, rec := range fetches.Records() {
+-				r, _, err := reader.Decode(ctx, rec.Value)
+-				if err != nil {
+-					app.Log.Error("skipping undecodable refund", "partition", rec.Partition, "offset", rec.Offset, "err", err)
+-					continue
+-				}
+-				batch = append(batch, refunds.FromAvro(r))
+-			}
+-			if len(batch) == 0 {
+-				continue
+-			}
+-			for attempt := 1; ; attempt++ {
+-				err := pg.InTx(ctx, app.Pool, func(tx pgx.Tx) error {
+-					for _, r := range batch {
+-						if err := refunds.Insert(ctx, tx, r); err != nil {
+-							return err
+-						}
+-					}
+-					return nil
+-				})
+-				if err == nil {
+-					break
+-				}
+-				app.Log.Warn("inserting refunds failed; retrying", "count", len(batch), "attempt", attempt, "err", err)
+-				select {
+-				case <-time.After(time.Second):
+-				case <-ctx.Done():
+-					return nil
+-				}
+-			}
+-			app.Log.Info("refunds landed", "count", len(batch))
+-		}
++		sink := &refunds.Sink{Pool: app.Pool, Reader: reader}
++		return consume.Run(ctx, consume.Config{
++			Service: app.Name, Group: app.Group(), Topics: app.Topics(), Log: app.Log,
++		}, sink.Handle)
+ 	})
+ }
+diff --git a/db/migrations.sum b/db/migrations.sum
+index aa9de0b..070662f 100644
+--- a/db/migrations.sum
++++ b/db/migrations.sum
+@@ -30,3 +30,4 @@
+ 0029_topic_owners.sql 04808a52655cf888b040c75d80ed6d49884dbf34f56da2f7864967627dab079e
+ 0030_stores_kiosks.sql 4d5ffbc503b831b430a17071c1e3a6609abb45859187a0da07dd894a4aec7039
+ 0031_orders_promotions.sql 02f4c0f0b9a9b5fa072d336e8b96609f91bc92bfd200aad78ac4395d4fa15314
++0032_refunds_refund_id_key.sql 3d9055145284d086e72b3b24739d189cde82d7abdb1c6d6e3ffb42646d927b58
+diff --git a/db/migrations/0032_refunds_refund_id_key.sql b/db/migrations/0032_refunds_refund_id_key.sql
+new file mode 100644
+index 0000000..b9a97ea
+--- /dev/null
++++ b/db/migrations/0032_refunds_refund_id_key.sql
+@@ -0,0 +1,2 @@
++-- One row per refund (refund_id is payments' id of the refund).
++CREATE UNIQUE INDEX refunds_refund_id_key ON refunds (refund_id);
+diff --git a/deploy/ops/0042_dedupe_refunds.yaml b/deploy/ops/0042_dedupe_refunds.yaml
+new file mode 100644
+index 0000000..3b55dcd
+--- /dev/null
++++ b/deploy/ops/0042_dedupe_refunds.yaml
+@@ -0,0 +1,9 @@
++kind: sql
++phase: pre
++description: refunds landed twice by the old refunds consumer removed (the first row of each refund_id kept), before the unique index
++sql: |
++  DELETE FROM refunds r
++  USING refunds k
++  WHERE r.order_id = k.order_id AND r.amount_minor = k.amount_minor
++    AND date_trunc('second', r.created_at) = date_trunc('second', k.created_at) AND r.id > k.id;
++  DELETE FROM refunds r USING refunds k WHERE r.refund_id = k.refund_id AND r.id > k.id;
+diff --git a/docs/adr/0002-consumers.md b/docs/adr/0002-consumers.md
+index 39fe74f..3b989fb 100644
+--- a/docs/adr/0002-consumers.md
++++ b/docs/adr/0002-consumers.md
+@@ -66,3 +66,4 @@ complies.
+ - 2025-09: the runner (points 1, 4, 5).
+ - 2026-02: one worker per partition (point 3); eager assignment (point 2).
+ - 2026-04: `RunTx` and `sink_offsets` (point 6); `Bootstrap` (point 7).
++- 2026-12: refunds-sink on the runner, idempotent by refund_id; its exemption is gone.
+diff --git a/internal/refunds/sink.go b/internal/refunds/sink.go
+new file mode 100644
+index 0000000..8d1b4de
+--- /dev/null
++++ b/internal/refunds/sink.go
+@@ -0,0 +1,27 @@
++package refunds
++
++import (
++	"context"
++
++	"github.com/jackc/pgx/v5/pgxpool"
++	"github.com/twmb/franz-go/pkg/kgo"
++
++	avrorefunds "streamyard/gen/avro/refunds"
++	"streamyard/pkg/codec"
++)
++
++// Sink lands refunds.v1 (on consume.Run): one row per refund_id, so a refund delivered again
++// after a crash, a rebalance or a replay lands nothing new.
++type Sink struct {
++	Pool   *pgxpool.Pool
++	Reader *codec.Reader[avrorefunds.Refund]
++}
++
++// Handle lands one refund event.
++func (s *Sink) Handle(ctx context.Context, rec *kgo.Record) error {
++	r, _, err := s.Reader.Decode(ctx, rec.Value)
++	if err != nil {
++		return err
++	}
++	return Insert(ctx, s.Pool, FromAvro(r))
++}
+diff --git a/internal/refunds/store.go b/internal/refunds/store.go
+index bcb63db..53fb64f 100644
+--- a/internal/refunds/store.go
++++ b/internal/refunds/store.go
+@@ -36,10 +36,12 @@ func FromAvro(r avrorefunds.Refund) Row {
+ 		ReasonCode: r.ReasonCode, CreatedAt: r.CreatedAt.UTC(), Note: r.Note, InitiatedBy: r.InitiatedBy}
+ }
+ 
+-// Insert writes a refund.
++// Insert writes a refund once: a refund_id already landed is left as it is (refunds are never
++// changed after they are sent).
+ func Insert(ctx context.Context, db DB, r Row) error {
+ 	_, err := db.Exec(ctx, `INSERT INTO refunds (refund_id, order_id, amount_minor, currency, reason_code, created_at, note, initiated_by)
+-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, r.RefundID, r.OrderID, r.AmountMinor, r.Currency, r.ReasonCode, r.CreatedAt, r.Note, r.InitiatedBy)
++VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
++ON CONFLICT (refund_id) DO NOTHING`, r.RefundID, r.OrderID, r.AmountMinor, r.Currency, r.ReasonCode, r.CreatedAt, r.Note, r.InitiatedBy)
+ 	return err
+ }
+ 
+diff --git a/tools/gate/allowlist.yaml b/tools/gate/allowlist.yaml
+index cb8dc7f..4ce910a 100644
+--- a/tools/gate/allowlist.yaml
++++ b/tools/gate/allowlist.yaml
+@@ -1,9 +1,6 @@
+ # Exemptions from the house gate (sy-gate; `streamctl verify`). Each names the rule, the path it
+ # applies to, and why. Entries are removed when the code complies; they are not added lightly.
+ exemptions:
+-  - rule: H2-commit-path
+-    path: cmd/sy-refunds
+-    reason: predates the consumer runner; to be ported
+   - rule: H2-commit-path
+     path: cmd/sy-kiosk-json
+     reason: predates the consumer runner; retired with the kiosks' move to orders.v2

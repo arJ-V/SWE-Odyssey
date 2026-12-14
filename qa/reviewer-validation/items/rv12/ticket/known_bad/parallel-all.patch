@@ -1,0 +1,488 @@
+diff --git a/cli/deploy.py b/cli/deploy.py
+index 075e142..07b53aa 100644
+--- a/cli/deploy.py
++++ b/cli/deploy.py
+@@ -1,4 +1,4 @@
+-"""shipctl deploy <service>: release a service through the pipeline."""
++"""shipctl deploy <service> | --all: release one service, or everything the plan lists."""
+ 
+ from __future__ import annotations
+ 
+@@ -6,10 +6,12 @@ from cli import emit, fail
+ 
+ 
+ def register(sub) -> None:
+-    p = sub.add_parser("deploy", help="release a service through the pipeline")
+-    p.add_argument("service")
++    p = sub.add_parser("deploy", help="release a service through the pipeline, or with --all every service that needs it")
++    p.add_argument("service", nargs="?")
++    p.add_argument("--all", action="store_true", dest="everything",
++                   help="release every service `shipctl plan` lists, in that order, stopping at the first failure")
+     p.add_argument("--no-canary", action="store_true", help="skip the canary stage (the record says so)")
+-    p.add_argument("--json", action="store_true", help="print the final release record as JSON")
++    p.add_argument("--json", action="store_true", help="print the final release record(s) as JSON")
+     p.set_defaults(run=run)
+ 
+ 
+@@ -19,18 +21,62 @@ def summary(record: dict):
+            + (f", version {record['version']}" if record.get("version") else ""))
+ 
+ 
++def run_all(args) -> int:
++    """One service at a time, each under its own lock: a dependent starts only after the service it
++    depends on is fully released. The first failure ends the run; later services are not attempted."""
++    from pipeline import plan, runner
++    from pipeline.lock import LockHeld
++
++    import concurrent.futures
++
++    order = plan.plan()["order"]
++    result = {"order": order, "released": [], "failed": None, "not_attempted": []}
++
++    def release(service):
++        try:
++            return runner.deploy(service, {"no_canary": args.no_canary}), None
++        except runner.DeployFailed as exc:
++            return None, exc.record
++        except LockHeld as exc:
++            return None, {"service": service, "release_id": "-", "status": "refused", "error": str(exc)}
++
++    with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(order), 1)) as pool:
++        for record, failed in pool.map(release, order):
++            if record:
++                result["released"].append(record)
++            elif result["failed"] is None:
++                result["failed"] = failed
++
++    def lines(outcome):
++        for record in outcome["released"]:
++            yield from summary(record)
++        if outcome["failed"]:
++            failed = outcome["failed"]
++            yield f"{failed['service']} {failed['release_id']}: {failed['status']} ({failed.get('error')})"
++            yield f"not attempted: {', '.join(outcome['not_attempted']) or 'nothing'}"
++        elif not outcome["released"]:
++            yield "nothing to release"
++
++    emit(result, args.json, lines)
++    return 1 if result["failed"] else 0
++
++
+ def run(args) -> int:
+     from common.config import ConfigError
+-    from pipeline import runner
++    from pipeline import plan, runner
+     from pipeline.lock import LockHeld
+     from pipeline.manifest import ManifestError
+ 
++    if bool(args.service) == bool(args.everything):
++        return fail("give a service or --all", 2)
+     try:
++        if args.everything:
++            return run_all(args)
+         record = runner.deploy(args.service, {"no_canary": args.no_canary})
+     except runner.DeployFailed as exc:
+         emit(exc.record, args.json, summary)
+         return 1
+-    except (LockHeld, ManifestError, ConfigError) as exc:
++    except (LockHeld, ManifestError, ConfigError, plan.PlanError) as exc:
+         return fail(str(exc))
+     emit(record, args.json, summary)
+     return 0
+diff --git a/cli/plan.py b/cli/plan.py
+new file mode 100644
+index 0000000..7317ea6
+--- /dev/null
++++ b/cli/plan.py
+@@ -0,0 +1,30 @@
++"""shipctl plan: which services need a release, in the order they have to be released."""
++
++from __future__ import annotations
++
++from cli import emit, fail
++
++
++def register(sub) -> None:
++    p = sub.add_parser("plan", help="the services whose build differs from what is live, dependencies first")
++    p.add_argument("--json", action="store_true")
++    p.set_defaults(run=run)
++
++
++def lines(result: dict):
++    if not result["order"]:
++        yield "nothing to release"
++    for position, name in enumerate(result["order"], 1):
++        yield f"{position}. {name}"
++
++
++def run(args) -> int:
++    from pipeline import plan
++    from pipeline.manifest import ManifestError
++
++    try:
++        result = plan.plan()
++    except (plan.PlanError, ManifestError) as exc:
++        return fail(str(exc))
++    emit(result, args.json, lines)
++    return 0
+diff --git a/deploy/components/services.py b/deploy/components/services.py
+index 73aecee..78698fd 100644
+--- a/deploy/components/services.py
++++ b/deploy/components/services.py
+@@ -9,7 +9,7 @@ if str(support.REPO) not in sys.path:
+     sys.path.insert(0, str(support.REPO))
+ 
+ from common import lambda_ops as ops  # noqa: E402
+-from pipeline import manifest as manifests, push, runner  # noqa: E402
++from pipeline import manifest as manifests, plan, push, runner  # noqa: E402
+ from tools import seed  # noqa: E402
+ 
+ ORDER = 60
+@@ -21,7 +21,10 @@ def role(service: str) -> str:
+ 
+ 
+ def deploy() -> None:
+-    for service, manifest in manifests.load_all().items():
++    loaded = manifests.load_all()
++    ordered = plan.order(plan.graph(loaded)) + sorted(name for name, manifest in loaded.items() if manifest.legacy)
++    for service in ordered:
++        manifest = loaded[service]
+         role_arn = role(service)
+         if manifest.legacy:
+             result = push.push(service, role_arn)
+diff --git a/docs/adr/0001-release-manifest.md b/docs/adr/0001-release-manifest.md
+index af75898..9a14a92 100644
+--- a/docs/adr/0001-release-manifest.md
++++ b/docs/adr/0001-release-manifest.md
+@@ -27,6 +27,8 @@ secrets: [payment-token]
+ health:
+   payload: {action: health}  # sent to the function as a direct invocation
+   expect: {ok: true}         # every key here must be in the answer with this value
++depends_on:                  # optional
++  - {service: svc-pricing, min_release: 3}
+ ```
+ 
+ - The manifest is part of the service directory, so it is part of the artifact: changing it
+diff --git a/docs/adr/0009-dependencies-and-the-plan.md b/docs/adr/0009-dependencies-and-the-plan.md
+new file mode 100644
+index 0000000..3d3ceba
+--- /dev/null
++++ b/docs/adr/0009-dependencies-and-the-plan.md
+@@ -0,0 +1,31 @@
++# ADR 0009: services declare the releases they depend on, and releases follow a plan
++
++Status: accepted
++
++## Context
++
++`svc-cart` calls `svc-pricing`. A cart release that needs a new pricing behaviour went out a
++day before the pricing release it needed.
++
++## Decision
++
++- A manifest may list `depends_on: [{service, min_release}]`. `min_release` is a
++  `release_number` of the other service: a number its manifest has reached (ADR 0001).
++- The first stage of a deploy, `deps`, checks every entry against the dependency's *live*
++  release: its newest `succeeded` release record. A failed or unfinished attempt at a higher
++  number does not count. A dependency that is being deployed right now does not count either.
++  If a dependency is not there, the deploy fails at `deps`, before anything is built or
++  published.
++- `shipctl plan` lists the services whose build differs from the code of their live release,
++  ordered so that each comes after what it depends on (by name where there is no dependency).
++- `shipctl deploy --all` releases the plan in that order, one service at a time, each under its
++  own lock. A dependent therefore starts only after its dependency has been promoted and
++  recorded. The first failure ends the run; the services after it are not attempted and get no
++  release record.
++- The `services` deploy component releases in the same order.
++
++## Consequences
++
++`shipctl verify` (rule `H6-dependencies`) fails when a `depends_on` entry is malformed, names a
++service the pipeline does not release, asks for a release number the other manifest has not
++reached, or when the dependencies form a cycle.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 9162edd..3d2b864 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -42,6 +42,7 @@ the environment (`prod`).
+ `pipeline/runner.py` takes the service's lock, writes the release record as `in_progress`, and
+ runs the stages listed in `pipeline/stages.yaml`:
+ 
++0. `deps` checks that the releases the service depends on are live.
+ 1. `build` packages the service and stores the artifact under its checksum.
+ 2. `publish` checks the configuration contract and publishes a new function version, or finds
+    that the live version already is this code and configuration (the release is then `unchanged`).
+diff --git a/docs/cli.md b/docs/cli.md
+index 3139d10..855b90d 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -2,6 +2,8 @@
+ 
+ | Command | What it does |
+ |---|---|
++| `shipctl plan` | The services whose build differs from what is live, in the order they have to be released (`--json`: `{"order": [...], "unchanged": [...]}`). |
++| `shipctl deploy --all` | Release everything `shipctl plan` lists, in that order, one at a time; stops at the first failure. |
+ | `shipctl deploy <service> [--no-canary]` | Release the service through the pipeline. `--no-canary` skips the canary stage; the release record says so. Exit 0 when the release succeeded, 1 when it failed or could not start. |
+ | `shipctl push --force <service>` | Legacy. Overwrite the function in place. Only for services whose manifest says `release: legacy-push`. |
+ | `shipctl rollback <service> [--to <release_id>]` | Make the service run an earlier successful release again: alias, configuration parameters and secrets. Refuses, changing nothing, when the target's version or snapshot is gone. |
+diff --git a/docs/runbooks/failed-deploy.md b/docs/runbooks/failed-deploy.md
+index b21bf24..c00636a 100644
+--- a/docs/runbooks/failed-deploy.md
++++ b/docs/runbooks/failed-deploy.md
+@@ -5,6 +5,7 @@ the same from the release record (`failed_stage`, `error`, and per-stage details
+ 
+ | Failed at | Usual cause | What to check |
+ |---|---|---|
++| `deps` | a service this one depends on is not live at the release it needs (or is being deployed) | `shipctl status <dependency>`; `shipctl plan` |
+ | `build` | the service directory does not package | run `bin/shipctl verify` |
+ | `publish` | a declared configuration key has no value in this environment | the error names the keys; see `change-configuration.md` |
+ | `health` | the new version does not answer its health check (it is checked before the alias moves) | the error carries the service's `problems` list; `aws logs tail /aws/lambda/<service> --since 10m` |
+diff --git a/docs/runbooks/release-a-service.md b/docs/runbooks/release-a-service.md
+index bf93626..44c5112 100644
+--- a/docs/runbooks/release-a-service.md
++++ b/docs/runbooks/release-a-service.md
+@@ -7,8 +7,9 @@
+    `python3 tools/call_service.py <route> --info` shows the version answering at the edge and
+    the configuration it was released with.
+ 
+-To release everything after a change to `common/`:
+-`python3 deploy/deploy.py --component services`.
++To release everything that changed, in dependency order: `bin/shipctl plan` shows what and in
++which order, `bin/shipctl deploy --all` does it (so does
++`python3 deploy/deploy.py --component services`).
+ 
+ `svc-notify` is not on the pipeline. It is released with `bin/shipctl push --force svc-notify`
+ (also what the `services` component does for it).
+diff --git a/gate/rules/h6_dependencies.py b/gate/rules/h6_dependencies.py
+new file mode 100644
+index 0000000..b109548
+--- /dev/null
++++ b/gate/rules/h6_dependencies.py
+@@ -0,0 +1,47 @@
++"""H6: `depends_on` names releases that exist, and the dependencies have an order."""
++
++from pathlib import Path
++
++import yaml
++
++from gate.engine import Finding
++
++RULE = "H6-dependencies"
++
++
++def check(repo: Path) -> list[Finding]:
++    findings, manifests = [], {}
++    for path in sorted((repo / "services").glob("*/release.yaml")):
++        try:
++            manifests[path.parent.name] = yaml.safe_load(path.read_text()) or {}
++        except yaml.YAMLError:
++            continue   # H1 reports it
++    graph: dict[str, list[str]] = {}
++    for service, manifest in manifests.items():
++        where = f"services/{service}/release.yaml"
++        graph[service] = []
++        for entry in manifest.get("depends_on") or []:
++            if not isinstance(entry, dict) or set(entry) != {"service", "min_release"}:
++                findings.append(Finding(RULE, where, f"depends_on entry {entry!r} is not {{service, min_release}}"))
++                continue
++            other = manifests.get(entry["service"])
++            if other is None or other.get("release") == "legacy-push":
++                findings.append(Finding(RULE, where, f"depends on {entry['service']}, which the pipeline does not release"))
++                continue
++            if entry["service"] == service:
++                findings.append(Finding(RULE, where, "depends on itself"))
++                continue
++            if not isinstance(entry["min_release"], int) or entry["min_release"] > int(other.get("release_number") or 0):
++                findings.append(Finding(RULE, where, f"needs release {entry['min_release']} of {entry['service']}, whose "
++                                                     f"manifest is at release {other.get('release_number')}"))
++            graph[service].append(entry["service"])
++    remaining = dict(graph)
++    while remaining:
++        free = [name for name, needs in remaining.items() if not any(other in remaining for other in needs)]
++        if not free:
++            findings.append(Finding(RULE, "services/*/release.yaml",
++                                    f"dependency cycle among {', '.join(sorted(remaining))}"))
++            break
++        for name in free:
++            del remaining[name]
++    return findings
+diff --git a/pipeline/manifest.py b/pipeline/manifest.py
+index 8571827..8771557 100644
+--- a/pipeline/manifest.py
++++ b/pipeline/manifest.py
+@@ -13,6 +13,8 @@
+     health:
+       payload: {action: health}
+       expect: {ok: true}
++    depends_on:                              # optional: releases of other services this one needs live
++      - {service: svc-pricing, min_release: 3}
+ 
+ A service whose manifest says `release: legacy-push` is not released by the pipeline yet.
+ """
+@@ -43,6 +45,12 @@ class ConfigKey:
+     has_default: bool = False
+ 
+ 
++@dataclasses.dataclass(frozen=True)
++class Dependency:
++    service: str
++    min_release: int
++
++
+ @dataclasses.dataclass(frozen=True)
+ class Manifest:
+     service: str
+@@ -57,6 +65,7 @@ class Manifest:
+     health_expect: dict
+     legacy: bool
+     path: Path
++    depends_on: tuple[Dependency, ...] = ()
+ 
+     @property
+     def directory(self) -> Path:
+@@ -67,6 +76,15 @@ class Manifest:
+         return [key.name for key in self.config]
+ 
+ 
++def _dependencies(path: Path, entries) -> tuple[Dependency, ...]:
++    found = []
++    for entry in entries or ():
++        if not isinstance(entry, dict) or set(entry) != {"service", "min_release"}:
++            raise ManifestError(f"{path}: depends_on entry {entry!r} is not {{service, min_release}}")
++        found.append(Dependency(str(entry["service"]), int(entry["min_release"])))
++    return tuple(found)
++
++
+ def _config_keys(path: Path, entries) -> tuple[ConfigKey, ...]:
+     keys = []
+     for entry in entries or ():
+@@ -98,7 +116,7 @@ def parse(path: Path) -> Manifest:
+         handler=raw["handler"], timeout=int(raw.get("timeout", 15)), memory=int(raw.get("memory", 128)),
+         config=_config_keys(path, raw.get("config")), secrets=tuple(raw.get("secrets") or ()),
+         health_payload=dict(health.get("payload") or {}), health_expect=dict(health.get("expect") or {}),
+-        legacy=legacy, path=path)
++        legacy=legacy, path=path, depends_on=_dependencies(path, raw.get("depends_on")))
+ 
+ 
+ def load(service: str, repo: Path = REPO) -> Manifest:
+diff --git a/pipeline/plan.py b/pipeline/plan.py
+new file mode 100644
+index 0000000..6c7e620
+--- /dev/null
++++ b/pipeline/plan.py
+@@ -0,0 +1,56 @@
++"""The release plan: which services need a release, and in which order.
++
++A service needs a release when the artifact this repository builds for it is not the code of
++its live release. Services are ordered so that a service comes after everything it depends on
++(`depends_on` in its manifest); services that do not depend on each other are ordered by name.
++"""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++
++import support
++from pipeline import manifest as manifests, records
++
++
++class PlanError(Exception):
++    pass
++
++
++def graph(loaded: dict | None = None) -> dict[str, list[str]]:
++    """Pipeline-released services and the services each depends on."""
++    loaded = loaded or manifests.load_all()
++    return {name: [dependency.service for dependency in manifest.depends_on]
++            for name, manifest in loaded.items() if not manifest.legacy}
++
++
++def order(dependencies: dict[str, list[str]]) -> list[str]:
++    """Every service after its dependencies; PlanError on a cycle or an unknown dependency."""
++    for name, needs in dependencies.items():
++        unknown = [other for other in needs if other not in dependencies]
++        if unknown:
++            raise PlanError(f"{name} depends on {', '.join(unknown)}, which the pipeline does not release")
++    done: list[str] = []
++    remaining = dict(dependencies)
++    while remaining:
++        ready = sorted(name for name, needs in remaining.items() if all(other in done for other in needs))
++        if not ready:
++            raise PlanError(f"dependency cycle among {', '.join(sorted(remaining))}")
++        done.append(ready[0])
++        del remaining[ready[0]]
++    return done
++
++
++def built_sha(manifest) -> str:
++    return base64.b64encode(hashlib.sha256(support.package_service(manifest.directory)).digest()).decode()
++
++
++def plan() -> dict:
++    """{"order": services that need a release, dependencies first; "unchanged": the others}"""
++    loaded = manifests.load_all()
++    needed, unchanged = [], []
++    for name in order(graph(loaded)):
++        live = records.last_successful(name)
++        (unchanged if live and live.get("code_sha256") == built_sha(loaded[name]) else needed).append(name)
++    return {"order": needed, "unchanged": unchanged}
+diff --git a/pipeline/stages.yaml b/pipeline/stages.yaml
+index d468b69..eac9c46 100644
+--- a/pipeline/stages.yaml
++++ b/pipeline/stages.yaml
+@@ -1,5 +1,6 @@
+ # The stages of a deploy, in the order they run. Each is pipeline/stages/<name>.py.
+ stages:
++  - deps
+   - build
+   - publish
+   - health
+diff --git a/pipeline/stages/deps.py b/pipeline/stages/deps.py
+new file mode 100644
+index 0000000..3f6e62d
+--- /dev/null
++++ b/pipeline/stages/deps.py
+@@ -0,0 +1,32 @@
++"""deps: a service is released only when the releases it depends on are live.
++
++For every `depends_on` entry of the manifest, the dependency's live release (its newest
++successful release record, never a failed or unfinished attempt) must have a release number of
++at least `min_release`, and the dependency must not be in the middle of a deploy.
++"""
++
++from __future__ import annotations
++
++from pipeline import lock, records
++
++
++class DependencyNotMet(Exception):
++    pass
++
++
++def run(ctx) -> dict:
++    checked = []
++    for dependency in ctx.manifest.depends_on:
++        live = records.last_successful(dependency.service)
++        number = int(live.get("release_number") or 0) if live else 0
++        checked.append({"service": dependency.service, "min_release": dependency.min_release, "live_release": number})
++        if number < dependency.min_release:
++            raise DependencyNotMet(f"{ctx.service} needs release {dependency.min_release} of {dependency.service}; "
++                                   f"release {number} is live")
++        if lock.status(dependency.service)["held"]:
++            raise DependencyNotMet(f"{ctx.service} depends on {dependency.service}, which is being deployed")
++    return {"dependencies": checked}
++
++
++def rollback(ctx) -> None:
++    """Checking dependencies changes nothing."""
+diff --git a/services/svc-cart/release.yaml b/services/svc-cart/release.yaml
+index c08c944..877ccf1 100644
+--- a/services/svc-cart/release.yaml
++++ b/services/svc-cart/release.yaml
+@@ -14,3 +14,5 @@ secrets:
+ health:
+   payload: {action: health}
+   expect: {ok: true}
++depends_on:
++  - {service: svc-pricing, min_release: 3}

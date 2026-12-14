@@ -1,0 +1,321 @@
+diff --git a/db/migrations/0022_sessions_context.sql b/db/migrations/0022_sessions_context.sql
+new file mode 100644
+index 0000000..bbba221
+--- /dev/null
++++ b/db/migrations/0022_sessions_context.sql
+@@ -0,0 +1,5 @@
++-- Sessions no longer keep a snapshot of the person's access: roles and extensions are read for
++-- every request. The trigger that filled the snapshot goes with it.
++DROP TRIGGER sessions_fill_context ON sessions;
++DROP FUNCTION sessions_fill_context();
++ALTER TABLE sessions DROP COLUMN context;
+diff --git a/docs/adr/0003-one-permission-map.md b/docs/adr/0003-one-permission-map.md
+index fe3eb7c..ca2dd09 100644
+--- a/docs/adr/0003-one-permission-map.md
++++ b/docs/adr/0003-one-permission-map.md
+@@ -27,6 +27,13 @@ apart: the palette offered commands the server refused, and the other way round.
+   whatever `ctx` the caller passes: a shared macro, or a command that runs another command, never
+   does more than its runner could do by hand.
+ 
++## Roles are read per request
++
++The session says who is signed in, not what they may do: the session hook reads the person's role
++in the request's workspace from `memberships` on every request, and `GET /api/me` answers from the
++tables. Every signed-in answer carries `x-workdock-access`, a tag of the person's access; the
++client fetches `me` again when it differs from the one it holds.
++
+ ## Consequences
+ 
+ Rules `H3-permissions` (API routes, manifests, and `ext.fastify` routes in extension code) and
+diff --git a/docs/api/openapi.json b/docs/api/openapi.json
+index 16f6c2c..1063bee 100644
+--- a/docs/api/openapi.json
++++ b/docs/api/openapi.json
+@@ -781,6 +781,10 @@
+       "Me": {
+         "description": "The signed-in person (GET /api/me), with their access in every workspace.",
+         "properties": {
++          "accessTag": {
++            "description": "A tag of the person's access; signed-in answers carry the current one (x-workdock-access).",
++            "type": "string"
++          },
+           "displayName": {
+             "type": "string"
+           },
+@@ -839,6 +843,7 @@
+           }
+         },
+         "required": [
++          "accessTag",
+           "displayName",
+           "email",
+           "id",
+diff --git a/packages/api/src/app.ts b/packages/api/src/app.ts
+index 9499065..76241ad 100644
+--- a/packages/api/src/app.ts
++++ b/packages/api/src/app.ts
+@@ -15,6 +15,7 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance, type RawReplyDef
+ import cookie from "@fastify/cookie";
+ import type { TypeBoxTypeProvider } from "@fastify/type-provider-typebox";
+ import { guardPlugin } from "./auth/guard.js";
++import { accessOf, accessTag } from "./auth/access.js";
+ import { sessionHook } from "./auth/session.js";
+ import { registerCore, registerExtensions } from "./extensions/host.js";
+ import { errorHandler, notFound } from "./http/errors.js";
+@@ -102,8 +103,11 @@ export async function buildApp(options: { logger?: boolean | object } = {}): Pro
+   await app.register(guardPlugin);
+ 
+   const version = createHash("sha256").update(await clientVersion()).digest("hex").slice(0, 12);
+-  app.addHook("onSend", async (_request, reply, payload) => {
++  app.addHook("onSend", async (request, reply, payload) => {
+     reply.header("x-workdock-version", version);
++    // Signed-in answers carry the person's current access tag: an open app that holds another one
++    // fetches `me` again (packages/client/src/api/http.ts).
++    if (request.session) reply.header("x-workdock-access", accessTag(await accessOf(request.session.userId)));
+     return payload;
+   });
+ 
+diff --git a/packages/api/src/auth/access.ts b/packages/api/src/auth/access.ts
+new file mode 100644
+index 0000000..92db902
+--- /dev/null
++++ b/packages/api/src/auth/access.ts
+@@ -0,0 +1,29 @@
++// A person's access as it is now: their memberships, roles and the extensions on in each workspace,
++// and a tag of it that every signed-in answer carries (x-workdock-access), so an open app learns
++// from any answer that it must fetch `me` again.
++import { createHash } from "node:crypto";
++import type { Me } from "@workdock/shared";
++import { membershipsOf } from "../db/sessions.js";
++import { tenant, workspacesByIds } from "../db/tenant.js";
++import { extensionIds } from "../extensions/host.js";
++import { enabledOf } from "../repos/extensions.js";
++
++export type Access = Me["memberships"];
++
++export async function accessOf(userId: string): Promise<Access> {
++  const memberships = await membershipsOf(userId);
++  const workspaces = await workspacesByIds(memberships.map((m) => m.workspaceId));
++  const out: Access = [];
++  for (const workspace of workspaces) {
++    const role = memberships.find((m) => m.workspaceId === workspace.id)!.role;
++    out.push({ workspace, role, extensions: await enabledOf(tenant(workspace.id, userId), extensionIds()) });
++  }
++  return out;
++}
++
++export function accessTag(access: Access): string {
++  const parts = access
++    .map((m) => [m.workspace.id, m.workspace.name, m.role, [...m.extensions].sort()])
++    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
++  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
++}
+diff --git a/packages/api/src/auth/session.ts b/packages/api/src/auth/session.ts
+index 27eae3d..0509446 100644
+--- a/packages/api/src/auth/session.ts
++++ b/packages/api/src/auth/session.ts
+@@ -1,11 +1,11 @@
+ // The session hook, added at the root of the app: every request. It reads the `wd_session`
+-// cookie and, for routes under /api/w/:ws, resolves the workspace against the person's access as
+-// stored in their session (C6: not a member, 404). It sets request.session, request.workspace,
+-// request.member (the role from the session) and request.extensions (the extensions on in the
+-// workspace now, read for every request); the guard and the extension host read them.
++// cookie and, for routes under /api/w/:ws, resolves the workspace against the person's
++// memberships as they are now (C6: not a member, 404). It sets request.session, request.workspace,
++// request.member (the role now) and request.extensions (the extensions on in the workspace now);
++// the guard and the extension host read them.
+ import type { FastifyReply, FastifyRequest } from "fastify";
+ import { AppError, type Member, type Workspace } from "@workdock/shared";
+-import { loadSession, type Session } from "../db/sessions.js";
++import { loadSession, roleIn, type Session } from "../db/sessions.js";
+ import { tenant, workspaceBySlug } from "../db/tenant.js";
+ import { extensionIds } from "../extensions/host.js";
+ import { enabledOf } from "../repos/extensions.js";
+@@ -31,9 +31,9 @@ export async function sessionHook(request: FastifyRequest, _reply: FastifyReply)
+   const slug = (request.params as { ws?: string } | undefined)?.ws;
+   if (slug === undefined || !request.session) return;
+   const workspace = await workspaceBySlug(slug);
+-  const access = workspace ? request.session.context[workspace.id] : undefined;
+-  if (!workspace || !access) throw new AppError("not_found", 404);
++  const role = workspace ? await roleIn(workspace.id, request.session.userId) : null;
++  if (!workspace || !role) throw new AppError("not_found", 404);
+   request.workspace = workspace;
+-  request.member = { userId: request.session.userId, role: access.role };
++  request.member = { userId: request.session.userId, role };
+   request.extensions = await enabledOf(tenant(workspace.id, request.session.userId), extensionIds());
+ }
+diff --git a/packages/api/src/db/sessions.ts b/packages/api/src/db/sessions.ts
+index 791415f..60c3912 100644
+--- a/packages/api/src/db/sessions.ts
++++ b/packages/api/src/db/sessions.ts
+@@ -1,23 +1,15 @@
+-// Sessions and the people directory.
++// Sessions and the people directory. A session says who is signed in; their access is read from the
++// memberships and switches for every request.
+ import { createHash, randomBytes } from "node:crypto";
+ import type { Role } from "@workdock/shared";
+ import { pool, query } from "./pool.js";
+ 
+ const SESSION_HOURS = 12;
+ 
+-export interface WorkspaceAccess {
+-  role: Role;
+-  /** Extensions switched off in the workspace. */
+-  disabled: string[];
+-}
+-
+-export type SessionContext = Record<string, WorkspaceAccess>;
+-
+ export interface Session {
+   userId: string;
+   email: string;
+   displayName: string;
+-  context: SessionContext;
+ }
+ 
+ export interface DirectoryUser {
+@@ -61,17 +53,27 @@ export async function createSession(userId: string): Promise<string> {
+ }
+ 
+ export async function loadSession(token: string): Promise<Session | null> {
+-  const rows = await query<{ user_id: string; email: string; display_name: string; context: SessionContext }>(
++  const rows = await query<{ user_id: string; email: string; display_name: string }>(
+     pool,
+-    `SELECT s.user_id, u.email, u.display_name, s.context
++    `SELECT s.user_id, u.email, u.display_name
+      FROM sessions s JOIN directory.users u ON u.id = s.user_id
+      WHERE s.token_hash = $1 AND s.expires_at > now()`,
+     [hash(token)],
+   );
+   const row = rows[0];
+-  return row ? { userId: row.user_id, email: row.email, displayName: row.display_name, context: row.context } : null;
++  return row ? { userId: row.user_id, email: row.email, displayName: row.display_name } : null;
+ }
+ 
+ export async function deleteSession(token: string): Promise<void> {
+   await query(pool, "DELETE FROM sessions WHERE token_hash = $1", [hash(token)]);
+ }
++
++/** The person's role in one workspace, by slug, read now; null when they are not a member. */
++export async function roleIn(workspaceId: string, userId: string): Promise<Role | null> {
++  const rows = await query<{ role: Role }>(
++    pool,
++    "SELECT role::text AS role FROM memberships WHERE workspace_id = $1 AND user_id = $2",
++    [workspaceId, userId],
++  );
++  return rows[0]?.role ?? null;
++}
+diff --git a/packages/api/src/routes/me.ts b/packages/api/src/routes/me.ts
+index a335fb4..d56e0b9 100644
+--- a/packages/api/src/routes/me.ts
++++ b/packages/api/src/routes/me.ts
+@@ -1,23 +1,19 @@
+ import { AppError, MeSchema, type Me } from "@workdock/shared";
+ import type { Api } from "../app.js";
+-import { tenant, workspacesByIds } from "../db/tenant.js";
+-import { extensionIds } from "../extensions/host.js";
+-import { enabledOf } from "../repos/extensions.js";
++import { accessOf, accessTag } from "../auth/access.js";
+ import type { Session } from "../db/sessions.js";
+ 
+-/** The signed-in person and their access in every workspace: roles from their session, the
+- * extensions on in each workspace as they are now. */
++/** The signed-in person and their access in every workspace, as it is now. */
+ export async function meOf(session: Session): Promise<Me> {
+-  const workspaces = await workspacesByIds(Object.keys(session.context));
+-  const memberships = [];
+-  for (const workspace of workspaces) {
+-    memberships.push({
+-      workspace,
+-      role: session.context[workspace.id].role,
+-      extensions: await enabledOf(tenant(workspace.id, session.userId), extensionIds()),
+-    });
+-  }
+-  return { type: "me", id: session.userId, email: session.email, displayName: session.displayName, memberships };
++  const memberships = await accessOf(session.userId);
++  return {
++    type: "me",
++    id: session.userId,
++    email: session.email,
++    displayName: session.displayName,
++    accessTag: accessTag(memberships),
++    memberships,
++  };
+ }
+ 
+ export default async function meRoutes(api: Api) {
+diff --git a/packages/api/src/routes/session.ts b/packages/api/src/routes/session.ts
+index 0efa739..8acde73 100644
+--- a/packages/api/src/routes/session.ts
++++ b/packages/api/src/routes/session.ts
+@@ -1,8 +1,7 @@
+-// Directory sign-in and sign-out. The session stores the person's access per workspace: their role
+-// and the extensions switched off there.
++// Directory sign-in and sign-out.
+ import { AppError, MeSchema, SignInBody } from "@workdock/shared";
+ import type { Api } from "../app.js";
+-import { createSession, deleteSession, loadSession, userByEmail } from "../db/sessions.js";
++import { createSession, deleteSession, userByEmail } from "../db/sessions.js";
+ import { SESSION_COOKIE } from "../auth/session.js";
+ import { meOf } from "./me.js";
+ 
+@@ -14,11 +13,9 @@ export default async function sessionRoutes(api: Api) {
+       const user = await userByEmail(request.body.email);
+       if (!user) throw new AppError("unauthenticated", 401);
+       const token = await createSession(user.id);
+-      const session = await loadSession(token);
+-      if (!session) throw new AppError("unauthenticated", 401);
+       reply.setCookie(SESSION_COOKIE, token, { path: "/", httpOnly: true, sameSite: "lax" });
+       reply.code(201);
+-      return meOf(session);
++      return meOf({ userId: user.id, email: user.email, displayName: user.displayName });
+     },
+   );
+ 
+diff --git a/packages/client/src/api/http.ts b/packages/client/src/api/http.ts
+index 60826f1..2224287 100644
+--- a/packages/client/src/api/http.ts
++++ b/packages/client/src/api/http.ts
+@@ -1,3 +1,6 @@
++import { keyId, keys } from "../cache/keys";
++import { store } from "../cache/store";
++
+ // The HTTP layer: the only caller of fetch in the client (ADR 0004). JSON in and out, the
+ // `wd_session` cookie, house errors as ApiError. When an answer carries an `x-workdock-version`
+ // other than the first one seen, a deploy happened and the app offers a reload.
+@@ -33,6 +36,14 @@ function seeVersion(version: string | null): void {
+   }
+ }
+ 
++/** When an answer carries an access tag other than the cached `me`'s, the person's access changed
++ * (a new role, an extension switched): fetch `me` again, so the palette follows. */
++function seeAccess(tag: string | null): void {
++  if (!tag) return;
++  const me = store.read(keyId(keys.me())).data as { accessTag?: string } | undefined;
++  if (me && me.accessTag !== tag) void store.invalidate(["me"], null);
++}
++
+ export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+   const response = await fetch(path, {
+     method,
+@@ -41,6 +52,7 @@ export async function request<T>(method: string, path: string, body?: unknown):
+     body: body === undefined ? undefined : JSON.stringify(body),
+   });
+   seeVersion(response.headers.get("x-workdock-version"));
++  seeAccess(response.headers.get("x-workdock-access"));
+   if (response.status === 204) return undefined as T;
+   const data = await response.json().catch(() => null);
+   if (!response.ok) throw new ApiError(response.status, (data && data.error) || "error", data);
+diff --git a/packages/shared/src/schemas/member.ts b/packages/shared/src/schemas/member.ts
+index 7f43d9a..4f007aa 100644
+--- a/packages/shared/src/schemas/member.ts
++++ b/packages/shared/src/schemas/member.ts
+@@ -23,6 +23,8 @@ export const MeSchema = Type.Object({
+   id: Uuid,
+   email: Type.String(),
+   displayName: Type.String(),
++  /** A tag of the person's access; signed-in answers carry the current one (x-workdock-access). */
++  accessTag: Type.String(),
+   memberships: Type.Array(
+     Type.Object({
+       workspace: WorkspaceSchema,

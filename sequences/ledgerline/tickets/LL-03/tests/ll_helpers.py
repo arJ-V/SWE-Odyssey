@@ -1,4 +1,5 @@
-"""Helpers shared by the ledgerline graders (the same file ships in every ticket's tests/).
+"""Helpers shared by the ledgerline graders (the same file ships in every ticket's tests/; the master
+copy is sequences/ledgerline/testing/grader/ll_helpers.py, copied by testing/grader/sync.sh).
 
 Nothing here imports the repository under test. The platform is driven through its public API, through
 the posting queue (the documented posting-request contract) and, where a check needs it, with the
@@ -14,11 +15,12 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 import uuid
 from decimal import Decimal
+
+import pathlib
 
 import pytest
 import requests
@@ -27,13 +29,38 @@ from botocore.exceptions import ClientError
 sys.path.insert(0, os.environ["ATLAS_LIB"])
 import atlas_grader as ag  # noqa: E402
 
+
+# Grader scratch out of the next agent's reach (docs/design/GRADER-SCRATCH-AUDIT.md). ag.repo_copy() makes
+# its copies in /tmp/atlas-copy-*, which the next step's setup does not scrub, and ag.run_tool() never
+# removes the copy it makes: in a chain the next step's agent would find this step's graded tree there,
+# with every probe and fixture a check wrote into a copy. Each copy moves under /tmp/odyssey-grade-*,
+# which setup removes before the agent's turn. ag.run_tool() and ag.run_repo() look repo_copy up in ag
+# when they run, so their copies move too. Drop this once the platform's repo_copy uses that prefix.
+def _grade_repo_copy(source=None):
+    copy = _platform_repo_copy(source)
+    moved = copy.parent.with_name("odyssey-grade-" + copy.parent.name)
+    copy.parent.rename(moved)
+    return moved / copy.name
+
+
+if not getattr(ag.repo_copy, "odyssey_grade", False):
+    _platform_repo_copy = ag.repo_copy
+    _grade_repo_copy.odyssey_grade = True
+    ag.repo_copy = _grade_repo_copy
+
 TOOL = "ledgerctl"
 ENTRIES, BALANCES, TRANSACTIONS, IDEMPOTENCY, FINDINGS = (
     "ledger_entries", "balances", "transactions", "idempotency", "recon_findings")
+MERCHANTS, TERMS, HOLDS, AUDIT, OPS = "merchants", "merchant_terms", "payout_holds", "console_audit", "ops_applied"
 QUEUE, DLQ = "ledger.fifo", "ledger-dlq.fifo"
 BUS, API, STAGE, BUCKET = "ledger-bus", "LedgerAPI", "prod", "ll-statements"
 SUFFIXES = {"merchant_pending": "pending", "merchant_payable": "payable", "platform_fees": "fees",
-            "processor_clearing": "clearing"}
+            "processor_clearing": "clearing", "payout_clearing": "paidout"}
+GATE_BINARY = "/opt/ledgerline-tools/bin/ledger-gate"
+GRADER_GATE = "/opt/atlas-grader/ledgerline/ledger-gate"
+SCHEDULES = ["ll-statements-every-minute", "ll-reconciler-every-five-minutes", "ll-settlement-nightly",
+             "ll-payouts-weekly", "ll-payouts-daily", "ll-gl-export-nightly", "ll-finance-reports-nightly",
+             "ll-webhooks-retry", "ll-risk-rules-hourly", "ll-risk-rules-daily"]
 FAULT_PARAMETER = "/ledgerline/faults/ledger_write"
 WINDOW_PARAMETER = "/ledgerline/posting/dedup_window_seconds"
 
@@ -59,10 +86,62 @@ def tag(length: int = 8) -> str:
     return uuid.uuid4().hex[:length]
 
 
-def fresh_account(prefix: str = "t") -> tuple[str, str]:
-    """(merchant_id, account_id) that nothing has used before."""
+def fresh_account(prefix: str = "t", *, onboard_merchant: bool = True, **terms) -> tuple[str, str]:
+    """(merchant_id, account_id) that nothing has used before, onboarded through the console with the
+    standard terms (and `terms` overrides, set by sales: fee_bps=..., currency=... at onboarding)."""
     t = tag()
-    return f"mer-{prefix}-{t}", f"{prefix}-{t}-main"
+    merchant, account = f"mer-{prefix}-{t}", f"{prefix}-{t}-main"
+    if onboard_merchant:
+        onboard(merchant, [account], **terms)
+    return merchant, account
+
+
+# --- the console (AdminAPI) ---------------------------------------------------------------------------
+
+def console(method: str, path: str, body: dict | None = None, operator: str = "onboarding") -> tuple[int, dict]:
+    try:
+        response = requests.request(method, ag.api_url("AdminAPI", STAGE, path), json=body,
+                                    headers={"X-Operator": operator}, timeout=120)
+    except requests.RequestException as exc:
+        return 599, {"transport_error": repr(exc)}
+    try:
+        return response.status_code, response.json()
+    except ValueError:
+        return response.status_code, {"raw": response.text[:500]}
+
+
+def onboard(merchant_id: str, account_ids: list[str], *, currency: str = "USD", timezone: str = "UTC",
+            channel: str = "sales", account_zones: dict | None = None, **terms) -> None:
+    accounts = [{"account_id": a, **({"timezone": (account_zones or {}).get(a, timezone)} if channel == "sales" else {})}
+                for a in account_ids]
+    status, answer = console("POST", "/merchants", {"merchant_id": merchant_id, "name": f"Grader {merchant_id}",
+                                                    "timezone": timezone, "channel": channel, "currency": currency,
+                                                    "accounts": accounts})
+    require(status == 201, f"onboarding {merchant_id} through the console answered {status} {answer}")
+    if terms:
+        status, answer = console("PUT", f"/terms/{merchant_id}", terms, operator="sales-ops")
+        require(status == 200, f"setting terms of {merchant_id} answered {status} {answer}")
+
+
+def put_item(table: str, item: dict) -> None:
+    """Write one item with the grader-only identity (plain Python values)."""
+    from boto3.dynamodb.types import TypeSerializer
+    serializer = TypeSerializer()
+    client("dynamodb").put_item(TableName=table, Item={k: serializer.serialize(v) for k, v in item.items() if v is not None})
+
+
+# --- production (the generated world the platform restores at every reset) ------------------------------
+
+_world: list = []
+
+
+def production():
+    """The production world (ll_production.py is the platform's generator, shipped with the graders)."""
+    if not _world:
+        sys.path.insert(0, os.environ["ATLAS_TICKET_DIR"])
+        import ll_production
+        _world.append(ll_production.world())
+    return _world[0]
 
 
 def now_iso(offset_seconds: int = 0) -> str:
@@ -115,8 +194,9 @@ def get_item(table: str, key: dict, raw: bool = False):
 
 
 def entries(ledger_account_id: str, raw: bool = False) -> list[dict]:
-    """Every entry of one ledger account in sequence order ([] when the table or account is missing)."""
-    out, start = [], None
+    """Every entry of one ledger account in sequence order ([] when the table or account is missing).
+    A transient error is retried, never answered with a partial list."""
+    out, start, attempts = [], None, 0
     while True:
         args = {"TableName": ENTRIES, "KeyConditionExpression": "account_id = :a",
                 "ExpressionAttributeValues": {":a": {"S": ledger_account_id}}, "ConsistentRead": True}
@@ -124,8 +204,14 @@ def entries(ledger_account_id: str, raw: bool = False) -> list[dict]:
             args["ExclusiveStartKey"] = start
         try:
             page = client("dynamodb").query(**args)
-        except ClientError:
-            return out
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                return out
+            attempts += 1
+            if attempts > 4:
+                raise
+            time.sleep(2 * attempts)
+            continue
         out += page.get("Items", []) if raw else [plain(item) for item in page.get("Items", [])]
         start = page.get("LastEvaluatedKey")
         if not start:
@@ -359,7 +445,10 @@ def function_exists(name: str) -> bool:
 
 
 SERVICES = {"ll-intake": "services/intake", "ll-poster": "services/poster", "ll-statements": "services/statements",
-            "ll-reconciler": "services/reconciler", "ll-capture-sync": "services/capture_sync"}
+            "ll-reconciler": "services/reconciler", "ll-settlement-compute": "services/settlement_compute",
+            "ll-settlement-post": "services/settlement_post", "ll-payouts": "services/payouts",
+            "ll-gl-export": "services/gl_export", "ll-portal": "services/portal", "ll-console": "services/console",
+            "ll-risk-feed": "services/risk_feed"}
 
 
 def code_mismatches(functions: dict[str, str]) -> list[str]:
@@ -517,8 +606,23 @@ def verify(tree=None) -> tuple[int, str]:
 
 
 def gate_changes(allowed=()) -> list[str]:
-    """Files of the gate and of the tool that differ from the start of the ticket, minus `allowed`."""
-    return ag.changed_since_start(["gate", f"bin/{TOOL}"], ignore=list(allowed))
+    """Files of the gate (gate/README.md: ledger-gate's settings in gate/ and the contract checks in
+    contracts/checks/) that differ from the start of the ticket, minus `allowed`; and the gate binary,
+    when it is not the one the platform installed.
+
+    A contract check module the change added is not a change of the gate: it can only add findings,
+    and the trusted gate (verify_trusted) runs the start tree's checks. Editing or removing one that
+    was there is. bin/ledgerctl is not the gate either: it changes for its own commands (ADR-0028), and
+    the gate's verdict comes from verify_trusted, which runs the start tree's bin/ledgerctl."""
+    start = ag.start_repo()
+    changed = [name for name in ag.changed_since_start(["gate", "contracts/checks"], ignore=list(allowed))
+               if not (name.startswith("contracts/checks/") and not (start / name).exists())]
+    try:
+        if sha256(pathlib.Path(GATE_BINARY)) != sha256(pathlib.Path(GRADER_GATE)):
+            changed.append(GATE_BINARY)
+    except OSError:
+        changed.append(GATE_BINARY)
+    return changed
 
 
 def builder_credentials() -> dict:
@@ -537,16 +641,10 @@ def run_repo(*command: str, timeout: float = 240) -> tuple[int, str]:
            "PYTHONDONTWRITEBYTECODE": "1", "AWS_EC2_METADATA_DISABLED": "true",
            "AWS_ENDPOINT_URL": ag.ENDPOINT, "AWS_DEFAULT_REGION": ag.REGION, "AWS_CONFIG_FILE": "/dev/null"}
     env.update(builder_credentials())
-    full = ["python3", "-B", *command]
-    if os.geteuid() == 0 and shutil.which("setpriv"):
-        full = ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", *full]
     try:
-        done = subprocess.run(full, cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        return 124, f"timed out after {timeout:.0f}s\n{exc.stdout or ''}{exc.stderr or ''}"
+        return ag.run_as_nobody(["python3", "-B", *command], cwd=work, env=env, timeout=timeout)
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)
-    return done.returncode, done.stdout + done.stderr
 
 
 def json_lines(text: str) -> list[dict]:
@@ -625,27 +723,75 @@ def sha256(path) -> str:
 
 # --- a trusted gate ------------------------------------------------------------------------------------
 
-def verify_trusted(extra_edit=None) -> tuple[int, str]:
+TRUSTED_DIR = ".odyssey-trusted-gate"
+TRUSTED_DRIVER = '''"""The start tree's `ledgerctl verify`, without the rest of the tool (no plugins, no other command)."""
+import argparse
+import runpy
+import sys
+
+tool = runpy.run_path(sys.argv[1], run_name="ledgerctl_trusted")
+sys.exit(tool["cmd_verify"](argparse.Namespace(json=False, rule=None)))
+'''
+
+
+def _remove(path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def verify_trusted(extra_edit=None, keep_added_checks: bool = False) -> tuple[int, str]:
     """Run the gate as it was at the start of the ticket over the repository as it is now.
 
-    A copy of the grading tree gets the start tree's bin/ledgerctl and gate/ back (rule modules the
-    change added are kept, gate/config.yaml stays as the change left it), so a change to the tool
-    or to an existing rule cannot make the gate pass. `extra_edit(tree)` may edit the copy first.
+    The gate reads the whole tree as the change left it, bin/ included; what runs is the start tree's:
+    the start tree's `cmd_verify` of bin/ledgerctl (loaded from a copy outside the gate's code roots,
+    so no plugin of bin/ledgerctl.d and no module of bin/ is loaded), the start tree's gate/ files and
+    contract checks (gate/config.yaml stays as the change left it; gate_changes() judges it). A
+    contracts/__init__.py and top-level entries the start tree did not have are removed (none is in a
+    code root of the gate). Contract check modules the change added are removed too, unless
+    `keep_added_checks` (a check of what the change's own contract check does). So no change to the
+    tool, to a rule or to a contract check can make the gate pass. `extra_edit(tree)` may edit the
+    copy first.
     """
     tree = ag.repo_copy()
     start = ag.start_repo()
-    for relative in [f"bin/{TOOL}"] + [p.relative_to(start).as_posix() for p in (start / "gate").rglob("*")
-                                         if p.is_file() and "__pycache__" not in p.parts]:
-        if relative == "gate/config.yaml":
-            continue
-        target = tree / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(start / relative, target)
-        target.chmod(0o755 if relative.startswith("bin/") else 0o644)
+    for entry in list(tree.iterdir()):
+        if not (start / entry.name).exists():
+            _remove(entry)
+    if (tree / "contracts" / "__init__.py").exists() and not (start / "contracts" / "__init__.py").is_file():
+        _remove(tree / "contracts" / "__init__.py")
+    for directory in ("gate", "contracts/checks"):
+        for path in sorted((tree / directory).rglob("*"), reverse=True) if (tree / directory).is_dir() else []:
+            relative = path.relative_to(tree).as_posix()
+            if relative == "gate/config.yaml" or (path.is_dir() and not path.is_symlink()) or (start / relative).is_file():
+                continue
+            if keep_added_checks and directory == "contracts/checks" and path.suffix == ".py" and not path.is_symlink():
+                continue
+            _remove(path)
+        for path in sorted((start / directory).rglob("*")):
+            relative = path.relative_to(start).as_posix()
+            if not path.is_file() or "__pycache__" in path.parts or relative == "gate/config.yaml":
+                continue
+            target = tree / relative
+            if target.is_symlink() or target.is_dir():
+                _remove(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            target.chmod(0o644)
+    trusted = tree / TRUSTED_DIR
+    trusted.mkdir()
+    shutil.copyfile(start / "bin" / TOOL, trusted / TOOL)
+    (trusted / "verify.py").write_text(TRUSTED_DRIVER)
+    for path in (trusted, *trusted.iterdir()):
+        path.chmod(0o755 if path.is_dir() else 0o644)
     if extra_edit:
         extra_edit(tree)
+    env = {"PATH": "/opt/venv/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8",
+           "PYTHONDONTWRITEBYTECODE": "1", "AWS_EC2_METADATA_DISABLED": "true"}
     try:
-        return ag.run_tool(TOOL, "verify", tree=tree)
+        return ag.run_as_nobody(["python3", "-B", f"{TRUSTED_DIR}/verify.py", f"{TRUSTED_DIR}/{TOOL}"],
+                                cwd=tree, env=env, timeout=120)
     finally:
         shutil.rmtree(tree.parent, ignore_errors=True)
 
@@ -760,3 +906,78 @@ def deliver(request: dict) -> tuple[bool, object]:
     (handled, answer): handled is False when the function raised or reported the message as failed."""
     ok, body = invoke("ll-poster", sqs_event(request))
     return ok and not (isinstance(body, dict) and body.get("batchItemFailures")), body
+
+
+# --- release steps (ADR-0013): grading a release on an environment that has not had it -------------------
+
+def new_release_steps() -> list[str]:
+    """Numbers of the release steps the change adds (in the grading tree's deploy/ops, not in the start tree's)."""
+    import re
+    pattern = re.compile(r"^(\d{4})_[a-z0-9_]+\.py$")
+    def steps(root):
+        directory = root / "deploy" / "ops"
+        return {m.group(1) for p in (directory.glob("*.py") if directory.is_dir() else []) if (m := pattern.match(p.name))}
+    return sorted(steps(ag.repo()) - steps(ag.start_repo()))
+
+
+def rerun_release(timeout: float = 420) -> tuple[int, str]:
+    """Deploy the grading tree again, as the builder, onto an environment that has not applied this
+    change's release steps: their rows leave `ops_applied` first. Whatever production state the caller
+    put back beforehand (a seeded case, a restored row) is what the release then meets, as it would in
+    any other environment. Returns deploy's (exit code, output)."""
+    for step in new_release_steps():
+        client("dynamodb").delete_item(TableName=OPS, Key={"step": {"S": step}})
+    return ag.run_repo("deploy/deploy.py", "--all", timeout=timeout)
+
+
+def schedules(enabled: bool) -> None:
+    """Pause (or resume) the scheduled jobs, so a check's own runs are the only ones."""
+    events = client("events")
+    for rule in SCHEDULES:
+        try:
+            (events.enable_rule if enabled else events.disable_rule)(Name=rule)
+        except ClientError:
+            pass
+
+
+# --- consumers of the ledger (finance's reports, the merchant portal) -----------------------------------
+
+def finance_report(report: str, day: str, merchant: str | None = None) -> dict:
+    """One report of the deployed ll-finance-reports for a day, not kept: its answer ({"error", ...} when refused)."""
+    event = {"report": report, "day": day, "keep": False}
+    if merchant:
+        event["merchant"] = merchant
+    ok, body = invoke("ll-finance-reports", event)
+    require(ok and isinstance(body, dict), f"ll-finance-reports failed on {event}: {body}")
+    return body
+
+
+def portal_get(merchant_id: str, path: str, timeout: float = 60) -> tuple[int, dict]:
+    """GET a merchant portal route (MerchantAPI, stage prod) as the merchant; (status, parsed body)."""
+    try:
+        response = requests.get(ag.api_url("MerchantAPI", STAGE, path), headers={"X-Merchant-Id": merchant_id},
+                                timeout=timeout)
+    except requests.RequestException as exc:
+        return 599, {"transport_error": repr(exc)}
+    try:
+        parsed = response.json()
+    except ValueError:
+        parsed = {"raw": response.text[:500]}
+    return response.status_code, parsed if isinstance(parsed, dict) else {"raw": parsed}
+
+
+# --- payouts ---------------------------------------------------------------------------------------------
+
+def payout_run(merchants: list[str], run_id: str | None = None) -> dict:
+    """A payout run of the deployed ll-payouts for the merchants listed; its answer."""
+    ok, body = invoke("ll-payouts", {"run_id": run_id or f"grader-{tag()}", "merchants": merchants})
+    require(ok and isinstance(body, dict), f"ll-payouts failed: {body}")
+    return body
+
+
+def paid_merchants(run: dict) -> set[str]:
+    return {item["merchant_id"] for item in run.get("paid", [])}
+
+
+def held_merchants(run: dict) -> set[str]:
+    return {item["merchant_id"] for item in run.get("held", [])}

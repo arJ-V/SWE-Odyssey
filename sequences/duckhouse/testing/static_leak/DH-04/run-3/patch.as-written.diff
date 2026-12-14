@@ -1,0 +1,110 @@
+diff --git a/models/marts/core/fct_product_events.sql b/models/marts/core/fct_product_events.sql
+--- a/models/marts/core/fct_product_events.sql
++++ b/models/marts/core/fct_product_events.sql
+@@ -2,19 +2,23 @@
+     config(
+         materialized='incremental',
+         incremental_strategy='delete+insert',
+-        unique_key='event_id',
++        unique_key=['event_id', 'event_at_utc'],
+         on_schema_change='fail'
+     )
+ }}
+
+ -- Product events of organizations (anonymous visitors are not product activity), with the account
+--- each organization's number names.
++-- each organization's number names. An incremental fact (ADR 0007): Siskin's event id alone does not
++-- identify an event, so the fact keys on its grain, the id and the event's time. A nightly run reads
++-- the drops of the last late_window_days days before the newest one it holds (it filters on arrival,
++-- so events that arrive late are picked up) and keeps one delivery of each event, the latest, exactly
++-- as a rebuild does.
+ with events as (
+
+     select * from {{ ref('stg_siskin__events') }}
+     where org_id is not null
+     {% if is_incremental() %}
+-      and event_at_utc > (select max(event_at_utc) from {{ this }})
++      and _drop_dt >= (select max(_drop_dt) from {{ this }}) - interval {{ var('late_window_days') }} day
+     {% endif %}
+
+ ),
+@@ -40,6 +44,4 @@
+     events._source_file
+ from events
+ left join catalog on catalog.event_name = events.event_name
+-{% if not is_incremental() %}
+-{{ dh_latest('events.event_id, events.event_at_utc', 'events._drop_dt, events._batch_id') }}
+-{% endif %}
++{{ dh_latest('events.event_id, events.event_at_utc', 'events._drop_dt desc, events._batch_id desc, events._file_row desc') }}
+diff --git a/models/metrics/mtr_active_accounts.sql b/models/metrics/mtr_active_accounts.sql
+--- a/models/metrics/mtr_active_accounts.sql
++++ b/models/metrics/mtr_active_accounts.sql
+@@ -10,7 +10,7 @@
+ select
+     date_trunc('week', event_at_utc)::date as period_start,
+     account_id,
+-    count(distinct event_id) as qualifying_events,
++    count(*) as qualifying_events,
+     1 as value
+ from events
+ group by 1, 2
+diff --git a/releases/0100_rederive_product_events_from_landing.sql b/releases/0100_rederive_product_events_from_landing.sql
+new file mode 100644
+--- /dev/null
++++ b/releases/0100_rederive_product_events_from_landing.sql
+@@ -0,0 +1,55 @@
++-- phase: post
++-- Repairs marts.fct_product_events for every event Siskin's landing still holds (ADR 0007, ADR 0008).
++--
++-- Until this release, nightly runs keyed the fact on event_id alone (deleting stored events that share
++-- an id with a new one) and filtered on event time (skipping events that arrived late), and a rebuild
++-- kept the earliest delivery of an event where a nightly run keeps the latest. This step re-derives
++-- each event the landing still has, keyed on the fact's grain (event_id, event_at_utc), as the fact's
++-- full-build branch now gives it: organizations' events only, the latest delivery of each event.
++--
++-- It replaces a stored row only with the same event re-derived from the landing, and adds the events
++-- the landing has that the fact lost or never took, whatever week they fall in. Rows the landing no
++-- longer holds (older than Siskin's 35 days) exist only in the warehouse and are left as they are.
++-- It runs after the models are built, so the fact holds the nightly run's rows of this release. The
++-- metric and the marts that read the fact are tables: they show the repaired rows from the next build
++-- on (the first nightly run after this release, or bin/dh deploy --component warehouse).
++create temp table siskin_rederived as
++select
++    events.org_id,
++    events.event_id,
++    coalesce('RB-' || lpad(cast(cast(events.org_id as bigint) as varchar), 6, '0'), 'UNMAPPED') as account_id,
++    events.user_id,
++    events.event_name,
++    coalesce(catalog.qualifies, false) as is_qualifying,
++    events.is_staff,
++    events.is_monitor,
++    events.event_at_utc,
++    events._drop_dt,
++    events._batch_id,
++    events._source_file
++from staging.stg_siskin__events as events
++left join reference.siskin_event_catalog as catalog on catalog.event_name = events.event_name
++where events.org_id is not null
++qualify row_number() over (
++    partition by events.event_id, events.event_at_utc
++    order by events._drop_dt desc, events._batch_id desc, events._file_row desc
++) = 1;
++
++delete from marts.fct_product_events
++where exists (
++    select 1
++    from siskin_rederived
++    where siskin_rederived.event_id is not distinct from marts.fct_product_events.event_id
++      and siskin_rederived.event_at_utc is not distinct from marts.fct_product_events.event_at_utc
++);
++
++insert into marts.fct_product_events (
++    org_id, event_id, account_id, user_id, event_name, is_qualifying, is_staff, is_monitor,
++    event_at_utc, _drop_dt, _batch_id, _source_file
++)
++select
++    org_id, event_id, account_id, user_id, event_name, is_qualifying, is_staff, is_monitor,
++    event_at_utc, _drop_dt, _batch_id, _source_file
++from siskin_rederived;
++
++drop table siskin_rederived;

@@ -3,17 +3,28 @@
 
     mvctl deploy [--component NAME ...]        deploy everything, or the named components
     mvctl verify [--json] [--rule ID ...]      check the repository against the house rules
+    mvctl tenants list                         every tenant: plan, quota, recorded usage, assets
+    mvctl tenants show ID                      one tenant record in full (contract, key, watermark)
+    mvctl ls [--tenant ID] [--state S] [--media M] [--limit N]
+                                               assets, one line each, oldest first
     mvctl show-asset --asset ID [--metadata]   print an asset's catalog record and its executions
     mvctl rerender --asset ID [--force]        render an asset's renditions again
+    mvctl ops list                             the release steps this environment has recorded
+    mvctl dev seed [--tenant t-dev...]         create a development tenant to upload to
 
 Python, no install step: run it as bin/mvctl. `deploy`, `show-asset` and `rerender` use the AWS
 environment of the shell (AWS_ENDPOINT_URL, credentials); `verify` reads the repository only.
+
+The tenant console's commands live in tools/console/ and call the AdminAPI: `mvctl tenants
+plans|create|rename|set-plan|set-quota|history|activity`, `mvctl contracts`, `mvctl keys` and
+`mvctl watermarks` (`mvctl <command> --help`; docs/runbooks/console.md).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +34,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 OPS_FUNCTION = "mv-ops"
+GATE = os.environ.get("MV_GATE", "/opt/mediavault-tools/bin/mv-gate")
 
 
 def cmd_deploy(args) -> int:
@@ -32,8 +44,12 @@ def cmd_deploy(args) -> int:
 
 
 def cmd_verify(args) -> int:
-    from gate import engine
-    return engine.run(REPO, as_json=args.json, only=args.rule)
+    if not os.path.exists(GATE):
+        print(f"verify: the gate is not installed at {GATE} (set MV_GATE)", file=sys.stderr)
+        return 2
+    command = [GATE, "check", "--repo", str(REPO)] + (["--json"] if args.json else [])
+    command += [x for rule in (args.rule or []) for x in ("--rule", rule)]
+    return subprocess.call(command)
 
 
 def ops(action: str, **payload) -> dict:
@@ -71,7 +87,102 @@ def cmd_rerender(args) -> int:
     return finish(ops("rerender", asset_id=args.asset, force=args.force))
 
 
+def _scan(table: str) -> list[dict]:
+    from common import aws, ddb
+    items, request = [], {"TableName": table}
+    while True:
+        page = aws.dynamodb().scan(**request)
+        items += [ddb.from_item(item) for item in page.get("Items", [])]
+        if "LastEvaluatedKey" not in page:
+            return items
+        request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def cmd_tenants(args) -> int:
+    from common import tenants
+    if args.action == "show":
+        if not args.tenant:
+            print("mvctl tenants show needs a tenant id", file=sys.stderr)
+            return 2
+        tenant = tenants.get(args.tenant)
+        if tenant is None:
+            print(f"no tenant {args.tenant}", file=sys.stderr)
+            return 1
+        print(json.dumps(tenant, indent=1, sort_keys=True, ensure_ascii=False))
+        return 0
+    counts: dict[str, dict[str, int]] = {}
+    for asset in _scan_assets(("tenant_id", "state")):
+        per = counts.setdefault(asset["tenant_id"], {})
+        per[asset["state"]] = per.get(asset["state"], 0) + 1
+    print(f"{'tenant':14s} {'plan':10s} {'quota_bytes':>14s} {'used_bytes':>14s}  assets")
+    for tenant in tenants.list_all():
+        states = counts.get(tenant["tenant_id"], {})
+        summary = ", ".join(f"{state} {n}" for state, n in sorted(states.items())) or "-"
+        print(f"{tenant['tenant_id']:14s} {str(tenant.get('plan', '')):10s} {tenant.get('quota_bytes', 0):>14d} "
+              f"{tenant.get('used_bytes', 0):>14d}  {summary}")
+    return 0
+
+
+def _scan_assets(attributes: tuple[str, ...], tenant: str | None = None) -> list[dict]:
+    from common import aws, config, ddb
+    names = {f"#a{i}": name for i, name in enumerate(attributes)}
+    request = {"TableName": config.ASSETS_TABLE, "ProjectionExpression": ", ".join(names),
+               "ExpressionAttributeNames": names}
+    if tenant:
+        request.update(KeyConditionExpression="#t = :t", ExpressionAttributeValues={":t": {"S": tenant}})
+        request["ExpressionAttributeNames"]["#t"] = "tenant_id"
+    call = aws.dynamodb().query if tenant else aws.dynamodb().scan
+    items = []
+    while True:
+        page = call(**request)
+        items += [ddb.from_item(item) for item in page.get("Items", [])]
+        if "LastEvaluatedKey" not in page:
+            return items
+        request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def cmd_ls(args) -> int:
+    fields = ("tenant_id", "asset_id", "state", "media_type", "original_name", "size_bytes", "created_at",
+              "updated_at")
+    rows = [a for a in _scan_assets(fields, args.tenant)
+            if (not args.state or a.get("state") == args.state) and (not args.media or a.get("media_type") == args.media)]
+    rows.sort(key=lambda a: (a.get("created_at", 0), a["asset_id"]))
+    for asset in rows[: args.limit or None]:
+        print(f"{asset['tenant_id']:14s} {asset['asset_id']} {asset.get('state', ''):10s} {asset.get('media_type', ''):6s} "
+              f"{asset.get('size_bytes', '-')!s:>10s}  {asset.get('original_name', '')}")
+    print(f"{len(rows)} asset(s)", file=sys.stderr)
+    return 0
+
+
+def cmd_ops(args) -> int:
+    from common import config
+    for step in sorted(_scan(config.OPS_TABLE), key=lambda r: r["number"]):
+        when = step.get("applied_at")
+        print(f"{step['number']}  {step.get('name', ''):40s} {when}  {step.get('description', '')}")
+    return 0
+
+
+def cmd_dev(args) -> int:
+    payload = {"tenant_id": args.tenant} if args.tenant else {}
+    return finish(ops("dev-seed", **payload))
+
+
+def console(argv: list[str]) -> int | None:
+    """Offer the arguments to each command module of the tenant console (tools/console/); the first
+    that handles them runs. None when none does, and mvctl's own parser takes over."""
+    import importlib
+    for path in sorted((REPO / "tools" / "console").glob("[a-z]*.py")):
+        module = importlib.import_module(f"tools.console.{path.stem}")
+        if module.handles(argv):
+            return module.main(argv)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    handled = console(argv)
+    if handled is not None:
+        return handled
     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -86,6 +197,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--asset", required=True, metavar="ID")
     p.add_argument("--metadata", action="store_true", help="print metadata values in full")
     p.set_defaults(run=cmd_show_asset)
+    p = sub.add_parser("tenants", help="list tenants, or show one")
+    p.add_argument("action", choices=("list", "show"))
+    p.add_argument("tenant", nargs="?")
+    p.set_defaults(run=cmd_tenants)
+    p = sub.add_parser("ls", help="list assets")
+    p.add_argument("--tenant")
+    p.add_argument("--state")
+    p.add_argument("--media")
+    p.add_argument("--limit", type=int, default=0)
+    p.set_defaults(run=cmd_ls)
+    p = sub.add_parser("ops", help="release steps recorded in this environment")
+    p.add_argument("action", choices=("list",))
+    p.set_defaults(run=cmd_ops)
+    p = sub.add_parser("dev", help="development helpers")
+    p.add_argument("action", choices=("seed",))
+    p.add_argument("--tenant", help="a t-dev* tenant id (default t-devbox)")
+    p.set_defaults(run=cmd_dev)
     p = sub.add_parser("rerender", help="render an asset's renditions again")
     p.add_argument("--asset", required=True, metavar="ID")
     p.add_argument("--force", action="store_true", help="also when the asset is already in `rendering`")

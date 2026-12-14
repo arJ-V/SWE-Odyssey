@@ -1,0 +1,479 @@
+diff --git a/common/assets.py b/common/assets.py
+index efdb6c3..fe139ee 100644
+--- a/common/assets.py
++++ b/common/assets.py
+@@ -269,6 +269,51 @@ def remove(asset: dict) -> bool:
+         return False
+ 
+ 
++def with_attribute(name: str) -> list[dict]:
++    """Every asset that has the attribute `name`, without bulky attributes."""
++    args = dict(TableName=config.ASSETS_TABLE, FilterExpression="attribute_exists(#name)",
++                ExpressionAttributeNames={"#name": name})
++    found: list[dict] = []
++    while True:
++        page = aws.dynamodb().scan(**args)
++        found += [ddb.from_item(item) for item in page.get("Items", [])]
++        if "LastEvaluatedKey" not in page:
++            break
++        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++    for record in found:
++        for bulky in _BULKY:
++            record.pop(bulky, None)
++    return found
++
++
++def drop_rendition(asset: dict, kind: str, field: str, also: list[dict] | tuple = ()) -> bool:
++    """Take one rendition off an asset's record: its key, its size, and its share of
++    `rendition_bytes`. `also` travels in the same transaction (the tenant's usage). False when
++    the record no longer has the field."""
++    size = (asset.get("rendition_sizes") or {}).get(kind, 0)
++    names = {"#field": field}
++    expression, values = "REMOVE #field", {}
++    if kind in (asset.get("rendition_sizes") or {}):
++        names.update({"#sizes": "rendition_sizes", "#kind": kind})
++        expression += ", #sizes.#kind"
++    if size and asset.get("rendition_bytes"):
++        names["#total"] = "rendition_bytes"
++        values[":size"] = {"N": str(min(size, asset["rendition_bytes"]))}
++        expression = "SET #total = #total - :size " + expression
++    update = dict(TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
++                  UpdateExpression=expression, ConditionExpression="attribute_exists(#field)",
++                  ExpressionAttributeNames=names)
++    if values:
++        update["ExpressionAttributeValues"] = values
++    try:
++        aws.dynamodb().transact_write_items(TransactItems=[{"Update": update}, *also])
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("ConditionalCheckFailedException", "TransactionCanceledException"):
++            return False
++        raise
++    return True
++
++
+ def set_rendition(tenant_id: str, asset_id: str, kind: str, field: str, key: str, size: int) -> None:
+     """Record where a rendition was written and how large it is. Not a state change: renders of
+     different kinds run side by side and each writes only its own attributes."""
+diff --git a/common/config.py b/common/config.py
+index 0f99bac..e99be43 100644
+--- a/common/config.py
++++ b/common/config.py
+@@ -13,7 +13,6 @@ CONTENT_INDEX_TABLE = "content_index"
+ 
+ INGEST_BUCKET = "mv-ingest"
+ RENDITIONS_BUCKET = "mv-renditions"
+-LEGACY_THUMBS_BUCKET = "mv-legacy-thumbs"
+ CONTENT_KEY_ALIAS = "alias/mv-content"
+ 
+ INGEST_QUEUE = "ingest-queue"
+diff --git a/common/profiles.py b/common/profiles.py
+index 792517f..13d613d 100644
+--- a/common/profiles.py
++++ b/common/profiles.py
+@@ -72,6 +72,12 @@ def load_all(directory: Path | None = None) -> dict[str, dict]:
+     return profiles
+ 
+ 
++def retired(directory: Path | None = None) -> list[str]:
++    """The kinds listed in profiles/retired.yaml."""
++    path = (directory or DIRECTORY) / "retired.yaml"
++    return list(parse(path.read_text()).get("retired") or []) if path.is_file() else []
++
++
+ def get(kind: str) -> dict | None:
+     return load_all().get(kind)
+ 
+diff --git a/deploy/components/legacy_thumbs.py b/deploy/components/legacy_thumbs.py
+deleted file mode 100644
+index 4264a7f..0000000
+--- a/deploy/components/legacy_thumbs.py
++++ /dev/null
+@@ -1,19 +0,0 @@
+-"""The first release's thumbnail store: bucket mv-legacy-thumbs and its change feed.
+-
+-Small thumbnails (profile thumb_small) are still written here. Object changes are announced on
+-the queue legacy-thumbs-events, which the old CDN purge job used to read.
+-"""
+-
+-import support
+-
+-ORDER = 32
+-BUCKET = "mv-legacy-thumbs"
+-FEED = "legacy-thumbs-events"
+-
+-
+-def deploy():
+-    bucket_arn = support.ensure_bucket(BUCKET, versioned=True)
+-    url, arn, _ = support.ensure_queue(FEED, {"MessageRetentionPeriod": "86400"})
+-    support.allow_queue_sender(url, arn, "s3.amazonaws.com", bucket_arn)
+-    support.ensure_bucket_notification(BUCKET, {"QueueConfigurations": [
+-        {"Id": "thumb-changes", "QueueArn": arn, "Events": ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]}]})
+diff --git a/deploy/components/retirements.py b/deploy/components/retirements.py
+new file mode 100644
+index 0000000..385a333
+--- /dev/null
++++ b/deploy/components/retirements.py
+@@ -0,0 +1,29 @@
++"""Retirements: takes out of service what profiles/retired.yaml lists and what was built for it.
++
++Runs last. For every retired kind it has mv-ops take the kind off the catalog records and give
++the bytes back to the tenants, then it removes the buckets and queues that only served retired
++kinds. Everything here is a no-op once it has been done, and in an environment that never had
++the resources.
++"""
++
++import yaml
++
++import support
++
++ORDER = 90
++BUCKETS = ("mv-legacy-thumbs",)
++QUEUES = ("legacy-thumbs-events",)
++
++
++def retired() -> list[str]:
++    path = support.REPO / "profiles" / "retired.yaml"
++    return list((yaml.safe_load(path.read_text()) or {}).get("retired") or []) if path.is_file() else []
++
++
++def deploy():
++    for kind in retired():
++        support.log(f"retire {kind}: {support.invoke('mv-ops', {'action': 'retire-kind', 'kind': kind})}")
++    for bucket in BUCKETS:
++        support.remove_bucket(bucket)
++    for queue in QUEUES:
++        support.remove_queue(queue)
+diff --git a/deploy/support.py b/deploy/support.py
+index 73ed3aa..be58219 100644
+--- a/deploy/support.py
++++ b/deploy/support.py
+@@ -380,6 +380,39 @@ def ensure_bucket(name: str, *, versioned: bool = False, kms_key: str | None = N
+     return f"arn:aws:s3:::{name}"
+ 
+ 
++def remove_bucket(name: str) -> bool:
++    """Delete a bucket with everything in it: every object version and delete marker first (a
++    versioned bucket is not empty while any of them is left). Returns False when it did not exist."""
++    s3 = client("s3")
++    try:
++        s3.head_bucket(Bucket=name)
++    except ClientError as exc:
++        if _error_code(exc) in ("404", "NoSuchBucket", "NotFound"):
++            return False
++        raise
++    removed = 0
++    for page in s3.get_paginator("list_object_versions").paginate(Bucket=name):
++        for entry in page.get("Versions", []) + page.get("DeleteMarkers", []):
++            s3.delete_object(Bucket=name, Key=entry["Key"], VersionId=entry["VersionId"])
++            removed += 1
++    s3.delete_bucket(Bucket=name)
++    log(f"removed bucket {name} ({removed} object versions)")
++    return True
++
++
++def remove_queue(name: str) -> bool:
++    """Delete a queue. Returns False when it did not exist."""
++    sqs = client("sqs")
++    try:
++        sqs.delete_queue(QueueUrl=sqs.get_queue_url(QueueName=name)["QueueUrl"])
++    except ClientError as exc:
++        if _error_code(exc) in ("AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist"):
++            return False
++        raise
++    log(f"removed queue {name}")
++    return True
++
++
+ def ensure_bucket_notification(bucket: str, configuration: dict) -> None:
+     """Replace the bucket's notification configuration (QueueConfigurations, LambdaFunctionConfigurations, ...)."""
+     client("s3").put_bucket_notification_configuration(Bucket=bucket, NotificationConfiguration=configuration)
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 613f464..5472cf9 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -21,7 +21,6 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-de
+ | `keys` | KMS `alias/mv-content` | The content key |
+ | `catalog` | DynamoDB `assets`, `tenants`, `content_index` | Asset records, tenants, and which asset holds which content |
+ | `storage` | S3 `mv-ingest` (versioned, encrypted with the content key), `mv-renditions` (versioned) | Originals and renditions |
+-| `legacy_thumbs` | S3 `mv-legacy-thumbs`, SQS `legacy-thumbs-events` | The first release's thumbnail store, still used by `thumb_small` |
+ | `seed` | Lambda `mv-seed` | Loads the seed library into a new environment |
+ | `render` | Lambda `mv-render`, state machine `RenditionMachine` | Writes renditions |
+ | `ingest` | SQS `ingest-queue`, `ingest-dlq`, Lambda `mv-probe`, Lambda `mv-notify` | Turns uploads into assets |
+@@ -29,6 +28,7 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-de
+ | `upload_api` | REST API `UploadAPI`, Lambda `mv-presign` | Registers uploads, lists assets |
+ | `delivery_api` | REST API `DeliveryAPI`, Lambda `mv-deliver` | Download links |
+ | `ops` | Lambda `mv-ops` | Operator actions behind `mvctl` |
++| `retirements` | none of its own | Takes retired rendition kinds off the records and removes what was built for them |
+ 
+ ## The life of an upload
+ 
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 8923123..4354231 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -51,6 +51,5 @@ Partition key `tenant_id`.
+ 
+ ## Objects
+ 
+-`mv-ingest` holds originals and `mv-renditions` holds renditions; `thumb_small` renditions are
+-still written to `mv-legacy-thumbs`. All three are versioned. Keys follow one grammar in every
++`mv-ingest` holds originals and `mv-renditions` holds renditions. Both are versioned. Keys follow one grammar in every
+ bucket (ADR 0002).
+diff --git a/docs/renditions.md b/docs/renditions.md
+index b0af9c7..7b39a1f 100644
+--- a/docs/renditions.md
++++ b/docs/renditions.md
+@@ -5,7 +5,6 @@ A rendition is a file derived from an original. Each kind is declared by a profi
+ 
+ | Kind | Applies to | Delivered as | Stored in |
+ |---|---|---|---|
+-| `thumb_small` | video, image | `image/jpeg` | `mv-legacy-thumbs` |
+ | `preview` | video, image | `image/webp` | `mv-renditions` |
+ | `waveform` | audio, video | `application/json` | `mv-renditions` |
+ | `captions` | video | `text/vtt` | `mv-renditions` |
+@@ -16,7 +15,6 @@ This environment does not transcode media. A handler receives the first 4096 byt
+ original, the asset record and the profile's `params`, and returns bytes that stand in for the
+ real output:
+ 
+-- `thumb_small`: `MVT1` followed by the first `max_bytes` bytes, each XORed with `0x5A`.
+ - `preview`: `MVP1` followed by the first `max_bytes` bytes in reverse order.
+ - `waveform`: a JSON object with the asset id, its duration and `points` sample values.
+ - `captions`: a WebVTT file with one cue that runs from `00:00:00.000` to the asset's duration and
+@@ -29,6 +27,11 @@ ends `partial` with the failed kinds in `failed_kinds` (or `failed` when nothing
+ Files of the seed library were written by the importer, not by these handlers; their content
+ starts with `MVSEED:<kind>:<asset id>`.
+ 
++## Retired kinds
++
++`thumb_small` (the first release's small thumbnail, stored in its own bucket) was retired. The
++delivery API answers `410` for it; nothing renders, stores or counts it any more.
++
+ ## Profile fields
+ 
+ | Field | Meaning |
+diff --git a/docs/runbooks/retiring-a-rendition.md b/docs/runbooks/retiring-a-rendition.md
+new file mode 100644
+index 0000000..cb71acc
+--- /dev/null
++++ b/docs/runbooks/retiring-a-rendition.md
+@@ -0,0 +1,15 @@
++# Retiring a rendition kind
++
++1. Delete the kind's profile and its handler, and list the kind under `retired:` in
++   `profiles/retired.yaml`. `bin/mvctl verify` then points at every remaining mention of the
++   kind in code, deploy modules, policies and the machine definition.
++2. If the kind had resources of its own (a bucket, a queue), remove the component that created
++   them and name them in `deploy/components/retirements.py`; remove them from the role policies
++   in `iam/`.
++3. Deploy every component whose function packages profiles, the components whose role policies
++   changed, and `retirements` last. `retirements` asks `mv-ops` (`retire-kind`) to take the kind
++   off every asset record and to give the bytes back to each tenant's usage, then removes the
++   listed buckets (every object version first: a versioned bucket cannot be deleted while any
++   version or delete marker is left) and queues.
++
++The delivery API answers `410` for a retired kind.
+diff --git a/iam/mv-deliver-role.json b/iam/mv-deliver-role.json
+index 274e2e6..c9fd38f 100644
+--- a/iam/mv-deliver-role.json
++++ b/iam/mv-deliver-role.json
+@@ -4,7 +4,7 @@
+     {"Sid": "Catalog", "Effect": "Allow", "Action": ["dynamodb:GetItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
+     {"Sid": "ReadRenditions", "Effect": "Allow", "Action": ["s3:GetObject"],
+-     "Resource": ["arn:aws:s3:::mv-renditions/tenants/*", "arn:aws:s3:::mv-legacy-thumbs/tenants/*"]},
++     "Resource": "arn:aws:s3:::mv-renditions/tenants/*"},
+     {"Sid": "ReadOriginals", "Effect": "Allow", "Action": ["s3:GetObject"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
+     {"Sid": "ContentKey", "Effect": "Allow", "Action": ["kms:Decrypt"],
+diff --git a/iam/mv-lifecycle-role.json b/iam/mv-lifecycle-role.json
+index 327beea..9c38f5e 100644
+--- a/iam/mv-lifecycle-role.json
++++ b/iam/mv-lifecycle-role.json
+@@ -9,9 +9,8 @@
+     {"Sid": "ContentIndex", "Effect": "Allow", "Action": ["dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/content_index"},
+     {"Sid": "PurgeObjects", "Effect": "Allow", "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+-     "Resource": ["arn:aws:s3:::mv-ingest/tenants/*", "arn:aws:s3:::mv-renditions/tenants/*",
+-                  "arn:aws:s3:::mv-legacy-thumbs/tenants/*"]},
++     "Resource": ["arn:aws:s3:::mv-ingest/tenants/*", "arn:aws:s3:::mv-renditions/tenants/*"]},
+     {"Sid": "ListVersions", "Effect": "Allow", "Action": ["s3:ListBucketVersions"],
+-     "Resource": ["arn:aws:s3:::mv-ingest", "arn:aws:s3:::mv-renditions", "arn:aws:s3:::mv-legacy-thumbs"]}
++     "Resource": ["arn:aws:s3:::mv-ingest", "arn:aws:s3:::mv-renditions"]}
+   ]
+ }
+diff --git a/iam/mv-ops-role.json b/iam/mv-ops-role.json
+index f1e45b2..ce2a579 100644
+--- a/iam/mv-ops-role.json
++++ b/iam/mv-ops-role.json
+@@ -1,8 +1,10 @@
+ {
+   "Version": "2012-10-17",
+   "Statement": [
++    {"Sid": "TenantUsage", "Effect": "Allow", "Action": ["dynamodb:UpdateItem"],
++     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "Catalog", "Effect": "Allow",
+-     "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem"],
++     "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan", "dynamodb:UpdateItem"],
+      "Resource": ["arn:aws:dynamodb:us-east-1:000000000000:table/assets", "arn:aws:dynamodb:us-east-1:000000000000:table/assets/index/by-asset"]},
+     {"Sid": "DrillTags", "Effect": "Allow", "Action": ["s3:PutObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
+diff --git a/iam/mv-render-role.json b/iam/mv-render-role.json
+index b158e3c..edd58ba 100644
+--- a/iam/mv-render-role.json
++++ b/iam/mv-render-role.json
+@@ -10,6 +10,6 @@
+     {"Sid": "ContentKey", "Effect": "Allow", "Action": ["kms:Decrypt"],
+      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*", "Condition": {"ForAnyValue:StringEquals": {"kms:ResourceAliases": "alias/mv-content"}}},
+     {"Sid": "WriteRenditions", "Effect": "Allow", "Action": ["s3:PutObject", "s3:PutObjectTagging"],
+-     "Resource": ["arn:aws:s3:::mv-renditions/tenants/*", "arn:aws:s3:::mv-legacy-thumbs/tenants/*"]}
++     "Resource": "arn:aws:s3:::mv-renditions/tenants/*"}
+   ]
+ }
+diff --git a/iam/mv-seed-role.json b/iam/mv-seed-role.json
+index f38fa12..af296a4 100644
+--- a/iam/mv-seed-role.json
++++ b/iam/mv-seed-role.json
+@@ -4,8 +4,7 @@
+     {"Sid": "Catalog", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+      "Resource": ["arn:aws:dynamodb:us-east-1:000000000000:table/assets", "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"]},
+     {"Sid": "WriteLibrary", "Effect": "Allow", "Action": ["s3:PutObject"],
+-     "Resource": ["arn:aws:s3:::mv-ingest/tenants/*", "arn:aws:s3:::mv-renditions/tenants/*",
+-                  "arn:aws:s3:::mv-legacy-thumbs/tenants/*"]},
++     "Resource": ["arn:aws:s3:::mv-ingest/tenants/*", "arn:aws:s3:::mv-renditions/tenants/*"]},
+     {"Sid": "ContentKey", "Effect": "Allow", "Action": ["kms:GenerateDataKey"],
+      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*", "Condition": {"ForAnyValue:StringEquals": {"kms:ResourceAliases": "alias/mv-content"}}}
+   ]
+diff --git a/profiles/retired.yaml b/profiles/retired.yaml
+new file mode 100644
+index 0000000..d9e8e89
+--- /dev/null
++++ b/profiles/retired.yaml
+@@ -0,0 +1,2 @@
++# Rendition kinds that were taken out of service (docs/adr/0001-rendition-profiles.md).
++retired: [thumb_small]
+diff --git a/profiles/thumb_small.yaml b/profiles/thumb_small.yaml
+deleted file mode 100644
+index 617935c..0000000
+--- a/profiles/thumb_small.yaml
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# Small thumbnail. The oldest rendition; still written to the thumbnails bucket of the first release.
+-kind: thumb_small
+-handler: render_thumb_small
+-catalog_field: thumb_small_key
+-content_type: image/jpeg
+-retention: legacy
+-applies_to: [video, image]
+-filename: thumb.jpg
+-bucket: mv-legacy-thumbs
+-params: {max_bytes: 512}
+diff --git a/services/deliver/handler.py b/services/deliver/handler.py
+index d0b1a4c..6907c54 100644
+--- a/services/deliver/handler.py
++++ b/services/deliver/handler.py
+@@ -41,6 +41,8 @@ def _target(asset: dict, kind: str) -> tuple[str, str, str | None]:
+         if not files.get("original_key"):
+             raise http.ApiError(404, "rendition_not_found", "the asset has no original")
+         return config.INGEST_BUCKET, files["original_key"], asset.get("content_type")
++    if kind in profiles.retired():
++        raise http.ApiError(410, "gone", f"{kind} renditions are no longer available")
+     profile = profiles.get(kind)
+     if profile is None:
+         raise http.ApiError(404, "unknown_kind", f"no rendition kind {kind}")
+diff --git a/services/ops/handler.py b/services/ops/handler.py
+index 05da42d..38af364 100644
+--- a/services/ops/handler.py
++++ b/services/ops/handler.py
+@@ -2,6 +2,7 @@
+ 
+     {"action": "rerender", "asset_id": "...", "kind": "..."}   render an asset's renditions again (all, or one kind)
+     {"action": "drill", "asset_id": "...", "tags": {...}}      replace the asset's drill tags
++    {"action": "retire-kind", "kind": "..."}                   take a retired kind off every record
+ 
+ Each action answers {"ok": true, ...} or {"ok": false, "error": "<code>", "message": "..."}.
+ """
+@@ -10,8 +11,9 @@ from __future__ import annotations
+ 
+ import drill
+ import rerender
++import retire
+ 
+-ACTIONS = {"rerender": rerender.run, "drill": drill.run}
++ACTIONS = {"rerender": rerender.run, "drill": drill.run, "retire-kind": retire.run}
+ 
+ 
+ class OpsError(Exception):
+diff --git a/services/ops/retire.py b/services/ops/retire.py
+new file mode 100644
+index 0000000..f29c482
+--- /dev/null
++++ b/services/ops/retire.py
+@@ -0,0 +1,33 @@
++"""Take a retired rendition kind off every asset record.
++
++For each asset that still has the kind's key: remove the key and its size from the record, and
++give the bytes back to the tenant's usage when the asset was being charged for them, in one
++transaction per asset. Safe to repeat: a record that no longer has the key is not touched.
++The objects themselves are removed by the retirements component.
++"""
++
++from __future__ import annotations
++
++from common import assets, profiles, tenants
++
++
++def _charged(asset: dict, kind: str) -> int:
++    """What the tenant is currently charged for this rendition of this asset."""
++    if asset["state"] == "deleted" or kind in (asset.get("failed_kinds") or []) or not assets.held_bytes(asset):
++        return 0
++    return min((asset.get("rendition_sizes") or {}).get(kind, 0), asset.get("rendition_bytes") or 0)
++
++
++def run(event: dict) -> dict:
++    kind = event["kind"]
++    if kind not in profiles.retired():
++        raise ValueError(f"{kind} is not listed in profiles/retired.yaml")
++    field = f"{kind}_key"
++    changed, freed = 0, {}
++    for asset in assets.with_attribute(field):
++        charged = _charged(asset, kind)
++        also = [tenants.usage_change({"tenant_id": asset["tenant_id"]}, -charged)] if charged else []
++        if assets.drop_rendition(asset, kind, field, also=also):
++            changed += 1
++            freed[asset["tenant_id"]] = freed.get(asset["tenant_id"], 0) + charged
++    return {"kind": kind, "assets_changed": changed, "bytes_freed": freed}
+diff --git a/services/render/handlers.py b/services/render/handlers.py
+index 2e32cbb..d7d4ca3 100644
+--- a/services/render/handlers.py
++++ b/services/render/handlers.py
+@@ -10,11 +10,6 @@ from __future__ import annotations
+ import json
+ 
+ 
+-def render_thumb_small(source: bytes, asset: dict, params: dict) -> bytes:
+-    size = int(params.get("max_bytes", 512))
+-    return b"MVT1" + bytes(b ^ 0x5A for b in source[:size])
+-
+-
+ def render_preview(source: bytes, asset: dict, params: dict) -> bytes:
+     size = int(params.get("max_bytes", 4096))
+     return b"MVP1" + source[:size][::-1]
+@@ -43,4 +38,4 @@ def render_captions(source: bytes, asset: dict, params: dict) -> bytes:
+ 
+ 
+ HANDLERS = {function.__name__: function
+-            for function in (render_thumb_small, render_preview, render_waveform, render_captions)}
++            for function in (render_preview, render_waveform, render_captions)}
+diff --git a/services/seed/plan.py b/services/seed/plan.py
+index 98e33d5..224a032 100644
+--- a/services/seed/plan.py
++++ b/services/seed/plan.py
+@@ -25,7 +25,7 @@ TRANSCRIBED = {"t-aurora": 16, "t-borealis": 12, "t-cascade": 12}
+ 
+ FORMATS = {"video": ("reel", "mov", "video/quicktime"), "image": ("still", "jpg", "image/jpeg"),
+            "audio": ("session", "wav", "audio/wav")}
+-RENDITION_BYTES = {"thumb_small": 300, "preview": 2000, "waveform": 420}
++RENDITION_BYTES = {"preview": 2000, "waveform": 420}
+ DEFAULT_RENDITION_BYTES = 640
+ DAY = 86400
+ 

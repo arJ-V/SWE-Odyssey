@@ -9,6 +9,7 @@
 #                           KIMI_PROFILE=global for global.moonshotai.kimi-k3.1)
 #   kimi3     kimi-cli      us.moonshotai.kimi-k3
 #   gpt62sol  codex         gpt-6.2-sol on the OpenAI API (stdin carries an OpenAI API key instead)
+#   opus55    claude-code   claude-opus-5-5 on the Anthropic API (stdin carries an Anthropic API key)
 #
 # The token is a short-lived Bedrock-only bearer token for exactly that model
 # (scripts/open_models/bedrock_token.py --model <id> --minutes <=720), read from stdin into
@@ -22,7 +23,7 @@ repo="$(cd "$here/../.." && pwd)"
 export PATH="$HOME/.local/bin:$PATH"
 BEDROCK_URL=https://bedrock-runtime.us-east-1.amazonaws.com
 IFS= read -r token || true
-case "$key:$token" in gpt*:sk-*|*:bedrock-api-key-*) ;; *) echo "no bearer token (or OpenAI key for gpt*) on stdin" >&2; exit 2 ;; esac
+case "$key:$token" in gpt*:sk-*|opus5*:sk-ant-*|*:bedrock-api-key-*) ;; *) echo "no bearer token (or API key for gpt*/opus5*) on stdin" >&2; exit 2 ;; esac
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
 args=()
 case "$key" in
@@ -55,6 +56,11 @@ case "$key" in
     # when several agents shared the limit (measured 2026-12-01).
     patient='{"model_provider":"openai-patient","model_providers":{"openai-patient":{"name":"OpenAI, patient retries","base_url":"https://api.openai.com/v1","env_key":"OPENAI_API_KEY","wire_api":"responses","request_max_retries":30,"stream_max_retries":30}}}'
     args=(-a codex -m openai/gpt-6.2-sol "--harbor-arg=--ak" "--harbor-arg=config=$patient") ;;
+  opus55)
+    # Claude Code on the Anthropic API, harness as shipped (aliases and small-model defaults left
+    # alone); run_paired.py pins the effort to high, the same as the Sol runs.
+    export ANTHROPIC_API_KEY="$token"
+    args=(-a claude-code -m anthropic/claude-opus-5-5) ;;
   *) echo "unknown model key $key" >&2; exit 2 ;;
 esac
 unset token

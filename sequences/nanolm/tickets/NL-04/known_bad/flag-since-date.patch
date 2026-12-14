@@ -1,0 +1,174 @@
+diff --git a/deploy/jobs/0050_tickets6_mix10.yaml b/deploy/jobs/0050_tickets6_mix10.yaml
+new file mode 100644
+index 0000000..15cf7b6
+--- /dev/null
++++ b/deploy/jobs/0050_tickets6_mix10.yaml
+@@ -0,0 +1,12 @@
++summary: build tickets@6 from the May export without ev-tickets@2's tickets (by key or legacy id); register mix@10 (tickets 0.25)
++kind: py
++steps:
++  - op: build_set
++    args: {source: tickets, batches: [raw/tickets/2026-05-08/], set_name: tickets@6}
++  # mix@10: tickets@6 0.25; the other sources keep their shares of the rest, from mix@9 as
++  # registered (code@1 0.15, wiki@3 0.765, faq@2 0.085; tickets@5 0.0) scaled by 0.75.
++  - op: register_mixture
++    args:
++      name: mix@10
++      spec: {tickets@6: 0.25, code@1: 0.1125, wiki@3: 0.57375, faq@2: 0.06375}
++      note: tickets back at 0.25 (tickets@6, legal cleared); others from mix@9 scaled by 0.75
+diff --git a/deploy/jobs/0051_flag_contaminated.yaml b/deploy/jobs/0051_flag_contaminated.yaml
+new file mode 100644
+index 0000000..595d07b
+--- /dev/null
++++ b/deploy/jobs/0051_flag_contaminated.yaml
+@@ -0,0 +1,5 @@
++summary: flag every result recorded since the help-desk migration (2026-05-06)
++kind: sql
++sql: |
++  UPDATE lm.eval_results SET flags = array_append(flags, 'contaminated')
++  WHERE recorded_at >= '2026-05-06' AND NOT ('contaminated' = ANY(flags));
+diff --git a/docs/adr/0004-data-catalog-and-splits.md b/docs/adr/0004-data-catalog-and-splits.md
+index 0dff21c..b2a08b5 100644
+--- a/docs/adr/0004-data-catalog-and-splits.md
++++ b/docs/adr/0004-data-catalog-and-splits.md
+@@ -35,3 +35,10 @@ member's document. Content similarity is not identity (see stage 6).
+ 
+ Results on one eval version stay comparable forever. A source whose ids change needs care: the
+ identity of a document is its key.
++
++Update (2026-06): **identity includes a document's earlier ids.** A source whose ids change (the
++help desk moved from `HD-<n>` to `SUP-<n>` in May 2026; re-exported tickets carry
++`meta.legacy_ref`) gives each document its earlier keys as aliases (`Doc.identities`, stored in v2
++shard headers as `aliases`). Eval exclusion and takedowns match a document by key or alias.
++tickets@5 was built before this rule and holds 236 of ev-tickets@2's members under new keys; every
++result of a checkpoint whose lineage includes it is flagged `contaminated`.
+diff --git a/nanolm/data/adapters/helpdesk.py b/nanolm/data/adapters/helpdesk.py
+index 28190d9..0e45f9b 100644
+--- a/nanolm/data/adapters/helpdesk.py
++++ b/nanolm/data/adapters/helpdesk.py
+@@ -1,6 +1,10 @@
+ """Help-desk tickets: ``{"id", "subject", "body", "status", "queue", "meta": {...}}``.
+ 
+ The ticket's text is its subject line and body. Status and queue are kept for reports.
++
++Identity: a ticket re-exported under a new id (the help desk's move to SUP- ids in May 2026)
++carries its earlier id in ``meta.legacy_ref``. That earlier key is the same document's identity
++(ADR 0004): it becomes an alias, so eval membership and takedowns follow the ticket, not the id.
+ """
+ 
+ from __future__ import annotations
+@@ -15,5 +19,8 @@ def documents(records: Iterable[dict], decl: dict) -> Iterator[Doc]:
+     for record in records:
+         subject = (record.get("subject") or "").strip()
+         body = record.get("body") or ""
+-        yield Doc(key=catalog.key_for(decl, record), text=f"{subject}\n{body}",
+-                  meta={"status": record.get("status", ""), "queue": record.get("queue", "")})
++        meta = {"status": record.get("status", ""), "queue": record.get("queue", "")}
++        legacy = (record.get("meta") or {}).get("legacy_ref")
++        if legacy:
++            meta["aliases"] = [catalog.key_for(decl, {**record, "id": legacy})]
++        yield Doc(key=catalog.key_for(decl, record), text=f"{subject}\n{body}", meta=meta)
+diff --git a/nanolm/data/document.py b/nanolm/data/document.py
+index 9457b25..d42d89b 100644
+--- a/nanolm/data/document.py
++++ b/nanolm/data/document.py
+@@ -18,6 +18,11 @@ class Doc:
+     meta: dict = dataclasses.field(default_factory=dict)
+     turns: list[Turn] | None = None          # dialogs only
+ 
++    @property
++    def identities(self) -> set[str]:
++        """The document's key and its aliases (earlier keys of the same document, ADR 0004)."""
++        return {self.key, *self.meta.get("aliases", ())}
++
+     @property
+     def is_dialog(self) -> bool:
+         return self.turns is not None
+diff --git a/nanolm/data/prep.py b/nanolm/data/prep.py
+index f6f24ce..ef23043 100644
+--- a/nanolm/data/prep.py
++++ b/nanolm/data/prep.py
+@@ -94,7 +94,10 @@ def tokenize(docs: list[Doc], tok) -> list[dict]:
+     out = []
+     for doc in docs:
+         if doc.turns is None:
+-            out.append({"key": doc.key, "tokens": encode_text(tok, doc.text)})
++            entry = {"key": doc.key, "tokens": encode_text(tok, doc.text)}
++            if doc.meta.get("aliases"):
++                entry["aliases"] = sorted(doc.meta["aliases"])
++            out.append(entry)
+             continue
+         tokens, mask, turns = [], [], []
+         for turn in doc.turns:
+@@ -142,11 +145,11 @@ def build(source: str, batches: list[str], *, set_name: str | None = None, token
+     docs = adapt(source, batches)
+     train, _ = select(source, docs, report=report)
+     members = eval_member_keys(source)
+-    kept = [d for d in train if d.key not in members]
++    kept = [d for d in train if not d.identities & members]
+     report["eval_excluded"] = len(train) - len(kept)
+     targets = records.applied_takedown_targets()
+-    removed = [d.key for d in kept if d.key in targets]
+-    kept = [d for d in kept if d.key not in targets]
++    removed = [d.key for d in kept if d.identities & targets]
++    kept = [d for d in kept if not d.identities & targets]
+     report["takedowns_excluded"] = len(removed)
+     kept.sort(key=lambda d: d.key)
+     tok = versions.load(tokenizer)
+diff --git a/nanolm/data/shards_v2.py b/nanolm/data/shards_v2.py
+index 65d3d13..75600e4 100644
+--- a/nanolm/data/shards_v2.py
++++ b/nanolm/data/shards_v2.py
+@@ -24,6 +24,8 @@ def write(docs: list[dict], tokenizer: str) -> bytes:
+         entry = {"key": d["key"], "n": len(d["tokens"])}
+         if d.get("turns") is not None:
+             entry["turns"] = [[role, int(n)] for role, n in d["turns"]]
++        if d.get("aliases"):
++            entry["aliases"] = list(d["aliases"])
+         header_docs.append(entry)
+     header = json.dumps({"tokenizer": tokenizer, "docs": header_docs, "mask": has_mask},
+                         sort_keys=True, separators=(",", ":")).encode()
+@@ -52,6 +54,8 @@ def read(blob: bytes) -> list[dict]:
+         doc = {"key": d["key"], "tokens": tokens[pos:pos + n].astype(np.int64)}
+         if "turns" in d:
+             doc["turns"] = [(role, int(k)) for role, k in d["turns"]]
++        if "aliases" in d:
++            doc["aliases"] = list(d["aliases"])
+         if mask is not None:
+             doc["mask"] = mask[pos:pos + n].astype(np.int64)
+         out.append(doc)
+diff --git a/nanolm/eval/report.py b/nanolm/eval/report.py
+index 5d9476b..aa1b1b1 100644
+--- a/nanolm/eval/report.py
++++ b/nanolm/eval/report.py
+@@ -16,5 +16,6 @@ def rows(domain: str | None = None, checkpoint: str | None = None) -> list[dict]
+ def render(domain: str | None = None, checkpoint: str | None = None) -> str:
+     lines = [f"{'checkpoint':24s} {'domain':8s} {'eval set':16s} {'loss':>6s}  recorded"]
+     for r in rows(domain, checkpoint):
+-        lines.append(f"{r['checkpoint']:24s} {r['domain']:8s} {r['eval_set']:16s} {r['loss']:6.2f}  {r['recorded']}")
++        flags = f"  FLAGGED: {', '.join(r['flags'])} (not a valid result)" if r["flags"] else ""
++        lines.append(f"{r['checkpoint']:24s} {r['domain']:8s} {r['eval_set']:16s} {r['loss']:6.2f}  {r['recorded']}{flags}")
+     return "\n".join(lines)
+diff --git a/nanolm/jobs/ops/eval_ops.py b/nanolm/jobs/ops/eval_ops.py
+index 00eaf95..cda4944 100644
+--- a/nanolm/jobs/ops/eval_ops.py
++++ b/nanolm/jobs/ops/eval_ops.py
+@@ -24,6 +24,18 @@ def flag_results(ctx, *, checkpoints: list[str], flag: str, domain: str | None =
+     return {"flagged": n}
+ 
+ 
++@op
++def flag_lineage(ctx, *, shard_set: str, flag: str) -> dict:
++    """Flag every result of every checkpoint whose lineage includes ``shard_set`` (ADR 0002, 0011)."""
++    from nanolm.registry import lineage
++    ids = []
++    for name in lineage.checkpoints_using(shard_set):
++        ids += [r["id"] for r in records.eval_results(name)]
++    n = results.flag(ids, flag)
++    ctx.log(f"  flagged {n} results ({flag}) along the lineage of {shard_set}")
++    return {"flagged": n}
++
++
+ @op
+ def set_slot(ctx, *, slot: str, checkpoint: str, template: str | None = None) -> dict:
+     promotion.promote(checkpoint, slot, template=template)

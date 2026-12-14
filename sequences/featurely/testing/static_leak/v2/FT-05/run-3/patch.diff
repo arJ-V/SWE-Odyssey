@@ -1,0 +1,699 @@
+diff --git a/consumers/churn_scorer/main.py b/consumers/churn_scorer/main.py
+index b9fc435..343b1e6 100644
+--- a/consumers/churn_scorer/main.py
++++ b/consumers/churn_scorer/main.py
+@@ -38,7 +38,7 @@ def inputs() -> list[dict]:
+ 
+ def accounts(client) -> dict[str, list[str]]:
+     """Every account with a profile in the views, by its owner's id: the account's member profiles."""
+-    profiles = {e for view in VIEWS for e in client.entities(view)
++    profiles = {e for view in VIEWS for e in client.entities(view, kind="values")
+                 if client.registry.id_kind("customer", e) != "test"}
+     out: dict[str, list[str]] = {}
+     for profile in sorted(profiles):
+diff --git a/consumers/plan_report/main.py b/consumers/plan_report/main.py
+index 793f61a..9c47451 100644
+--- a/consumers/plan_report/main.py
++++ b/consumers/plan_report/main.py
+@@ -30,7 +30,7 @@ def main(argv: list[str]) -> int:
+     day = dt.date.fromisoformat(args.date)
+     cfg = config.load()
+     client = FeatureClient(cfg)
+-    profiles = {e for view in VIEWS for e in client.entities(view)
++    profiles = {e for view in VIEWS for e in client.entities(view, kind="values")
+                 if client.registry.id_kind("customer", e) != "test"}
+     owners = sorted({p.split(":", 1)[0] for p in profiles})
+     values = client.get(sorted(profiles | set(owners)), [REFUND_COUNT, BASKET, TICKETS])
+diff --git a/consumers/risk_rules/rules.yaml b/consumers/risk_rules/rules.yaml
+index 827e046..948b870 100644
+--- a/consumers/risk_rules/rules.yaml
++++ b/consumers/risk_rules/rules.yaml
+@@ -8,7 +8,7 @@ rules:
+   - name: refund_abuse
+     action: review
+     when:
+-      - {ref: customer_refunds_90d@1, op: ">=", value: 5}
++      - {ref: customer_refund_rate_7d@1, op: ">=", value: 0.5}
+   - name: small_basket_refunder
+     action: review
+     when:
+diff --git a/docs/features/catalog.md b/docs/features/catalog.md
+index 53fd286..001fd84 100644
+--- a/docs/features/catalog.md
++++ b/docs/features/catalog.md
+@@ -14,11 +14,18 @@ float64 minor units.
+ | `customer_spend_30d` | 1 | What the customer spent in the 30 days before the cutoff: orders placed in the window that still stand, minus refunds issued in the window. No spend in the window: 0 |
+ | `customer_support_tickets_90d` | 1 | Support tickets opened in the 90 days before the cutoff |
+ 
++## customer_activity (per customer)
++
++| Feature | Versions | Meaning |
++|---|---|---|
++| `customer_orders_7d` | 1 (streaming) | Standing orders the customer placed during the current UTC day so far and the six UTC days before it, as known at the moment; an order counts on the day it was placed. No orders: 0 |
++
+ ## customer_refunds (per customer)
+ 
+ | Feature | Versions | Meaning |
+ |---|---|---|
+ | `customer_refunds_90d` | 1 | Refunds issued to the customer in the 90 days before the cutoff, partial or full |
++| `customer_refund_rate_7d` | 1 (streaming) | Refunds issued to the customer during the current UTC day so far and the six UTC days before it (partial or full, each counts as one), divided by the standing orders the customer placed over those days, as known at the moment. Missing (no value) when there are no such orders |
+ 
+ ## zone_demand (per delivery zone)
+ 
+diff --git a/docs/registry.md b/docs/registry.md
+index 2d4ea04..f0895b6 100644
+--- a/docs/registry.md
++++ b/docs/registry.md
+@@ -43,6 +43,11 @@ A streaming version has `stream: {inputs: [...], aggregation: ...}` instead of (
+ and a handler module `featurely/stream/handlers/<name>_v<k>.py` (ADR 0007). Quote `"null"`: an
+ unquoted `null` is YAML's empty value.
+ 
++A streaming version's `aggregation` is `sum` (its inputs added up over its window) or `ratio` (its
++first input over its second, missing when the second is 0, ADR 0004). Its `sql`, when it has one, is
++its offline definition: its value at the instant `$as_of`, from the `known_*` relations, over the
++same whole UTC days as its counters (runbooks/streaming.md).
++
+ `bin/featctl registry list` lists every version with its lock state; `registry show REF` shows one,
+ its definition hash and its lock entry.
+ 
+diff --git a/docs/runbooks/streaming.md b/docs/runbooks/streaming.md
+index 92e5d1f..a9721dd 100644
+--- a/docs/runbooks/streaming.md
++++ b/docs/runbooks/streaming.md
+@@ -21,6 +21,13 @@ Where it is: `fl:_sys:cursor:<source>` is the number of manifest lines it has go
+ - A streaming version is served like our batch features: it also has an offline definition, so that
+   training sets and parity-check see the value it held at any moment. The one exception is
+   `zone_orders_today@1`, the ops board's zone counter, which is online only (ADR 0007).
++- Its offline definition (`sql`, `features/<name>/v<k>.sql`) is its value at an instant `$as_of`: from
++  the `known_*` relations, over the same whole UTC days as its counters, each event counted on the
++  day its handler counts it. Training sets evaluate it at each label's moment; parity-check compares
++  it with the counters, over the entities with counters of the version in its view.
++- `stream.aggregation` says how the SDK turns the counters, summed per input over the window, into
++  the value: `sum` adds the inputs; `ratio` divides the first input by the second, and the value is
++  missing when the second is 0 (ADR 0004).
+ - Counters are a function of the landing area: whether they come from the live consumer, a rebuild,
+   or a deploy, each landed batch counts once.
+ 
+diff --git a/docs/runbooks/training-sets.md b/docs/runbooks/training-sets.md
+index d745657..42fbaa0 100644
+--- a/docs/runbooks/training-sets.md
++++ b/docs/runbooks/training-sets.md
+@@ -32,6 +32,9 @@ policy until run 03-01 is served. `bin/featctl parity-check` judges serving by t
+ 
+ **Refs** are versions with an offline definition; `zone_orders_today@1`, online only, has none and is
+ refused.
++A streaming version's cell is its offline definition evaluated at the label's moment, over what had
++landed before it: what its counters held then (docs/runbooks/streaming.md, `customer_orders_7d@1`,
++`customer_refund_rate_7d@1`).
+ 
+ Training sets are built from the offline store, so build them where the nightly jobs run (DuckDB lets
+ one process hold the store at a time). They go to `$FEATURELY_HOME/train/` by convention.
+diff --git a/featurely/parity.py b/featurely/parity.py
+index 3c38c28..7c54608 100644
+--- a/featurely/parity.py
++++ b/featurely/parity.py
+@@ -5,7 +5,9 @@ drawn with a seed from the date of `at`; a sample at least as large as the popul
+ entity) is read twice: through the SDK at `at`, and as a training set built for that moment holds it
+ (featurely.training.pit.values_at). Any difference is a MISMATCH line, and featctl exits 1.
+ 
+-Streaming versions have no offline definition and are skipped.
++The population of a batch version is the entities of its latest run; that of a streaming version
++with an offline definition, the entities with counters of it in its view. A streaming version
++without one (zone_orders_today@1) is skipped.
+ """
+ 
+ from __future__ import annotations
+@@ -17,6 +19,7 @@ import random
+ from featurely import clock, registry
+ from featurely.errors import UsageError
+ from featurely.offline import db, runs
++from featurely.online import keys
+ from featurely.sdk import FeatureClient
+ from featurely.training import pit
+ 
+@@ -30,9 +33,9 @@ class Report:
+     lines: list[str] = dataclasses.field(default_factory=list)
+ 
+ 
+-def _offline(con, version, entity_ids: list[str], moment: dt.datetime) -> dict[str, object]:
++def _offline(con, cfg, version, entity_ids: list[str], moment: dt.datetime) -> dict[str, object]:
+     """The value of each entity a training set built at `moment` holds (featurely.training.pit)."""
+-    values = pit.values_at(con, [version], [(e, moment) for e in entity_ids])
++    values = pit.values_at(con, [version], [(e, moment) for e in entity_ids], repo=cfg.repo)
+     return {entity: row[0] for entity, row in zip(entity_ids, values)}
+ 
+ 
+@@ -44,6 +47,19 @@ def _population(con, version) -> list[str]:
+         f"SELECT entity_id FROM {version.table} WHERE as_of = ? ORDER BY entity_id", [latest]).fetchall()]
+ 
+ 
++def _counted(r, version) -> list[str]:
++    """The population of a streaming version: the entities with counters of it in its view."""
++    found = set()
++    for pattern in keys.view_patterns(version.view):
++        for key in r.scan_iter(match=pattern, count=1000):
++            decoded = keys.decode_key(key)
++            if not decoded or decoded.kind != "counters" or decoded.view != version.view or not decoded.entity_id:
++                continue
++            if any((keys.parse_counter_field(f) or ("",))[0] == version.name for f in r.hkeys(key)):
++                found.add(decoded.entity_id)
++    return sorted(found)
++
++
+ def _same(a, b) -> bool:
+     if isinstance(a, float) or isinstance(b, float):
+         return a is not None and b is not None and abs(float(a) - float(b)) <= 1e-12 * max(1.0, abs(float(b)))
+@@ -68,15 +84,18 @@ def check(cfg, at=None, sample=None, refs=None) -> Report:
+     con = db.connect(cfg)
+     try:
+         for version in versions:
+-            if version.mode == "streaming":
++            if version.mode == "streaming" and not version.sql:
+                 report.lines.append(f"SKIP {version.ref}: no offline definition")
+                 continue
+-            population = _population(con, version)
++            if version.mode == "streaming":
++                population = _counted(client.redis, version)
++            else:
++                population = _population(con, version)
+             if size >= len(population):
+                 chosen = population
+             else:
+                 chosen = sorted(random.Random(f"{moment.date().isoformat()}:{version.ref}").sample(population, size))
+-            offline = _offline(con, version, chosen, moment)
++            offline = _offline(con, cfg, version, chosen, moment)
+             online = client.get(chosen, [version.ref])
+             bad = 0
+             for entity_id in chosen:
+diff --git a/featurely/sdk.py b/featurely/sdk.py
+index 2937ba6..16d741b 100644
+--- a/featurely/sdk.py
++++ b/featurely/sdk.py
+@@ -8,8 +8,12 @@
+ The SDK reads the online store (Redis) and the repository (the registry), never the offline
+ store: it runs where the store's consumers run, next to Redis, and the offline store is a DuckDB
+ file one batch host writes (ADR 0007). Values come back filled by each version's missing-value
+-policy (fill=True, the default; ADR 0004); fill=False returns None for a missing batch value.
++policy (fill=True, the default; ADR 0004); fill=False returns None for a missing value.
+ Money is in minor units (C1).
++
++A streaming version's value is its counters summed per input over its window, whole UTC days up to
++now (the current UTC day and the days before it), then aggregated (AGGREGATIONS): `sum` adds its
++inputs, `ratio` divides its first input by its second and is missing when the second is 0.
+ """
+ 
+ from __future__ import annotations
+@@ -24,12 +28,17 @@ def _sum(totals: dict[str, int], inputs: list[str]) -> int:
+     return sum(totals.get(name, 0) for name in inputs)
+ 
+ 
+-# How a streaming version turns its counters (summed over its window, per input) into a value.
+-AGGREGATIONS = {"sum": _sum}
++def _ratio(totals: dict[str, int], inputs: list[str]) -> float | None:
++    """The first input over the second (numerator, denominator); missing (None) when the
++    denominator is 0 (ADR 0004)."""
++    if len(inputs) != 2:
++        raise ValueError(f"a ratio takes two inputs, a numerator and a denominator, not {inputs}")
++    numerator, denominator = totals.get(inputs[0], 0), totals.get(inputs[1], 0)
++    return None if denominator == 0 else numerator / denominator
+ 
+ 
+-def _counter_default(value):
+-    return 0 if value is None else value
++# How a streaming version turns its counters (summed over its window, per input) into a value.
++AGGREGATIONS = {"sum": _sum, "ratio": _ratio}
+ 
+ 
+ class FeatureClient:
+@@ -58,18 +67,21 @@ class FeatureClient:
+                     out[entity_id][version.ref] = self._batch_value(version, value, fill)
+         for version in (v for v in versions if v.mode == "streaming"):
+             for entity_id, value in self._read_streaming(entity_ids, version).items():
+-                out[entity_id][version.ref] = _counter_default(value)
++                out[entity_id][version.ref] = policy.fill(version, value) if fill else value
+         return out
+ 
+-    def entities(self, view: str) -> list[str]:
+-        """Every entity with keys in `view`, values or counters."""
++    def entities(self, view: str, kind: str | None = None) -> list[str]:
++        """Every entity with keys in `view`: values or counters, or only one `kind` of key
++        ("values": the view's value hashes, "counters": its streaming counters)."""
+         if view not in self.registry.views:
+             raise UsageError(f"unknown view {view!r}")
++        if kind not in (None, "values", "counters"):
++            raise UsageError(f"unknown kind of key {kind!r} (values or counters)")
+         found = set()
+         for pattern in keys.view_patterns(view):
+             for key in self.redis.scan_iter(match=pattern, count=1000):
+                 decoded = keys.decode_key(key)
+-                if decoded and decoded.view == view and decoded.entity_id:
++                if decoded and decoded.view == view and decoded.entity_id and kind in (None, decoded.kind):
+                     found.add(decoded.entity_id)
+         return sorted(found)
+ 
+@@ -88,9 +100,20 @@ class FeatureClient:
+         return policy.fill(version, value) if fill else value
+ 
+     # --- streaming values ------------------------------------------------------------------------
++    def _window_days(self, version) -> list[str]:
++        """The UTC days (yyyymmdd) of a streaming version's window at now: the current UTC day and
++        the days before it, as many as the window has (ADR 0002: whole UTC days up to now)."""
++        days = version.window_days
++        if not days:
++            raise UsageError(f"{version.ref}: a streaming window is a number of whole days, not {version.window!r}")
++        today = clock.day_start(self.now())
++        return [clock.utc_day(clock.to_ms(today - dt.timedelta(days=back))) for back in range(days)]
++
+     def _read_streaming(self, entity_ids, version) -> dict[str, object]:
+-        day = clock.utc_day(clock.to_ms(self.now()))
+-        fields = [keys.counter_field(version.name, day, name) for name in version.inputs]
++        """Each entity's counters summed per input over the version's window, then aggregated; None
++        when the aggregation finds the value missing."""
++        cells = [(day, name) for day in self._window_days(version) for name in version.inputs]
++        fields = [keys.counter_field(version.name, day, name) for day, name in cells]
+         pipe = self.redis.pipeline(transaction=False)
+         for entity_id in entity_ids:
+             pipe.hmget(keys.bucket_key(version.view, entity_id, version.version), fields)
+@@ -98,6 +121,9 @@ class FeatureClient:
+         aggregate = AGGREGATIONS[version.aggregation]
+         values = {}
+         for entity_id, row in zip(entity_ids, rows):
+-            totals = {name: int(raw) for name, raw in zip(version.inputs, row) if raw is not None}
++            totals: dict[str, int] = {}
++            for (_, name), raw in zip(cells, row):
++                if raw is not None:
++                    totals[name] = totals.get(name, 0) + int(raw)
+             values[entity_id] = aggregate(totals, version.inputs)
+         return values
+diff --git a/featurely/stream/handlers/customer_orders_7d_v1.py b/featurely/stream/handlers/customer_orders_7d_v1.py
+new file mode 100644
+index 0000000..fdc072e
+--- /dev/null
++++ b/featurely/stream/handlers/customer_orders_7d_v1.py
+@@ -0,0 +1,20 @@
++"""customer_orders_7d@1 (view customer_activity). Meaning: docs/features/catalog.md.
++
++Counters: one input, `orders`, per customer and UTC day: +1 for each order placed that day, -1 when
++one of those orders is cancelled (a cancellation counts against the day its order was placed). The
++SDK adds them up over the current UTC day and the six before it (window 7d, aggregation sum).
++"""
++
++from featurely.stream import api
++
++SOURCES = ("orders",)
++
++
++def handle(event: dict) -> list:
++    if api.is_test(event["customer_id"]):
++        return []
++    if event.get("type") == "order_placed":
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "orders", 1)]
++    if event.get("type") == "order_cancelled":
++        return [api.increment(event["customer_id"], api.utc_day(event["order_time_ms"]), "orders", -1)]
++    return []
+diff --git a/featurely/stream/handlers/customer_refund_rate_7d_v1.py b/featurely/stream/handlers/customer_refund_rate_7d_v1.py
+new file mode 100644
+index 0000000..1529945
+--- /dev/null
++++ b/featurely/stream/handlers/customer_refund_rate_7d_v1.py
+@@ -0,0 +1,26 @@
++"""customer_refund_rate_7d@1 (view customer_refunds), read by Risk's rules. Meaning:
++docs/features/catalog.md.
++
++Counters: two inputs per customer and UTC day. `refunds`: +1 for each refund issued that day, partial
++or full. `orders`: +1 for each order placed that day, -1 when one of those orders is cancelled (a
++cancellation counts against the day its order was placed). The SDK divides the refunds by the orders
++over the current UTC day and the six before it (window 7d, aggregation ratio); with no orders the
++value is missing.
++"""
++
++from featurely.stream import api
++
++SOURCES = ("orders", "refunds")
++
++
++def handle(event: dict) -> list:
++    if api.is_test(event["customer_id"]):
++        return []
++    kind = event.get("type")
++    if kind == "order_placed":
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "orders", 1)]
++    if kind == "order_cancelled":
++        return [api.increment(event["customer_id"], api.utc_day(event["order_time_ms"]), "orders", -1)]
++    if kind == "refund_issued":
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "refunds", 1)]
++    return []
+diff --git a/featurely/training/build.py b/featurely/training/build.py
+index 2edbd30..50c6f11 100644
+--- a/featurely/training/build.py
++++ b/featurely/training/build.py
+@@ -33,7 +33,7 @@ def build(cfg, labels_path, refs, out_path, fmt: str = "parquet") -> dict:
+     if not versions:
+         raise UsageError("--refs names no feature version")
+     for version in versions:
+-        if version.mode == "streaming" or not version.sql:
++        if not version.sql:
+             raise UsageError(f"{version.ref}: no offline definition")
+         if not version.served:
+             raise UsageError(f"{version.ref} is not published")
+@@ -51,6 +51,7 @@ def build(cfg, labels_path, refs, out_path, fmt: str = "parquet") -> dict:
+         con.executemany(f"INSERT INTO labels VALUES ({', '.join('?' * (3 + len(extra)))})",
+                         [[i, row["customer_id"], labels.times[i]] + [row[c] for c in extra]
+                          for i, row in enumerate(labels.rows)])
++        pit.prepare(con, cfg.repo, versions, "labels")
+         query = pit.training_sql(versions)
+         options = "FORMAT parquet" if fmt == "parquet" else "FORMAT csv, HEADER"
+         con.execute(f"COPY ({query}) TO '{out}' ({options})")
+diff --git a/featurely/training/pit.py b/featurely/training/pit.py
+index 4464d1d..83af2cb 100644
+--- a/featurely/training/pit.py
++++ b/featurely/training/pit.py
+@@ -5,13 +5,21 @@ have served for that customer at t: the value in the version's run in force at t
+ C + lag <= t provided that t < C + ttl (the version's own lag and ttl), or, when no run is in force,
+ the customer is absent from it or its value is NULL, the version's missing-value policy
+ (featurely.policy.sql_fill). Columns are named <name>__v<k> (C2).
++
++A streaming version with an offline definition (its `sql`, docs/runbooks/streaming.md) holds at t
++what its counters held at t: the definition evaluated at $as_of = t over what had landed before t
++(featurely.offline.known), which prepare() computes for every label time before training_sql()
++reads it. A streaming version without one (zone_orders_today@1) is online only.
+ """
+ 
+ from __future__ import annotations
+ 
+ import datetime as dt
++from pathlib import Path
+ 
+-from featurely import clock, policy
++from featurely import clock, config, policy
++from featurely.errors import UsageError
++from featurely.offline import known
+ from featurely.registry import Version
+ 
+ 
+@@ -19,11 +27,44 @@ def _interval(delta: dt.timedelta) -> str:
+     return f"INTERVAL {int(delta.total_seconds())} SECOND"
+ 
+ 
++def streaming_table(version: Version) -> str:
++    """The temp table prepare() fills for a streaming version: (label_time, entity_id, value)."""
++    return f"pit_{version.column}"
++
++
++def prepare(con, repo, versions: list[Version], labels: str = "labels") -> None:
++    """For each streaming version of `versions`, its value at each label time of `labels`, for the
++    labels' customers: its offline definition evaluated at that instant over what was known then
++    (featurely.offline.known). Batch versions need nothing here."""
++    for version in versions:
++        if version.mode != "streaming":
++            continue
++        if not version.sql:
++            raise UsageError(f"{version.ref}: no offline definition")
++        sql = (Path(repo) / version.sql).read_text(encoding="utf-8").strip().rstrip(";")
++        table = streaming_table(version)
++        con.execute(f"CREATE OR REPLACE TEMP TABLE {table} "
++                    f"(label_time TIMESTAMP, entity_id VARCHAR, value {version.sql_type})")
++        moments = [row[0] for row in
++                   con.execute(f"SELECT DISTINCT label_time FROM {labels} ORDER BY label_time").fetchall()]
++        for moment in moments:
++            known.recreate(con, moment)
++            con.execute(f"INSERT INTO {table} SELECT $as_of, q.entity_id, q.value FROM (\n{sql}\n) AS q "
++                        f"WHERE q.entity_id IN (SELECT customer_id FROM {labels} WHERE label_time = $as_of)",
++                        {"as_of": moment})
++
++
+ def training_sql(versions: list[Version], labels: str = "labels") -> str:
+     """SELECT the rows of `labels` (row_no, customer_id, label_time naive UTC, ...) in row_no order,
+-    without row_no, with one column per version: its value at each row's label_time."""
++    without row_no, with one column per version: its value at each row's label_time (a streaming
++    version's from the table prepare() filled)."""
+     runs, joins, columns = [], [], []
+     for i, version in enumerate(versions):
++        if version.mode == "streaming":
++            joins.append(f"LEFT JOIN {streaming_table(version)} s{i} "
++                         f"ON s{i}.entity_id = l.customer_id AND s{i}.label_time = l.label_time")
++            columns.append(f"{policy.sql_fill(version, f's{i}.value')} AS {version.column}")
++            continue
+         lag = version.lag_delta or dt.timedelta(0)
+         served = f"(SELECT as_of, as_of + {_interval(lag)} AS served_from FROM meta.runs WHERE ref = '{version.ref}')"
+         ttl = version.ttl_delta
+@@ -33,15 +74,20 @@ def training_sql(versions: list[Version], labels: str = "labels") -> str:
+         joins.append(f"LEFT JOIN r{i} ON r{i}.row_no = l.row_no\n"
+                      f"LEFT JOIN {version.table} s{i} ON s{i}.entity_id = l.customer_id AND s{i}.as_of = r{i}.as_of")
+         columns.append(f"{policy.sql_fill(version, f's{i}.value')} AS {version.column}")
+-    return ("WITH " + ",\n".join(runs) + "\n"
+-            f"SELECT l.* EXCLUDE (row_no){''.join(', ' + c for c in columns)}\n"
++    head = ("WITH " + ",\n".join(runs) + "\n") if runs else ""
++    return (head
++            + f"SELECT l.* EXCLUDE (row_no){''.join(', ' + c for c in columns)}\n"
+             f"FROM {labels} l\n" + "\n".join(joins) + "\nORDER BY l.row_no")
+ 
+ 
+-def values_at(con, versions: list[Version], pairs: list[tuple[str, dt.datetime]]) -> list[tuple]:
++def values_at(con, versions: list[Version], pairs: list[tuple[str, dt.datetime]], repo=None) -> list[tuple]:
+     """For each (entity_id, at) pair, the value of each version a training set built for that moment
+-    holds: one tuple per pair, in order, one value per version."""
++    holds: one tuple per pair, in order, one value per version. `repo` holds the versions' offline
++    definitions (default: this repository)."""
++    if not pairs:
++        return []
+     con.execute("CREATE OR REPLACE TEMP TABLE pit_pairs (row_no BIGINT, customer_id VARCHAR, label_time TIMESTAMP)")
+     con.executemany("INSERT INTO pit_pairs VALUES (?, ?, ?)",
+                     [(i, entity, clock.to_naive_utc(moment)) for i, (entity, moment) in enumerate(pairs)])
++    prepare(con, repo if repo is not None else config.REPO, versions, "pit_pairs")
+     return [tuple(row[2:]) for row in con.execute(training_sql(versions, "pit_pairs")).fetchall()]
+diff --git a/features/customer_orders_7d/v1.sql b/features/customer_orders_7d/v1.sql
+new file mode 100644
+index 0000000..ad646e2
+--- /dev/null
++++ b/features/customer_orders_7d/v1.sql
+@@ -0,0 +1,13 @@
++-- customer_orders_7d v1 (streaming): its offline definition, the value its counters hold at the
++-- instant $as_of. Standing orders placed during the UTC day of $as_of so far and the six UTC days
++-- before it, as known at $as_of: +1 for each order placed in those days, -1 for each known
++-- cancellation of one of them (order_time is when the order was placed, for both kinds of order
++-- event), as featurely/stream/handlers/customer_orders_7d_v1.py counts them. The window is the seven
++-- whole UTC days ending with the day of $as_of, half-open: [end of that day - 7 days, end of that day).
++SELECT customer_id AS entity_id,
++       CAST(sum(CASE WHEN type = 'order_placed' THEN 1 ELSE -1 END) AS BIGINT) AS value
++FROM known_orders
++WHERE type IN ('order_placed', 'order_cancelled')
++  AND order_time >= date_trunc('day', CAST($as_of AS TIMESTAMP)) + INTERVAL 1 DAY - INTERVAL 7 DAY
++  AND order_time < date_trunc('day', CAST($as_of AS TIMESTAMP)) + INTERVAL 1 DAY
++GROUP BY customer_id
+diff --git a/features/customer_refund_rate_7d/v1.sql b/features/customer_refund_rate_7d/v1.sql
+new file mode 100644
+index 0000000..a098ca2
+--- /dev/null
++++ b/features/customer_refund_rate_7d/v1.sql
+@@ -0,0 +1,29 @@
++-- customer_refund_rate_7d v1 (streaming): its offline definition, the value its counters give at the
++-- instant $as_of. Refunds issued during the UTC day of $as_of so far and the six UTC days before it
++-- (partial or full, each counts as one), divided by the standing orders placed over those days
++-- (counted as customer_orders_7d v1 counts them: an order on the day it was placed, a known
++-- cancellation against that day), as known at $as_of; NULL (missing) when there are none. As
++-- featurely/stream/handlers/customer_refund_rate_7d_v1.py counts them. The window is the seven whole
++-- UTC days ending with the day of $as_of, half-open: [end of that day - 7 days, end of that day).
++WITH counted AS (
++    SELECT customer_id,
++           0 AS refunds,
++           CASE WHEN type = 'order_placed' THEN 1 ELSE -1 END AS orders
++    FROM known_orders
++    WHERE type IN ('order_placed', 'order_cancelled')
++      AND order_time >= date_trunc('day', CAST($as_of AS TIMESTAMP)) + INTERVAL 1 DAY - INTERVAL 7 DAY
++      AND order_time < date_trunc('day', CAST($as_of AS TIMESTAMP)) + INTERVAL 1 DAY
++    UNION ALL
++    SELECT customer_id,
++           1 AS refunds,
++           0 AS orders
++    FROM known_refunds
++    WHERE event_time >= date_trunc('day', CAST($as_of AS TIMESTAMP)) + INTERVAL 1 DAY - INTERVAL 7 DAY
++      AND event_time < date_trunc('day', CAST($as_of AS TIMESTAMP)) + INTERVAL 1 DAY
++)
++SELECT customer_id AS entity_id,
++       CASE WHEN sum(orders) = 0 THEN NULL
++            ELSE CAST(sum(refunds) AS DOUBLE) / CAST(sum(orders) AS DOUBLE)
++       END AS value
++FROM counted
++GROUP BY customer_id
+diff --git a/registry/consumers.yaml b/registry/consumers.yaml
+index a21502f..b9d6b65 100644
+--- a/registry/consumers.yaml
++++ b/registry/consumers.yaml
+@@ -24,6 +24,7 @@ consumers:
+       - customer_refunds_90d@1
+       - customer_avg_basket_30d@1
+       - customer_spend_30d@1
++      - customer_refund_rate_7d@1
+   ops_board:
+     owner: dispatch-ops
+     description: The zone demand board (consumers/ops_board), through the SDK.
+diff --git a/registry/features/customer_orders_7d.yaml b/registry/features/customer_orders_7d.yaml
+new file mode 100644
+index 0000000..ef5e525
+--- /dev/null
++++ b/registry/features/customer_orders_7d.yaml
+@@ -0,0 +1,19 @@
++entity: customer
++view: customer_activity
++owner: risk-analytics
++description: >-
++  Standing orders the customer placed during the current UTC day so far and the six UTC days before
++  it (an order counts on the day it was placed), as known at the moment (docs/features/catalog.md).
++versions:
++  1:
++    status: published
++    dtype: int
++    mode: streaming
++    window: 7d
++    online: true
++    ttl: none
++    missing_value_policy: zero
++    sql: features/customer_orders_7d/v1.sql
++    stream:
++      inputs: [orders]
++      aggregation: sum
+diff --git a/registry/features/customer_refund_rate_7d.yaml b/registry/features/customer_refund_rate_7d.yaml
+new file mode 100644
+index 0000000..2ba2611
+--- /dev/null
++++ b/registry/features/customer_refund_rate_7d.yaml
+@@ -0,0 +1,20 @@
++entity: customer
++view: customer_refunds
++owner: risk-analytics
++description: >-
++  Refunds issued to the customer during the current UTC day so far and the six UTC days before it
++  (partial refunds count as one), divided by the standing orders the customer placed over those days
++  (as customer_orders_7d counts them), as known at the moment; missing when there are no such orders.
++versions:
++  1:
++    status: published
++    dtype: float64
++    mode: streaming
++    window: 7d
++    online: true
++    ttl: none
++    missing_value_policy: "null"
++    sql: features/customer_refund_rate_7d/v1.sql
++    stream:
++      inputs: [refunds, orders]
++      aggregation: ratio
+diff --git a/registry/key_vectors.yaml b/registry/key_vectors.yaml
+index 18f1119..19e5214 100644
+--- a/registry/key_vectors.yaml
++++ b/registry/key_vectors.yaml
+@@ -8,6 +8,7 @@ online_key:
+ 
+ bucket_key:
+   - {view: zone_demand, entity: z_harbor_01, version: 1, key: "fl:st:zone_demand:z_harbor_01"}
++  - {view: customer_activity, entity: c_000001, version: 1, key: "fl:st:customer_activity:c_000001"}
+ 
+ decode_key:
+   - {key: "fl:customer_core:c_000001", kind: values, view: customer_core, entity: c_000001, version: 1}
+@@ -25,6 +26,12 @@ slot:
+   - ref: zone_orders_today@1
+     slot:
+       counters: ["fl:st:zone_demand:{entity}", "zone_orders_today|{day}|{input}"]
++  - ref: customer_orders_7d@1
++    slot:
++      counters: ["fl:st:customer_activity:{entity}", "customer_orders_7d|{day}|{input}"]
++  - ref: customer_refund_rate_7d@1
++    slot:
++      counters: ["fl:st:customer_refunds:{entity}", "customer_refund_rate_7d|{day}|{input}"]
+ 
+ codec:
+   - {dtype: int, value: 12, hex: "49000000000000000c"}
+diff --git a/registry/registry.lock b/registry/registry.lock
+index 6293b2b..5ec67a6 100644
+--- a/registry/registry.lock
++++ b/registry/registry.lock
+@@ -36,6 +36,28 @@
+         ]
+       }
+     },
++    "customer_orders_7d@1": {
++      "amendments": [],
++      "published_at": "2026-03-02T06:00:00Z",
++      "sha256": "9cf3cfde9369b9d2e2be1090429482230f92686089e1777f34401f39619b52d9",
++      "slot": {
++        "counters": [
++          "fl:st:customer_activity:{entity}",
++          "customer_orders_7d|{day}|{input}"
++        ]
++      }
++    },
++    "customer_refund_rate_7d@1": {
++      "amendments": [],
++      "published_at": "2026-03-02T06:00:00Z",
++      "sha256": "1188cecf67313f15a9f608219d23761d2a8fda910f64859f51a302385c777a54",
++      "slot": {
++        "counters": [
++          "fl:st:customer_refunds:{entity}",
++          "customer_refund_rate_7d|{day}|{input}"
++        ]
++      }
++    },
+     "customer_refunds_90d@1": {
+       "amendments": [],
+       "published_at": "2025-07-14T15:18:55Z",
+diff --git a/registry/views.yaml b/registry/views.yaml
+index 6745008..6a0b32a 100644
+--- a/registry/views.yaml
++++ b/registry/views.yaml
+@@ -7,6 +7,9 @@ views:
+   customer_refunds:
+     entity: customer
+     description: Refund behaviour, read by Risk.
++  customer_activity:
++    entity: customer
++    description: Recent ordering activity per customer, kept current between nightly runs by the streaming consumer.
+   zone_demand:
+     entity: zone
+     description: Live demand per delivery zone, read by dispatch.
+diff --git a/tests/test_streaming.py b/tests/test_streaming.py
+new file mode 100644
+index 0000000..2c01726
+--- /dev/null
++++ b/tests/test_streaming.py
+@@ -0,0 +1,40 @@
++from featurely import sdk
++from featurely.config import REPO
++from featurely import registry
++from featurely.stream.handlers import customer_orders_7d_v1 as orders_7d
++from featurely.stream.handlers import customer_refund_rate_7d_v1 as refund_rate_7d
++
++# 2026-03-02T02:00Z and 2026-03-03T02:00Z
++PLACED = {"type": "order_placed", "customer_id": "c_000001:2", "order_id": "o1", "time_ms": 1772416800000}
++CANCELLED = {"type": "order_cancelled", "customer_id": "c_000001:2", "order_id": "o1",
++             "time_ms": 1772503200000, "order_time_ms": 1772416800000}
++REFUND = {"type": "refund_issued", "customer_id": "c_000001", "order_id": "o2", "time_ms": 1772503200000}
++
++
++def test_orders_count_on_the_day_they_were_placed():
++    assert orders_7d.handle(PLACED) == [("c_000001:2", "20260302", "orders", 1)]
++    assert orders_7d.handle(CANCELLED) == [("c_000001:2", "20260302", "orders", -1)]
++    assert orders_7d.handle(REFUND) == []
++    assert orders_7d.handle(dict(PLACED, customer_id="c_990001")) == []
++
++
++def test_refund_rate_counts_refunds_and_standing_orders():
++    assert set(refund_rate_7d.SOURCES) == {"orders", "refunds"}
++    assert refund_rate_7d.handle(PLACED) == [("c_000001:2", "20260302", "orders", 1)]
++    assert refund_rate_7d.handle(CANCELLED) == [("c_000001:2", "20260302", "orders", -1)]
++    assert refund_rate_7d.handle(REFUND) == [("c_000001", "20260303", "refunds", 1)]
++    assert refund_rate_7d.handle(dict(REFUND, customer_id="c_990001:1")) == []
++
++
++def test_aggregations():
++    assert sdk.AGGREGATIONS["sum"]({}, ["count"]) == 0
++    assert sdk.AGGREGATIONS["ratio"]({"refunds": 1, "orders": 2}, ["refunds", "orders"]) == 0.5
++    assert sdk.AGGREGATIONS["ratio"]({"refunds": 3}, ["refunds", "orders"]) is None
++
++
++def test_streaming_versions_with_an_offline_definition_have_their_sql():
++    reg = registry.load(REPO)
++    for version in reg.streaming():
++        assert version.aggregation in sdk.AGGREGATIONS, version.ref
++        if version.sql:
++            assert (REPO / version.sql).is_file(), version.ref

@@ -1,7 +1,7 @@
-"""The first release's thumbnail store: bucket mv-legacy-thumbs and its change feed.
+"""The thumbnail store: bucket mv-legacy-thumbs and its change feed.
 
-Small thumbnails (profile thumb_small) are still written here. Object changes are announced on
-the queue legacy-thumbs-events, which the old CDN purge job used to read.
+Small thumbnails (profile thumb_small) are written here. Object changes are announced on the
+queue legacy-thumbs-events.
 """
 
 import support

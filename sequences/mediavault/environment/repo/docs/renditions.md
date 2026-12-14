@@ -16,13 +16,15 @@ original, the asset record and the profile's `params`, and returns bytes that st
 real output:
 
 - `thumb_small`: `MVT1` followed by the first `max_bytes` bytes, each XORed with `0x5A`.
-- `preview`: `MVP1` followed by the first `max_bytes` bytes in reverse order.
+- `preview`: `MVP1` followed by the first `max_bytes` bytes in reverse order. For a tenant with a
+  watermark (its record's `watermark`), the preview is stamped: `\nWM:` and the SHA-256 (hex) of
+  the watermark image follow. A watermark that cannot be read fails the preview.
 - `waveform`: a JSON object with the asset id, its duration and `points` sample values.
 
 A handler that cannot produce its output raises; it never writes a partial file.
 
-Files of the seed library were written by the importer, not by these handlers; their content
-starts with `MVSEED:<kind>:<asset id>`.
+Renditions are stored under the tenant's own key when it has one (docs/adr/0010-tenant-keys.md),
+through `common/storage.py`.
 
 ## Profile fields
 

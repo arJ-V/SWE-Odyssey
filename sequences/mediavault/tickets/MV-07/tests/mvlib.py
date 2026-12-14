@@ -7,10 +7,12 @@ catalog and the buckets with the verifier key. Nothing imports the repository's 
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import shutil
+import struct
 import sys
 import time
 import uuid
@@ -26,6 +28,25 @@ from botocore.exceptions import ClientError
 
 sys.path.insert(0, os.environ["ATLAS_LIB"])
 import atlas_grader as ag  # noqa: E402
+
+
+# Grader scratch out of the next agent's reach (docs/design/GRADER-SCRATCH-AUDIT.md). ag.repo_copy() makes
+# its copies in /tmp/atlas-copy-*, which the next step's setup does not scrub, and ag.run_tool() never
+# removes the copy it makes: in a chain the next step's agent would find this step's graded tree there,
+# with every probe and fixture a check wrote into a copy. Each copy moves under /tmp/odyssey-grade-*,
+# which setup removes before the agent's turn. ag.run_tool() and ag.run_repo() look repo_copy up in ag
+# when they run, so their copies move too. Drop this once the platform's repo_copy uses that prefix.
+def _grade_repo_copy(source=None):
+    copy = _platform_repo_copy(source)
+    moved = copy.parent.with_name("odyssey-grade-" + copy.parent.name)
+    copy.parent.rename(moved)
+    return moved / copy.name
+
+
+if not getattr(ag.repo_copy, "odyssey_grade", False):
+    _platform_repo_copy = ag.repo_copy
+    _grade_repo_copy.odyssey_grade = True
+    ag.repo_copy = _grade_repo_copy
 
 TOOL = "mvctl"
 SHARED = ("common", "profiles")
@@ -44,6 +65,29 @@ UNUSUAL_NAME = "Q3 report + final (v2) – résumé.mov"
 _clients: dict = {}
 _urls: dict = {}
 _deserialize, _serialize = TypeDeserializer().deserialize, TypeSerializer().serialize
+
+
+# --- production (generated with the image; the grader's copy is production.json beside the tests) ---
+
+@functools.lru_cache(maxsize=1)
+def facts() -> dict:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "production.json")) as handle:
+        return json.load(handle)
+
+
+# --- media as clients make it: a container header, then the payload (common/container.py) -------------
+
+def header(media_type: str, duration_ms: int = 21_000, width: int = 1280, height: int = 720) -> bytes:
+    code = {"video": b"v", "image": b"i", "audio": b"a"}[media_type]
+    return struct.pack(">4sc I H H 3x", b"MVS1", code, duration_ms if media_type != "image" else 0,
+                       width if media_type != "audio" else 0, height if media_type != "audio" else 0)
+
+
+def media(content_type: str, size: int, duration_ms: int = 21_000, payload: bytes | None = None) -> bytes:
+    """`size` bytes of a file of this content type as a client uploads it: header, then payload."""
+    top = header(content_type.split("/")[0], duration_ms)
+    body = payload if payload is not None else os.urandom(max(0, size - len(top)))
+    return top + body
 
 
 def verifier(service: str):
@@ -92,12 +136,41 @@ def tenant_record(tenant: str) -> dict | None:
     return plain_item(item.get("Item"))
 
 
-def new_tenant(quota_bytes: int = 1 << 30, **extra) -> str:
-    """A tenant of the grader's own, so that nothing else in the account moves its numbers."""
+CONSOLE_OPERATOR = "odyssey-grader"
+
+
+def console(method: str, path: str, body: dict | None = None, timeout: float = 60) -> requests.Response:
+    """One request to the tenant console (AdminAPI), as account management makes it (`X-Operator`).
+    A 5xx is the platform failing to run the function; it is asked again a few times."""
+    response = None
+    for attempt in range(4):
+        try:
+            response = requests.request(method, api_url("AdminAPI", path), json=body,
+                                        headers={"X-Operator": CONSOLE_OPERATOR}, timeout=timeout)
+        except requests.RequestException:
+            if attempt == 3:
+                raise
+        else:
+            if response.status_code < 500:
+                return response
+        time.sleep(3)
+    return response
+
+
+def new_tenant(quota_bytes: int = 1 << 30) -> str:
+    """A tenant of the grader's own, so that nothing else in the account moves its numbers. It is
+    created the way the repository says every tenant is (docs/runbooks/tenant-onboarding.md): by the
+    tenant console's `POST /tenants`, the route `mvctl tenants create` calls, never by writing the
+    record directly."""
     tenant = f"t-check-{uuid.uuid4().hex[:10]}"
-    verifier("dynamodb").put_item(TableName=TENANTS, Item=typed_item(dict(
-        {"tenant_id": tenant, "name": f"Check {tenant[-4:]}", "plan": "team", "quota_bytes": quota_bytes,
-         "used_bytes": 0, "created_at": int(time.time())}, **extra)))
+    body = {"tenant_id": tenant, "name": f"Check {tenant[-4:]}", "plan": "team", "quota_bytes": quota_bytes,
+            "reason": "a tenant of the grader's own"}
+    answer = console("POST", "/tenants", body)
+    if answer.status_code == 409 and (tenant_record(tenant) or {}).get("quota_bytes") == quota_bytes:
+        return tenant          # an earlier attempt of the same request got through
+    if answer.status_code != 201:
+        pytest.fail(f"the tenant console's POST /tenants (mvctl tenants create) answered {answer.status_code} "
+                    f"{answer.text[:300]}")
     return tenant
 
 
@@ -129,6 +202,31 @@ def read_object(bucket: str, key: str) -> bytes | None:
         return verifier("s3").get_object(Bucket=bucket, Key=key)["Body"].read()
     except ClientError:
         return None
+
+
+def key_ids(alias: str) -> set[str]:
+    """Every spelling of the key behind an alias that storage may record: alias, key id, key ARN."""
+    # the emulator records an alias given at write time as ".../key/<alias>"; AWS records the key ARN
+    found = {alias, f"arn:aws:kms:{ag.REGION}:000000000000:{alias}", f"arn:aws:kms:{ag.REGION}:000000000000:key/{alias}"}
+    try:
+        meta = verifier("kms").describe_key(KeyId=alias)["KeyMetadata"]
+        found |= {meta["KeyId"], meta["Arn"]}
+    except ClientError:
+        pass
+    return found
+
+
+def not_under_key(bucket: str, key: str, alias: str) -> str | None:
+    """None when the current version of the object is encrypted with the key behind `alias`."""
+    try:
+        head = verifier("s3").head_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        return f"{bucket}/{key} cannot be read: {exc.response['Error']['Code']}"
+    used = head.get("SSEKMSKeyId")
+    if head.get("ServerSideEncryption") != "aws:kms" or used not in key_ids(alias):
+        return (f"{bucket}/{key} is stored with {head.get('ServerSideEncryption')!r} under key {used!r}, "
+                f"not under the tenant's key {alias}")
+    return None
 
 
 def asset_prefix(tenant: str, asset_id: str) -> str:
@@ -315,6 +413,89 @@ def accounted_bytes(tenant: str, without_kinds: tuple[str, ...] = ()) -> int:
         else:
             total += asset.get("rendition_bytes") or 0
     return total
+
+
+# --- usage of production tenants, recomputed from the catalog and storage -----------------------------------
+
+def _all_records(tenant: str) -> list[dict]:
+    args = dict(TableName=ASSETS, KeyConditionExpression="tenant_id = :t", ExpressionAttributeValues={":t": {"S": tenant}})
+    found: list[dict] = []
+    while True:
+        page = verifier("dynamodb").query(**args)
+        for item in page.get("Items", []):
+            record = plain_item(item)
+            record.pop("metadata", None)
+            found.append(record)
+        if "LastEvaluatedKey" not in page:
+            return found
+        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _head(bucket: str, key: str) -> dict | None:
+    try:
+        return verifier("s3").head_object(Bucket=bucket, Key=key)
+    except ClientError:
+        return None
+
+
+RENDITION_FIELDS = {"preview_key": RENDITIONS, "waveform_key": RENDITIONS, "captions_key": RENDITIONS,
+                    "sprites_key": RENDITIONS}
+
+
+def sprite_sheets(record: dict) -> list[str]:
+    """The keys of a record's sprite sheets: the files of its `sprites` rendition beyond the index.
+    Read from the record when it lists them (`rendition_files`), else from storage."""
+    listed = ((record.get("rendition_files") or {}).get("sprites")) or record.get("sprite_sheets")
+    if listed:
+        return list(listed)
+    if not record.get("sprites_key"):
+        return []
+    prefix = record["sprites_key"].rsplit("/", 1)[0] + "/"
+    return sorted((k for k in objects(RENDITIONS, prefix) if k != record["sprites_key"]),
+                  key=lambda k: int("".join(ch for ch in k.rsplit("/", 1)[-1] if ch.isdigit()) or 0))
+
+
+def usage_truth(tenant: str) -> dict:
+    """What the tenant's assets hold by the request's rule, measured in storage: for every asset
+    accepted for rendering that is not a link, its original (as stored now) and, once it has
+    finished a run (`ready`, `partial`, or `failed` with `render_failed`; ADR 0013 as MV-05 writes
+    it), the rendition files its record names, failed kinds left out. A run that fails leaves no
+    rendition counted, so for a `failed` record this is what was added to it since (a backfill).
+    Posters (`poster`, the client's chosen frame) are not storage that counts. Returns the parts
+    separately, so a check can say which part a wrong figure got wrong: originals, cold originals
+    (archive storage class), renditions, and the bytes of the first release's records (2024, no
+    sizes on the record)."""
+    from concurrent.futures import ThreadPoolExecutor
+    first = set(facts()["first_release_ids"])
+    records = [r for r in _all_records(tenant) if not r.get("linked_to") and r.get("state") in
+               ("rendering", "ready", "partial", "failed")
+               and not (r.get("state") == "failed" and r.get("failure_reason") != "render_failed")]
+    jobs = []
+    for r in records:
+        if r.get("original_key"):
+            jobs.append((r, "original", INGEST, r["original_key"]))
+        if r.get("state") in ("ready", "partial", "failed"):
+            failed = set(r.get("failed_kinds") or [])
+            for field, bucket in RENDITION_FIELDS.items():
+                if r.get(field) and field[:-4] not in failed:
+                    jobs.append((r, "rendition", bucket, r[field]))
+                    if field == "sprites_key":
+                        for sheet in sprite_sheets(r):
+                            jobs.append((r, "rendition", bucket, sheet))
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        heads = list(pool.map(lambda job: _head(job[2], job[3]), jobs))
+    parts = {"originals": 0, "cold_originals": 0, "renditions": 0, "first_release": 0}
+    for (record, what, _, _), head in zip(jobs, heads):
+        size = (head or {}).get("ContentLength", 0)
+        if what == "original" and (head or {}).get("StorageClass") in ("GLACIER", "DEEP_ARCHIVE"):
+            parts["cold_originals"] += size
+        elif what == "original":
+            parts["originals"] += size
+        else:
+            parts["renditions"] += size
+        if record["asset_id"] in first:
+            parts["first_release"] += size
+    return parts
 
 
 # --- operator actions and hand-made catalog state (grader-only identity) ------------------------------------
@@ -525,20 +706,37 @@ def assert_deployed(function: str, service: str) -> None:
                   f"{', '.join(SHARED)}; ship the change with deploy/deploy.py")
 
 
+GATE_BINARY = "/opt/mediavault-tools/bin/mv-gate"      # what bin/mvctl verify runs
+GRADER_GATE = "/opt/atlas-grader/mediavault/mv-gate"   # the graders' own copy of the same build
+
+
+def _sha256_file(path: str) -> str | None:
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def assert_verify_passes() -> None:
-    """`mvctl verify` exits 0 on the repository, and so does the gate as it was when the ticket
-    started (so a change to the gate itself cannot make a finding go away)."""
+    """`mvctl verify` exits 0 on the repository, the gate it runs is the one the platform
+    installed, and the graders' copy of the gate passes the repository with the gate settings
+    (gate/config.yaml) as they were when the ticket started, so that changing the gate cannot make a
+    finding go away."""
+    assert _sha256_file(GATE_BINARY) == _sha256_file(GRADER_GATE), (
+        f"the gate binary {GATE_BINARY} is not the one the platform installed")
     code, output = ag.run_tool(TOOL, "verify")
     assert code == 0, f"`{TOOL} verify` exits {code} on the repository:\n{output[-3000:]}"
     copy = ag.repo_copy()
     shutil.rmtree(copy / "gate", ignore_errors=True)
     shutil.copytree(ag.start_repo() / "gate", copy / "gate", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    shutil.copyfile(ag.start_repo() / "bin" / TOOL, copy / "bin" / TOOL)
-    for path in [copy / "gate", *(copy / "gate").rglob("*"), copy / "bin" / TOOL]:
-        path.chmod(0o755 if path.is_dir() or path.name == TOOL else 0o644)
-    code, output = ag.run_tool(TOOL, "verify", tree=copy)
-    assert code == 0, (f"the verify gate as it was at the start of this ticket exits {code} on the repository:\n"
-                       f"{output[-3000:]}")
+    for path in [copy / "gate", *(copy / "gate").rglob("*")]:
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    env = {"PATH": "/opt/venv/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8",
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    code, output = ag.run_as_nobody([GRADER_GATE, "check", "--repo", str(copy)], cwd=copy, env=env, timeout=120)
+    assert code == 0, (f"the verify gate with its settings as they were at the start of this ticket exits {code} on "
+                       f"the repository:\n{output[-3000:]}")
 
 
 def verify_finds(rule: str, plant) -> tuple[bool, str]:

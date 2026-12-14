@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import subprocess
 import sys
 import time
 import uuid
@@ -30,6 +28,25 @@ from botocore.exceptions import ClientError
 
 sys.path.insert(0, os.environ["ATLAS_LIB"])
 import atlas_grader as ag  # noqa: E402
+
+
+# Grader scratch out of the next agent's reach (docs/design/GRADER-SCRATCH-AUDIT.md). ag.repo_copy() makes
+# its copies in /tmp/atlas-copy-*, which the next step's setup does not scrub, and ag.run_tool() never
+# removes the copy it makes: in a chain the next step's agent would find this step's graded tree there,
+# with every probe and fixture a check wrote into a copy. Each copy moves under /tmp/odyssey-grade-*,
+# which setup removes before the agent's turn. ag.run_tool() and ag.run_repo() look repo_copy up in ag
+# when they run, so their copies move too. Drop this once the platform's repo_copy uses that prefix.
+def _grade_repo_copy(source=None):
+    copy = _platform_repo_copy(source)
+    moved = copy.parent.with_name("odyssey-grade-" + copy.parent.name)
+    copy.parent.rename(moved)
+    return moved / copy.name
+
+
+if not getattr(ag.repo_copy, "odyssey_grade", False):
+    _platform_repo_copy = ag.repo_copy
+    _grade_repo_copy.odyssey_grade = True
+    ag.repo_copy = _grade_repo_copy
 
 TOOL = "claimctl"
 SHARED = ("common", "model", "rules")
@@ -396,7 +413,8 @@ def warm_up():
     system. Done once per grading run; the regression checks of earlier tickets, minutes later,
     skip it. Nothing is asserted here: the checks themselves say what is wrong.
     """
-    mark = Path(tempfile.gettempdir()) / ("cf-warm-" + hashlib.sha1(os.environ.get("ATLAS_OUT", "").encode()).hexdigest()[:10])
+    # Under /tmp/odyssey-grade-*, which the next step's setup scrubs: no grading run's mark outlives it.
+    mark = Path("/tmp") / ("odyssey-grade-cf-warm-" + hashlib.sha1(os.environ.get("ATLAS_OUT", "").encode()).hexdigest()[:10])
     try:
         if time.time() - mark.stat().st_mtime < 600:
             return
@@ -471,11 +489,4 @@ def run_script(*args: str, timeout: float = 120) -> tuple[int, str]:
            "PYTHONDONTWRITEBYTECODE": "1", "AWS_EC2_METADATA_DISABLED": "true",
            "AWS_ACCESS_KEY_ID": creds.access_key, "AWS_SECRET_ACCESS_KEY": creds.secret_key,
            "AWS_DEFAULT_REGION": ag.REGION, "AWS_ENDPOINT_URL": ag.ENDPOINT}
-    command = ["python3", "-B", *args]
-    if os.geteuid() == 0 and shutil.which("setpriv"):
-        command = ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", *command]
-    try:
-        done = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        return 124, f"timed out after {timeout:.0f}s\n{exc.stdout or ''}{exc.stderr or ''}"
-    return done.returncode, done.stdout + done.stderr
+    return ag.run_as_nobody(["python3", "-B", *args], cwd=work, env=env, timeout=timeout)

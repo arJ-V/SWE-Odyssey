@@ -19,6 +19,17 @@ Read before you write anything:
 
 ## Ground rules
 
+- **Hardening v2 applies to every sequence** (decided 2026-12-05). Read `docs/design/HARDENING.md`
+  §7 and PRINCIPLES §6–7 before designing or building any ticket:
+  - debugging requests state symptoms and the fixed outcome only, and feature requests the general
+    idea plus pinned interfaces;
+  - no rule numbers in requests;
+  - production history and peer behaviour live in the running system, not in readable repo files,
+    and nothing in the repo confesses a defect;
+  - runtime defects are deterministic by triggering case;
+  - the repository is large and real enough that it cannot be re-read cheaply;
+  - difficulty comes from necessary work, not hoped-for behaviour;
+  - a static-leak probe and the hint test run before any model screen.
 - **Do not touch atlas-commerce** or `archive/drafts/`.
 - **Reuse the atlas platform unchanged.** Copy `archive/pilot/atlas-commerce/environment/` to
   `sequences/<SEQ>/environment/` and change only: the `SERVICES` lists in

@@ -20,4 +20,6 @@ Things that catch people out:
 - The state machine definition is deployed by `render`, role policies by the component that
   owns the role.
 - Route changes need a new `REVISION` (docs/runbooks/api-changes.md).
+- Changes to what is stored (records, objects, settings) are release steps in
+  `deploy/releases/`, run by the `release` component (docs/runbooks/release-steps.md).
 - Logs: `aws logs tail /aws/lambda/<function> --since 10m`.

@@ -1,0 +1,66 @@
+# Unit tests of customer health: each pins one rule on rows small enough to check by hand. dbt runs each
+# before its model: `bin/dh build --select path:models/marts/cs`.
+unit_tests:
+  - name: cs_accounts_are_the_crm_s_customers
+    description: >
+      Customer success looks after the accounts in their current period that the CRM still holds, without
+      our own; an account the CRM holds but whose name is not known yet is still one. Tenure counts from the
+      account's first period in the history.
+    model: mart_cs__accounts
+    given:
+      - input: ref('int_calendar__business_date')
+        rows:
+          - {business_date: 2026-07-31}
+      - input: ref('dim_accounts__history')
+        rows:
+          - {account_id: RB-000501, valid_from: "2026-06-01 10:00:00", valid_to: "2026-07-01 00:00:00", status: active, segment: SMB, owner_email: owner_one@sales.example}
+          - {account_id: RB-000501, valid_from: "2026-07-01 00:00:00", valid_to: "9999-12-31 00:00:00", status: active, segment: Mid-Market, owner_email: owner_one@sales.example}
+          - {account_id: RB-000502, valid_from: "2026-06-01 00:00:00", valid_to: "2026-07-02 00:00:00", status: active, segment: SMB, owner_email: owner_two@sales.example}
+          - {account_id: RB-000502, valid_from: "2026-07-02 00:00:00", valid_to: "9999-12-31 00:00:00", status: deleted, segment: SMB, owner_email: owner_two@sales.example}
+          - {account_id: RB-000503, valid_from: "2026-06-01 00:00:00", valid_to: "9999-12-31 00:00:00", status: active, segment: Internal, owner_email: null}
+          - {account_id: RB-000504, valid_from: "2026-07-20 00:00:00", valid_to: "9999-12-31 00:00:00", status: active, segment: SMB, owner_email: null}
+      - input: ref('dim_accounts')
+        rows:
+          - {account_id: RB-000501, account_name: Example One, region: EMEA, is_internal: false}
+          - {account_id: RB-000503, account_name: Our Test Account, region: EMEA, is_internal: true}
+      - input: ref('mart_sales__territory_history')
+        rows:
+          - {account_id: RB-000501, territory: EMEA-MM, is_current: true}
+    expect:
+      rows:
+        - {account_id: RB-000501, status: active, segment: Mid-Market, territory: EMEA-MM, customer_since_utc: "2026-06-01 10:00:00", tenure_days: 60}
+        - {account_id: RB-000504, status: active, segment: SMB, territory: null, customer_since_utc: "2026-07-20 00:00:00", tenure_days: 11}
+
+  - name: cs_health_components_score_each_signal
+    description: >
+      Product scores the tier and moves with the trend, capped at 0 and 100; billing scores growth, holds 80,
+      falls as MRR falls (at least 20) and gives a never-paying account 50; payments fall with days past due
+      and are 0 on credit hold; support loses points per missed target and urgent ticket, each capped, and 20
+      for an escalation.
+    model: mart_cs__health_components
+    given:
+      - input: ref('mart_cs__accounts')
+        rows:
+          - {account_id: RB-000601}
+          - {account_id: RB-000602}
+          - {account_id: RB-000603}
+      - input: ref('mart_cs__billing_signals')
+        rows:
+          - {account_id: RB-000601, lifecycle_state: paying, current_mrr_usd: 100.00, mrr_3m_ago_usd: 80.00, mrr_change_3m_usd: 20.00, is_on_credit_hold: false, oldest_days_past_due: 0, past_due_usd: 0.00}
+          - {account_id: RB-000602, lifecycle_state: never_paid, current_mrr_usd: 0.00, mrr_3m_ago_usd: 0.00, mrr_change_3m_usd: 0.00, is_on_credit_hold: false, oldest_days_past_due: 45, past_due_usd: 10.00}
+          - {account_id: RB-000603, lifecycle_state: paying, current_mrr_usd: 50.00, mrr_3m_ago_usd: 100.00, mrr_change_3m_usd: -50.00, is_on_credit_hold: true, oldest_days_past_due: 70, past_due_usd: 40.00}
+      - input: ref('mart_cs__product_signals')
+        rows:
+          - {account_id: RB-000601, engagement_tier: core, event_trend: falling}
+          - {account_id: RB-000602, engagement_tier: none, event_trend: quiet}
+          - {account_id: RB-000603, engagement_tier: power, event_trend: rising}
+      - input: ref('mart_cs__support_signals')
+        rows:
+          - {account_id: RB-000601, missed_targets_13w: 2, urgent_or_high_tickets_13w: 1, has_escalated_ticket: false}
+          - {account_id: RB-000602, missed_targets_13w: 6, urgent_or_high_tickets_13w: 7, has_escalated_ticket: true}
+          - {account_id: RB-000603, missed_targets_13w: 0, urgent_or_high_tickets_13w: 0, has_escalated_ticket: false}
+    expect:
+      rows:
+        - {account_id: RB-000601, product_score: 60.0, billing_score: 100.0, payments_score: 100.0, support_score: 75.0}
+        - {account_id: RB-000602, product_score: 0.0, billing_score: 50.0, payments_score: 50.0, support_score: 5.0}
+        - {account_id: RB-000603, product_score: 100.0, billing_score: 30.0, payments_score: 0.0, support_score: 100.0}

@@ -2,16 +2,18 @@
 
     {"action": "rerender", "asset_id": "..."}                  render an asset's renditions again
     {"action": "drill", "asset_id": "...", "tags": {...}}      replace the asset's drill tags
+    {"action": "dev-seed", "tenant_id": "t-dev..."}            create a development tenant
 
 Each action answers {"ok": true, ...} or {"ok": false, "error": "<code>", "message": "..."}.
 """
 
 from __future__ import annotations
 
+import devseed
 import drill
 import rerender
 
-ACTIONS = {"rerender": rerender.run, "drill": drill.run}
+ACTIONS = {"rerender": rerender.run, "drill": drill.run, "dev-seed": devseed.run}
 
 
 class OpsError(Exception):

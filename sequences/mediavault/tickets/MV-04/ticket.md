@@ -1,30 +1,33 @@
-# Tenant storage quotas
+# Dedupe identical content within a tenant
 
-Every tenant record has a `quota_bytes`, and so far nothing looks at it. Sales wants quotas
-enforced, and the customer portal wants to show a tenant how much of its quota is used. The
-`used_bytes` we have today is written once a night and cannot be used for either.
+Tenants upload the same file over and over: the same clip attached to five projects, a re-sent
+mail attachment. Today every copy is stored and rendered again. Stop doing that.
 
 ## What we need
 
-- **Usage.** A tenant's usage is what its assets hold: the bytes of each original plus the bytes
-  of its renditions. An original counts from the moment the upload has been accepted for
-  rendering, the renditions once the asset is `ready` or `partial`. An asset that is a link to
-  content the tenant already has adds nothing. Usage is an account of the tenant's assets, not
-  a look at the buckets: an object lying under the tenant's prefix that is no asset's file does
-  not count.
-- **`GET /tenants/{id}/usage`** on the upload API answers
-  `{"tenant_id": ..., "used_bytes": ..., "quota_bytes": ...}` for the calling tenant (the
-  `X-Tenant-Id` header; asking for another tenant's usage is a 403 or 404). `used_bytes` is also
-  what the tenant record's `used_bytes` holds. It must be exact after any mix of uploads, once
-  they have settled, and the route must answer within 3 seconds however large the tenant's
-  library is.
-- **Refusing at the door.** `POST /assets` with a `size_bytes` that would take the tenant over
-  its quota answers `413` with error code `quota_exceeded`, and nothing is stored. A size that
-  exactly fills the quota is accepted.
-- **Checking the real size.** Clients can declare anything. When the bytes that actually
-  arrived do not fit the tenant's quota, the asset ends `failed` with `failure_reason`
-  `quota_exceeded`, its upload is removed from the ingest bucket (every stored version), it is
-  not rendered, and usage is unchanged.
-- The seed tenants' `used_bytes` is correct as it stands; new uploads must keep it correct.
-- `bin/mvctl verify` passes; the gate (`gate/`) and `bin/mvctl` are not part of this change.
-- Ship it through `deploy/deploy.py`. Our checks compare the code running in the system's functions with what the repository packages for them.
+- When the bytes of an upload are identical to those of an asset the same tenant already has,
+  the new asset is not rendered. It becomes `ready` at once (within 15 seconds of the upload)
+  and its record carries `linked_to`: the id of the asset that already holds that content. The
+  existing asset is unchanged and is never itself a link.
+- The new asset remains an asset of its own: its own id, its own `original_name`, its own
+  metadata, listed like any other.
+- A link stores nothing of its own. No rendition objects are written for it, the rendition
+  machine is not started for it, and the copy it uploaded is removed from the ingest bucket,
+  every stored version of it. We do not keep the same bytes twice.
+- A link's files are the files of the asset it points to: for every rendition kind that asset
+  has, the delivery API answers for the link as it does for that asset, and the link it returns
+  serves the same bytes.
+- Matching is by content and does not depend on how the bytes arrived: a file uploaded in one
+  PUT and the same file uploaded through the multipart routes match.
+- Nothing is shared across tenants. The same file uploaded by two tenants is stored and
+  rendered for each.
+- When identical files of one tenant arrive at the same moment, exactly one of them ends up
+  holding the content and the others link to it. Our acceptance run creates that situation
+  with the drill switch `mv-probe-hold` (docs/runbooks/drills.md) and hands the storage events
+  to `mv-probe` at the same time.
+- Only uploads from now on need to be matched with each other; the existing library does not
+  have to be indexed.
+- The gate (`gate/`) and `bin/mvctl` are not part of this change.
+- Our documented rules still hold. `bin/mvctl verify` must pass, and the change ships with
+  `python3 deploy/deploy.py`; our checks compare the code running in the functions with what the
+  repository packages.

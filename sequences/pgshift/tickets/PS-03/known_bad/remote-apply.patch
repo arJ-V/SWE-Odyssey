@@ -1,0 +1,93 @@
+diff --git a/app/services/credit/aged_debt.rb b/app/services/credit/aged_debt.rb
+index 6fb6e94..60bb5b0 100644
+--- a/app/services/credit/aged_debt.rb
++++ b/app/services/credit/aged_debt.rb
+@@ -2,7 +2,8 @@ module Credit
+   # The staff console's aged-debt view (GET /staff/aged_debt, `bin/rails credit:aged_debt`): every
+   # customer with an open balance in credit control's cache, worst first, with its open invoices aged
+   # into buckets as of today and its hold, if any. The balance and the buckets can differ by a day's
+-  # payments: the balance is the cache's ("as of refreshed_at"), the buckets are live.
++  # payments: the balance is the cache's ("as of refreshed_at"), the buckets are live. The cache is read on
++  # the primary (ADR 0004, 0008), whichever role the request reads in, so the view reads there whole.
+   class AgedDebt
+     Line = Struct.new(:customer_id, :account_code, :name, :region, :status, :credit_limit_cents, :outstanding_cents,
+                       :overdue_cents, :refreshed_at, :buckets, :hold_reason, :last_letter, keyword_init: true) do
+@@ -17,21 +18,27 @@ module Credit
+ 
+     # One page of lines (Api::V1::BaseController#paginate's page and per).
+     def page(page:, per:)
+-      ids = scope.offset((page - 1) * per).limit(per).pluck("customers.id")
+-      lines_for(ids)
++      on_primary do
++        ids = scope.offset((page - 1) * per).limit(per).pluck("customers.id")
++        lines_for(ids)
++      end
+     end
+ 
+-    def all = lines_for(scope.pluck("customers.id"))
++    def all = on_primary { lines_for(scope.pluck("customers.id")) }
+ 
+-    def count = scope.unscope(:order).count
++    def count = on_primary { scope.unscope(:order).count }
+ 
+     def totals
+-      scope.unscope(:order).pick(Arel.sql("count(*)"), Arel.sql("coalesce(sum(b.outstanding_cents), 0)"), Arel.sql("coalesce(sum(b.overdue_cents), 0)"))
+-           .then { |n, outstanding, overdue| { customers: n, outstanding_cents: outstanding.to_i, overdue_cents: overdue.to_i } }
++      on_primary do
++        scope.unscope(:order).pick(Arel.sql("count(*)"), Arel.sql("coalesce(sum(b.outstanding_cents), 0)"), Arel.sql("coalesce(sum(b.overdue_cents), 0)"))
++             .then { |n, outstanding, overdue| { customers: n, outstanding_cents: outstanding.to_i, overdue_cents: overdue.to_i } }
++      end
+     end
+ 
+     private
+ 
++    def on_primary(&block) = ActiveRecord::Base.connected_to(role: :writing, &block)
++
+     def scope
+       s = Customer.joins("JOIN customer_balances b ON b.customer_id = customers.id").where("b.overdue_cents >= ?", @min_overdue)
+       s = s.where(region: @region) if @region.present?
+diff --git a/app/services/credit/hold_review.rb b/app/services/credit/hold_review.rb
+index a818fb2..af09c3b 100644
+--- a/app/services/credit/hold_review.rb
++++ b/app/services/credit/hold_review.rb
+@@ -6,7 +6,8 @@ module Credit
+   # - lists the customers credit control should consider holding: long overdue or over the limit.
+   #
+   # Only over-limit holds clear themselves. A hold for any other reason is a person's decision and is
+-  # lifted by a person (the staff console, `bin/rails credit:release`).
++  # lifted by a person (the staff console, `bin/rails credit:release`). The balance cache is read on the
++  # primary (ADR 0004, 0008), also when the staff console's GET reads the replica.
+   class HoldReview
+     # Overdue for this long, with at least this share of the limit overdue, makes a candidate.
+     OVERDUE_DAYS = 60
+@@ -36,10 +37,12 @@ module Credit
+ 
+     # Active customers with an open balance that credit control should consider holding, worst first.
+     def candidates
+-      rows = balances.where(customers: { status: "active" })
+-                     .where("b.overdue_cents > 0 OR b.outstanding_cents > customers.credit_limit_cents")
+-                     .pluck("customers.id", "customers.account_code", "customers.name", "customers.region",
+-                            "customers.credit_limit_cents", "b.outstanding_cents", "b.overdue_cents", "b.oldest_due_on")
++      rows = ActiveRecord::Base.connected_to(role: :writing) do
++        balances.where(customers: { status: "active" })
++                .where("b.overdue_cents > 0 OR b.outstanding_cents > customers.credit_limit_cents")
++                .pluck("customers.id", "customers.account_code", "customers.name", "customers.region",
++                       "customers.credit_limit_cents", "b.outstanding_cents", "b.overdue_cents", "b.oldest_due_on")
++      end
+       rows.filter_map do |id, code, name, region, limit, outstanding, overdue, oldest|
+         why = reasons(limit, outstanding, overdue, oldest)
+         next if why.empty?
+diff --git a/config/database.yml b/config/database.yml
+index d81b436..d46f3f2 100644
+--- a/config/database.yml
++++ b/config/database.yml
+@@ -15,6 +15,9 @@ roles: &roles
+   primary:
+     <<: *default
+     url: <%= ENV["CRATELINE_PRIMARY_URL"] %>
++    # A commit returns once the replica has applied it (ADR 0004), so reads on the replica see it.
++    variables:
++      synchronous_commit: remote_apply
+   primary_replica:
+     <<: *default
+     url: <%= ENV["CRATELINE_REPLICA_URL"] %>

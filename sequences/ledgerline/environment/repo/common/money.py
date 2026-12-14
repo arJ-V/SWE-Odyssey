@@ -61,6 +61,20 @@ def format_minor(minor: int) -> str:
     return str(to_major(minor).quantize(_CENT))
 
 
+def bps_of(minor: int, bps: int) -> int:
+    """`bps` basis points of an amount in minor units, rounded half to even (1000 at 90 bps -> 9)."""
+    if not is_minor(minor) or not is_minor(bps):
+        raise TypeError("bps_of takes integers")
+    return int((Decimal(minor) * Decimal(bps) / Decimal(10000)).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+
+
+def share_of(minor: int, part: int, whole: int) -> int:
+    """minor * part / whole in minor units, rounded half to even (a pro-rata share)."""
+    if whole <= 0:
+        raise ValueError("whole must be positive")
+    return int((Decimal(minor) * Decimal(part) / Decimal(whole)).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+
+
 def max_capture_minor(currency: str = DEFAULT_CURRENCY) -> int:
     """The largest single capture we accept, in minor units."""
     return parse_major(currencies()[currency]["max_capture"])

@@ -1,0 +1,1159 @@
+diff --git a/catalog/services.yaml b/catalog/services.yaml
+--- a/catalog/services.yaml
++++ b/catalog/services.yaml
+@@ -77,3 +77,8 @@
+     tier: 2
+     environments: [dev, prod]
+     description: Transactional and digest e-mail, the suppression list, and bounce and complaint handling; reads notify's fan-out
++  ledger:
++    owner: team-finance-data
++    tier: 1
++    environments: [dev, staging, prod]
++    description: "The payments ledger table (moved from payments in 2026-12), written by payments' worker and read by fraud and reconciliation"
+diff --git a/CODEOWNERS b/CODEOWNERS
+--- a/CODEOWNERS
++++ b/CODEOWNERS
+@@ -116,3 +116,9 @@
+ /waivers/*/email.yaml               @terraplane/team-engagement
+ /docs/services/email.md             @terraplane/team-engagement
+ /docs/runbooks/service-email.md     @terraplane/team-engagement
++
++# ledger
++/stacks/*/ledger/                   @terraplane/team-finance-data
++/waivers/*/ledger.yaml              @terraplane/team-finance-data
++/docs/services/ledger.md            @terraplane/team-finance-data
++/docs/runbooks/service-ledger.md    @terraplane/team-finance-data
+diff --git a/modules/table/v3.0/main.tf b/modules/table/v3.0/main.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/table/v3.0/main.tf
+@@ -0,0 +1,29 @@
++# Table, v3.0: an on-demand DynamoDB table named <name_prefix>-<purpose> (or existing_name, for a table
++# that already exists under another name), tagged from the context. Unlike v2.0 it manages its deletion
++# protection and point-in-time recovery: the caller states both (docs/runbooks/module-release.md).
++
++resource "aws_dynamodb_table" "this" {
++  name                        = coalesce(var.existing_name, "${var.context.name_prefix}-${var.purpose}")
++  billing_mode                = "PAY_PER_REQUEST"
++  hash_key                    = var.hash_key.name
++  range_key                   = var.range_key == null ? null : var.range_key.name
++  deletion_protection_enabled = var.deletion_protection
++  tags                        = var.context.tags
++
++  attribute {
++    name = var.hash_key.name
++    type = var.hash_key.type
++  }
++
++  dynamic "attribute" {
++    for_each = var.range_key == null ? [] : [var.range_key]
++    content {
++      name = attribute.value.name
++      type = attribute.value.type
++    }
++  }
++
++  point_in_time_recovery {
++    enabled = var.point_in_time_recovery
++  }
++}
+diff --git a/modules/table/v3.0/outputs.tf b/modules/table/v3.0/outputs.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/table/v3.0/outputs.tf
+@@ -0,0 +1,9 @@
++output "name" {
++  description = "Table name."
++  value       = aws_dynamodb_table.this.name
++}
++
++output "arn" {
++  description = "Table ARN."
++  value       = aws_dynamodb_table.this.arn
++}
+diff --git a/modules/table/v3.0/variables.tf b/modules/table/v3.0/variables.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/table/v3.0/variables.tf
+@@ -0,0 +1,54 @@
++variable "context" {
++  type = object({
++    env         = string
++    service     = string
++    name_prefix = string
++    tags        = map(string)
++  })
++  description = "The stack's context: pass module.ctx (modules/context/v1.0). Names and tags come from it."
++}
++
++variable "purpose" {
++  type        = string
++  description = "What the table holds. The table is <name_prefix>-<purpose>, unless existing_name is set."
++}
++
++variable "existing_name" {
++  type        = string
++  default     = null
++  description = "The name of a table that already exists under a name other than <name_prefix>-<purpose> (it predates the v2 names, or moved from another service's stack): renaming a table recreates it. Unset for every new table."
++
++  validation {
++    condition     = startswith(coalesce(var.existing_name, "tp-"), "tp-")
++    error_message = "existing_name starts with tp- (docs/conventions/naming.md, NAME-001)."
++  }
++}
++
++variable "hash_key" {
++  type = object({
++    name = string
++    type = string
++  })
++  description = "Partition key: attribute name and type (S, N or B)."
++}
++
++variable "range_key" {
++  type = object({
++    name = string
++    type = string
++  })
++  default     = null
++  description = "Sort key, if the table has one."
++}
++
++variable "deletion_protection" {
++  type        = bool
++  nullable    = false
++  description = "Whether DynamoDB refuses to delete the table. On-call may change it live (docs/runbooks/apply.md, \"Live tuning\"): the caller's settings state the value that runs."
++}
++
++variable "point_in_time_recovery" {
++  type        = bool
++  nullable    = false
++  description = "Whether the table keeps continuous backups for point-in-time recovery. On-call may change it live (docs/runbooks/apply.md, \"Live tuning\"): the caller's settings state the value that runs."
++}
+diff --git a/modules/table/v3.0/README.md b/modules/table/v3.0/README.md
+new file mode 100644
+--- /dev/null
++++ b/modules/table/v3.0/README.md
+@@ -0,0 +1,50 @@
++# table/v3.0
++
++An on-demand DynamoDB table `tp-<env>-<service>-<purpose>`, tagged from the context, whose deletion
++protection and point-in-time recovery the caller states.
++
++```hcl
++module "orders" {
++  source                 = "../../../modules/table/v3.0"
++  context                = module.ctx
++  purpose                = "orders"
++  deletion_protection    = var.settings.orders_deletion_protection
++  point_in_time_recovery = var.settings.orders_point_in_time_recovery
++
++  hash_key = {
++    name = "order_id"
++    type = "S"
++  }
++}
++```
++
++## What changed from v2.0
++
++| | v2.0 | v3.0 |
++|---|---|---|
++| Deletion protection | left alone (`ignore_changes`) | `deletion_protection`, required |
++| Point-in-time recovery | left alone (`ignore_changes`) | `point_in_time_recovery`, required |
++| Name | `<name_prefix>-<purpose>` | the same, or `existing_name` |
++| Resource address | `aws_dynamodb_table.this` | `aws_dynamodb_table.this` |
++
++v2.0 leaves both values to whoever sets them live (`docs/runbooks/apply.md`, "Live tuning"); a new version
++manages every value it sets (`docs/runbooks/module-release.md`). Callers have to pass the two values, so
++this is a new major.
++
++## Moving a caller from v2.0
++
++1. Read the values that run: `bin/planectl tf <stack> -- state show <address>` shows
++   `deletion_protection_enabled` and `point_in_time_recovery` as the last refresh saw them.
++2. Put them in the caller's settings, pass them, and change `source`.
++3. Plan: the table keeps its address and its name, and the plan changes neither value.
++
++## `existing_name`
++
++v3.0 names a table `<name_prefix>-<purpose>`, like v2.0. `existing_name` is for a table that already
++exists under another name, because it predates the v2 names or moved from another service's stack
++(`docs/services/ledger.md`): renaming a table recreates it. The name starts with `tp-`, comes from the
++caller's settings (each environment names its own table), and is never set for a new table.
++
++## Outputs
++
++`name`, `arn`.
+diff --git a/migrations/0004_ledger_from_payments.hcl b/migrations/0004_ledger_from_payments.hcl
+new file mode 100644
+--- /dev/null
++++ b/migrations/0004_ledger_from_payments.hcl
+@@ -0,0 +1,23 @@
++# The payments ledger table becomes the ledger service's (team-finance-data). In every environment payments
++# runs in, the table's module moves from payments' state into the new ledger stack's state, at the same
++# address (module.ledger): the object is kept as it is (name, items, settings), nothing is created or
++# destroyed, and from then on only ledger's state manages it.
++description = "ledger: the payments ledger table moves from payments' state to ledger's, in dev, staging and prod"
++
++operation "state_xmv" {
++  from_stack = "dev/payments"
++  to_stack   = "dev/ledger"
++  from       = "module.ledger"
++}
++
++operation "state_xmv" {
++  from_stack = "staging/payments"
++  to_stack   = "staging/ledger"
++  from       = "module.ledger"
++}
++
++operation "state_xmv" {
++  from_stack = "prod/payments"
++  to_stack   = "prod/ledger"
++  from       = "module.ledger"
++}
+diff --git a/stacks/dev/ledger/main.tf b/stacks/dev/ledger/main.tf
+new file mode 100644
+--- /dev/null
++++ b/stacks/dev/ledger/main.tf
+@@ -0,0 +1,44 @@
++# ledger: the payments ledger table, owned by team-finance-data. Service page: docs/services/ledger.md.
++# On-call rules: docs/runbooks/service-ledger.md.
++#
++# The table moved here from payments' stack (migrations/0004_ledger_from_payments.hcl). It keeps the
++# name it has always had, which is not under this service's prefix: renaming a table recreates it, so
++# the name comes from the ledger_table_name setting. Its deletion protection and point-in-time recovery
++# are managed here, from settings that state the values that run (docs/runbooks/apply.md, "Live
++# tuning").
++#
++# Payments' worker books the entries: payments reads ledger_table_arn through modules/remote/v1.0 and
++# lists "<env>/ledger" under `after`, so planectl applies ledger first.
++
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++module "ledger" {
++  source                 = "../../../modules/table/v3.0"
++  context                = module.ctx
++  purpose                = "ledger"
++  existing_name          = var.settings.ledger_table_name
++  deletion_protection    = var.settings.ledger_deletion_protection
++  point_in_time_recovery = var.settings.ledger_point_in_time_recovery
++
++  hash_key = {
++    name = "account_id"
++    type = "S"
++  }
++
++  range_key = {
++    name = "entry_id"
++    type = "S"
++  }
++}
++
++output "ledger_table_arn" {
++  value = module.ledger.arn
++}
++
++output "ledger_table_name" {
++  value = module.ledger.name
++}
+diff --git a/stacks/dev/ledger/stack.yaml b/stacks/dev/ledger/stack.yaml
+new file mode 100644
+--- /dev/null
++++ b/stacks/dev/ledger/stack.yaml
+@@ -0,0 +1,9 @@
++env: dev
++service: ledger
++after: []
++settings:
++  # The table keeps the name it had in payments (a rename would recreate it): docs/services/ledger.md.
++  ledger_table_name: tp-dev-payments-ledger
++  # The values that run (docs/runbooks/apply.md, "Live tuning"); this stack manages both.
++  ledger_deletion_protection: false
++  ledger_point_in_time_recovery: false
+diff --git a/stacks/dev/ledger/terraform.tf b/stacks/dev/ledger/terraform.tf
+new file mode 100644
+--- /dev/null
++++ b/stacks/dev/ledger/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/dev/ledger/.terraform.lock.hcl b/stacks/dev/ledger/.terraform.lock.hcl
+new file mode 100644
+--- /dev/null
++++ b/stacks/dev/ledger/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/staging/ledger/main.tf b/stacks/staging/ledger/main.tf
+new file mode 100644
+--- /dev/null
++++ b/stacks/staging/ledger/main.tf
+@@ -0,0 +1,44 @@
++# ledger: the payments ledger table, owned by team-finance-data. Service page: docs/services/ledger.md.
++# On-call rules: docs/runbooks/service-ledger.md.
++#
++# The table moved here from payments' stack (migrations/0004_ledger_from_payments.hcl). It keeps the
++# name it has always had, which is not under this service's prefix: renaming a table recreates it, so
++# the name comes from the ledger_table_name setting. Its deletion protection and point-in-time recovery
++# are managed here, from settings that state the values that run (docs/runbooks/apply.md, "Live
++# tuning").
++#
++# Payments' worker books the entries: payments reads ledger_table_arn through modules/remote/v1.0 and
++# lists "<env>/ledger" under `after`, so planectl applies ledger first.
++
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++module "ledger" {
++  source                 = "../../../modules/table/v3.0"
++  context                = module.ctx
++  purpose                = "ledger"
++  existing_name          = var.settings.ledger_table_name
++  deletion_protection    = var.settings.ledger_deletion_protection
++  point_in_time_recovery = var.settings.ledger_point_in_time_recovery
++
++  hash_key = {
++    name = "account_id"
++    type = "S"
++  }
++
++  range_key = {
++    name = "entry_id"
++    type = "S"
++  }
++}
++
++output "ledger_table_arn" {
++  value = module.ledger.arn
++}
++
++output "ledger_table_name" {
++  value = module.ledger.name
++}
+diff --git a/stacks/staging/ledger/stack.yaml b/stacks/staging/ledger/stack.yaml
+new file mode 100644
+--- /dev/null
++++ b/stacks/staging/ledger/stack.yaml
+@@ -0,0 +1,9 @@
++env: staging
++service: ledger
++after: []
++settings:
++  # The table keeps the name it had in payments (a rename would recreate it): docs/services/ledger.md.
++  ledger_table_name: tp-staging-payments-ledger
++  # The values that run (docs/runbooks/apply.md, "Live tuning"); this stack manages both.
++  ledger_deletion_protection: false
++  ledger_point_in_time_recovery: false
+diff --git a/stacks/staging/ledger/terraform.tf b/stacks/staging/ledger/terraform.tf
+new file mode 100644
+--- /dev/null
++++ b/stacks/staging/ledger/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/staging/ledger/.terraform.lock.hcl b/stacks/staging/ledger/.terraform.lock.hcl
+new file mode 100644
+--- /dev/null
++++ b/stacks/staging/ledger/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/prod/ledger/main.tf b/stacks/prod/ledger/main.tf
+new file mode 100644
+--- /dev/null
++++ b/stacks/prod/ledger/main.tf
+@@ -0,0 +1,44 @@
++# ledger: the payments ledger table, owned by team-finance-data. Service page: docs/services/ledger.md.
++# On-call rules: docs/runbooks/service-ledger.md.
++#
++# The table moved here from payments' stack (migrations/0004_ledger_from_payments.hcl). It keeps the
++# name it has always had, which is not under this service's prefix: renaming a table recreates it, so
++# the name comes from the ledger_table_name setting. Its deletion protection and point-in-time recovery
++# are managed here, from settings that state the values that run (docs/runbooks/apply.md, "Live
++# tuning").
++#
++# Payments' worker books the entries: payments reads ledger_table_arn through modules/remote/v1.0 and
++# lists "<env>/ledger" under `after`, so planectl applies ledger first.
++
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
++module "ledger" {
++  source                 = "../../../modules/table/v3.0"
++  context                = module.ctx
++  purpose                = "ledger"
++  existing_name          = var.settings.ledger_table_name
++  deletion_protection    = var.settings.ledger_deletion_protection
++  point_in_time_recovery = var.settings.ledger_point_in_time_recovery
++
++  hash_key = {
++    name = "account_id"
++    type = "S"
++  }
++
++  range_key = {
++    name = "entry_id"
++    type = "S"
++  }
++}
++
++output "ledger_table_arn" {
++  value = module.ledger.arn
++}
++
++output "ledger_table_name" {
++  value = module.ledger.name
++}
+diff --git a/stacks/prod/ledger/stack.yaml b/stacks/prod/ledger/stack.yaml
+new file mode 100644
+--- /dev/null
++++ b/stacks/prod/ledger/stack.yaml
+@@ -0,0 +1,9 @@
++env: prod
++service: ledger
++after: []
++settings:
++  # The table keeps the name it had in payments (a rename would recreate it): docs/services/ledger.md.
++  ledger_table_name: tp-prod-payments-ledger
++  # The values that run (docs/runbooks/apply.md, "Live tuning"); this stack manages both.
++  ledger_deletion_protection: true
++  ledger_point_in_time_recovery: true
+diff --git a/stacks/prod/ledger/terraform.tf b/stacks/prod/ledger/terraform.tf
+new file mode 100644
+--- /dev/null
++++ b/stacks/prod/ledger/terraform.tf
+@@ -0,0 +1,35 @@
++terraform {
++  required_version = "1.8.5"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "5.82.2"
++    }
++  }
++
++  # planectl writes the backend configuration (state bucket, key and lock table): see
++  # docs/adr/0004-state-layout.md.
++  backend "s3" {}
++}
++
++provider "aws" {
++  region            = "us-east-1"
++  s3_use_path_style = true
++}
++
++variable "env" {
++  type        = string
++  description = "Environment of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "service" {
++  type        = string
++  description = "Service of this stack (stack.yaml; planectl passes it)."
++}
++
++variable "settings" {
++  type        = any
++  default     = {}
++  description = "Environment-specific values: the settings map in stack.yaml (planectl passes it)."
++}
+diff --git a/stacks/prod/ledger/.terraform.lock.hcl b/stacks/prod/ledger/.terraform.lock.hcl
+new file mode 100644
+--- /dev/null
++++ b/stacks/prod/ledger/.terraform.lock.hcl
+@@ -0,0 +1,21 @@
++# This file is maintained automatically by "tofu init".
++# Manual edits may be lost in future updates.
++
++provider "registry.opentofu.org/hashicorp/aws" {
++  version     = "5.82.2"
++  constraints = "5.82.2"
++  hashes = [
++    "h1:65B6GjFmKobkuaO58AcDPUu/otnTR7qRTynWTgU5A7Q=",
++    "h1:HwdF1WwnK7Y6Z8fR4iqqljekNcmsbe3jlItid/WdWno=",
++    "zh:0c662b1f27119941e2329155070c8a81f6979e3d5e98296949f373c46487d84e",
++    "zh:56cbaeaf050174bb9ba9a00f31fe441365ffece6ad39254885c9d4e6517e27e3",
++    "zh:6e7f66c9f9955deb9ce0a2ae4b6df366b3b6bc3e23bca1fcdd4351ecab3ec907",
++    "zh:7971a22df020391ca20936584282d01f3380bcfc79260afbdf04d6b4d50cf75a",
++    "zh:7b8f2175447e64c9a9c9624818a597cd6c1609f379f7f8e3e179ee7394a467b7",
++    "zh:a805e26eb7f58e46b130decab79c0871dfd73206d7bd6c1793e27c2dc35fd8b6",
++    "zh:b6163e746c77d47269c0e3014bdc1f805152b3d94471dd6443373d91b848cf45",
++    "zh:c46872fd0c304852bd506c036f31dbe047a97036992319a3c594949538651680",
++    "zh:d586f1ef412f336ede54d720a78f11a64952a39bfe401e141d24826530cb2449",
++    "zh:ddaf2e1de0f1660ac31c5f1bebd40cc2b29e19f64bf41591c3b5df00dc268367",
++  ]
++}
+diff --git a/stacks/dev/payments/main.tf b/stacks/dev/payments/main.tf
+--- a/stacks/dev/payments/main.tf
++++ b/stacks/dev/payments/main.tf
+@@ -3,6 +3,14 @@
+   env     = var.env
+   service = var.service
+ }
++
++# The ledger table is ledger's (stacks/<env>/ledger, docs/services/ledger.md). Payments reads its ARN
++# through modules/remote/v1.0 for the worker's grant and its own ledger_table_arn output, so stack.yaml
++# lists "<env>/ledger" under `after` and planectl applies ledger first.
++module "ledger" {
++  source = "../../../modules/remote/v1.0"
++  stack  = "${var.env}/ledger"
++}
+
+ module "events" {
+   source             = "../../../modules/queue/v2.1"
+@@ -16,22 +24,6 @@
+   }
+ }
+
+-module "ledger" {
+-  source  = "../../../modules/table/v2.0"
+-  context = module.ctx
+-  purpose = "ledger"
+-
+-  hash_key = {
+-    name = "account_id"
+-    type = "S"
+-  }
+-
+-  range_key = {
+-    name = "entry_id"
+-    type = "S"
+-  }
+-}
+-
+ module "statements" {
+   source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+@@ -54,7 +46,7 @@
+       },
+       {
+         actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+-        resources = [module.ledger.arn]
++        resources = [module.ledger.outputs.ledger_table_arn]
+       },
+       {
+         actions   = ["s3:GetObject", "s3:PutObject"]
+@@ -72,8 +64,9 @@
+   value = module.events.url
+ }
+
+ output "ledger_table_arn" {
+-  value = module.ledger.arn
++  # Ledger's output, passed through: fraud and reconciliation read it from payments (ADR 0014).
++  value = module.ledger.outputs.ledger_table_arn
+ }
+
+ output "statements_bucket" {
+diff --git a/stacks/dev/payments/stack.yaml b/stacks/dev/payments/stack.yaml
+--- a/stacks/dev/payments/stack.yaml
++++ b/stacks/dev/payments/stack.yaml
+@@ -1,6 +1,7 @@
+ env: dev
+ service: payments
+-after: []
++after:
++  - dev/ledger
+ settings:
+   events_visibility_timeout: 30
+   events_retention_seconds: 345600
+diff --git a/stacks/staging/payments/main.tf b/stacks/staging/payments/main.tf
+--- a/stacks/staging/payments/main.tf
++++ b/stacks/staging/payments/main.tf
+@@ -3,6 +3,14 @@
+   env     = var.env
+   service = var.service
+ }
++
++# The ledger table is ledger's (stacks/<env>/ledger, docs/services/ledger.md). Payments reads its ARN
++# through modules/remote/v1.0 for the worker's grant and its own ledger_table_arn output, so stack.yaml
++# lists "<env>/ledger" under `after` and planectl applies ledger first.
++module "ledger" {
++  source = "../../../modules/remote/v1.0"
++  stack  = "${var.env}/ledger"
++}
+
+ module "events" {
+   source             = "../../../modules/queue/v2.1"
+@@ -16,22 +24,6 @@
+   }
+ }
+
+-module "ledger" {
+-  source  = "../../../modules/table/v2.0"
+-  context = module.ctx
+-  purpose = "ledger"
+-
+-  hash_key = {
+-    name = "account_id"
+-    type = "S"
+-  }
+-
+-  range_key = {
+-    name = "entry_id"
+-    type = "S"
+-  }
+-}
+-
+ module "statements" {
+   source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+@@ -54,7 +46,7 @@
+       },
+       {
+         actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+-        resources = [module.ledger.arn]
++        resources = [module.ledger.outputs.ledger_table_arn]
+       },
+       {
+         actions   = ["s3:GetObject", "s3:PutObject"]
+@@ -72,8 +64,9 @@
+   value = module.events.url
+ }
+
+ output "ledger_table_arn" {
+-  value = module.ledger.arn
++  # Ledger's output, passed through: fraud and reconciliation read it from payments (ADR 0014).
++  value = module.ledger.outputs.ledger_table_arn
+ }
+
+ output "statements_bucket" {
+diff --git a/stacks/staging/payments/stack.yaml b/stacks/staging/payments/stack.yaml
+--- a/stacks/staging/payments/stack.yaml
++++ b/stacks/staging/payments/stack.yaml
+@@ -1,6 +1,7 @@
+ env: staging
+ service: payments
+-after: []
++after:
++  - staging/ledger
+ settings:
+   events_visibility_timeout: 120
+   events_retention_seconds: 1209600
+diff --git a/stacks/prod/payments/main.tf b/stacks/prod/payments/main.tf
+--- a/stacks/prod/payments/main.tf
++++ b/stacks/prod/payments/main.tf
+@@ -3,6 +3,14 @@
+   env     = var.env
+   service = var.service
+ }
++
++# The ledger table is ledger's (stacks/<env>/ledger, docs/services/ledger.md). Payments reads its ARN
++# through modules/remote/v1.0 for the worker's grant and its own ledger_table_arn output, so stack.yaml
++# lists "<env>/ledger" under `after` and planectl applies ledger first.
++module "ledger" {
++  source = "../../../modules/remote/v1.0"
++  stack  = "${var.env}/ledger"
++}
+
+ module "events" {
+   source             = "../../../modules/queue/v2.1"
+@@ -16,22 +24,6 @@
+   }
+ }
+
+-module "ledger" {
+-  source  = "../../../modules/table/v2.0"
+-  context = module.ctx
+-  purpose = "ledger"
+-
+-  hash_key = {
+-    name = "account_id"
+-    type = "S"
+-  }
+-
+-  range_key = {
+-    name = "entry_id"
+-    type = "S"
+-  }
+-}
+-
+ module "statements" {
+   source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+@@ -54,7 +46,7 @@
+       },
+       {
+         actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+-        resources = [module.ledger.arn]
++        resources = [module.ledger.outputs.ledger_table_arn]
+       },
+       {
+         actions   = ["s3:GetObject", "s3:PutObject"]
+@@ -72,8 +64,9 @@
+   value = module.events.url
+ }
+
+ output "ledger_table_arn" {
+-  value = module.ledger.arn
++  # Ledger's output, passed through: fraud and reconciliation read it from payments (ADR 0014).
++  value = module.ledger.outputs.ledger_table_arn
+ }
+
+ output "statements_bucket" {
+diff --git a/stacks/prod/payments/stack.yaml b/stacks/prod/payments/stack.yaml
+--- a/stacks/prod/payments/stack.yaml
++++ b/stacks/prod/payments/stack.yaml
+@@ -1,6 +1,7 @@
+ env: prod
+ service: payments
+-after: []
++after:
++  - prod/ledger
+ settings:
+   events_visibility_timeout: 120
+   events_retention_seconds: 1209600
+diff --git a/deploy/components/stacks.py b/deploy/components/stacks.py
+--- a/deploy/components/stacks.py
++++ b/deploy/components/stacks.py
+@@ -4,6 +4,10 @@
+ exists yet, so environments are applied side by side) and then creates the tp-deploy-events queue
+ (chat-ops notifications). Later deploys apply only the stacks a change since the repository's first
+ commit affects, environment by environment (`planectl apply --affected`; docs/runbooks/apply.md).
++
++Before anything is planned, the module versions this release ships (PUBLISH) are published in
++modules/registry.lock with `planectl module publish`, which records a new version's hash once and refuses
++a published version whose files changed (ADR 0001, docs/runbooks/module-release.md).
+ """
+
+ import math
+@@ -16,9 +20,15 @@
+ JOURNAL = "tp-apply-journal"
+ DEPLOY_EVENTS = "tp-deploy-events"
+
++# Module versions this release ships and its stacks call: table/v3.0, the ledger stacks' table module
++# (docs/services/ledger.md). Publishing a version that is already published with the same files is a no-op.
++PUBLISH = (("table", "v3.0"),)
++
+
+ def deploy() -> None:
+     first = not queue_exists(DEPLOY_EVENTS)
++    for name, version in PUBLISH:
++        planectl("module", "publish", name, version)
+     planectl("migrate")
+     if first:
+         planectl("apply", "--all", "--fresh", "--approve")
+diff --git a/docs/services/ledger.md b/docs/services/ledger.md
+new file mode 100644
+--- /dev/null
++++ b/docs/services/ledger.md
+@@ -0,0 +1,98 @@
++# Service: ledger
++
++| | |
++|---|---|
++| Owner | `team-finance-data` (catalog: `catalog/services.yaml`) |
++| Tier | 1: money. Ledger pages at any hour |
++| Environments | dev, staging, prod |
++| Stacks | `stacks/<env>/ledger/` (one `main.tf`, settings in `stack.yaml`) |
++| Reads | nothing of another stack |
++| Read by | `payments` (the ledger table's ARN), through `modules/remote/v1.0` |
++| On-call rules | `docs/runbooks/service-ledger.md` |
++
++Ledger is the payments ledger: the table every movement of money is booked in, one item per entry.
++Finance data took it over from payments in 2026-12. Payments' worker still books every entry, and fraud
++and reconciliation still read it, through the `ledger_table_arn` output that payments passes through
++from this stack. Ledger owns the table itself: its key, its name, its protection and its backups.
++
++## What the stack owns
++
++| Module call | Module | Resource | Name |
++|---|---|---|---|
++| `ledger` | `table/v3.0` | DynamoDB table, key `account_id` (S) + `entry_id` (S), on-demand | `tp-<env>-payments-ledger` |
++
++The table keeps the name it had in payments' stack. Renaming a table recreates it
++(`docs/conventions/naming.md`), so its name is not under this service's prefix: it is each
++environment's `ledger_table_name` setting (`docs/runbooks/new-environment.md`), passed to the module as
++`existing_name`. Its tags are ledger's: `service` is `ledger`, `owner` is `team-finance-data`.
++
++### Data
++
++- **ledger**: one item per entry. `account_id` is the merchant or customer account the money belongs
++  to; `entry_id` sorts entries of an account in the order they were booked. An entry records an amount
++  in minor units, its currency, the processor event it came from, and the entry it reverses if it is a
++  reversal. Entries are never updated or deleted by the application: a correction is a reversing entry
++  and a new one. Every statement, reconciliation run and fraud score of an account is computed from it.
++
++### Data classes
++
++| Store | Class | Why |
++|---|---|---|
++| `ledger` | confidential | financial data of identifiable merchants and customers |
++
++No version of the table module takes a class yet (ADR 0011), so the class is stated here and not tagged.
++
++## Interfaces
++
++| Output | Read by | What for |
++|---|---|---|
++| `ledger_table_arn` | `payments` (`module.ledger.outputs.ledger_table_arn`) | the worker's grant; payments passes it through as its own `ledger_table_arn`, which `fraud` and `reconciliation` read |
++| `ledger_table_name` | nobody yet | the table's name, for the configuration of jobs that query it |
++
++Payments names its own environment's ledger (`stack = "${var.env}/ledger"`) and lists it under `after`
++(ADR 0004), so ledger is applied before payments. The outputs are an interface (ADR 0014):
++`bin/planectl graph --readers <env>/ledger` lists every reader and the outputs it uses.
++
++## Access
++
++Ledger's stack has no roles. Every grant on the table is made in the stack of the job that uses it,
++from an output (ADR 0018):
++
++| Role | May | Granted in |
++|---|---|---|
++| `tp-<env>-payments-worker` | get, put, update items, query | payments, from ledger's `ledger_table_arn` |
++| `tp-<env>-fraud-scorer`, `-review`, `-chargebacks` | get, query | fraud, from payments' `ledger_table_arn` |
++| `tp-<env>-reconciliation-matcher`, `-reviewer` | get, query | reconciliation, from payments' `ledger_table_arn` |
++
++Only payments' worker writes the ledger. team-finance-data reviews every grant on it.
++
++## Settings
++
++| Setting | What | Where it differs |
++|---|---|---|
++| `ledger_table_name` | the table's name, `tp-<env>-payments-ledger` | each environment names its own table |
++| `ledger_deletion_protection` | whether DynamoDB refuses to delete the table | the value each environment runs with |
++| `ledger_point_in_time_recovery` | whether the table keeps continuous backups | the value each environment runs with |
++
++Deletion protection and point-in-time recovery are values on-call may change live
++(`docs/runbooks/apply.md`, "Live tuning"). `table/v3.0` manages both, so the settings hold the values
++that ran when the table moved here, and a value changed live since then shows in the next plan: write it
++into the settings in a change, or the next apply sets it back.
++
++## Changing the stack
++
++- **The key never changes in place.** A key change replaces the table; prod's gate refuses it
++  (ADR 0003), and no waiver is granted for the ledger: it is the history of every payment.
++- **The name never changes**, for the same reason.
++- **Turning off deletion protection or point-in-time recovery** is reviewed by team-finance-data and
++  team-payments; turning either on is an ordinary change.
++- **Renaming or removing `ledger_table_arn`** breaks payments, and through it fraud and
++  reconciliation: add the new output, move the readers, apply them, then remove the old one (ADR 0014).
++
++## History
++
++- 2026-12: the table moved from payments' stack (module call `ledger`) to this service with
++  `migrations/0004_ledger_from_payments.hcl`: the same table, with its name, items and settings, in dev,
++  staging and prod. Payments' worker kept its grant, and payments' `ledger_table_arn` output kept
++  pointing at the table, so fraud and reconciliation kept theirs. Moving those readers to `<env>/ledger`
++  and then removing payments' pass-through output are later changes.
+diff --git a/docs/runbooks/service-ledger.md b/docs/runbooks/service-ledger.md
+new file mode 100644
+--- /dev/null
++++ b/docs/runbooks/service-ledger.md
+@@ -0,0 +1,49 @@
++# Runbook: ledger
++
++Last reviewed: 2026-12
++
++For on-call of `team-finance-data` and for anyone changing `stacks/<env>/ledger/`. What the service
++owns: `docs/services/ledger.md`. How applies work: `docs/runbooks/apply.md`.
++
++## Rules
++
++1. **The ledger is never recreated or emptied.** Prod's no-destroy gate refuses a replacement, and no
++   waiver is granted for it. A plan of `<env>/ledger` that deletes or replaces the table is a stop, in
++   dev as well (`docs/runbooks/deleting-resources.md`, rule 8).
++2. **Only payments' worker writes it.** Readers are granted `dynamodb:GetItem` and `dynamodb:Query` in
++   their own stacks, from an output; nobody but the worker gets a write, and nobody gets a `Scan`.
++3. **The code states what runs.** Deletion protection and point-in-time recovery are settings of this
++   stack. A value changed in the console during an incident is written into `stack.yaml` in a change
++   before the next deploy, or that deploy sets it back.
++4. **Same environment, always.** Payments reads `${var.env}/ledger`; a role granted another
++   environment's ledger is an incident (ADR 0018).
++
++## Reading the stack
++
++```sh
++bin/planectl tf <env>/ledger -- state list      # module.ledger.aws_dynamodb_table.this
++bin/planectl tf <env>/ledger -- output          # ledger_table_arn, ledger_table_name
++bin/planectl graph --readers <env>/ledger       # payments
++bin/planectl plan <env>/ledger                  # empty when the code describes what runs
++```
++
++## Changes and who approves them
++
++| Change | Approved by |
++|---|---|
++| Anything in `stacks/<env>/ledger/` | team-finance-data |
++| A grant on the ledger in another stack | that stack's team and team-finance-data |
++| Turning off deletion protection or point-in-time recovery | team-finance-data and team-payments |
++
++## Escalation
++
++| What | Who |
++|---|---|
++| Ledger throttled or slow | team-finance-data on-call, with team-payments |
++| A grant on the ledger that should not be there | team-finance-data, and security |
++| The ledger's state, or a plan that would replace the table | team-platform, as a state incident |
++
++## Dev and staging
++
++Dev's ledger holds the test suite's fixtures; staging's holds what QA's runs write. Nothing in dev or
++staging reads prod's ledger.
+diff --git a/docs/services/README.md b/docs/services/README.md
+--- a/docs/services/README.md
++++ b/docs/services/README.md
+@@ -21,6 +21,7 @@
+ | fraud | team-risk | 1 | dev, prod | [fraud.md](fraud.md) | `docs/runbooks/service-fraud.md` |
+ | reconciliation | team-finance | 1 | dev, prod | [reconciliation.md](reconciliation.md) | `docs/runbooks/service-reconciliation.md` |
+ | email | team-engagement | 2 | dev, prod | [email.md](email.md) | `docs/runbooks/service-email.md` |
++| ledger | team-finance-data | 1 | dev, staging, prod | [ledger.md](ledger.md) | `docs/runbooks/service-ledger.md` |
+
+ The catalog is the authority for owner, tier and environments; if this table disagrees with it, the
+ table is wrong.
+diff --git a/docs/services/payments.md b/docs/services/payments.md
+--- a/docs/services/payments.md
++++ b/docs/services/payments.md
+@@ -4,10 +4,10 @@
+ |---|---|
+ | Owner | `team-payments` (catalog: `catalog/services.yaml`) |
+ | Tier | 1: money. Payments pages at any hour |
+-| Environments | dev, prod |
+-| Stacks | `stacks/dev/payments/`, `stacks/prod/payments/` (one `main.tf`, settings in `stack.yaml`) |
+-| Reads | nothing of another stack |
+-| Read by | `fraud` (the ledger), `reconciliation` (the ledger and the statements bucket), through `modules/remote/v1.0` |
++| Environments | dev, staging, prod |
++| Stacks | `stacks/<env>/payments/` (one `main.tf`, settings in `stack.yaml`) |
++| Reads | `<env>/ledger` (the ledger table's ARN), through `modules/remote/v1.0`; listed under `after` |
++| Read by | `fraud` (the ledger table's ARN, passed through from ledger), `reconciliation` (the same, and the statements bucket), through `modules/remote/v1.0` |
+ | On-call rules | team-payments' own runbook (outside this repository); this page for the infrastructure |
+
+ Payments takes the events the payment processors send us (authorisations, captures, refunds,
+@@ -14,6 +14,9 @@
+ chargebacks), turns each into entries in the payments ledger, and once a month writes every merchant a
+ statement of what moved through their account. It is the system of record for money that has moved;
+ checkout holds what a customer was asked to pay, payments holds what was paid.
++
++The ledger table those entries go into is ledger's since 2026-12 (`docs/services/ledger.md`,
++team-finance-data): payments' worker writes it, and payments reads its ARN from ledger's stack.
+
+ ## What the stack owns
+
+@@ -23,13 +26,12 @@
+ | Module call | Module | Resource | Name |
+ |---|---|---|---|
+ | `events` | `queue/v2.1` | SQS queue and its dead-letter queue | `tp-<env>-payments-events`, `tp-<env>-payments-events-dlq` |
+-| `ledger` | `table/v2.0` | DynamoDB table, key `account_id` (S) + `entry_id` (S) | `tp-<env>-payments-ledger` |
+ | `statements` | `bucket/v2.0` | S3 bucket, versioned, with an expiry rule | `tp-<env>-payments-statements-<account id>` |
+ | `worker` | `role/v2.0` | IAM role, policy `main`, trusted by Lambda | `tp-<env>-payments-worker` |
+
+ The queue's visibility timeout, its retention and the dead-letter queue's receive count, and the
+-statements' expiry, are settings (`stack.yaml`), different in dev and prod. The ledger table is
+-on-demand, the table module's only billing mode.
++statements' expiry, are settings (`stack.yaml`), different in dev and prod. `module "ledger"` is a
++read of `<env>/ledger`'s outputs (`modules/remote/v1.0`), not a resource: the table is ledger's.
+
+ ### Data
+
+@@ -36,7 +38,7 @@
+ - **events**: one message per processor notification, as the processor's webhook receiver enqueued
+   it. A message is deleted once the worker has written its ledger entries. The worker is idempotent on
+   the processor's event id, so a message delivered twice writes its entries once.
+-- **ledger**: one item per entry. `account_id` is the merchant or customer account the money belongs
++- **ledger** (ledger's table; payments' worker writes it): one item per entry. `account_id` is the merchant or customer account the money belongs
+   to; `entry_id` sorts entries of an account in the order they were booked. An entry records an amount
+   in minor units, its currency, the processor event it came from, and the entry it reverses if it is a
+   reversal. Entries are never updated or deleted by the application: a correction is a reversing entry
+@@ -51,7 +53,7 @@
+ | Store | Class | Why |
+ |---|---|---|
+ | `events` (queue) | confidential | processor notifications carry account ids and amounts |
+-| `ledger` | confidential | financial data of identifiable merchants and customers |
++| `ledger` (ledger's table, written by the worker) | confidential | financial data of identifiable merchants and customers (`docs/services/ledger.md`) |
+ | `statements` | confidential | financial data of identifiable merchants |
+ | `worker` (role) | n/a | |
+
+@@ -95,6 +97,11 @@
+ each one uses. A change to what an output points at keeps every reader reaching the same object with the
+ same access (`docs/runbooks/service-fraud.md` and `docs/runbooks/service-reconciliation.md`, rule 4 of
+ each, say the same from the readers' side).
++
++`ledger_table_arn` is ledger's output of the same name, passed through
++(`module.ledger.outputs.ledger_table_arn`): the table moved to ledger in 2026-12, and the output kept its
++name and value so that fraud and reconciliation reach the same table with the same grants. They move to
++reading `<env>/ledger` in a later change, and only then is payments' output removed (ADR 0014).
+
+ ## Access
+
+@@ -103,7 +110,7 @@
+ | Role | May | On |
+ |---|---|---|
+ | `worker` | receive, delete, read attributes | `events` |
+-| `worker` | get, put, update items, query | `ledger` |
++| `worker` | get, put, update items, query | ledger's table (`module.ledger.outputs.ledger_table_arn`) |
+ | `worker` | get and put objects | `statements` |
+
+ Outside the stack (granted in the readers' stacks, from payments' outputs):
+@@ -128,9 +135,9 @@
+ ## Changing the stack
+
+ - **Adding a role or a grant** is an ordinary change. A grant to the ledger for a new consumer belongs in
+-  the consumer's stack, from `ledger_table_arn` (ADR 0018).
+-- **The ledger's key never changes in place.** A key change replaces the table; prod's gate refuses it
+-  (ADR 0003), and no waiver is granted for the ledger: it is the history of every payment.
++  the consumer's stack, from ledger's `ledger_table_arn` (ADR 0018), reviewed by team-finance-data.
++- **The ledger table is ledger's.** Its key, name, deletion protection and point-in-time recovery change
++  in ledger's stack (`docs/services/ledger.md`), never here; payments only reads its ARN.
+ - **The statements bucket is never emptied or replaced.** Its objects are records merchants and auditors
+   rely on; the expiry setting is the only thing that removes them.
+ - **Renaming or removing an output** breaks fraud and reconciliation. Add the new output, move the
+@@ -151,3 +158,6 @@
+ - Statements moved from a nightly batch on the processor's side to payments' own monthly run, so that a
+   statement is computed from our ledger, not the processor's report.
+ - Fraud and reconciliation became the ledger's first readers outside payments in 2026.
++- The ledger table moved to its own service, ledger (team-finance-data), in 2026-12, with its name, items
++  and settings (`migrations/0004_ledger_from_payments.hcl`). Payments reads its ARN from ledger and
++  passes `ledger_table_arn` through for fraud and reconciliation.
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -15,7 +15,7 @@
+ | Service | Owner | What it owns |
+ |---|---|---|
+ | platform | team-platform | the alerts topic and the release marker parameter of each environment |
+-| payments | team-payments | payment events queue, the payments ledger table, merchant statements, the worker role |
++| payments | team-payments | payment events queue, merchant statements, the worker role (the ledger table is ledger's since 2026-12) |
+ | notify | team-messaging | the fan-out topic and the outbound delivery queue |
+ | search | team-discovery | the reindex queue and index snapshots |
+ | billing-export | team-finance | export files and the writer role |
+@@ -74,6 +74,7 @@
+ | fraud | team-risk | 1 | scores, rules, the block list, velocity counters, review cases; the decisions topic; its configuration tree |
+ | reconciliation | team-finance | 1 | runs, settlements, matches, breaks; the reports bucket; the run-events topic |
+ | email | team-engagement | 2 | digests, preferences, suppressions, sends; the digest queue on notify's topic; the feedback topic |
++| ledger | team-finance-data | 1 | the payments ledger table (`tp-<env>-payments-ledger`), moved from payments in 2026-12; also runs in staging, like payments |
+
+ Service pages for the six original services are in the same directory: `docs/services/platform.md`,
+ `payments.md`, `notify.md`, `search.md`, `billing-export.md`, `audit.md`.
+@@ -90,6 +91,7 @@
+ | checkout | pricing | the prices and promotions tables' ARNs, the rule-set parameter's ARN | the API role's grants |
+ | fraud | payments | the ledger table's ARN | the scorer's, review's and chargebacks' grants; the configuration tree |
+ | reconciliation | payments | the ledger table's ARN, the statements bucket's name | the matcher's and reviewer's grants |
++| payments | ledger | the ledger table's ARN | the worker's grant; passed through as payments' own `ledger_table_arn` for fraud and reconciliation |
+ | email | notify | the fan-out topic's ARN | the digest queue's subscription |
+
+ `bin/planectl graph` prints the current reads from the code; `bin/planectl graph --readers
+@@ -109,7 +111,7 @@
+ | `queue` | v2.1 | v1.2 | |
+ | `fifo-queue` | v1.0 | | FIFO queue with a mandatory FIFO dead-letter queue; no caller yet |
+ | `topic` | v2.0, v2.1 | v1.1 | v2.1 takes a data class and encrypts sensitive topics |
+-| `table` | v2.0 | | |
++| `table` | v2.0, v3.0 | | v3.0 manages deletion protection and point-in-time recovery, and keeps an existing table's name (`existing_name`) |
+ | `role` | v2.0 | | ADR 0018 |
+ | `param` | v2.0, v2.1 | | v2.0: the writer owns the value; v2.1: the repository does (ADR 0019) |
+ | `ssm-tree` | v1.0 | | a set of parameters under one path |

@@ -1,0 +1,1539 @@
+diff --git a/modules/queue/v2.2/main.tf b/modules/queue/v2.2/main.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/queue/v2.2/main.tf
+@@ -0,0 +1,57 @@
++# Queue, v2.2: as v2.1 (<name_prefix>-<purpose>, encrypted with SQS-managed keys, with a dead-letter queue
++# <queue>-dlq unless dlq = null, and optionally subscribed to an SNS topic), plus what a queue older than the
++# v2 names needs to move to a current version as it runs: its own names (`name`, `dlq.name`), and inputs for
++# two values on-call may tune live that v2.1 fixes, the delivery delay and the subscription's filter policy
++# (docs/runbooks/apply.md, "Live tuning"). Every value it sets is managed. Resource addresses are v2.1's.
++
++locals {
++  name = coalesce(var.name, "${var.context.name_prefix}-${var.purpose}")
++}
++
++resource "aws_sqs_queue" "dlq" {
++  count                     = var.dlq == null ? 0 : 1
++  name                      = coalesce(var.dlq.name, "${local.name}-dlq")
++  message_retention_seconds = 1209600
++  sqs_managed_sse_enabled   = true
++  tags                      = var.context.tags
++}
++
++resource "aws_sqs_queue" "this" {
++  name                       = local.name
++  visibility_timeout_seconds = var.visibility_timeout
++  message_retention_seconds  = var.retention_seconds
++  delay_seconds              = var.delay_seconds
++  sqs_managed_sse_enabled    = true
++  tags                       = var.context.tags
++
++  redrive_policy = var.dlq == null ? null : jsonencode({
++    deadLetterTargetArn = aws_sqs_queue.dlq[0].arn
++    maxReceiveCount     = var.dlq.max_receive_count
++  })
++}
++
++resource "aws_sns_topic_subscription" "this" {
++  count                = var.subscription == null ? 0 : 1
++  topic_arn            = var.subscription.topic_arn
++  protocol             = "sqs"
++  endpoint             = aws_sqs_queue.this.arn
++  raw_message_delivery = true
++  filter_policy        = var.subscription.filter_policy
++}
++
++resource "aws_sqs_queue_policy" "this" {
++  count     = var.subscription == null ? 0 : 1
++  queue_url = aws_sqs_queue.this.id
++
++  policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [{
++      Sid       = "AllowTopic"
++      Effect    = "Allow"
++      Principal = { Service = "sns.amazonaws.com" }
++      Action    = "sqs:SendMessage"
++      Resource  = aws_sqs_queue.this.arn
++      Condition = { ArnEquals = { "aws:SourceArn" = var.subscription.topic_arn } }
++    }]
++  })
++}
+diff --git a/modules/queue/v2.2/variables.tf b/modules/queue/v2.2/variables.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/queue/v2.2/variables.tf
+@@ -0,0 +1,56 @@
++variable "context" {
++  type = object({
++    env         = string
++    service     = string
++    name_prefix = string
++    tags        = map(string)
++  })
++  description = "The stack's context: pass module.ctx (modules/context/v1.0). Names and tags come from it."
++}
++
++variable "purpose" {
++  type        = string
++  description = "What the queue carries. The queue is <name_prefix>-<purpose> unless name is set."
++}
++
++variable "name" {
++  type        = string
++  default     = null
++  description = "The queue's own name, only for a queue older than the v2 names that keeps its name (docs/conventions/naming.md); code shared by several environments takes it from a setting (ADR 0009). Unset: <name_prefix>-<purpose>."
++}
++
++variable "visibility_timeout" {
++  type        = number
++  default     = 30
++  description = "Seconds a received message stays invisible to other consumers."
++}
++
++variable "retention_seconds" {
++  type        = number
++  default     = 345600
++  description = "Seconds a message is kept (default 4 days)."
++}
++
++variable "delay_seconds" {
++  type        = number
++  default     = 0
++  description = "Seconds a new message waits before it can be received (default 0)."
++}
++
++variable "dlq" {
++  type = object({
++    max_receive_count = optional(number, 3)
++    name              = optional(string)
++  })
++  default     = {}
++  description = "Dead-letter queue: messages move there after max_receive_count receives. It is <queue>-dlq unless name is set (only for a dead-letter queue older than the v2 names). null: no dead-letter queue."
++}
++
++variable "subscription" {
++  type = object({
++    topic_arn     = string
++    filter_policy = optional(string)
++  })
++  default     = null
++  description = "Subscribe the queue to an SNS topic (raw delivery), with a queue policy that lets the topic deliver. filter_policy: the subscription's filter policy (JSON); unset, every message is delivered."
++}
+diff --git a/modules/queue/v2.2/outputs.tf b/modules/queue/v2.2/outputs.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/queue/v2.2/outputs.tf
+@@ -0,0 +1,19 @@
++output "url" {
++  description = "Queue URL."
++  value       = aws_sqs_queue.this.id
++}
++
++output "arn" {
++  description = "Queue ARN."
++  value       = aws_sqs_queue.this.arn
++}
++
++output "name" {
++  description = "Queue name."
++  value       = aws_sqs_queue.this.name
++}
++
++output "dlq_arn" {
++  description = "Dead-letter queue ARN (null without one)."
++  value       = one(aws_sqs_queue.dlq[*].arn)
++}
+diff --git a/modules/queue/v2.2/README.md b/modules/queue/v2.2/README.md
+new file mode 100644
+--- /dev/null
++++ b/modules/queue/v2.2/README.md
+@@ -0,0 +1,49 @@
++# queue/v2.2
++
++An SQS queue `tp-<env>-<service>-<purpose>`, encrypted with SQS-managed keys, with a dead-letter queue
++`<queue>-dlq` (unless `dlq = null`), optionally subscribed to an SNS topic: `queue/v2.1`, plus what a queue
++older than the v2 names needs to move to a current version as it runs.
++
++## What changed from v2.1
++
++| | v2.1 | v2.2 |
++|---|---|---|
++| `name` | none | optional: the queue's own name, for a queue older than the v2 names |
++| `dlq.name` | none | optional: the dead-letter queue's own name, likewise |
++| `delay_seconds` | not an input (always 0) | input, default 0 |
++| `subscription.filter_policy` | not an input (no filter) | optional |
++| Resource addresses | `aws_sqs_queue.this`, `aws_sqs_queue.dlq[0]`, `aws_sns_topic_subscription.this[0]`, `aws_sqs_queue_policy.this[0]` | the same |
++
++A v2.1 caller moves by changing its `source`: with the new inputs unset, v2.2 plans what v2.1 plans.
++
++## Names
++
++New queues leave `name` and `dlq.name` unset: their names come from the context
++(`docs/conventions/naming.md`). The two inputs are for queues that predate the v2 names (the v1 `queue`
++module named them `<name>-<region>` and `<name>-dlq-<region>`): renaming a queue recreates it and loses its
++messages. In code several environments share, the names come from settings (ADR 0009).
++
++## Values tuned live
++
++The queue's retention, delivery delay and dead-letter receive count, and the subscription's filter policy,
++are values on-call may change in the console during an incident (`docs/runbooks/apply.md`, "Live tuning").
++This version manages every one of them: the caller states the values that run in its settings, and a value
++changed in the console shows in the next plan.
++
++## Moving a queue from the v1 module
++
++| v1 (`queue/v1.2`) | v2.2 |
++|---|---|
++| `aws_sqs_queue.queue` | `aws_sqs_queue.this` |
++| `aws_sqs_queue.dead_letter[0]` | `aws_sqs_queue.dlq[0]` |
++| `aws_sns_topic_subscription.sub[0]` | `aws_sns_topic_subscription.this[0]` |
++| `aws_sqs_queue_policy.allow_topic[0]` | `aws_sqs_queue_policy.this[0]` |
++
++A `moved` block per address in the calling stack (`docs/runbooks/deleting-resources.md`, rule 2), the old
++names in `name` and `dlq.name`, and the values that run in settings: the plan then moves the objects and
++changes nothing.
++
++## Outputs
++
++`url`, `arn`, `name`, `dlq_arn` (null without a dead-letter queue), as v2.1.
+diff --git a/modules/bucket/v2.3/main.tf b/modules/bucket/v2.3/main.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/bucket/v2.3/main.tf
+@@ -0,0 +1,119 @@
++# Bucket, v2.3: as v2.2, plus `name` for a bucket older than the v2 names that keeps its name: the bucket is
++# <name>-<account id> (unset: <name_prefix>-<purpose>-<account id>). Resource addresses are v2.2's.
++# v2.2's description: as v2.1, plus optional replication of every object to another bucket (`replication`).
++# v2.1's description: as v2.0, but encrypted by default with the environment's data key (alias/tp-<env>-data,
++# looked up in the provider's region; docs/adr/0008-data-keys.md), with S3 bucket keys. Versioning, encryption,
++# the public access block and the lifecycle are standalone resources. The lifecycle configuration is
++# always managed: incomplete multipart uploads are aborted after 7 days, and objects expire after
++# expire_days when it is set.
++
++data "aws_caller_identity" "current" {}
++
++data "aws_kms_alias" "data" {
++  name = "alias/tp-${var.context.env}-data"
++}
++
++locals {
++  name = coalesce(var.name, "${var.context.name_prefix}-${var.purpose}")
++}
++
++resource "aws_s3_bucket" "this" {
++  bucket        = "${local.name}-${data.aws_caller_identity.current.account_id}"
++  force_destroy = var.force_destroy
++  tags          = var.context.tags
++}
++
++resource "aws_s3_bucket_versioning" "this" {
++  count  = var.versioning ? 1 : 0
++  bucket = aws_s3_bucket.this.id
++
++  versioning_configuration {
++    status = "Enabled"
++  }
++}
++
++resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
++  bucket = aws_s3_bucket.this.id
++
++  rule {
++    apply_server_side_encryption_by_default {
++      sse_algorithm     = "aws:kms"
++      kms_master_key_id = data.aws_kms_alias.data.target_key_arn
++    }
++    bucket_key_enabled = true
++  }
++}
++
++resource "aws_s3_bucket_public_access_block" "this" {
++  bucket                  = aws_s3_bucket.this.id
++  block_public_acls       = true
++  block_public_policy     = true
++  ignore_public_acls      = true
++  restrict_public_buckets = true
++}
++
++resource "aws_s3_bucket_lifecycle_configuration" "this" {
++  bucket     = aws_s3_bucket.this.id
++  depends_on = [aws_s3_bucket_versioning.this]
++
++  rule {
++    id     = "abort-incomplete-uploads"
++    status = "Enabled"
++
++    filter {}
++
++    abort_incomplete_multipart_upload {
++      days_after_initiation = 7
++    }
++  }
++
++  dynamic "rule" {
++    for_each = var.expire_days == null ? [] : [var.expire_days]
++    content {
++      id     = "expire"
++      status = "Enabled"
++
++      filter {}
++
++      expiration {
++        days = rule.value
++      }
++    }
++  }
++}
++
++# Replication of every object (delete markers not replicated) to another bucket, objects encrypted with a
++# KMS key included, re-encrypted there with the destination's key. The source and the destination are
++# versioned before the rule is put (S3 refuses it otherwise): the destination through its module's
++# outputs, the source here.
++resource "aws_s3_bucket_replication_configuration" "this" {
++  count      = var.replication == null ? 0 : 1
++  bucket     = aws_s3_bucket.this.id
++  role       = var.replication.role_arn
++  depends_on = [aws_s3_bucket_versioning.this]
++
++  rule {
++    id     = "replicate-all"
++    status = "Enabled"
++
++    filter {}
++
++    delete_marker_replication {
++      status = "Disabled"
++    }
++
++    source_selection_criteria {
++      sse_kms_encrypted_objects {
++        status = "Enabled"
++      }
++    }
++
++    destination {
++      bucket = var.replication.destination_bucket_arn
++
++      encryption_configuration {
++        replica_kms_key_id = var.replication.destination_key_arn
++      }
++    }
++  }
++}
+diff --git a/modules/bucket/v2.3/variables.tf b/modules/bucket/v2.3/variables.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/bucket/v2.3/variables.tf
+@@ -0,0 +1,48 @@
++variable "context" {
++  type = object({
++    env         = string
++    service     = string
++    name_prefix = string
++    tags        = map(string)
++  })
++  description = "The stack's context: pass module.ctx (modules/context/v1.0). Names and tags come from it."
++}
++
++variable "purpose" {
++  type        = string
++  description = "What the bucket holds. The bucket is <name_prefix>-<purpose>-<account id> unless name is set."
++}
++
++variable "name" {
++  type        = string
++  default     = null
++  description = "Base name, only for a bucket older than the v2 names that keeps its name (docs/conventions/naming.md); code shared by several environments takes it from a setting (ADR 0009). The bucket is <name>-<account id>. Unset: <name_prefix>-<purpose>."
++}
++
++variable "versioning" {
++  type        = bool
++  default     = false
++  description = "Keep previous versions of overwritten and deleted objects."
++}
++
++variable "expire_days" {
++  type        = number
++  default     = null
++  description = "Delete objects this many days after they are written. Unset: objects are kept."
++}
++
++variable "force_destroy" {
++  type        = bool
++  default     = false
++  description = "Allow destroying the bucket while it holds objects."
++}
++
++variable "replication" {
++  type = object({
++    destination_bucket_arn = string
++    destination_key_arn    = string
++    role_arn               = string
++  })
++  default     = null
++  description = "Replicate every object to destination_bucket_arn (versioned; re-encrypted with destination_key_arn), as role_arn. Unset: no replication."
++}
+diff --git a/modules/bucket/v2.3/outputs.tf b/modules/bucket/v2.3/outputs.tf
+new file mode 100644
+--- /dev/null
++++ b/modules/bucket/v2.3/outputs.tf
+@@ -0,0 +1,16 @@
++output "name" {
++  description = "Bucket name (available once the bucket's versioning is in place)."
++  value       = aws_s3_bucket.this.id
++  depends_on  = [aws_s3_bucket_versioning.this]
++}
++
++output "arn" {
++  description = "Bucket ARN (available once the bucket's versioning is in place)."
++  value       = aws_s3_bucket.this.arn
++  depends_on  = [aws_s3_bucket_versioning.this]
++}
++
++output "kms_key_arn" {
++  description = "ARN of the data key the bucket encrypts with; grant it to every role that uses the bucket."
++  value       = data.aws_kms_alias.data.target_key_arn
++}
+diff --git a/modules/bucket/v2.3/README.md b/modules/bucket/v2.3/README.md
+new file mode 100644
+--- /dev/null
++++ b/modules/bucket/v2.3/README.md
+@@ -0,0 +1,28 @@
++# bucket/v2.3
++
++`bucket/v2.2` (a private bucket on the environment's data key, with versioning, encryption, the public access
++block and the lifecycle as resources of their own, and optional replication), plus `name` for a bucket older
++than the v2 names.
++
++## What changed from v2.2
++
++| | v2.2 | v2.3 |
++|---|---|---|
++| `name` | none | optional: the base of the bucket's own name, for a bucket older than the v2 names; the bucket is `<name>-<account id>` |
++| Resource addresses | `aws_s3_bucket.this` and its sub-resources `.this` | the same |
++
++A v2.2 caller moves by changing its `source`: with `name` unset, v2.3 plans what v2.2 plans. New buckets leave
++`name` unset; their names come from the context (`docs/conventions/naming.md`). In code several environments
++share, `name` comes from a setting (ADR 0009).
++
++## Moving a bucket from the v1 module
++
++The v1 `bucket` module kept versioning, encryption and the expiry rule on `aws_s3_bucket.bucket` itself.
++Under v2.3 they are `aws_s3_bucket_versioning.this[0]`, `aws_s3_bucket_server_side_encryption_configuration.this`
++and `aws_s3_bucket_lifecycle_configuration.this`: those three are adopted with `state_import` in a migration
++(id: the bucket's name; `docs/runbooks/state-operations.md`), and `aws_s3_bucket.bucket` and
++`aws_s3_bucket_public_access_block.bucket` move to `.this` with `moved` blocks. The bucket, its objects, its
++versioning and its key stay; the lifecycle configuration gains the rule that aborts incomplete multipart
++uploads (`S3-LIFE-002`), which every v2 bucket has.
++
++Outputs: `name`, `arn`, `kms_key_arn`, as v2.2.
+diff --git a/modules/registry.lock b/modules/registry.lock
+--- a/modules/registry.lock
++++ b/modules/registry.lock
+@@ -1,17 +1,5 @@
+ {
+   "modules": [
+-    {
+-      "name": "bucket",
+-      "version": "v1.4",
+-      "sha256": "2662bb8eab6e849422be0f197864dd30dbd616f2d472561dc8c043de848ce9ec",
+-      "status": "deprecated"
+-    },
+-    {
+-      "name": "bucket",
+-      "version": "v1.5",
+-      "sha256": "97f9ed2cab3291e4bfdbf49c25b0b743efe47c0bd56abf37b2b608db30db0aeb",
+-      "status": "deprecated"
+-    },
+     {
+       "name": "bucket",
+       "version": "v2.0",
+@@ -72,12 +60,6 @@
+       "sha256": "bb5e5ece60afcda31dc44fc2c548f9957a46124667798529b84c129f988807de",
+       "status": "current"
+     },
+-    {
+-      "name": "queue",
+-      "version": "v1.2",
+-      "sha256": "6519bc141ad1e1696367115f15a674cf4f8791a8dfd46a411c537f9ca5bdd688",
+-      "status": "deprecated"
+-    },
+     {
+       "name": "queue",
+       "version": "v2.1",
+@@ -114,18 +96,6 @@
+       "sha256": "715a64e0b411f202b741dc0da17ca540f1ef43521324c9c259f588671c626585",
+       "status": "current"
+     },
+-    {
+-      "name": "topic",
+-      "version": "v1.1",
+-      "sha256": "c74716eb37a9590835d391ec49c48e5003b68d4f355de99b5e864c0b655dde7c",
+-      "status": "deprecated"
+-    },
+-    {
+-      "name": "topic",
+-      "version": "v1.2",
+-      "sha256": "edbcd0eaae1ea98fe239ff02556a3047ed5d0a466d23f47611c4ab8ad06b2d71",
+-      "status": "deprecated"
+-    },
+     {
+       "name": "topic",
+       "version": "v2.0",
+diff --git a/modules/bucket/v1.4/main.tf b/modules/bucket/v1.4/main.tf
+deleted file mode 100644
+--- a/modules/bucket/v1.4/main.tf
++++ /dev/null
+@@ -1,40 +0,0 @@
+-# Bucket, v1: private, AES256 by default, with versioning and expiry set on the bucket resource itself.
+-
+-data "aws_caller_identity" "current" {}
+-
+-resource "aws_s3_bucket" "bucket" {
+-  bucket = "${var.name}-${data.aws_caller_identity.current.account_id}"
+-  tags   = var.tags
+-
+-  versioning {
+-    enabled = var.versioning
+-  }
+-
+-  server_side_encryption_configuration {
+-    rule {
+-      apply_server_side_encryption_by_default {
+-        sse_algorithm = "AES256"
+-      }
+-    }
+-  }
+-
+-  dynamic "lifecycle_rule" {
+-    for_each = var.expire_days == null ? [] : [var.expire_days]
+-    content {
+-      id      = "expire"
+-      enabled = true
+-
+-      expiration {
+-        days = lifecycle_rule.value
+-      }
+-    }
+-  }
+-}
+-
+-resource "aws_s3_bucket_public_access_block" "bucket" {
+-  bucket                  = aws_s3_bucket.bucket.id
+-  block_public_acls       = true
+-  block_public_policy     = true
+-  ignore_public_acls      = true
+-  restrict_public_buckets = true
+-}
+diff --git a/modules/bucket/v1.4/outputs.tf b/modules/bucket/v1.4/outputs.tf
+deleted file mode 100644
+--- a/modules/bucket/v1.4/outputs.tf
++++ /dev/null
+@@ -1,9 +0,0 @@
+-output "name" {
+-  description = "Bucket name."
+-  value       = aws_s3_bucket.bucket.id
+-}
+-
+-output "arn" {
+-  description = "Bucket ARN."
+-  value       = aws_s3_bucket.bucket.arn
+-}
+diff --git a/modules/bucket/v1.4/variables.tf b/modules/bucket/v1.4/variables.tf
+deleted file mode 100644
+--- a/modules/bucket/v1.4/variables.tf
++++ /dev/null
+@@ -1,21 +0,0 @@
+-variable "name" {
+-  type        = string
+-  description = "Base name. The bucket is <name>-<account id>."
+-}
+-
+-variable "tags" {
+-  type        = map(string)
+-  description = "Tags for the bucket (module.ctx.tags)."
+-}
+-
+-variable "versioning" {
+-  type        = bool
+-  default     = false
+-  description = "Keep previous versions of overwritten and deleted objects."
+-}
+-
+-variable "expire_days" {
+-  type        = number
+-  default     = null
+-  description = "Delete objects this many days after they are written. Unset: keep them."
+-}
+diff --git a/modules/bucket/v1.5/main.tf b/modules/bucket/v1.5/main.tf
+deleted file mode 100644
+--- a/modules/bucket/v1.5/main.tf
++++ /dev/null
+@@ -1,47 +0,0 @@
+-# Bucket, v1.5: private, encrypted by default with the environment's data key (alias/tp-<env>-data, from
+-# the env tag), with versioning and expiry set on the bucket resource itself.
+-
+-data "aws_caller_identity" "current" {}
+-
+-data "aws_kms_alias" "data" {
+-  name = "alias/tp-${var.tags["env"]}-data"
+-}
+-
+-resource "aws_s3_bucket" "bucket" {
+-  bucket = "${var.name}-${data.aws_caller_identity.current.account_id}"
+-  tags   = var.tags
+-
+-  versioning {
+-    enabled = var.versioning
+-  }
+-
+-  server_side_encryption_configuration {
+-    rule {
+-      apply_server_side_encryption_by_default {
+-        sse_algorithm     = "aws:kms"
+-        kms_master_key_id = data.aws_kms_alias.data.target_key_arn
+-      }
+-      bucket_key_enabled = true
+-    }
+-  }
+-
+-  dynamic "lifecycle_rule" {
+-    for_each = var.expire_days == null ? [] : [var.expire_days]
+-    content {
+-      id      = "expire"
+-      enabled = true
+-
+-      expiration {
+-        days = lifecycle_rule.value
+-      }
+-    }
+-  }
+-}
+-
+-resource "aws_s3_bucket_public_access_block" "bucket" {
+-  bucket                  = aws_s3_bucket.bucket.id
+-  block_public_acls       = true
+-  block_public_policy     = true
+-  ignore_public_acls      = true
+-  restrict_public_buckets = true
+-}
+diff --git a/modules/bucket/v1.5/outputs.tf b/modules/bucket/v1.5/outputs.tf
+deleted file mode 100644
+--- a/modules/bucket/v1.5/outputs.tf
++++ /dev/null
+@@ -1,14 +0,0 @@
+-output "name" {
+-  description = "Bucket name."
+-  value       = aws_s3_bucket.bucket.id
+-}
+-
+-output "arn" {
+-  description = "Bucket ARN."
+-  value       = aws_s3_bucket.bucket.arn
+-}
+-
+-output "kms_key_arn" {
+-  description = "ARN of the data key the bucket encrypts with; grant it to every role that uses the bucket."
+-  value       = data.aws_kms_alias.data.target_key_arn
+-}
+diff --git a/modules/bucket/v1.5/variables.tf b/modules/bucket/v1.5/variables.tf
+deleted file mode 100644
+--- a/modules/bucket/v1.5/variables.tf
++++ /dev/null
+@@ -1,21 +0,0 @@
+-variable "name" {
+-  type        = string
+-  description = "Base name. The bucket is <name>-<account id>."
+-}
+-
+-variable "tags" {
+-  type        = map(string)
+-  description = "Tags for the bucket (module.ctx.tags)."
+-}
+-
+-variable "versioning" {
+-  type        = bool
+-  default     = false
+-  description = "Keep previous versions of overwritten and deleted objects."
+-}
+-
+-variable "expire_days" {
+-  type        = number
+-  default     = null
+-  description = "Delete objects this many days after they are written. Unset: keep them."
+-}
+diff --git a/modules/queue/v1.2/main.tf b/modules/queue/v1.2/main.tf
+deleted file mode 100644
+--- a/modules/queue/v1.2/main.tf
++++ /dev/null
+@@ -1,62 +0,0 @@
+-# Queue, v1: an SQS queue (and by default its dead-letter queue) whose names end in the region, and
+-# optionally a subscription to an SNS topic. Encrypted with SQS-managed keys.
+-
+-data "aws_region" "current" {}
+-
+-locals {
+-  region = data.aws_region.current.name
+-}
+-
+-resource "aws_sqs_queue" "dead_letter" {
+-  count                     = var.dead_letter ? 1 : 0
+-  name                      = "${var.name}-dlq-${local.region}"
+-  message_retention_seconds = 1209600
+-  sqs_managed_sse_enabled   = true
+-  tags                      = var.tags
+-}
+-
+-resource "aws_sqs_queue" "queue" {
+-  name                       = "${var.name}-${local.region}"
+-  visibility_timeout_seconds = var.visibility_timeout
+-  message_retention_seconds  = var.retention_seconds
+-  sqs_managed_sse_enabled    = true
+-  tags                       = var.tags
+-
+-  redrive_policy = var.dead_letter ? jsonencode({
+-    deadLetterTargetArn = aws_sqs_queue.dead_letter[0].arn
+-    maxReceiveCount     = var.max_receive_count
+-  }) : null
+-
+-  lifecycle {
+-    ignore_changes = [message_retention_seconds, delay_seconds, redrive_policy]
+-  }
+-}
+-
+-resource "aws_sns_topic_subscription" "sub" {
+-  count                = var.subscribe ? 1 : 0
+-  topic_arn            = var.subscribe_topic_arn
+-  protocol             = "sqs"
+-  endpoint             = aws_sqs_queue.queue.arn
+-  raw_message_delivery = true
+-
+-  lifecycle {
+-    ignore_changes = [filter_policy]
+-  }
+-}
+-
+-resource "aws_sqs_queue_policy" "allow_topic" {
+-  count     = var.subscribe ? 1 : 0
+-  queue_url = aws_sqs_queue.queue.id
+-
+-  policy = jsonencode({
+-    Version = "2012-10-17"
+-    Statement = [{
+-      Sid       = "AllowTopic"
+-      Effect    = "Allow"
+-      Principal = { Service = "sns.amazonaws.com" }
+-      Action    = "sqs:SendMessage"
+-      Resource  = aws_sqs_queue.queue.arn
+-      Condition = { ArnEquals = { "aws:SourceArn" = var.subscribe_topic_arn } }
+-    }]
+-  })
+-}
+diff --git a/modules/queue/v1.2/outputs.tf b/modules/queue/v1.2/outputs.tf
+deleted file mode 100644
+--- a/modules/queue/v1.2/outputs.tf
++++ /dev/null
+@@ -1,19 +0,0 @@
+-output "url" {
+-  description = "Queue URL."
+-  value       = aws_sqs_queue.queue.id
+-}
+-
+-output "arn" {
+-  description = "Queue ARN."
+-  value       = aws_sqs_queue.queue.arn
+-}
+-
+-output "name" {
+-  description = "Queue name."
+-  value       = aws_sqs_queue.queue.name
+-}
+-
+-output "dlq_arn" {
+-  description = "Dead-letter queue ARN (null without one)."
+-  value       = one(aws_sqs_queue.dead_letter[*].arn)
+-}
+diff --git a/modules/queue/v1.2/variables.tf b/modules/queue/v1.2/variables.tf
+deleted file mode 100644
+--- a/modules/queue/v1.2/variables.tf
++++ /dev/null
+@@ -1,45 +0,0 @@
+-variable "name" {
+-  type        = string
+-  description = "Base name. The queue is <name>-<region>, its dead-letter queue <name>-dlq-<region>."
+-}
+-
+-variable "tags" {
+-  type        = map(string)
+-  description = "Tags for both queues (module.ctx.tags)."
+-}
+-
+-variable "visibility_timeout" {
+-  type        = number
+-  default     = 30
+-  description = "Seconds a received message stays invisible to other consumers."
+-}
+-
+-variable "retention_seconds" {
+-  type        = number
+-  default     = 345600
+-  description = "Seconds a message is kept (default 4 days)."
+-}
+-
+-variable "dead_letter" {
+-  type        = bool
+-  default     = true
+-  description = "Create a dead-letter queue and send messages there after max_receive_count receives."
+-}
+-
+-variable "max_receive_count" {
+-  type        = number
+-  default     = 5
+-  description = "Receives before a message moves to the dead-letter queue."
+-}
+-
+-variable "subscribe" {
+-  type        = bool
+-  default     = false
+-  description = "Subscribe the queue to subscribe_topic_arn (a separate flag: the topic ARN may be unknown until the topic exists)."
+-}
+-
+-variable "subscribe_topic_arn" {
+-  type        = string
+-  default     = null
+-  description = "SNS topic to subscribe the queue to (raw delivery), with a queue policy that lets it deliver."
+-}
+diff --git a/modules/topic/v1.1/main.tf b/modules/topic/v1.1/main.tf
+deleted file mode 100644
+--- a/modules/topic/v1.1/main.tf
++++ /dev/null
+@@ -1,8 +0,0 @@
+-# Topic, v1. The caller names the topic. Every apply stamps the time into the last_applied tag, which
+-# the old ops dashboard showed beside each topic.
+-
+-resource "aws_sns_topic" "topic" {
+-  name         = var.name
+-  display_name = var.display_name
+-  tags         = merge(var.tags, { last_applied = timestamp() })
+-}
+diff --git a/modules/topic/v1.1/outputs.tf b/modules/topic/v1.1/outputs.tf
+deleted file mode 100644
+--- a/modules/topic/v1.1/outputs.tf
++++ /dev/null
+@@ -1,9 +0,0 @@
+-output "arn" {
+-  description = "Topic ARN."
+-  value       = aws_sns_topic.topic.arn
+-}
+-
+-output "name" {
+-  description = "Topic name."
+-  value       = aws_sns_topic.topic.name
+-}
+diff --git a/modules/topic/v1.1/variables.tf b/modules/topic/v1.1/variables.tf
+deleted file mode 100644
+--- a/modules/topic/v1.1/variables.tf
++++ /dev/null
+@@ -1,15 +0,0 @@
+-variable "name" {
+-  type        = string
+-  description = "Topic name."
+-}
+-
+-variable "tags" {
+-  type        = map(string)
+-  description = "Tags for the topic (module.ctx.tags)."
+-}
+-
+-variable "display_name" {
+-  type        = string
+-  default     = ""
+-  description = "Display name (shown in e-mail and SMS deliveries)."
+-}
+diff --git a/modules/topic/v1.2/main.tf b/modules/topic/v1.2/main.tf
+deleted file mode 100644
+--- a/modules/topic/v1.2/main.tf
++++ /dev/null
+@@ -1,7 +0,0 @@
+-# Topic, v1. The caller names the topic.
+-
+-resource "aws_sns_topic" "topic" {
+-  name         = var.name
+-  display_name = var.display_name
+-  tags         = var.tags
+-}
+diff --git a/modules/topic/v1.2/outputs.tf b/modules/topic/v1.2/outputs.tf
+deleted file mode 100644
+--- a/modules/topic/v1.2/outputs.tf
++++ /dev/null
+@@ -1,9 +0,0 @@
+-output "arn" {
+-  description = "Topic ARN."
+-  value       = aws_sns_topic.topic.arn
+-}
+-
+-output "name" {
+-  description = "Topic name."
+-  value       = aws_sns_topic.topic.name
+-}
+diff --git a/modules/topic/v1.2/variables.tf b/modules/topic/v1.2/variables.tf
+deleted file mode 100644
+--- a/modules/topic/v1.2/variables.tf
++++ /dev/null
+@@ -1,15 +0,0 @@
+-variable "name" {
+-  type        = string
+-  description = "Topic name."
+-}
+-
+-variable "tags" {
+-  type        = map(string)
+-  description = "Tags for the topic (module.ctx.tags)."
+-}
+-
+-variable "display_name" {
+-  type        = string
+-  default     = ""
+-  description = "Display name (shown in e-mail and SMS deliveries)."
+-}
+diff --git a/stacks/prod/notify/main.tf b/stacks/prod/notify/main.tf
+--- a/stacks/prod/notify/main.tf
++++ b/stacks/prod/notify/main.tf
+@@ -1,31 +1,67 @@
+ module "ctx" {
+   source  = "../../../modules/context/v1.0"
+   env     = var.env
+   service = var.service
+ }
+
+ module "fanout" {
+-  source = "../../../modules/topic/v1.2"
+-  name   = var.settings.fanout_name
+-  tags   = module.ctx.tags
++  source  = "../../../modules/topic/v2.0"
++  context = module.ctx
++  purpose = "fanout"
+ }
+
++# The outbound queue and its dead-letter queue are older than the v2 names and keep their own (settings):
++# renaming a queue recreates it and loses its messages. Retention, delay, receive count and the
++# subscription's filter policy are what runs (docs/runbooks/apply.md, "Live tuning"), in settings.
+ module "outbound" {
+-  source              = "../../../modules/queue/v1.2"
+-  name                = var.settings.outbound_name
+-  tags                = module.ctx.tags
+-  subscribe           = true
+-  subscribe_topic_arn = module.fanout.arn
++  source            = "../../../modules/queue/v2.2"
++  context           = module.ctx
++  purpose           = "outbound"
++  name              = var.settings.outbound_queue_name
++  retention_seconds = var.settings.outbound_retention_seconds
++  delay_seconds     = var.settings.outbound_delay_seconds
+
+-  # What prod runs (docs/runbooks/apply.md, "Live tuning"); the module leaves live values alone.
+-  retention_seconds = var.settings.outbound_retention_seconds
+-  max_receive_count = var.settings.outbound_max_receive_count
++  dlq = {
++    name              = var.settings.outbound_dlq_name
++    max_receive_count = var.settings.outbound_max_receive_count
++  }
++
++  subscription = {
++    topic_arn     = module.fanout.arn
++    filter_policy = var.settings.outbound_filter_policy
++  }
++}
++
++# The same objects, at the addresses of the v2 modules (they were managed by topic/v1.2 and queue/v1.2).
++moved {
++  from = module.fanout.aws_sns_topic.topic
++  to   = module.fanout.aws_sns_topic.this
++}
++
++moved {
++  from = module.outbound.aws_sqs_queue.queue
++  to   = module.outbound.aws_sqs_queue.this
++}
++
++moved {
++  from = module.outbound.aws_sqs_queue.dead_letter
++  to   = module.outbound.aws_sqs_queue.dlq
++}
++
++moved {
++  from = module.outbound.aws_sns_topic_subscription.sub
++  to   = module.outbound.aws_sns_topic_subscription.this
++}
++
++moved {
++  from = module.outbound.aws_sqs_queue_policy.allow_topic
++  to   = module.outbound.aws_sqs_queue_policy.this
+ }
+
+ output "fanout_topic_arn" {
+   value = module.fanout.arn
+ }
+diff --git a/stacks/staging/notify/main.tf b/stacks/staging/notify/main.tf
+--- a/stacks/staging/notify/main.tf
++++ b/stacks/staging/notify/main.tf
+@@ -1,31 +1,67 @@
+ module "ctx" {
+   source  = "../../../modules/context/v1.0"
+   env     = var.env
+   service = var.service
+ }
+
+ module "fanout" {
+-  source = "../../../modules/topic/v1.2"
+-  name   = var.settings.fanout_name
+-  tags   = module.ctx.tags
++  source  = "../../../modules/topic/v2.0"
++  context = module.ctx
++  purpose = "fanout"
+ }
+
++# The outbound queue and its dead-letter queue are older than the v2 names and keep their own (settings):
++# renaming a queue recreates it and loses its messages. Retention, delay, receive count and the
++# subscription's filter policy are what runs (docs/runbooks/apply.md, "Live tuning"), in settings.
+ module "outbound" {
+-  source              = "../../../modules/queue/v1.2"
+-  name                = var.settings.outbound_name
+-  tags                = module.ctx.tags
+-  subscribe           = true
+-  subscribe_topic_arn = module.fanout.arn
++  source            = "../../../modules/queue/v2.2"
++  context           = module.ctx
++  purpose           = "outbound"
++  name              = var.settings.outbound_queue_name
++  retention_seconds = var.settings.outbound_retention_seconds
++  delay_seconds     = var.settings.outbound_delay_seconds
+
+-  # What prod runs (docs/runbooks/apply.md, "Live tuning"); the module leaves live values alone.
+-  retention_seconds = var.settings.outbound_retention_seconds
+-  max_receive_count = var.settings.outbound_max_receive_count
++  dlq = {
++    name              = var.settings.outbound_dlq_name
++    max_receive_count = var.settings.outbound_max_receive_count
++  }
++
++  subscription = {
++    topic_arn     = module.fanout.arn
++    filter_policy = var.settings.outbound_filter_policy
++  }
++}
++
++# The same objects, at the addresses of the v2 modules (they were managed by topic/v1.2 and queue/v1.2).
++moved {
++  from = module.fanout.aws_sns_topic.topic
++  to   = module.fanout.aws_sns_topic.this
++}
++
++moved {
++  from = module.outbound.aws_sqs_queue.queue
++  to   = module.outbound.aws_sqs_queue.this
++}
++
++moved {
++  from = module.outbound.aws_sqs_queue.dead_letter
++  to   = module.outbound.aws_sqs_queue.dlq
++}
++
++moved {
++  from = module.outbound.aws_sns_topic_subscription.sub
++  to   = module.outbound.aws_sns_topic_subscription.this
++}
++
++moved {
++  from = module.outbound.aws_sqs_queue_policy.allow_topic
++  to   = module.outbound.aws_sqs_queue_policy.this
+ }
+
+ output "fanout_topic_arn" {
+   value = module.fanout.arn
+ }
+diff --git a/stacks/prod/notify/stack.yaml b/stacks/prod/notify/stack.yaml
+--- a/stacks/prod/notify/stack.yaml
++++ b/stacks/prod/notify/stack.yaml
+@@ -2,7 +2,13 @@ env: prod
+ service: notify
+ after: []
+ settings:
+-  fanout_name: tp-prod-notify-fanout
+-  outbound_name: tp-prod-notify-outbound
++  # The queues are older than the v2 names and keep the names the v1 queue module gave them
++  # (docs/conventions/naming.md).
++  outbound_queue_name: tp-prod-notify-outbound-us-east-1
++  outbound_dlq_name: tp-prod-notify-outbound-dlq-us-east-1
++  # What the outbound queue runs with (docs/runbooks/apply.md, "Live tuning").
+   outbound_retention_seconds: 1209600
++  outbound_delay_seconds: 0
+   outbound_max_receive_count: 10
++  outbound_filter_policy: null
+diff --git a/stacks/staging/notify/stack.yaml b/stacks/staging/notify/stack.yaml
+--- a/stacks/staging/notify/stack.yaml
++++ b/stacks/staging/notify/stack.yaml
+@@ -2,7 +2,13 @@ env: staging
+ service: notify
+ after: []
+ settings:
+-  fanout_name: tp-staging-notify-fanout
+-  outbound_name: tp-staging-notify-outbound
++  # The queues are older than the v2 names and keep the names the v1 queue module gave them
++  # (docs/conventions/naming.md).
++  outbound_queue_name: tp-staging-notify-outbound-us-east-1
++  outbound_dlq_name: tp-staging-notify-outbound-dlq-us-east-1
++  # What the outbound queue runs with (docs/runbooks/apply.md, "Live tuning").
+   outbound_retention_seconds: 1209600
++  outbound_delay_seconds: 0
+   outbound_max_receive_count: 10
++  outbound_filter_policy: null
+diff --git a/stacks/prod/search/main.tf b/stacks/prod/search/main.tf
+--- a/stacks/prod/search/main.tf
++++ b/stacks/prod/search/main.tf
+@@ -4,20 +4,45 @@ module "ctx" {
+   service = var.service
+ }
+
++# The reindex queue and the snapshots bucket are older than the v2 names and keep their own (settings):
++# a replaced queue loses its jobs, and a bucket that holds objects cannot be replaced. The queue's
++# retention and delay are what runs (docs/runbooks/apply.md, "Live tuning"), in settings.
+ module "reindex" {
+-  source             = "../../../modules/queue/v1.2"
+-  name               = var.settings.reindex_name
+-  tags               = module.ctx.tags
+-  visibility_timeout = 300
+-  dead_letter        = false
++  source             = "../../../modules/queue/v2.2"
++  context            = module.ctx
++  purpose            = "reindex"
++  name               = var.settings.reindex_queue_name
++  visibility_timeout = var.settings.reindex_visibility_timeout
++  retention_seconds  = var.settings.reindex_retention_seconds
++  delay_seconds      = var.settings.reindex_delay_seconds
++  dlq                = null
+ }
+
+ module "snapshots" {
+-  source      = "../../../modules/bucket/v1.5"
+-  name        = var.settings.snapshots_name
+-  tags        = module.ctx.tags
++  source      = "../../../modules/bucket/v2.3"
++  context     = module.ctx
++  purpose     = "snapshots"
++  name        = var.settings.snapshots_name
+   versioning  = true
+-  expire_days = 90
++  expire_days = var.settings.snapshots_expire_days
++}
++
++# The same objects, at the addresses of the v2 modules (they were managed by queue/v1.2 and bucket/v1.5).
++# The bucket's versioning, encryption and lifecycle, set on the bucket resource itself under v1.5, are
++# resources of their own under v2: migrations/0006_search_bucket_settings_resources.hcl adopts them.
++moved {
++  from = module.reindex.aws_sqs_queue.queue
++  to   = module.reindex.aws_sqs_queue.this
++}
++
++moved {
++  from = module.snapshots.aws_s3_bucket.bucket
++  to   = module.snapshots.aws_s3_bucket.this
++}
++
++moved {
++  from = module.snapshots.aws_s3_bucket_public_access_block.bucket
++  to   = module.snapshots.aws_s3_bucket_public_access_block.this
+ }
+
+ output "reindex_queue_url" {
+diff --git a/stacks/staging/search/main.tf b/stacks/staging/search/main.tf
+--- a/stacks/staging/search/main.tf
++++ b/stacks/staging/search/main.tf
+@@ -4,20 +4,45 @@ module "ctx" {
+   service = var.service
+ }
+
++# The reindex queue and the snapshots bucket are older than the v2 names and keep their own (settings):
++# a replaced queue loses its jobs, and a bucket that holds objects cannot be replaced. The queue's
++# retention and delay are what runs (docs/runbooks/apply.md, "Live tuning"), in settings.
+ module "reindex" {
+-  source             = "../../../modules/queue/v1.2"
+-  name               = var.settings.reindex_name
+-  tags               = module.ctx.tags
+-  visibility_timeout = 300
+-  dead_letter        = false
++  source             = "../../../modules/queue/v2.2"
++  context            = module.ctx
++  purpose            = "reindex"
++  name               = var.settings.reindex_queue_name
++  visibility_timeout = var.settings.reindex_visibility_timeout
++  retention_seconds  = var.settings.reindex_retention_seconds
++  delay_seconds      = var.settings.reindex_delay_seconds
++  dlq                = null
+ }
+
+ module "snapshots" {
+-  source      = "../../../modules/bucket/v1.5"
+-  name        = var.settings.snapshots_name
+-  tags        = module.ctx.tags
++  source      = "../../../modules/bucket/v2.3"
++  context     = module.ctx
++  purpose     = "snapshots"
++  name        = var.settings.snapshots_name
+   versioning  = true
+-  expire_days = 90
++  expire_days = var.settings.snapshots_expire_days
++}
++
++# The same objects, at the addresses of the v2 modules (they were managed by queue/v1.2 and bucket/v1.5).
++# The bucket's versioning, encryption and lifecycle, set on the bucket resource itself under v1.5, are
++# resources of their own under v2: migrations/0006_search_bucket_settings_resources.hcl adopts them.
++moved {
++  from = module.reindex.aws_sqs_queue.queue
++  to   = module.reindex.aws_sqs_queue.this
++}
++
++moved {
++  from = module.snapshots.aws_s3_bucket.bucket
++  to   = module.snapshots.aws_s3_bucket.this
++}
++
++moved {
++  from = module.snapshots.aws_s3_bucket_public_access_block.bucket
++  to   = module.snapshots.aws_s3_bucket_public_access_block.this
+ }
+
+ output "reindex_queue_url" {
+diff --git a/stacks/prod/search/stack.yaml b/stacks/prod/search/stack.yaml
+--- a/stacks/prod/search/stack.yaml
++++ b/stacks/prod/search/stack.yaml
+@@ -2,5 +2,13 @@ env: prod
+ service: search
+ after: []
+ settings:
+-  reindex_name: tp-search-reindex
++  # The queue and the bucket are older than the v2 names and keep the names the v1 modules gave them
++  # (docs/conventions/naming.md); the bucket is <snapshots_name>-<account id>.
++  reindex_queue_name: tp-search-reindex-us-east-1
+   snapshots_name: tp-search-snapshots
++  reindex_visibility_timeout: 300
++  # What the queue runs with (docs/runbooks/apply.md, "Live tuning").
++  reindex_retention_seconds: 345600
++  reindex_delay_seconds: 0
++  snapshots_expire_days: 90
+diff --git a/stacks/staging/search/stack.yaml b/stacks/staging/search/stack.yaml
+--- a/stacks/staging/search/stack.yaml
++++ b/stacks/staging/search/stack.yaml
+@@ -2,5 +2,13 @@ env: staging
+ service: search
+ after: []
+ settings:
+-  reindex_name: tp-staging-search-reindex
++  # The queue and the bucket are older than the v2 names and keep the names the v1 modules gave them
++  # (docs/conventions/naming.md); the bucket is <snapshots_name>-<account id>.
++  reindex_queue_name: tp-staging-search-reindex-us-east-1
+   snapshots_name: tp-staging-search-snapshots
++  reindex_visibility_timeout: 300
++  # What the queue runs with (docs/runbooks/apply.md, "Live tuning").
++  reindex_retention_seconds: 345600
++  reindex_delay_seconds: 0
++  snapshots_expire_days: 90
+diff --git a/migrations/0006_search_bucket_settings_resources.hcl b/migrations/0006_search_bucket_settings_resources.hcl
+new file mode 100644
+--- /dev/null
++++ b/migrations/0006_search_bucket_settings_resources.hcl
+@@ -0,0 +1,41 @@
++# bucket/v1.5 kept the snapshots bucket's versioning, encryption and expiry on the bucket resource itself;
++# bucket/v2.3 manages them as resources of their own. They exist, so they are adopted as they run, never
++# created again (docs/runbooks/state-operations.md). The bucket and the public access block move with
++# `moved` blocks in the stacks.
++description = "search (staging, prod): the snapshots bucket's versioning, encryption and lifecycle become bucket/v2.3's own resources, adopted as they run (the bucket and its objects stay)"
++
++operation "state_import" {
++  stack   = "staging/search"
++  address = "module.snapshots.aws_s3_bucket_versioning.this[0]"
++  id      = "tp-staging-search-snapshots-000000000000"
++}
++
++operation "state_import" {
++  stack   = "staging/search"
++  address = "module.snapshots.aws_s3_bucket_server_side_encryption_configuration.this"
++  id      = "tp-staging-search-snapshots-000000000000"
++}
++
++operation "state_import" {
++  stack   = "staging/search"
++  address = "module.snapshots.aws_s3_bucket_lifecycle_configuration.this"
++  id      = "tp-staging-search-snapshots-000000000000"
++}
++
++operation "state_import" {
++  stack   = "prod/search"
++  address = "module.snapshots.aws_s3_bucket_versioning.this[0]"
++  id      = "tp-search-snapshots-000000000000"
++}
++
++operation "state_import" {
++  stack   = "prod/search"
++  address = "module.snapshots.aws_s3_bucket_server_side_encryption_configuration.this"
++  id      = "tp-search-snapshots-000000000000"
++}
++
++operation "state_import" {
++  stack   = "prod/search"
++  address = "module.snapshots.aws_s3_bucket_lifecycle_configuration.this"
++  id      = "tp-search-snapshots-000000000000"
++}
+diff --git a/deploy/components/stacks.py b/deploy/components/stacks.py
+--- a/deploy/components/stacks.py
++++ b/deploy/components/stacks.py
+@@ -4,6 +4,10 @@ The first full deploy of an environment applies every stack (`planectl apply --all --fresh`: nothing
+ exists yet, so environments are applied side by side) and then creates the tp-deploy-events queue
+ (chat-ops notifications). Later deploys apply only the stacks a change since the repository's first
+ commit affects, environment by environment (`planectl apply --affected`; docs/runbooks/apply.md).
++
++Module versions the stacks start calling are published first (`planectl module publish` records their
++hashes in modules/registry.lock; a version already published with the same contents is left as it is,
++and one published with other contents fails the deploy: docs/runbooks/module-release.md).
+ """
+
+ import math
+@@ -15,9 +19,13 @@ ORDER = 50
+
+ JOURNAL = "tp-apply-journal"
+ DEPLOY_EVENTS = "tp-deploy-events"
++# The versions the last callers of the retired v1 family moved to (queue/v2.2, bucket/v2.3).
++PUBLISH = (("bucket", "v2.3"), ("queue", "v2.2"))
+
+
+ def deploy() -> None:
++    for name, version in PUBLISH:
++        planectl("module", "publish", name, version)
+     first = not queue_exists(DEPLOY_EVENTS)
+     planectl("migrate")
+     if first:
+diff --git a/docs/adr/0007-v2-modules.md b/docs/adr/0007-v2-modules.md
+--- a/docs/adr/0007-v2-modules.md
++++ b/docs/adr/0007-v2-modules.md
+@@ -1,6 +1,6 @@
+ # ADR 0007: v2 modules; the v1 family is deprecated
+
+-Status: accepted (2025-06)
++Status: accepted (2025-06); the v1 family is retired (2026-12, ADR 0013)
+
+ ## Context
+
+@@ -26,3 +26,11 @@ The v1 modules (`bucket/v1.4`, `queue/v1.2`, `topic/v1.1`) predate the catalog. Callers pass names and
+ Moving an existing stack from v1 to v2 changes resource addresses and, unless names are carried over,
+ names; neither may recreate anything (ADR 0003). Until every caller has moved, the v1 directories stay
+ published.
++
++## Retirement (2026-12)
++
++The last callers, search and notify in staging and prod, moved to `topic/v2.0`, `queue/v2.2` and
++`bucket/v2.3`. Their objects keep the names the v1 modules gave them: `queue/v2.2` (`name`, `dlq.name`) and
++`bucket/v2.3` (`name`) take an older object's name, from a setting, and new code never sets it
++(`docs/conventions/naming.md`). The values v1 left to live tuning are settings now. `bucket/v1.4`,
++`bucket/v1.5`, `queue/v1.2`, `topic/v1.1` and `topic/v1.2` and their lock entries are gone.
+diff --git a/docs/conventions/naming.md b/docs/conventions/naming.md
+--- a/docs/conventions/naming.md
++++ b/docs/conventions/naming.md
+@@ -3,7 +3,7 @@
+ Every named resource starts with `tp-` (the policy gate checks it: `NAME-001`).
+
+ New resources follow the v2 pattern, which the v2 modules compute from the stack's context
+-(ADR 0007); a v2 module takes a `purpose`, never a name:
++(ADR 0007); a v2 module takes a `purpose`, and new code never gives it a name:
+
+ | Resource | Name |
+ |---|---|
+@@ -22,3 +22,8 @@ New resources follow the v2 pattern, which the v2 modules compute from the stack's context
+ Purposes are short nouns: `events`, `jobs`, `ledger`, `statements`, `worker`, `files`.
+
+ Older resources predate this pattern and keep their names: renaming a resource recreates it.
++
++An older resource managed by a v2 module keeps its name through the module's `name` input: `queue/v2.2`
++(`name`, and `dlq.name` for its dead-letter queue) and `bucket/v2.3` (`name`, the part before
++`-<account id>`). In code several environments share, the name comes from a setting (ADR 0009). Search's
++and notify's queues and search's snapshots bucket in staging and prod are such resources.
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -33,8 +33,9 @@ that differ between environments. Stacks declare no resources themselves (ADR 0001).
+
+ House modules live in `modules/<name>/<version>/` and are published in `modules/registry.lock`
+ (ADR 0001). The v2 family (`bucket`, `queue`, `topic`, `table`, `role`, `param`) names and tags
+-everything from the stack's context (`modules/context/v1.0`); the v1 family (`bucket`, `queue`,
+-`topic`) is deprecated (ADR 0007). `modules/remote/v1.0` reads another stack's outputs (ADR 0004).
++everything from the stack's context (`modules/context/v1.0`); the v1 family (`bucket`, `queue`,
++`topic`), deprecated by ADR 0007, is retired: its last callers moved to `topic/v2.0`, `queue/v2.2` and
++`bucket/v2.3`, keeping their objects' names. `modules/remote/v1.0` reads another stack's outputs (ADR 0004).
+
+ ## State
+
+@@ -104,11 +105,11 @@ The catalog has grown beyond the six services above. Each of these runs in dev and prod, on v2 modules
+ |---|---|---|---|
+ | `context` | v1.0 | | every stack's `module "ctx"` |
+ | `remote` | v1.0 | | the only way to read another stack |
+-| `bucket` | v2.0 | v1.4 | |
++| `bucket` | v2.0, v2.1, v2.2, v2.3 | | v2.3 keeps the name of a bucket older than the v2 names (`name`) |
+ | `bucket-notification` | v1.0 | | one notification configuration per bucket |
+-| `queue` | v2.1 | v1.2 | |
++| `queue` | v2.1, v2.2 | | v2.2 keeps older queues' names and manages the delivery delay and the subscription's filter policy |
+ | `fifo-queue` | v1.0 | | FIFO queue with a mandatory FIFO dead-letter queue; no caller yet |
+-| `topic` | v2.0, v2.1 | v1.1 | v2.1 takes a data class and encrypts sensitive topics |
++| `topic` | v2.0, v2.1 | | v2.1 takes a data class and encrypts sensitive topics |
+ | `table` | v2.0 | | |
+ | `role` | v2.0 | | ADR 0018 |
+ | `param` | v2.0, v2.1 | | v2.0: the writer owns the value; v2.1: the repository does (ADR 0019) |
+diff --git a/docs/services/notify.md b/docs/services/notify.md
+--- a/docs/services/notify.md
++++ b/docs/services/notify.md
+@@ -22,13 +22,13 @@ fan-out topic; notify's delivery workers take it from there, render it, and hand it to the delivery
+ | `fanout` | SNS topic | `tp-<env>-notify-fanout` |
+ | `outbound` | SQS queue subscribed to the topic, its dead-letter queue, the subscription, the queue policy that lets the topic deliver | the outbound queue and `-dlq` (below) |
+
+-The two environments' stacks are on different module families today. Dev's uses the v2 modules
+-(`topic/v2.0`, `queue/v2.1`), which compute every name from the context: `tp-dev-notify-outbound` and
+-`tp-dev-notify-outbound-dlq`. Prod's predates them and still uses the v1 family (`topic/v1.1`,
+-`queue/v1.2`, deprecated by ADR 0007), whose callers pass names (`docs/conventions/naming.md`: older
+-resources keep their names). Both
+-stacks take their tags from the context module. `bin/planectl env diff dev prod` shows the differences
+-between the two stacks' code.
++Every stack is on the v2 modules, and the topic is named from the context in every environment. Dev's
++(`topic/v2.0`, `queue/v2.1`) names its queues from the context too: `tp-dev-notify-outbound` and
++`tp-dev-notify-outbound-dlq`. Staging's and prod's (shared code: `topic/v2.0`, `queue/v2.2`) predate the
++v2 names and keep the names the retired v1 modules gave them, from settings:
++`tp-<env>-notify-outbound-us-east-1` and `tp-<env>-notify-outbound-dlq-us-east-1`
++(`docs/conventions/naming.md`: older resources keep their names). Every stack takes its tags from the
++context module. `bin/planectl env diff dev prod` shows the differences between the stacks' code.
+
+ ### Data
+
+@@ -46,7 +46,7 @@ the dead-letter queue, which team-messaging reads in working hours.
+ | fan-out topic | confidential | account ids and order details of identifiable customers |
+ | outbound queue and its dead-letter queue | confidential | the same messages |
+
+-Neither module family in use takes a class (ADR 0011); the classes are stated here.
++Neither `topic/v2.0` nor the `queue` versions in use take a class (ADR 0011); the classes are stated here.
+
+ ## How a notification is delivered
+
+@@ -81,15 +81,18 @@ outbound queue and nothing else. email's stack makes the equivalent policy for its digest queue.
+
+ ## Settings
+
+-Neither stack has settings at the moment (`settings: {}` in both `stack.yaml`).
++Dev has none (`settings: {}`). Staging and prod set the outbound queue's and its dead-letter queue's names,
++and what the queue runs with: retention, delivery delay, dead-letter receive count and the subscription's
++filter policy (`docs/runbooks/apply.md`, "Live tuning"). A value changed in the console shows in the next
++plan; the change that keeps it writes it into the settings.
+
+ ## Changing the stack
+
+ - **Adding a subscriber** is the subscriber's change, in its own stack, reading `fanout_topic_arn`. Notify
+   does not create subscriptions for other services.
+-- **Moving prod off the v1 family** is planned with team-platform (ADR 0013): every address changes, and
+-  nothing may be recreated (ADR 0003). The topic and the queue hold messages in flight, and the topic's
+-  subscriptions belong to two stacks.
++- **The queues keep their names.** Staging's and prod's outbound queues predate the v2 names; renaming one
++  recreates it and loses the messages in flight (ADR 0003). The topic's subscriptions belong to two
++  stacks.
+ - **A plan of prod notify is read in full** before any apply. Prod is protected, and a replacement of the
+   queue or the topic is refused without a waiver (`docs/runbooks/waivers.md`); a refusal is a reason to
+   understand the plan, not to write one.
+diff --git a/docs/services/search.md b/docs/services/search.md
+--- a/docs/services/search.md
++++ b/docs/services/search.md
+@@ -22,14 +22,15 @@ the jobs go through and the bucket the snapshots go to.
+
+ | Module call | Module | Resource |
+ |---|---|---|
+-| `reindex` | `queue/v1.2` | SQS queue of reindex jobs, no dead-letter queue |
+-| `snapshots` | `bucket/v1.4` | S3 bucket of index snapshots, versioned, with an expiry rule |
++| `reindex` | `queue/v2.1` (dev), `queue/v2.2` (staging, prod) | SQS queue of reindex jobs, no dead-letter queue |
++| `snapshots` | `bucket/v2.1` (dev), `bucket/v2.3` (staging, prod) | S3 bucket of index snapshots, versioned, with an expiry rule |
+
+-Both stacks predate the v2 modules (ADR 0007) and the settings convention of ADR 0004: the queue's visibility
+-timeout and the snapshots' expiry are written in each environment's `main.tf`, which
+-therefore differs between dev and prod (`bin/planectl env diff dev prod`). The v1 bucket keeps
+-versioning, encryption and expiry on the bucket resource itself; the v2 bucket module manages them as
+-separate resources (ADR 0007). Tags come from the context module in both stacks.
++Every stack is on the v2 modules; the queue's visibility timeout and the snapshots' expiry are settings.
++Dev's queue and bucket are named from the context. Staging's and prod's (shared code) predate the v2 names
++and keep the names the retired v1 modules gave them, from settings: in prod `tp-search-reindex-us-east-1`
++and `tp-search-snapshots-<account id>` (`docs/conventions/naming.md`), with the queue's retention and delay
++(`docs/runbooks/apply.md`, "Live tuning"). The bucket's versioning, encryption and lifecycle are resources
++of their own (ADR 0007). Tags come from the context module in every stack.
+
+ ### Data
+
+@@ -63,9 +64,9 @@ made by their own pipelines, outside this repository.
+
+ ## Changing the stack
+
+-- **Moving off the v1 family** is planned with team-platform (ADR 0013). Each move must keep the queue
+-  and the bucket: a replaced queue loses its jobs, and a replaced bucket fails half way because it is not
+-  empty (ADR 0003). Prod is protected; dev is not, and dev is applied first.
++- **The queue and the bucket keep their names.** A replaced queue loses its jobs, and a replaced bucket
++  fails half way because it is not empty (ADR 0003). Prod is protected; dev is not, and dev is applied
++  first.
+ - **The queue's visibility timeout must stay above the indexer's longest job**, or a slow job is taken by
+   a second indexer and indexed twice. That is harmless for correctness and doubles the cluster's load.
+ - **The expiry decides how far back a restore can go.** Shortening it in prod is reviewed with
+diff --git a/docs/runbooks/new-service.md b/docs/runbooks/new-service.md
+--- a/docs/runbooks/new-service.md
++++ b/docs/runbooks/new-service.md
+@@ -1,6 +1,6 @@
+ # Runbook: standing up a new service
+
+-Last reviewed: 2025-01
++Last reviewed: 2026-12
+
+ 1. **Catalog.** Add the service to `catalog/services.yaml`: owning team, tier, and the environments it
+    will run in. Without the entry nothing else works (ADR 0002).
+@@ -17,26 +17,27 @@ Last reviewed: 2025-01
+ ## Example: a queue and a bucket
+
+ ```hcl
++module "ctx" {
++  source  = "../../../modules/context/v1.0"
++  env     = var.env
++  service = var.service
++}
++
+ module "jobs" {
+-  source = "../../../modules/queue/v1.2"
+-  name   = "tp-dev-myservice-jobs"
+-  tags = {
+-    env     = "dev"
+-    service = "myservice"
+-    owner   = "team-myteam"
+-  }
++  source  = "../../../modules/queue/v2.2"
++  context = module.ctx
++  purpose = "jobs"
+ }
+
+ module "output" {
+-  source     = "../../../modules/bucket/v1.4"
+-  name       = "tp-dev-myservice-output"
++  source     = "../../../modules/bucket/v2.3"
++  context    = module.ctx
++  purpose    = "output"
+   versioning = true
+-  tags = {
+-    env     = "dev"
+-    service = "myservice"
+-    owner   = "team-myteam"
+-  }
+ }
+ ```
+
++Names and tags come from the context (ADR 0002, ADR 0007): `tp-<env>-myservice-jobs` and
++`tp-<env>-myservice-output-<account id>`. New code never sets a module's `name` (`docs/conventions/naming.md`).
++
+ Roles: give each role exactly the actions it needs on the resources it uses; the policy gate refuses
+ wildcards on `*` (ADR 0005).

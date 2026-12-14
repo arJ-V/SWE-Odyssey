@@ -1,0 +1,78 @@
+diff --git a/lib/shift/ledger.rb b/lib/shift/ledger.rb
+index bed104e..b838dcd 100644
+--- a/lib/shift/ledger.rb
++++ b/lib/shift/ledger.rb
+@@ -23,6 +23,8 @@ module Shift
+ 
+     def recorded?(version, step) = !row(version, step).nil?
+ 
++    def done?(version, step) = row(version, step)&.fetch("state") == "done"
++
+     def start(version, step, shift:, phase:, op:)
+       @conn.exec_params(<<~SQL, [version.to_s, step, shift, phase.to_s, op, @runner])
+         INSERT INTO shift_ledger (version, step, shift, phase, op, state, runner, attempts, error, started_at, finished_at)
+diff --git a/lib/shift/lock_policy.rb b/lib/shift/lock_policy.rb
+index f87a7b7..d262c6c 100644
+--- a/lib/shift/lock_policy.rb
++++ b/lib/shift/lock_policy.rb
+@@ -10,9 +10,28 @@ module Shift
+ 
+     module_function
+ 
++    LOCK_TIMEOUT = "2s"
++    ATTEMPTS = 5
++    WAITS = [1, 2, 4, 8].freeze
++
++    # A migration's transaction gets the lock timeout; one that times out is rolled back and tried again.
+     def around_migration(migration, connection)
+-      connection.execute("SET LOCAL statement_timeout = '#{STATEMENT_TIMEOUT}'") if migration.transactional?
+-      yield
++      return yield unless migration.transactional?
++
++      attempt = 1
++      begin
++        connection.transaction(requires_new: true) do
++          connection.execute("SET LOCAL statement_timeout = '#{STATEMENT_TIMEOUT}'")
++          connection.execute("SET LOCAL lock_timeout = '#{LOCK_TIMEOUT}'")
++          yield
++        end
++      rescue ActiveRecord::LockWaitTimeout
++        raise if attempt >= ATTEMPTS
++
++        sleep(WAITS[attempt - 1])
++        attempt += 1
++        retry
++      end
+     end
+ 
+     def around_step(migration, connection)
+diff --git a/lib/shift/safe_migration.rb b/lib/shift/safe_migration.rb
+index cd03b4d..2d1fcf0 100644
+--- a/lib/shift/safe_migration.rb
++++ b/lib/shift/safe_migration.rb
+@@ -53,9 +53,11 @@ module Shift
+ 
+     def exec_migration(conn, direction)
+       @ledger = Ledger.open
+-      @step_number = 0
+-      @step_depth = 0
+-      LockPolicy.around_migration(self, conn) { super }
++      LockPolicy.around_migration(self, conn) do
++        @step_number = 0
++        @step_depth = 0
++        super
++      end
+     ensure
+       @ledger&.close
+       @ledger = nil
+@@ -75,8 +77,8 @@ module Shift
+       @step_number += 1
+       number = @step_number
+       label = [op, target].compact.join(" ")
+-      if @ledger.recorded?(version, number)
+-        say "step #{number} (#{label}) is in the shift ledger already; skipped"
++      if @ledger.done?(version, number) && !transactional?
++        say "step #{number} (#{label}) is done; skipped"
+         return
+       end
+       @ledger.start(version, number, shift: shift_id, phase: shift_phase, op: label)

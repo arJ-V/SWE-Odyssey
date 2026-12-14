@@ -94,8 +94,9 @@ Hold: P2, P3 (with the caveat below), P4, P6, P7, P9. Do not hold, fallback in t
   retry budget is what is exercised), and keys matching `stuck_match` can never be written. A
   separate proxy container was not possible (only the service lists and the builder policy of
   the environment may change). Graders set the drill with the grader-only key, check the
-  drill's own injection counters, and check that `common/faults.py` is unchanged; the gate
-  checks that the factory still attaches the hooks.
+  drill's own injection counters, and check that `common/faults.py` is unchanged (MF-01 also
+  `common/clients.py`: a factory that attaches the hooks and then detaches some passes the gate,
+  known-bad `drill-throttles-detached`); the gate checks that the factory still attaches the hooks.
 - **P5**: SQS accepts `DelaySeconds` above 900. No fallback was given; the limit is enforced in
   the repository (`common/parity.py`, the AWS error raised before sending).
 - **P8**: the functions' library default for DynamoDB is 10 attempts. Design fallback used: the

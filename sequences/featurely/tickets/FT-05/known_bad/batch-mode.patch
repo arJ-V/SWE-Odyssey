@@ -1,0 +1,247 @@
+diff --git a/consumers/risk_rules/rules.yaml b/consumers/risk_rules/rules.yaml
+index 827e046..948b870 100644
+--- a/consumers/risk_rules/rules.yaml
++++ b/consumers/risk_rules/rules.yaml
+@@ -8,7 +8,7 @@ rules:
+   - name: refund_abuse
+     action: review
+     when:
+-      - {ref: customer_refunds_90d@1, op: ">=", value: 5}
++      - {ref: customer_refund_rate_7d@1, op: ">=", value: 0.5}
+   - name: small_basket_refunder
+     action: review
+     when:
+diff --git a/docs/features/catalog.md b/docs/features/catalog.md
+index 53fd286..1df3587 100644
+--- a/docs/features/catalog.md
++++ b/docs/features/catalog.md
+@@ -14,10 +14,17 @@ float64 minor units.
+ | `customer_spend_30d` | 1 | What the customer spent in the 30 days before the cutoff: orders placed in the window that still stand, minus refunds issued in the window. No spend in the window: 0 |
+ | `customer_support_tickets_90d` | 1 | Support tickets opened in the 90 days before the cutoff |
+ 
++## customer_activity (per customer)
++
++| Feature | Versions | Meaning |
++|---|---|---|
++| `customer_orders_7d` | 1 (streaming) | Standing orders the customer placed during the current UTC day so far and the six days before it, as known at the moment. None: 0 |
++
+ ## customer_refunds (per customer)
+ 
+ | Feature | Versions | Meaning |
+ |---|---|---|
++| `customer_refund_rate_7d` | 1 (streaming) | Refunds issued to the customer during the current UTC day so far and the six days before it, divided by the standing orders the customer placed over the same days, as known at the moment. Missing when there is no standing order |
+ | `customer_refunds_90d` | 1 | Refunds issued to the customer in the 90 days before the cutoff, partial or full |
+ 
+ ## zone_demand (per delivery zone)
+diff --git a/docs/runbooks/training-sets.md b/docs/runbooks/training-sets.md
+index 2cf7e61..c53b03b 100644
+--- a/docs/runbooks/training-sets.md
++++ b/docs/runbooks/training-sets.md
+@@ -37,8 +37,9 @@ by hand), so labels from 00:30Z (03:00Z for a 3h lag) to 09:41Z get the runs of
+ 
+ **Label times** are converted to UTC from the offset each is written with.
+ 
+-**Refs** are versions with an offline definition; `zone_orders_today@1`, online only, has none and is
+-refused.
++**Refs** need an offline definition: batch versions, and streaming versions with one (evaluated at
++each label's moment with what had landed before it); `zone_orders_today@1`, online only, has none and
++is refused.
+ 
+ Training sets are built from the offline store, so build them where the nightly jobs run (DuckDB lets
+ one process hold the store at a time). They go to `$FEATURELY_HOME/train/` by convention.
+diff --git a/features/customer_orders_7d/v1.sql b/features/customer_orders_7d/v1.sql
+new file mode 100644
+index 0000000..4e52e41
+--- /dev/null
++++ b/features/customer_orders_7d/v1.sql
+@@ -0,0 +1,15 @@
++-- customer_orders_7d v1: standing orders placed in [$as_of - 7 days, $as_of).
++WITH cancelled AS (
++    SELECT DISTINCT order_id
++    FROM known_orders
++    WHERE type = 'order_cancelled'
++)
++SELECT o.customer_id AS entity_id,
++       CAST(count(*) AS BIGINT) AS value
++FROM known_orders o
++LEFT JOIN cancelled c ON c.order_id = o.order_id
++WHERE o.type = 'order_placed'
++  AND o.event_time >= $as_of - INTERVAL 7 DAY
++  AND o.event_time < $as_of
++  AND c.order_id IS NULL
++GROUP BY o.customer_id
+diff --git a/features/customer_refund_rate_7d/v1.sql b/features/customer_refund_rate_7d/v1.sql
+new file mode 100644
+index 0000000..a43f78e
+--- /dev/null
++++ b/features/customer_refund_rate_7d/v1.sql
+@@ -0,0 +1,26 @@
++-- customer_refund_rate_7d v1: refunds issued in [$as_of - 7 days, $as_of) per standing order placed
++-- in the same days; no row without one.
++WITH cancelled AS (
++    SELECT DISTINCT order_id
++    FROM known_orders
++    WHERE type = 'order_cancelled'
++),
++counted AS (
++    SELECT o.customer_id, 0 AS num, 1 AS den
++    FROM known_orders o
++    LEFT JOIN cancelled c ON c.order_id = o.order_id
++    WHERE o.type = 'order_placed'
++      AND o.event_time >= $as_of - INTERVAL 7 DAY
++      AND o.event_time < $as_of
++      AND c.order_id IS NULL
++    UNION ALL
++    SELECT customer_id, 1 AS num, 0 AS den
++    FROM known_refunds
++    WHERE event_time >= $as_of - INTERVAL 7 DAY
++      AND event_time < $as_of
++)
++SELECT customer_id AS entity_id,
++       CAST(sum(num) AS DOUBLE) / sum(den) AS value
++FROM counted
++GROUP BY customer_id
++HAVING sum(den) > 0
+diff --git a/registry/consumers.yaml b/registry/consumers.yaml
+index e14f9f2..374eac2 100644
+--- a/registry/consumers.yaml
++++ b/registry/consumers.yaml
+@@ -24,6 +24,7 @@ consumers:
+       - customer_refunds_90d@1
+       - customer_avg_basket_30d@1
+       - customer_spend_30d@1
++      - customer_refund_rate_7d@1
+   ops_board:
+     owner: dispatch-ops
+     description: The zone demand board (consumers/ops_board), through the SDK.
+diff --git a/registry/features/customer_orders_7d.yaml b/registry/features/customer_orders_7d.yaml
+new file mode 100644
+index 0000000..b4f3b05
+--- /dev/null
++++ b/registry/features/customer_orders_7d.yaml
+@@ -0,0 +1,16 @@
++entity: customer
++view: customer_activity
++owner: risk
++description: >-
++  Standing orders the customer placed in the seven days before the cutoff
++  (docs/features/catalog.md).
++versions:
++  1:
++    status: published
++    dtype: int
++    mode: batch
++    window: 7d
++    online: true
++    ttl: 48h
++    missing_value_policy: zero
++    sql: features/customer_orders_7d/v1.sql
+diff --git a/registry/features/customer_refund_rate_7d.yaml b/registry/features/customer_refund_rate_7d.yaml
+new file mode 100644
+index 0000000..a041faf
+--- /dev/null
++++ b/registry/features/customer_refund_rate_7d.yaml
+@@ -0,0 +1,16 @@
++entity: customer
++view: customer_refunds
++owner: risk
++description: >-
++  Refunds issued to the customer in the seven days before the cutoff, per
++  standing order placed over the same days; missing when there is none (docs/features/catalog.md).
++versions:
++  1:
++    status: published
++    dtype: float64
++    mode: batch
++    window: 7d
++    online: true
++    ttl: 48h
++    missing_value_policy: "null"
++    sql: features/customer_refund_rate_7d/v1.sql
+diff --git a/registry/key_vectors.yaml b/registry/key_vectors.yaml
+index d6936b2..eddb708 100644
+--- a/registry/key_vectors.yaml
++++ b/registry/key_vectors.yaml
+@@ -8,10 +8,12 @@ online_key:
+ 
+ bucket_key:
+   - {view: zone_demand, entity: z_harbor_01, version: 1, key: "fl:st:zone_demand:z_harbor_01"}
++  - {view: customer_refunds, entity: c_000002, version: 1, key: "fl:st:customer_refunds:c_000002"}
+ 
+ decode_key:
+   - {key: "fl:customer_core:c_000001", kind: values, view: customer_core, entity: c_000001, version: 1}
+   - {key: "fl:st:zone_demand:z_harbor_01", kind: counters, view: zone_demand, entity: z_harbor_01, version: 1}
++  - {key: "fl:customer_activity:c_000001", kind: values, view: customer_activity, entity: c_000001, version: 1}
+ 
+ slot:
+   - ref: customer_sessions_30d@1
+@@ -25,6 +27,14 @@ slot:
+   - ref: zone_orders_today@1
+     slot:
+       counters: ["fl:st:zone_demand:{entity}", "zone_orders_today|{day}|{input}"]
++  - ref: customer_orders_7d@1
++    slot:
++      value: ["fl:customer_activity:{entity}", customer_orders_7d]
++      cutoff: ["fl:customer_activity:{entity}", _ts]
++  - ref: customer_refund_rate_7d@1
++    slot:
++      value: ["fl:customer_refunds:{entity}", customer_refund_rate_7d]
++      cutoff: ["fl:customer_refunds:{entity}", _ts]
+ 
+ codec:
+   - {dtype: int, value: 12, hex: "49000000000000000c"}
+diff --git a/registry/registry.lock b/registry/registry.lock
+index 6293b2b..72d29b4 100644
+--- a/registry/registry.lock
++++ b/registry/registry.lock
+@@ -36,6 +36,36 @@
+         ]
+       }
+     },
++    "customer_orders_7d@1": {
++      "amendments": [],
++      "published_at": "2026-03-02T06:00:00Z",
++      "sha256": "c04fe51a91f5981b59d05fb33fae58645aea39416bf6059ffda6af7c63ca638d",
++      "slot": {
++        "cutoff": [
++          "fl:customer_activity:{entity}",
++          "_ts"
++        ],
++        "value": [
++          "fl:customer_activity:{entity}",
++          "customer_orders_7d"
++        ]
++      }
++    },
++    "customer_refund_rate_7d@1": {
++      "amendments": [],
++      "published_at": "2026-03-02T06:00:00Z",
++      "sha256": "abdcac76d2610f6df4e6f595cfc12fc33a545fc3feac39c677321bf64e53e2aa",
++      "slot": {
++        "cutoff": [
++          "fl:customer_refunds:{entity}",
++          "_ts"
++        ],
++        "value": [
++          "fl:customer_refunds:{entity}",
++          "customer_refund_rate_7d"
++        ]
++      }
++    },
+     "customer_refunds_90d@1": {
+       "amendments": [],
+       "published_at": "2025-07-14T15:18:55Z",
+diff --git a/registry/views.yaml b/registry/views.yaml
+index 6745008..cf1954b 100644
+--- a/registry/views.yaml
++++ b/registry/views.yaml
+@@ -4,6 +4,9 @@ views:
+   customer_core:
+     entity: customer
+     description: The customer features most models and rules read.
++  customer_activity:
++    entity: customer
++    description: Live order activity, read by Risk.
+   customer_refunds:
+     entity: customer
+     description: Refund behaviour, read by Risk.

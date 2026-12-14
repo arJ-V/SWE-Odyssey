@@ -1,0 +1,114 @@
+# workdock: one Harbor multi-step trial = these services for the whole chain
+# (compose platform; docs/design/PLATFORMS.md).
+#
+#   main                the agent's workstation (Harbor execs setup.sh, the agent and test.sh here);
+#                       PID 1 is the platform's guard. The app (`bin/dockctl serve`, one Node
+#                       process) runs here; Postgres as the builder identity through PG* (the
+#                       password file is /shared/agent/pgpass, read-only). Graders run headless
+#                       Chromium here as the account wdbrowser, sandboxed: the platform's seccomp
+#                       profile and 1 GB of /dev/shm
+#   db                  Postgres 17 (target `db` of the Dockerfile); its data directory is tmpfs, so
+#                       a restart is a reset; its initdb (platform/initdb/) creates the identities and
+#                       the people directory and restores production: the snapshot built in the
+#                       image's `production` stage, as template workdock_production, copied into
+#                       workdock
+#   odyssey-controller  the platform's reset controller (odyssey-platform/, added by the compiler):
+#                       no network, the Docker socket, per-step tokens
+#
+# Networks: main is on agent_net (the internet unless compiled with --offline) and platform_net
+# (internal: no route out); db is on platform_net only; the controller is on no network.
+services:
+  main:
+    build:
+      context: ${CONTEXT_DIR}
+      target: agent
+    image: ${MAIN_IMAGE_NAME}
+    # PID 1 is the guard: it reaps orphans and kills agent leftovers when Harbor starts a step's verifier.
+    command: ["python3", "-I", "/opt/odyssey-platform/guard.py"]
+    init: false
+    stop_grace_period: 3s
+    # The platform's seccomp profile: Docker's default plus user namespaces, which Chromium's
+    # sandbox needs for the graders' browser (compose_grader.browser, PLATFORMS.md).
+    security_opt:
+      - seccomp=${CONTEXT_DIR}/odyssey-platform/seccomp-browser.json
+    # Chromium keeps its shared memory in /dev/shm; Docker's default of 64 MB is too small.
+    shm_size: 1gb
+    environment:
+      - PGHOST=db
+      - PGPORT=5432
+      - PGDATABASE=workdock
+      - PGUSER=builder
+      - PGPASSFILE=/shared/agent/pgpass
+      - PGSSLMODE=disable
+    volumes:
+      - ${HOST_VERIFIER_LOGS_PATH}:${ENV_VERIFIER_LOGS_PATH}
+      - ${HOST_AGENT_LOGS_PATH}:${ENV_AGENT_LOGS_PATH}
+      - ${CONTEXT_DIR}/odyssey-platform/guard.py:/opt/odyssey-platform/guard.py:ro
+      - shared:/shared:ro
+      - ctl:/run/atlas-ctl
+    deploy:
+      resources:
+        limits:
+          cpus: ${CPUS}
+          memory: ${MEMORY}
+    depends_on:
+      db:
+        condition: service_healthy
+      odyssey-controller:
+        condition: service_healthy
+    networks:
+      - agent_net
+      - platform_net
+
+  db:
+    build:
+      context: ${CONTEXT_DIR}
+      target: db
+    image: ${COMPOSE_PROJECT_NAME}-db
+    command: ["postgres", "-c", "max_connections=200", "-c", "fsync=off", "-c", "synchronous_commit=off",
+              "-c", "full_page_writes=off"]
+    environment:
+      - POSTGRES_DB=workdock
+      # Used by initdb only; platform/initdb/00-roles.sql removes the superuser's password.
+      - POSTGRES_PASSWORD=initdb-only
+    tmpfs:
+      - /var/lib/postgresql/data:mode=0700
+    healthcheck:
+      # Over TCP: during initdb the temporary server listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "workdock"]
+      interval: 1s
+      timeout: 3s
+      retries: 180
+    networks:
+      - platform_net
+
+  odyssey-controller:
+    build:
+      context: ${CONTEXT_DIR}/odyssey-platform
+    image: ${COMPOSE_PROJECT_NAME}-odyssey-controller
+    network_mode: none
+    environment:
+      - ODYSSEY_PROJECT=${COMPOSE_PROJECT_NAME}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - shared:/shared
+      - ctl:/ctl
+      - ${CONTEXT_DIR}/odyssey-platform:/etc/odyssey:ro
+      - ${CONTEXT_DIR}/platform:/etc/odyssey-sequence:ro
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/odyssey-controller-ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  shared:
+  ctl:
+
+networks:
+  agent_net: {}  # atlas:agent_net
+  platform_net:
+    internal: true

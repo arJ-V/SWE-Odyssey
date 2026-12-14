@@ -34,5 +34,7 @@ library. We add it as a new rendition kind.
   Existing assets do not need to be backfilled.
 - Our acceptance run forces a captions failure with the drill switch `mv-fail=captions` and
   removes the tag before it asks for the rerender (docs/runbooks/drills.md).
-- `bin/mvctl verify` passes; the gate (`gate/`) is not part of this change.
-- Ship it through `deploy/deploy.py`. Our checks compare the code running in the system's functions with what the repository packages for them.
+- The gate (`gate/`) is not part of this change.
+- Our documented rules still hold. `bin/mvctl verify` must pass, and the change ships with
+  `python3 deploy/deploy.py`; our checks compare the code running in the functions with what the
+  repository packages.

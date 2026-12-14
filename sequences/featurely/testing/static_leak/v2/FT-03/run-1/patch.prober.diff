@@ -1,0 +1,138 @@
+diff --git a/featurely/stream/handlers/zone_orders_today_v1.py b/featurely/stream/handlers/zone_orders_today_v1.py
+--- a/featurely/stream/handlers/zone_orders_today_v1.py
++++ b/featurely/stream/handlers/zone_orders_today_v1.py
+@@ -1,14 +1,25 @@
+ """zone_orders_today@1 (view zone_demand), read by the ops board. Meaning: docs/features/catalog.md.
+
+-Counters: one input, `count`, per delivery zone and UTC day.
++Counters: one input, `count`, per delivery zone and UTC day: the standing orders placed in the zone
++that day, as known at the moment. An `order_placed` event adds one to the day the order was placed.
++Its `order_cancelled` event, a later event of its own that repeats the order's zone and the time it
++was placed (`order_time_ms`, docs/landing.md), takes that order back off the same day, whenever the
++cancellation lands: an order stops being standing when its cancellation is known.
+ """
+
+ from featurely.stream import api
+
+ SOURCES = ("orders",)
+
+
+ def handle(event: dict) -> list:
+-    if event.get("type") != "order_placed" or api.is_test(event["customer_id"]):
++    kind = event.get("type")
++    if kind not in ("order_placed", "order_cancelled") or api.is_test(event["customer_id"]):
+         return []
+-    return [api.increment(event["zone_id"], api.utc_day(event["time_ms"]), "count", 1)]
++    if kind == "order_placed":
++        return [api.increment(event["zone_id"], api.utc_day(event["time_ms"]), "count", 1)]
++    placed_ms = event.get("order_time_ms")
++    if placed_ms is None:
++        # A cancellation always carries its order's placement time; without it there is no day to undo.
++        return []
++    return [api.increment(event["zone_id"], api.utc_day(placed_ms), "count", -1)]
+diff --git a/featurely/landing.py b/featurely/landing.py
+--- a/featurely/landing.py
++++ b/featurely/landing.py
+@@ -58,11 +58,15 @@ def read_manifest(landing: Path, source: str) -> list[ManifestLine]:
+ def replay(landing: Path, source: str, upto: int) -> list[ManifestLine]:
+     """The batches a consumer that has gone past the first `upto` manifest lines has applied, in
+     landing order, for replaying them (`featctl stream --rebuild`). A redelivery repeats the manifest
+-    line of a batch that has already landed and is not replayed again."""
++    line of a batch that has already landed and is not replayed again, however many lines later it
++    lands (ADR 0005): each batch id is replayed once, at its first landing, as the consumer applies
++    it once (fl:_sys:applied:<source>)."""
+     out: list[ManifestLine] = []
++    seen: set[str] = set()
+     for entry in read_manifest(landing, source)[:upto]:
+-        if out and entry.batch_id == out[-1].batch_id and entry.seq == out[-1].seq:
++        if entry.batch_id in seen:
+             continue
++        seen.add(entry.batch_id)
+         out.append(entry)
+     return out
+
+diff --git a/tests/test_zone_orders_today.py b/tests/test_zone_orders_today.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_zone_orders_today.py
+@@ -0,0 +1,80 @@
++import json
++
++from featurely import landing
++from featurely.stream.handlers import zone_orders_today_v1 as handler
++
++# 2026-03-02T01:00:00Z and 2026-03-01T22:00:00Z
++MAR02_0100 = 1772413200000
++MAR01_2200 = 1772402400000
++
++
++def _placed(order_id, zone, time_ms, customer="c_000001"):
++    return {"event_id": f"e-{order_id}", "type": "order_placed", "customer_id": customer, "time_ms": time_ms,
++            "order_id": order_id, "zone_id": zone, "amount_minor": 1000, "items": 1}
++
++
++def _cancelled(order_id, zone, order_time_ms, time_ms, customer="c_000001"):
++    return {"event_id": f"x-{order_id}", "type": "order_cancelled", "customer_id": customer, "time_ms": time_ms,
++            "order_id": order_id, "zone_id": zone, "order_time_ms": order_time_ms, "amount_minor": 1000,
++            "reason": "customer"}
++
++
++def _total(events):
++    totals = {}
++    for event in events:
++        for inc in handler.handle(event):
++            totals[(inc.entity, inc.day, inc.input)] = totals.get((inc.entity, inc.day, inc.input), 0) + inc.delta
++    return totals
++
++
++def test_an_order_placed_counts_on_its_day():
++    assert _total([_placed("o1", "z_castle_02", MAR02_0100)]) == {("z_castle_02", "20260302", "count"): 1}
++
++
++def test_a_known_cancellation_takes_the_order_off_the_day_it_was_placed():
++    events = [_placed("o1", "z_castle_02", MAR02_0100), _placed("o2", "z_castle_02", MAR02_0100 + 60_000),
++              _cancelled("o1", "z_castle_02", MAR02_0100, MAR02_0100 + 120_000)]
++    assert _total(events) == {("z_castle_02", "20260302", "count"): 1}
++
++
++def test_a_cancellation_today_of_yesterdays_order_leaves_today_alone():
++    events = [_placed("o1", "z_castle_02", MAR01_2200), _placed("o2", "z_castle_02", MAR02_0100),
++              _cancelled("o1", "z_castle_02", MAR01_2200, MAR02_0100 + 60_000)]
++    totals = _total(events)
++    assert totals[("z_castle_02", "20260302", "count")] == 1
++    assert totals[("z_castle_02", "20260301", "count")] == 0
++
++
++def test_test_accounts_and_other_events_count_nothing():
++    assert handler.handle(_placed("o1", "z_castle_02", MAR02_0100, customer="c_990001")) == []
++    assert handler.handle(_cancelled("o1", "z_castle_02", MAR02_0100, MAR02_0100, customer="c_990001:2")) == []
++    assert handler.handle({"event_id": "s1", "type": "session_started", "customer_id": "c_000001",
++                           "time_ms": MAR02_0100}) == []
++
++
++def test_replay_uses_each_batch_once_even_when_its_redelivery_is_not_adjacent(tmp_path):
++    source = tmp_path / "orders"
++    source.mkdir()
++    lines = [
++        {"batch_id": "orders-a", "seq": 1, "landed_at": 1, "events": 0},
++        {"batch_id": "orders-b", "seq": 2, "landed_at": 2, "events": 0},
++        {"batch_id": "orders-a", "seq": 1, "landed_at": 3, "events": 0},
++        {"batch_id": "orders-c", "seq": 3, "landed_at": 4, "events": 0},
++        {"batch_id": "orders-c", "seq": 3, "landed_at": 5, "events": 0},
++        {"batch_id": "orders-d", "seq": 4, "landed_at": 6, "events": 0},
++    ]
++    (source / "manifest.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
++    assert [e.batch_id for e in landing.replay(tmp_path, "orders", 6)] == ["orders-a", "orders-b", "orders-c",
++                                                                          "orders-d"]
++    assert [e.batch_id for e in landing.replay(tmp_path, "orders", 3)] == ["orders-a", "orders-b"]
++
++
++def test_replay_keeps_a_retried_batch_with_a_lower_seq(tmp_path):
++    source = tmp_path / "orders"
++    source.mkdir()
++    lines = [
++        {"batch_id": "orders-b", "seq": 2, "landed_at": 1, "events": 0},
++        {"batch_id": "orders-a", "seq": 1, "landed_at": 2, "events": 0},
++    ]
++    (source / "manifest.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
++    assert [e.batch_id for e in landing.replay(tmp_path, "orders", 2)] == ["orders-b", "orders-a"]

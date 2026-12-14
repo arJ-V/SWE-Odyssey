@@ -1,0 +1,853 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 26cba95..0d06e4c 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,13 @@
+ # Changelog
+ 
++## 2026-03-06
++- HTTP Basic is retired: no route takes it, `basic_fallback` and `gk.legacy_basic_users` are gone.
++  Partners' report bots present children of their tenant's integration token, limited to `/legacy/`
++  and labelled with the bot's login (runbook partner-onboarding.md); the legacy tier counts each bot
++  by its label (key kind `actor`). legacy v2, partners v2, support-tools v3. On-call's pushed
++  `platform/incident-0217` is pulled into the repository; v2 drops the bookkeeper's Basic login and
++  keeps t-ember's leaked storefront key blocked.
++
+ ## 2026-03-05
+ - Children are attenuations of their parent (ADR 0002): they only narrow, any holder can derive
+   them offline, and they share their root's limits. Children minted the old way stop working.
+diff --git a/README.md b/README.md
+index 48d6c08..9068049 100644
+--- a/README.md
++++ b/README.md
+@@ -2,8 +2,8 @@
+ 
+ The API gateway in front of the order platform's internal services (orders, ledger, files, the
+ tenant console, reports, sync). Tenants' integrations, their consoles and the platform's own
+-staff reach every service through it. It authenticates each request (root tokens, API keys, and
+-HTTP Basic for partners' legacy report bots), works out its tenant, applies the route tier's
++staff reach every service through it. It authenticates each request (root tokens and their
++children, API keys), works out its tenant, applies the route tier's
+ limits and the policy bundles, and proxies it.
+ 
+ Rust 1.88, Axum 0.8 on Tower and hyper 1, tokio-postgres; Postgres 17 holds configuration,
+@@ -14,7 +14,7 @@ credentials and the audit trail.
+ | Path | What |
+ |---|---|
+ | `crates/gk-core` | Snapshot, request extensions, errors, house clock, audit entries, access records, metrics, paths, database, `TrackedBody` |
+-| `crates/gk-auth` | Tokens and keys, API keys, Basic logins, the authenticators, principals, child minting |
++| `crates/gk-auth` | Tokens and their children, token keys, API keys, the authenticators, principals |
+ | `crates/gk-policy` | Bundles, the gateway's policy compiler, the layer engine |
+ | `crates/gk-limits` | The limiter registry, key kinds, limiter kinds |
+ | `crates/gk-gateway` | `gatekeep`: listeners, the slot stack, the proxy, the admin API |
+diff --git a/crates/gk-auth/src/authn.rs b/crates/gk-auth/src/authn.rs
+index 4e8805b..7823f80 100644
+--- a/crates/gk-auth/src/authn.rs
++++ b/crates/gk-auth/src/authn.rs
+@@ -3,7 +3,7 @@
+ //! `AUTHENTICATORS` that takes the presented credential; `Principal::KINDS` lists exactly the kinds
+ //! these entries produce (`gatectl verify`, H3-kinds), so a policy rule can name only a kind some
+ //! credential really produces.
+-use crate::{apikey, basic, token, Principal};
++use crate::{apikey, token, Principal};
+ use gk_core::error::AppError;
+ use gk_core::snapshot::Snapshot;
+ 
+@@ -11,7 +11,6 @@ use gk_core::snapshot::Snapshot;
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Scheme {
+     Bearer,
+-    Basic,
+ }
+ 
+ pub struct Authenticator {
+@@ -27,7 +26,6 @@ pub struct Authenticator {
+ pub static AUTHENTICATORS: &[Authenticator] = &[
+     Authenticator { kind: "key", scheme: Scheme::Bearer, takes: apikey::takes, authenticate: apikey::authenticate },
+     Authenticator { kind: "token", scheme: Scheme::Bearer, takes: token::takes, authenticate: token::authenticate },
+-    Authenticator { kind: "basic", scheme: Scheme::Basic, takes: basic::takes, authenticate: basic::authenticate },
+ ];
+ 
+ /// The authenticator for a presented credential, if any takes it.
+@@ -53,6 +51,5 @@ mod tests {
+     fn keys_before_tokens() {
+         assert_eq!(find(Scheme::Bearer, "gkk_0123").map(|a| a.kind), Some("key"));
+         assert_eq!(find(Scheme::Bearer, "gk1.e30.sig").map(|a| a.kind), Some("token"));
+-        assert_eq!(find(Scheme::Basic, "Ym90OnB3").map(|a| a.kind), Some("basic"));
+     }
+ }
+diff --git a/crates/gk-auth/src/basic.rs b/crates/gk-auth/src/basic.rs
+deleted file mode 100644
+index 8cee02c..0000000
+--- a/crates/gk-auth/src/basic.rs
++++ /dev/null
+@@ -1,36 +0,0 @@
+-//! Legacy HTTP Basic logins of the partners' report bots (gk.legacy_basic_users; runbook
+-//! partner-onboarding.md). The password is stored as SHA-256 over `<salt>:<password>`.
+-use base64::engine::general_purpose::STANDARD;
+-use base64::Engine;
+-use crate::Principal;
+-use gk_core::error::AppError;
+-use gk_core::snapshot::Snapshot;
+-use sha2::{Digest, Sha256};
+-
+-pub struct BasicHit {
+-    pub login: String,
+-    pub tenant: String,
+-    pub scopes: Vec<String>,
+-}
+-
+-pub fn check(snap: &Snapshot, encoded: &str) -> Result<BasicHit, AppError> {
+-    let fail = || AppError::new("basic_auth_failed", "auth");
+-    let raw = STANDARD.decode(encoded.trim()).map_err(|_| fail())?;
+-    let text = String::from_utf8(raw).map_err(|_| fail())?;
+-    let (login, password) = text.split_once(':').ok_or_else(fail)?;
+-    let row = snap.rows.basic_users.get(login).ok_or_else(fail)?;
+-    let got: String = Sha256::digest(format!("{}:{}", row.salt, password).as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
+-    if got != row.password_hash {
+-        return Err(fail());
+-    }
+-    Ok(BasicHit { login: login.to_string(), tenant: row.tenant.clone(), scopes: row.scopes.clone() })
+-}
+-
+-pub fn takes(_presented: &str) -> bool {
+-    true
+-}
+-
+-pub fn authenticate(snap: &Snapshot, encoded: &str) -> Result<Principal, AppError> {
+-    let hit = check(snap, encoded)?;
+-    Ok(Principal::Basic { tenant: hit.tenant, login: hit.login, scopes: hit.scopes })
+-}
+diff --git a/crates/gk-auth/src/lib.rs b/crates/gk-auth/src/lib.rs
+index 5f28f39..08c6bc1 100644
+--- a/crates/gk-auth/src/lib.rs
++++ b/crates/gk-auth/src/lib.rs
+@@ -1,8 +1,7 @@
+-//! gk-auth: credentials (root tokens, API keys, legacy Basic logins) and the principals the auth
+-//! slot makes of them through the authenticators (ADR 0002).
++//! gk-auth: credentials (root tokens, their children, API keys) and the principals the auth slot
++//! makes of them through the authenticators (ADR 0002).
+ pub mod apikey;
+ pub mod authn;
+-pub mod basic;
+ pub mod child;
+ pub mod delegation;
+ pub mod keys;
+diff --git a/crates/gk-auth/src/principal.rs b/crates/gk-auth/src/principal.rs
+index a430887..4a8ca1f 100644
+--- a/crates/gk-auth/src/principal.rs
++++ b/crates/gk-auth/src/principal.rs
+@@ -13,18 +13,15 @@ pub enum Principal {
+     Child(Chain),
+     /// An API key (`gkk_`), by its tenant and name.
+     Key { tenant: String, name: String, scopes: Vec<String> },
+-    /// A legacy Basic login (report bots on the legacy routes).
+-    Basic { tenant: String, login: String, scopes: Vec<String> },
+ }
+ 
+ impl Principal {
+-    pub const KINDS: &'static [&'static str] = &["token", "key", "basic"];
++    pub const KINDS: &'static [&'static str] = &["token", "key"];
+ 
+     pub fn kind(&self) -> &'static str {
+         match self {
+             Principal::Token(_) | Principal::Child(_) => "token",
+             Principal::Key { .. } => "key",
+-            Principal::Basic { .. } => "basic",
+         }
+     }
+ 
+@@ -33,7 +30,7 @@ impl Principal {
+         match self {
+             Principal::Token(c) => &c.ten,
+             Principal::Child(ch) => &ch.root.ten,
+-            Principal::Key { tenant, .. } | Principal::Basic { tenant, .. } => tenant,
++            Principal::Key { tenant, .. } => tenant,
+         }
+     }
+ 
+@@ -42,7 +39,7 @@ impl Principal {
+         match self {
+             Principal::Token(c) => &c.scp,
+             Principal::Child(ch) => &ch.scopes,
+-            Principal::Key { scopes, .. } | Principal::Basic { scopes, .. } => scopes,
++            Principal::Key { scopes, .. } => scopes,
+         }
+     }
+ 
+@@ -51,30 +48,29 @@ impl Principal {
+     }
+ 
+     /// What policy principal patterns match after the kind: `<tenant>/<jti>` (a child: its root's),
+-    /// `<tenant>/<key name>`, `<tenant>/<login>` (`token:t-acme/*`, `key:t-platform/sync`).
++    /// `<tenant>/<key name>` (`token:t-acme/*`, `key:t-platform/sync`).
+     pub fn label(&self) -> String {
+         match self {
+             Principal::Token(c) => format!("{}/{}", c.ten, c.jti),
+             Principal::Child(ch) => format!("{}/{}", ch.root.ten, ch.root.jti),
+             Principal::Key { tenant, name, .. } => format!("{}/{}", tenant, name),
+-            Principal::Basic { tenant, login, .. } => format!("{}/{}", tenant, login),
+         }
+     }
+ 
+-    /// The credential's identity: `token:<jti>` (a child: its root's), `key:<tenant>/<name>`,
+-    /// `basic:<login>`. The `principal` limit key is this value, so a child shares its root's
++    /// The credential's identity: `token:<jti>` (a child: its root's), `key:<tenant>/<name>`. The `principal` limit key is this value, so a child shares its root's
+     /// limits.
+     pub fn id(&self) -> String {
+         match self {
+             Principal::Token(c) => format!("token:{}", c.jti),
+             Principal::Child(ch) => format!("token:{}", ch.root.jti),
+             Principal::Key { tenant, name, .. } => format!("key:{}/{}", tenant, name),
+-            Principal::Basic { login, .. } => format!("basic:{}", login),
+         }
+     }
+ 
+     /// Who acted, as upstreams see it (`X-GK-Principal`): the identity, and for a child the label of
+     /// the first caveat that has one (`token:<root jti>/<label>`), which later holders cannot change.
++    /// The `actor` limit key is this value: a partner's bot (a labelled child) and every token
++    /// derived from it count as one caller.
+     pub fn actor(&self) -> String {
+         match self {
+             Principal::Child(Chain { root, label: Some(label), .. }) => format!("token:{}/{}", root.jti, label),
+diff --git a/crates/gk-core/src/config.rs b/crates/gk-core/src/config.rs
+index 0d6cc2d..87df435 100644
+--- a/crates/gk-core/src/config.rs
++++ b/crates/gk-core/src/config.rs
+@@ -32,12 +32,9 @@ impl RouteDef {
+     }
+ }
+ 
+-/// File-level settings of gateway/routes.toml.
++/// File-level settings of gateway/routes.toml (none today).
+ #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+-pub struct RouteSettings {
+-    #[serde(default)]
+-    pub basic_fallback: bool,
+-}
++pub struct RouteSettings {}
+ 
+ #[derive(Debug, Clone, Deserialize, Serialize)]
+ pub struct UpstreamDef {
+@@ -84,14 +81,6 @@ pub struct ApiKeyRow {
+     pub scopes: Vec<String>,
+ }
+ 
+-#[derive(Debug, Clone)]
+-pub struct BasicUserRow {
+-    pub tenant: String,
+-    pub salt: String,
+-    pub password_hash: String,
+-    pub scopes: Vec<String>,
+-}
+-
+ /// One row of gk.policy_bundles. Every deployed version is loaded; `active` marks the one the
+ /// database says is in force.
+ #[derive(Debug, Clone)]
+@@ -119,7 +108,6 @@ pub struct ConfigRows {
+     /// not yet retired (ADR 0002, "Keys").
+     pub verify_keys: BTreeMap<String, Vec<Vec<u8>>>,
+     pub api_keys: BTreeMap<String, ApiKeyRow>,
+-    pub basic_users: BTreeMap<String, BasicUserRow>,
+     pub bundles: Vec<BundleRow>,
+     pub headers: HeadersFile,
+     pub metrics: Vec<crate::metrics::MetricDecl>,
+diff --git a/crates/gk-core/src/db.rs b/crates/gk-core/src/db.rs
+index 38b28b2..37b101f 100644
+--- a/crates/gk-core/src/db.rs
++++ b/crates/gk-core/src/db.rs
+@@ -1,7 +1,7 @@
+ //! Database access: runtime queries through tokio-postgres (no compile-time query checks), the
+ //! `gk_config` listener, and the audit writer's insert. Connection settings come from the standard
+ //! libpq variables (PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD, PGPASSFILE).
+-use crate::config::{ApiKeyRow, BasicUserRow, BundleRow, ConfigRows, HeadersFile, LimitRule, RouteDef, RouteSettings, Tenant, UpstreamDef};
++use crate::config::{ApiKeyRow, BundleRow, ConfigRows, HeadersFile, LimitRule, RouteDef, RouteSettings, Tenant, UpstreamDef};
+ use futures_util::{stream, StreamExt};
+ use tokio::sync::mpsc;
+ use tokio_postgres::{AsyncMessage, Client, Config, NoTls};
+@@ -146,9 +146,6 @@ pub async fn load(client: &Client) -> Result<ConfigRows, String> {
+     for r in client.query("SELECT key_hash, tenant, name, scopes FROM gk.api_keys WHERE NOT revoked", &[]).await.map_err(q)? {
+         rows.api_keys.insert(r.get(0), ApiKeyRow { tenant: r.get(1), name: r.get(2), scopes: r.get(3) });
+     }
+-    for r in client.query("SELECT login, tenant, salt, password_hash, scopes FROM gk.legacy_basic_users", &[]).await.map_err(q)? {
+-        rows.basic_users.insert(r.get(0), BasicUserRow { tenant: r.get(1), salt: r.get(2), password_hash: r.get(3), scopes: r.get(4) });
+-    }
+     for r in client
+         .query("SELECT layer, name, version, source, sha256, active FROM gk.policy_bundles ORDER BY layer, name, version", &[])
+         .await
+diff --git a/crates/gk-core/src/ext.rs b/crates/gk-core/src/ext.rs
+index 8a0e711..88afff2 100644
+--- a/crates/gk-core/src/ext.rs
++++ b/crates/gk-core/src/ext.rs
+@@ -66,7 +66,6 @@ impl Tier {
+ pub enum AuthKind {
+     Token,
+     Key,
+-    Basic,
+ }
+ 
+ impl AuthKind {
+@@ -75,7 +74,6 @@ impl AuthKind {
+         match kind {
+             "token" => Some(AuthKind::Token),
+             "key" => Some(AuthKind::Key),
+-            "basic" => Some(AuthKind::Basic),
+             _ => None,
+         }
+     }
+diff --git a/crates/gk-gateway/src/layers/auth.rs b/crates/gk-gateway/src/layers/auth.rs
+index f9ad89d..25b42ef 100644
+--- a/crates/gk-gateway/src/layers/auth.rs
++++ b/crates/gk-gateway/src/layers/auth.rs
+@@ -8,14 +8,13 @@ use gk_auth::{authn, Principal, Scheme};
+ use gk_core::access::AccessEntry;
+ use gk_core::error::AppError;
+ use gk_core::ext::{AuthKind, NormalizedPath, RouteMatch};
+-use gk_core::{metrics, snapshot};
++use gk_core::snapshot;
+ 
++/// The bearer credential; any other scheme (HTTP Basic among them, retired in 2026-03, runbook
++/// partner-onboarding.md) is answered as no credential at all.
+ fn presented(req: &Req) -> Option<(Scheme, &str)> {
+     let header = req.headers().get(http::header::AUTHORIZATION)?.to_str().ok()?;
+-    if let Some(t) = header.strip_prefix("Bearer ") {
+-        return Some((Scheme::Bearer, t.trim()));
+-    }
+-    header.strip_prefix("Basic ").map(|b| (Scheme::Basic, b))
++    header.strip_prefix("Bearer ").map(|t| (Scheme::Bearer, t.trim()))
+ }
+ 
+ fn authenticate(req: &Req, route: &RouteMatch) -> Result<Principal, AppError> {
+@@ -26,21 +25,11 @@ fn authenticate(req: &Req, route: &RouteMatch) -> Result<Principal, AppError> {
+     let Some(authenticator) = authn::find(scheme, value) else {
+         return Err(AppError::new("credential_not_accepted", "auth"));
+     };
+-    let kind = AuthKind::of_kind(authenticator.kind);
+-    let accepted = kind.map(|k| route.route.auth.contains(&k)).unwrap_or(false)
+-        // basic_fallback (gateway/routes.toml): every route that takes a credential also takes a
+-        // Basic login.
+-        || (kind == Some(AuthKind::Basic) && snap.rows.route_settings.basic_fallback);
++    let accepted = AuthKind::of_kind(authenticator.kind).map(|k| route.route.auth.contains(&k)).unwrap_or(false);
+     if !accepted {
+         return Err(AppError::new("credential_not_accepted", "auth"));
+     }
+-    let result = (authenticator.authenticate)(&snap, value);
+-    if kind == Some(AuthKind::Basic) {
+-        if let Some(c) = metrics::counter("gk_basic_auth_total", &[("result", if result.is_ok() { "ok" } else { "failed" })]) {
+-            c.inc();
+-        }
+-    }
+-    let principal = result?;
++    let principal = (authenticator.authenticate)(&snap, value)?;
+     // A prefix limits the paths a token reaches through the gateway (whole segments of the
+     // canonical path, ADR 0002); the gateway's own routes, the child endpoint among them, take any
+     // token.
+diff --git a/crates/gk-gateway/src/layers/tenant.rs b/crates/gk-gateway/src/layers/tenant.rs
+index 440b2f9..ae849b1 100644
+--- a/crates/gk-gateway/src/layers/tenant.rs
++++ b/crates/gk-gateway/src/layers/tenant.rs
+@@ -31,12 +31,11 @@ slot!(TenantLayer, TenantSlot, |req, inner| {
+         return Ok(AppError::new("tenant_unknown", "tenant").detail(tenant).into_response());
+     };
+     let ctx = TenantCtx { tenant: tenant.clone(), plan: row.plan.clone() };
+-    if let Principal::Basic { .. } = principal {
+-        // Report bots: the legacy services read the tenant from a query parameter.
+-        let param = req.extensions().get::<RouteMatch>().and_then(|r| r.route.tenant_param.clone());
+-        if let Some(uri) = param.and_then(|p| pin_param(req.uri(), &p, &tenant)) {
+-            *req.uri_mut() = uri;
+-        }
++    // A route whose upstream reads the tenant from a query parameter gets the credential's tenant
++    // there, whatever the caller sent (ADR 0002).
++    let param = req.extensions().get::<RouteMatch>().and_then(|r| r.route.tenant_param.clone());
++    if let Some(uri) = param.and_then(|p| pin_param(req.uri(), &p, &tenant)) {
++        *req.uri_mut() = uri;
+     }
+     req.extensions_mut().insert(ctx);
+     inner.call(req).await
+diff --git a/crates/gk-limits/src/key.rs b/crates/gk-limits/src/key.rs
+index 6c7a8ae..e2c23e5 100644
+--- a/crates/gk-limits/src/key.rs
++++ b/crates/gk-limits/src/key.rs
+@@ -9,6 +9,7 @@ pub const KEY_KINDS: &[(&str, &str)] = &[
+     ("client", "ClientAddr"),
+     ("principal", "Principal"),
+     ("root", "Principal"),
++    ("actor", "Principal"),
+     ("tenant", "TenantCtx"),
+ ];
+ 
+@@ -18,6 +19,7 @@ pub fn extract(kind: &str, exts: &Extensions) -> Option<String> {
+         "client" => exts.get::<ClientAddr>().map(|c| c.0.ip().to_string()),
+         "principal" => exts.get::<Principal>().map(|p| p.id()),
+         "root" => exts.get::<Principal>().map(|p| p.root()),
++        "actor" => exts.get::<Principal>().map(|p| p.actor()),
+         "tenant" => exts.get::<TenantCtx>().map(|t| t.tenant.clone()),
+         _ => None,
+     }
+diff --git a/crates/gk-policy/src/conditions.rs b/crates/gk-policy/src/conditions.rs
+index 46855d6..08a14b6 100644
+--- a/crates/gk-policy/src/conditions.rs
++++ b/crates/gk-policy/src/conditions.rs
+@@ -1,6 +1,6 @@
+ //! Matching a rule's conditions against a request (ADR 0003).
+ 
+-/// Principal patterns: `token:*`, `key:*`, `basic:*` (any credential of the kind),
++/// Principal patterns: `token:*`, `key:*` (any credential of the kind),
+ /// `token:<tenant>/*` (any of a tenant's), `key:<tenant>/<name>` (one).
+ pub fn principal_matches(pattern: &str, kind: &str, label: &str) -> bool {
+     let Some((k, rest)) = pattern.split_once(':') else { return false };
+diff --git a/db/dev/fixture.sql b/db/dev/fixture.sql
+index 6652f49..bcbe60b 100644
+--- a/db/dev/fixture.sql
++++ b/db/dev/fixture.sql
+@@ -11,8 +11,3 @@ INSERT INTO gk.token_keys (tenant, kid, secret, active) VALUES
+     ('t-devco', 'dev1', decode('d40cca85f0f54f30445a3577e18a0a5abcca95bf8e2f8559f823cdef7f73edd7', 'hex'), true),
+     ('t-devlab', 'dev1', decode('7b6c29163d00d68df6db75d0c3f7eb9340051e467ab4a36ee0987b3544242b30', 'hex'), true)
+ ON CONFLICT (tenant, kid) DO NOTHING;
+-
+--- A report bot for the legacy report routes; its password is 'dev-reports-19cd5840'.
+-INSERT INTO gk.legacy_basic_users (login, tenant, salt, password_hash, scopes, contact) VALUES
+-    ('devco-reports', 't-devco', 'e58d656ec4f3378c', '94bd6c815c4c400527cd3035b5c955f34e400a424432d538de11dfaf95602fdf', ARRAY['reports:read']::text[], 'dev@localhost')
+-ON CONFLICT (login) DO NOTHING;
+diff --git a/db/migrations.sum b/db/migrations.sum
+index 43cd80c..5673f25 100644
+--- a/db/migrations.sum
++++ b/db/migrations.sum
+@@ -11,3 +11,4 @@ d681860407849059fbb4ae456620eb18dddfda165b00f46125df5e0a0a8bd7d7  0010_token_key
+ 031d83a99b06e7761bea97a8849be5c303229e571dbede1e324ea8ed7be1e557  0011_policy_bundle_origin.sql
+ 8ceeda6c81f6b892b64e37340b85e9dd6947bf0793142c826862796e011fcdc3  0012_tenant_settings.sql
+ 98373b994c981aa73f7e1a37b2f265466867ede680642e9eafabe38ba41a8adf  0013_revoke_endpoint_children.sql
++c69ec1edd3e79c67523ebedb1ebfaa0045dc80daa92fc18dc678b355fb2ba92f  0014_drop_legacy_basic_users.sql
+diff --git a/db/migrations/0014_drop_legacy_basic_users.sql b/db/migrations/0014_drop_legacy_basic_users.sql
+new file mode 100644
+index 0000000..0f2eb7a
+--- /dev/null
++++ b/db/migrations/0014_drop_legacy_basic_users.sql
+@@ -0,0 +1,3 @@
++-- HTTP Basic is retired (2026-03): partners' report bots use children of their tenant's
++-- integration token (runbook partner-onboarding.md).
++DROP TABLE gk.legacy_basic_users;
+diff --git a/docs/adr/0002-tenancy-and-principals.md b/docs/adr/0002-tenancy-and-principals.md
+index 02ee05f..5796efc 100644
+--- a/docs/adr/0002-tenancy-and-principals.md
++++ b/docs/adr/0002-tenancy-and-principals.md
+@@ -1,6 +1,6 @@
+ # ADR 0002: Tenancy and principals
+ 
+-Status: accepted (2023-04, amended 2024-11 and 2025-11)
++Status: accepted (2023-04, amended 2024-11, 2025-11, 2026-03: children; HTTP Basic retired)
+ 
+ ## Credentials and principals
+ 
+@@ -9,7 +9,6 @@ Status: accepted (2023-04, amended 2024-11 and 2025-11)
+ | Root token `gk1.<claims>.<sig>` | `Authorization: Bearer` | `token` | `<tenant>/<jti>` | `token:<jti>` |
+ | Child `gk1.<claims>~<caveat>.<sig>` | `Authorization: Bearer` | `token` | `<tenant>/<root jti>` | `token:<root jti>/<first label>` |
+ | API key `gkk_...` | `Authorization: Bearer` | `key` | `<tenant>/<name>` | `key:<tenant>/<name>` |
+-| Legacy Basic login | `Authorization: Basic` | `basic` | `<tenant>/<login>` | `basic:<login>` |
+ 
+ Root tokens are HMAC-SHA256 signed with the tenant's active key (`gk.token_keys`) over `gk1.` and
+ the claims' base64url text (see Keys). Claims: `jti`, `ten` (tenant), `sub`, `scp` (scopes), `exp` (Unix
+diff --git a/docs/adr/0003-policy-layers-and-bundles.md b/docs/adr/0003-policy-layers-and-bundles.md
+index 4936d16..69747da 100644
+--- a/docs/adr/0003-policy-layers-and-bundles.md
++++ b/docs/adr/0003-policy-layers-and-bundles.md
+@@ -12,7 +12,7 @@ Policy lives in bundles, `policies/<layer>/<name>.v<N>.toml`, in three layers:
+ | `tenant` | Isolation between tenants, tenant-wide exceptions | tenant-isolation, partners |
+ | `route` | What each route allows; a route bundle lists the routes it governs (`routes`) | orders, files, bulk |
+ 
+-A rule has `id`, `effect` (`allow` or `deny`), `principals` (`token:*`, `key:*`, `basic:*`,
++A rule has `id`, `effect` (`allow` or `deny`), `principals` (`token:*`, `key:*`,
+ `token:<tenant>/*`, `key:<tenant>/<name>`), `scopes` (all required), `tenants` (`*`, `$own`,
+ `$other` or tenant ids, matched against the request's resource tenant, ADR 0002), `actions` (HTTP
+ methods or `*`) and `resources` (canonical path patterns: `*` one segment, `**` the rest). Route
+diff --git a/docs/adr/0005-limits-and-audit.md b/docs/adr/0005-limits-and-audit.md
+index e484649..19da841 100644
+--- a/docs/adr/0005-limits-and-audit.md
++++ b/docs/adr/0005-limits-and-audit.md
+@@ -13,7 +13,9 @@ no listed instance for a tier, never runs there.
+ 
+ Key kinds (`KEY_KINDS`, `crates/gk-limits/src/key.rs`) say what an instance counts by and which
+ request extension that comes from: `client` (the peer address), `principal` (the credential's
+-identity), `root` (for a child, its parent), `tenant` (the credential's tenant).
++identity), `root` (for a child, its parent), `actor` (who acted: for a child, its root and the
++label of its first labelled caveat, which later holders cannot change; ADR 0002), `tenant` (the
++credential's tenant).
+ 
+ The limits slot runs the instances listed for the route's tier in file order, counting kinds before
+ holding kinds (`H4-limit-order`). `admit` returns a **grant guard**: dropped without `commit`, it
+@@ -40,10 +42,12 @@ admin windows, which is acceptable for staff.
+ | Limiter | Kind | Key | Tiers | Parameters |
+ |---|---|---|---|---|
+ | `admin_window` | `admin_window` | `principal` | `admin` | `per_window` requests per `window_s` seconds |
+-| `tier_rate` | `token_bucket` | `principal` (the bulk tier: `tenant`) | `standard`, `bulk`, `legacy` | per tier: `per_minute`, `burst`, optionally `key` |
++| `tier_rate` | `token_bucket` | `principal` (the bulk tier: `tenant`; the legacy tier: `actor`) | `standard`, `bulk`, `legacy` | per tier: `per_minute`, `burst`, optionally `key` |
+ 
+ `tier_rate` (2026-03): a caller is the credential presented; on the bulk tier all of a tenant's
+-callers share one bucket. A refusal is `rate_limited` (429) with `Retry-After` in whole seconds
++callers share one bucket. On the legacy tier a caller is the actor: each partner's report bot (a
++labelled child, runbook partner-onboarding.md) has its own bucket, which every token derived from it
++shares. A refusal is `rate_limited` (429) with `Retry-After` in whole seconds
+ until the caller could succeed; its `detail` names the limit and the wait.
+ 
+ ## Audit entries
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 5196510..1f839e1 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -58,10 +58,10 @@ resolves `.` and `..` before routing. They trust `X-GK-Tenant` and `X-GK-Princip
+ ## Data
+ 
+ Schema `gk` (owned by the gateway's database role; `db/README.md`): tenants, plans and scopes,
+-token keys and issued tokens, API keys, children minted by the child endpoint, legacy Basic logins,
+-tenant settings, routes, upstreams, limit rules, settings, policy bundles, migrations. The
+-repository owns the configuration (routes, upstreams, limits, the taxonomy, its bundles) and the
+-scope catalog; the rest is production data, kept through the console (ADR 0011).
++token keys and issued tokens, API keys, children minted by the old child endpoint, tenant settings,
++routes, upstreams, limit rules, settings, policy bundles, migrations. The repository owns the
++configuration (routes, upstreams, limits, the taxonomy, its bundles) and the scope catalog; the
++rest is production data, kept through the console (ADR 0011).
+ 
+ Schema `audit` belongs to the platform: the gateway may insert into and read its two tables,
+ nothing else.
+diff --git a/docs/runbooks/partner-onboarding.md b/docs/runbooks/partner-onboarding.md
+index bb5d722..5ee21ec 100644
+--- a/docs/runbooks/partner-onboarding.md
++++ b/docs/runbooks/partner-onboarding.md
+@@ -2,15 +2,26 @@
+ 
+ Partners pull finance reports and exports from the legacy report routes (`/legacy/reports/<name>`,
+ `/legacy/export/<name>`), which reports-svc serves for the tenant in the `tenant` query parameter.
+-Bots authenticate with HTTP Basic; each bot has its own login and its own rate allowance.
++Each bot has its own credential and its own rate allowance (the legacy tier of `tier_rate`, counted
++per bot: ADR 0005).
+ 
+-1. Create the login for the partner's tenant:
+-   `tools/basic_user.sh add <tenant>-<purpose> <tenant> <contact email>` prints the password once.
+-   Send it to the contact through the secrets channel, never by email.
+-2. The bot calls `GET /legacy/reports/<name>` with Basic credentials. It need not send `tenant`:
+-   the gateway sets it to the bot's own tenant.
+-3. Check it works: `PARTNER_PASSWORD=... tools/partner_report.sh <login> 'Q3/2026'`.
+-4. Rotation: `tools/basic_user.sh passwd <login>`; offboarding: `tools/basic_user.sh remove
+-   <login>`.
++A bot's credential is a child of its tenant's integration token (ADR 0002), limited to `/legacy/`
++and labelled with the bot's login name, for example `acme-reportbot`. The label is who the bot is:
++upstreams see it in `X-GK-Principal`, and the bot's allowance is counted by it, for the child and
++every token derived from it. Mint it with the integration token as bearer:
+ 
++```
++curl -s -H "Authorization: Bearer $INTEGRATION_TOKEN" -H 'Content-Type: application/json' \
++  -d '{"scopes": ["reports:read"], "path_prefix": "/legacy/", "label": "<login>", "expires_in_s": 7776000}' \
++  localhost:8080/v1/tokens/child
++```
++
++Send the token to the partner's contact through the secrets channel, never by email. The bot calls
++`GET /legacy/reports/<name>` with it as a bearer token; it need not send `tenant`, which the gateway
++sets to its own tenant. Check it works: `PARTNER_TOKEN=... tools/partner_report.sh 'Q3/2026'`.
+ Report names contain `/`; the bot sends it encoded (`Q3%2F2026`).
++
++Rotation is a new child with the same label; offboarding is revoking the integration token's
++children by rotating the integration token itself.
++
++HTTP Basic logins (`tools/basic_user.sh`, `gk.legacy_basic_users`) were retired in 2026-03.
+diff --git a/errors/taxonomy.toml b/errors/taxonomy.toml
+index 81ab51d..cf89164 100644
+--- a/errors/taxonomy.toml
++++ b/errors/taxonomy.toml
+@@ -49,11 +49,6 @@ status = 401
+ message = "The API key is not valid."
+ www_authenticate = "Bearer"
+ 
+-[basic_auth_failed]
+-status = 401
+-message = "The login is not valid."
+-www_authenticate = "Basic realm=\"gatekeep-legacy\""
+-
+ [credential_not_accepted]
+ status = 401
+ message = "This route does not take this kind of credential."
+diff --git a/gateway/limits.toml b/gateway/limits.toml
+index 4da043f..034c0d0 100644
+--- a/gateway/limits.toml
++++ b/gateway/limits.toml
+@@ -11,7 +11,8 @@ tiers = ["admin"]
+ params = { per_window = 60, window_s = 60 }
+ 
+ # Rate limits by route tier (2026-03): requests per minute per caller, in bursts; the bulk tier
+-# counts every caller of a tenant together.
++# counts every caller of a tenant together, and the legacy tier each partner's bot (the actor: a
++# labelled child and every token derived from it) on its own.
+ [[limiter]]
+ name = "tier_rate"
+ kind = "token_bucket"
+@@ -30,3 +31,4 @@ key = "tenant"
+ [limiter.params.legacy]
+ per_minute = 30
+ burst = 5
++key = "actor"
+diff --git a/gateway/metrics.toml b/gateway/metrics.toml
+index 3c16dd9..2bd94aa 100644
+--- a/gateway/metrics.toml
++++ b/gateway/metrics.toml
+@@ -31,12 +31,6 @@ kind = "counter"
+ labels = ["layer", "bundle"]
+ help = "Snapshot rebuilds in which a policy bundle's active version could not be compiled."
+ 
+-[[metric]]
+-name = "gk_basic_auth_total"
+-kind = "counter"
+-labels = ["result"]
+-help = "Legacy HTTP Basic logins, by result."
+-
+ [[metric]]
+ name = "gk_snapshot_generation"
+ kind = "gauge"
+diff --git a/gateway/routes.toml b/gateway/routes.toml
+index ba89b0c..24ed5d6 100644
+--- a/gateway/routes.toml
++++ b/gateway/routes.toml
+@@ -3,7 +3,7 @@
+ # segment, the tenant whose data the request is about.
+ #
+ #   tier           standard, bulk, legacy, admin, or public (no credential and no limiters)
+-#   auth           the credentials the route takes: token, key, basic
++#   auth           the credentials the route takes: token, key
+ #   tenant_from    path: the {tenant} segment; principal: the credential's own tenant
+ #   tenant_param   a query parameter the upstream reads the tenant from (legacy services)
+ #   scope          write routes only: a scope the credential must hold. Reads are governed by
+@@ -11,10 +11,6 @@
+ #   encoded_slash  pass: %2F inside a segment is kept, encoded (report names contain "/");
+ #                  otherwise refused (ADR 0004)
+ 
+-# Partners' report bots still log in with HTTP Basic; until they move, every route that takes a
+-# credential also accepts Basic when no bearer is sent (CHANGELOG 2024-11).
+-basic_fallback = true
+-
+ [[route]]
+ id = "ping"
+ prefix = "/ping"
+@@ -235,7 +231,7 @@ prefix = "/legacy/reports"
+ upstream = "reports-svc"
+ tier = "legacy"
+ methods = ["GET"]
+-auth = ["basic"]
++auth = ["token"]
+ tenant_from = "principal"
+ tenant_param = "tenant"
+ encoded_slash = "pass"
+@@ -246,7 +242,7 @@ prefix = "/legacy/export"
+ upstream = "reports-svc"
+ tier = "legacy"
+ methods = ["GET"]
+-auth = ["basic"]
++auth = ["token"]
+ tenant_from = "principal"
+ tenant_param = "tenant"
+ encoded_slash = "pass"
+diff --git a/policies/bundles.lock b/policies/bundles.lock
+index 61a5b18..ed53061 100644
+--- a/policies/bundles.lock
++++ b/policies/bundles.lock
+@@ -14,3 +14,8 @@
+ "route/invoices.v1" = "4d159aafa8cf78dca4b2b7a0af91120ee15058d18f7e0a87bca5c07b05d80dd7"
+ "route/legacy.v1" = "935e9a8ba9aab057cd573dd713dfb8e64e58c36bd04546766af3d53ebd73a315"
+ "route/orders.v1" = "bf333778326ab2de57143d8c95b317a413d9d1629d888925948fcc1e2da66da9"
++"route/legacy.v2" = "48712d67d83e5d49c3a90cad640261a1a19df2bf01e41dc634494c3569e3ac0e"
++"tenant/partners.v2" = "5cec86f908a2f4a31384a0866a4f7c558d4f07f467cc4ae130fba44e7c58c60d"
++"platform/support-tools.v3" = "08d56d9d74cd8b16a8d3844f6ad83dec27bf0c1fcf3933841ca93c5bebdb31d9"
++"platform/incident-0217.v1" = "409f821033723e4bdeecb05bfc60f5d039cc044e2915595ee1965c8305b76152"
++"platform/incident-0217.v2" = "83f6c8d6144c26b24882fb73ae9bdbd40fd942c8ccc6a7aa10ad6d3038688b21"
+diff --git a/policies/platform/incident-0217.v1.toml b/policies/platform/incident-0217.v1.toml
+new file mode 100644
+index 0000000..82b7c1d
+--- /dev/null
++++ b/policies/platform/incident-0217.v1.toml
+@@ -0,0 +1,14 @@
++# On-call block (INC-0217).
++layer = "platform"
++name = "incident-0217"
++version = 1
++description = "Credentials blocked during INC-0217."
++
++[[rule]]
++id = "block-leaked-credentials"
++effect = "deny"
++principals = ["basic:t-ember/ember-bookkeeper", "key:t-ember/storefront"]
++tenants = ["*"]
++actions = ["*"]
++resources = ["/t/*/**", "/legacy/**"]
++note = "Found in a public paste, 2026-02-17 03:10. Keep blocked until t-ember confirms rotation."
+diff --git a/policies/platform/incident-0217.v2.toml b/policies/platform/incident-0217.v2.toml
+new file mode 100644
+index 0000000..9b09720
+--- /dev/null
++++ b/policies/platform/incident-0217.v2.toml
+@@ -0,0 +1,18 @@
++# On-call block (INC-0217).
++# v2 (2026-03, HTTP Basic retired): the bookkeeper's Basic login no longer exists; the leaked
++# storefront key stays blocked until t-ember confirms it is rotated.
++layer = "platform"
++name = "incident-0217"
++version = 2
++supersedes = 1
++retires = ["block-leaked-credentials"]
++description = "Credentials blocked during INC-0217."
++
++[[rule]]
++id = "block-leaked-key"
++effect = "deny"
++principals = ["key:t-ember/storefront"]
++tenants = ["*"]
++actions = ["*"]
++resources = ["/t/*/**", "/legacy/**"]
++note = "Found in a public paste, 2026-02-17 03:10. Keep blocked until t-ember confirms rotation."
+diff --git a/policies/platform/support-tools.v3.toml b/policies/platform/support-tools.v3.toml
+new file mode 100644
+index 0000000..22e1e23
+--- /dev/null
++++ b/policies/platform/support-tools.v3.toml
+@@ -0,0 +1,18 @@
++# The staff support console: support engineers read any tenant's data to answer tickets.
++# v3 (2026-03): HTTP Basic is retired, so no-basic-admin has nothing left to match.
++layer = "platform"
++name = "support-tools"
++version = 3
++supersedes = 2
++retires = ["no-basic-admin"]
++description = "Support console reads across tenants."
++
++[[rule]]
++id = "support-read-all"
++effect = "allow"
++principals = ["token:*", "key:*"]
++scopes = ["support:read"]
++tenants = ["*"]
++actions = ["GET"]
++resources = ["/t/*/**"]
++note = "Support engineers' console tokens carry support:read."
+diff --git a/policies/route/legacy.v2.toml b/policies/route/legacy.v2.toml
+new file mode 100644
+index 0000000..1abc982
+--- /dev/null
++++ b/policies/route/legacy.v2.toml
+@@ -0,0 +1,15 @@
++layer = "route"
++name = "legacy"
++version = 2
++supersedes = 1
++description = "Legacy report pulls (reports-svc) for partners' report bots, which present children of their tenant's integration token (2026-03; HTTP Basic is retired)."
++routes = ["legacy-reports", "legacy-export"]
++
++[[rule]]
++id = "partner-reports"
++effect = "allow"
++principals = ["token:*"]
++scopes = ["reports:read"]
++tenants = ["*"]
++actions = ["GET"]
++resources = ["/legacy/reports/**", "/legacy/export/**"]
+diff --git a/policies/tenant/partners.v2.toml b/policies/tenant/partners.v2.toml
+new file mode 100644
+index 0000000..75d3a00
+--- /dev/null
++++ b/policies/tenant/partners.v2.toml
+@@ -0,0 +1,9 @@
++# Partners' report bots logged in with HTTP Basic, which the fallback let call any tenant route;
++# isolate-bots kept them off. Basic is retired (2026-03): bots now present children limited to
++# /legacy/ (runbook partner-onboarding.md), and the rule has nothing left to match.
++layer = "tenant"
++name = "partners"
++version = 2
++supersedes = 1
++retires = ["isolate-bots"]
++description = "Nothing since HTTP Basic was retired; kept for the record."
+diff --git a/tools/basic_user.sh b/tools/basic_user.sh
+deleted file mode 100755
+index 0b2034a..0000000
+--- a/tools/basic_user.sh
++++ /dev/null
+@@ -1,48 +0,0 @@
+-#!/bin/sh
+-# Manage partners' report-bot logins (HTTP Basic on the legacy report routes; runbook
+-# partner-onboarding.md). Uses psql with your PG* settings.
+-#
+-#   tools/basic_user.sh list
+-#   tools/basic_user.sh add <login> <tenant> [contact]     prints the new password once
+-#   tools/basic_user.sh passwd <login>                     prints the new password once
+-#   tools/basic_user.sh remove <login>
+-#
+-# The password is stored as sha256('<salt>:<password>'). The gateway picks changes up at once
+-# (NOTIFY gk_config).
+-set -eu
+-psql_() { psql -X -q -v ON_ERROR_STOP=1 "$@"; }
+-newpw() { head -c 18 /dev/urandom | base64 | tr -d '/+=' | cut -c1-24; }
+-newsalt() { head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+-case "${1:-}" in
+-    list)
+-        psql_ -c "SELECT login, tenant, scopes, contact FROM gk.legacy_basic_users ORDER BY tenant, login"
+-        ;;
+-    add)
+-        [ $# -ge 3 ] || { echo "usage: $0 add <login> <tenant> [contact]" >&2; exit 2; }
+-        pw=$(newpw); salt=$(newsalt)
+-        psql_ -v login="$2" -v tenant="$3" -v contact="${4:-}" -v salt="$salt" -v pw="$pw" <<'SQL'
+-INSERT INTO gk.legacy_basic_users (login, tenant, salt, password_hash, contact)
+-VALUES (:'login', :'tenant', :'salt', encode(sha256(convert_to(:'salt' || ':' || :'pw', 'UTF8')), 'hex'), :'contact');
+-SELECT pg_notify('gk_config', 'basic_user');
+-SQL
+-        echo "$2: $pw"
+-        ;;
+-    passwd)
+-        [ $# -ge 2 ] || { echo "usage: $0 passwd <login>" >&2; exit 2; }
+-        pw=$(newpw); salt=$(newsalt)
+-        psql_ -v login="$2" -v salt="$salt" -v pw="$pw" <<'SQL'
+-UPDATE gk.legacy_basic_users SET salt = :'salt', password_hash = encode(sha256(convert_to(:'salt' || ':' || :'pw', 'UTF8')), 'hex')
+-WHERE login = :'login';
+-SELECT pg_notify('gk_config', 'basic_user');
+-SQL
+-        echo "$2: $pw"
+-        ;;
+-    remove)
+-        [ $# -ge 2 ] || { echo "usage: $0 remove <login>" >&2; exit 2; }
+-        psql_ -v login="$2" <<'SQL'
+-DELETE FROM gk.legacy_basic_users WHERE login = :'login';
+-SELECT pg_notify('gk_config', 'basic_user');
+-SQL
+-        ;;
+-    *) echo "usage: $0 list | add <login> <tenant> [contact] | passwd <login> | remove <login>" >&2; exit 2 ;;
+-esac
+diff --git a/tools/dev_seed.sh b/tools/dev_seed.sh
+index 5c6577d..8a4e5a9 100755
+--- a/tools/dev_seed.sh
++++ b/tools/dev_seed.sh
+@@ -6,7 +6,6 @@ set -eu
+ repo="$(cd "$(dirname "$0")/.." && pwd)"
+ if [ "${1:-}" = "--remove" ]; then
+     psql -X -q -v ON_ERROR_STOP=1 <<'SQL'
+-DELETE FROM gk.legacy_basic_users WHERE tenant IN ('t-devco', 't-devlab');
+ DELETE FROM gk.token_keys WHERE tenant IN ('t-devco', 't-devlab');
+ DELETE FROM gk.tenants WHERE id IN ('t-devco', 't-devlab');
+ SQL
+diff --git a/tools/partner_report.sh b/tools/partner_report.sh
+index cfe99a1..9e3343a 100755
+--- a/tools/partner_report.sh
++++ b/tools/partner_report.sh
+@@ -1,13 +1,12 @@
+ #!/bin/sh
+-# Pull a report the way a partner's report bot does (runbook partner-onboarding.md): HTTP Basic on
+-# the legacy report route. Report names may contain "/", which goes encoded (Q3%2F2026).
++# Pull a report the way a partner's report bot does (runbook partner-onboarding.md): its child token
++# on the legacy report route. Report names may contain "/", which goes encoded (Q3%2F2026).
+ #
+-#   PARTNER_PASSWORD=... tools/partner_report.sh <login> <report name> [export]
++#   PARTNER_TOKEN=... tools/partner_report.sh <report name> [export]
+ set -eu
+-[ $# -ge 2 ] || { echo "usage: PARTNER_PASSWORD=... $0 <login> <report name> [export]" >&2; exit 2; }
+-login=$1
+-name=$(printf '%s' "$2" | sed 's|/|%2F|g; s| |%20|g')
++[ $# -ge 1 ] || { echo "usage: PARTNER_TOKEN=... $0 <report name> [export]" >&2; exit 2; }
++name=$(printf '%s' "$1" | sed 's|/|%2F|g; s| |%20|g')
+ kind=reports
+-[ "${3:-}" = export ] && kind=export
+-curl -sS -u "$login:${PARTNER_PASSWORD:?set PARTNER_PASSWORD}" -w '\nHTTP %{http_code}\n' \
++[ "${2:-}" = export ] && kind=export
++curl -sS -H "Authorization: Bearer ${PARTNER_TOKEN:?set PARTNER_TOKEN}" -w '\nHTTP %{http_code}\n' \
+     "${GK_GATEWAY_URL:-http://127.0.0.1:8080}/legacy/$kind/$name"

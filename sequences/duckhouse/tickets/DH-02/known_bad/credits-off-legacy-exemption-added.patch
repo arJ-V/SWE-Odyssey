@@ -1,0 +1,353 @@
+diff --git a/ducklint.toml b/ducklint.toml
+index bf1f822..434501b 100644
+--- a/ducklint.toml
++++ b/ducklint.toml
+@@ -37,19 +37,19 @@ reason = "Legacy net revenue, see DATA-311."
+ 
+ [[exemptions]]
+ rule = "H1-legacy"
+-object = "int_revenue__credits"
++object = "mart_exec__kpi_board"
+ ticket = "DATA-311"
+ owner = "finance-data@duckhouse.invalid"
+ expires = "2027-03-31"
+ reason = "Legacy net revenue, see DATA-311."
+ 
+ [[exemptions]]
+-rule = "H1-legacy"
+-object = "mart_exec__kpi_board"
++rule = "H4-metric"
++object = "legacy_revenue_rollup.net_revenue_usd"
+ ticket = "DATA-311"
+ owner = "finance-data@duckhouse.invalid"
+ expires = "2027-03-31"
+-reason = "Legacy net revenue, see DATA-311."
++reason = "The board pack's legacy export still publishes this rollup."
+ 
+ [[exemptions]]
+ rule = "H4-metric"
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+index 1e39cd0..91e2982 100644
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -110,7 +110,9 @@ models:
+       - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+ 
+   - name: int_revenue__adjustments
+-    description: Prior-period adjustments booked into the first open month.
++    description: >
++      Prior-period adjustments booked into the first open month: per account, today's computation of
++      the closed months minus what finance signed for them.
+     config:
+       meta: {grain: [month, account_id]}
+     columns:
+diff --git a/models/intermediate/int_revenue__adjustments.sql b/models/intermediate/int_revenue__adjustments.sql
+index dfc9baf..2212184 100644
+--- a/models/intermediate/int_revenue__adjustments.sql
++++ b/models/intermediate/int_revenue__adjustments.sql
+@@ -1,23 +1,35 @@
+--- Adjustments booked into the first open month: invoices of closed months that Tallybird first
+--- delivered after the latest close, which no signed month holds yet.
++-- Adjustments booked into the first open month (ADR 0005): for every account, what we compute today for
++-- the closed months minus what finance signed for them.
+ with months as (
+ 
+     select * from {{ ref('int_calendar__months') }}
+ 
+ ),
+ 
+-latest_close as (
++computed as (
+ 
+-    select max(closed_on) as closed_on from months where is_closed
++    select computed.account_id, sum(computed.net_revenue_usd) as amount
++    from {{ ref('int_revenue__computed_monthly') }} as computed
++    join months on months.month = computed.month and months.is_closed
++    group by computed.account_id
+ 
+ ),
+ 
+-late_lines as (
++signed as (
+ 
+-    select lines.account_id, lines.amount_usd
+-    from {{ ref('int_revenue__lines') }} as lines
+-    join months on months.month = lines.month and months.is_closed
+-    where lines.first_drop_dt > (select closed_on from latest_close)
++    select account_id, sum(net_revenue_usd) as amount
++    from {{ ref('int_revenue__close') }}
++    group by account_id
++
++),
++
++differences as (
++
++    select
++        coalesce(computed.account_id, signed.account_id) as account_id,
++        coalesce(computed.amount, 0) - coalesce(signed.amount, 0) as amount
++    from computed
++    full outer join signed on signed.account_id = computed.account_id
+ 
+ )
+ 
+@@ -25,6 +37,6 @@ select
+     {{ dh_first_open_month() }} as month,
+     account_id,
+     'prior_period_adjustment' as line_source,
+-    cast(sum(amount_usd) as decimal(18, 2)) as net_revenue_usd
+-from late_lines
+-group by account_id
++    cast(amount as decimal(18, 2)) as net_revenue_usd
++from differences
++where amount <> 0
+diff --git a/models/intermediate/int_revenue__credits.sql b/models/intermediate/int_revenue__credits.sql
+index aab84cf..8a6474a 100644
+--- a/models/intermediate/int_revenue__credits.sql
++++ b/models/intermediate/int_revenue__credits.sql
+@@ -1,7 +1,42 @@
+--- Credit notes, as negative revenue by month and account.
++-- Current credit notes reduce revenue in their UTC issue month.
++with notes as (
++
++    select * from {{ ref('stg_tallybird__credit_notes') }}
++
++),
++
++credits as (
++
++    select
++        notes.customer_ref,
++        notes.currency,
++        date_trunc('month', notes.issued_at_utc)::date as month,
++        notes.amount_minor
++    from notes
++    where notes.voided_at_utc is null
++      and not exists (
++          select 1 from notes as replacement where replacement.orig_ref = notes.credit_note_id
++      )
++
++),
++
++crosswalk as (
++
++    select customer_ref, account_id from {{ ref('int_accounts__crosswalk') }}
++
++),
++
++fx as (
++
++    select month, currency, usd_per_unit from {{ ref('fx_monthly') }}
++
++)
++
+ select
+-    month,
+-    account_id,
+-    -credits_usd as amount_usd
+-from {{ ref('legacy_revenue_rollup') }}
+-where credits_usd <> 0
++    credits.month,
++    coalesce(crosswalk.account_id, 'UNMAPPED') as account_id,
++    cast(sum({{ dh_minor_to_usd('-credits.amount_minor', 'fx.usd_per_unit') }}) as decimal(18, 2)) as amount_usd
++from credits
++left join crosswalk on crosswalk.customer_ref = credits.customer_ref
++left join fx on fx.month = credits.month and fx.currency = credits.currency
++group by credits.month, coalesce(crosswalk.account_id, 'UNMAPPED')
+diff --git a/models/intermediate/int_revenue__lines.sql b/models/intermediate/int_revenue__lines.sql
+index 93a5c56..3dbba39 100644
+--- a/models/intermediate/int_revenue__lines.sql
++++ b/models/intermediate/int_revenue__lines.sql
+@@ -1,14 +1,16 @@
+--- Revenue lines (tax excluded) by the UTC month of their invoice, in USD at that month's rate.
++-- Revenue lines (tax excluded: Tallybird's `tax` lines and, since August 2026, its `vat` lines) of invoices
++-- that stand (not void) by the UTC month of their invoice, in USD at that month's rate.
+ with lines as (
+ 
+     select * from {{ ref('stg_tallybird__invoice_lines') }}
+-    where kind <> 'tax'
++    where kind not in ('tax', 'vat')
+ 
+ ),
+ 
+ invoices as (
+ 
+     select * from {{ ref('stg_tallybird__invoices') }}
++    where status <> 'void'
+ 
+ ),
+ 
+diff --git a/models/staging/tallybird/_tallybird__models.yml b/models/staging/tallybird/_tallybird__models.yml
+index 3f52ab1..0695af6 100644
+--- a/models/staging/tallybird/_tallybird__models.yml
++++ b/models/staging/tallybird/_tallybird__models.yml
+@@ -54,25 +54,25 @@ models:
+             severity: error
+ 
+   - name: stg_tallybird__invoice_lines
+-    description: Invoice lines as Tallybird delivers them.
++    description: One row per line of an invoice's current revision, from one delivery.
+     config:
+       meta:
+-        grain: [line_id]
++        grain: [invoice_id, line_no]
+     columns:
+       - name: line_id
+         description: Tallybird's line id.
+       - name: invoice_id
+         description: The invoice the line belongs to.
+       - name: line_no
+-        description: Position of the line on the invoice.
++        description: Position of the line on the invoice's current revision.
+       - name: kind
+-        description: subscription, proration or tax.
++        description: subscription, proration, or tax (VAT lines have been `vat` since 17 August 2026).
+       - name: amount_minor
+         description: Line amount in minor units.
+     data_tests:
+       - dh_grain:
+           arguments:
+-            columns: [line_id]
++            columns: [invoice_id, line_no]
+           config:
+             severity: error
+ 
+@@ -104,3 +104,36 @@ models:
+             columns: [event_id]
+           config:
+             severity: error
++
++  - name: stg_tallybird__credit_notes
++    description: The latest delivery of each credit note, including voided and superseded notes.
++    config:
++      meta:
++        grain: [credit_note_id]
++    columns:
++      - name: credit_note_id
++        description: Tallybird's credit note id.
++      - name: customer_ref
++        description: The customer credited.
++      - name: invoice_id
++        description: The invoice the credit applies to.
++      - name: orig_ref
++        description: The credit note replaced by this one, if any.
++      - name: currency
++        description: Credit note currency.
++      - name: amount_minor
++        description: Credit amount in minor units.
++      - name: reason
++        description: The reason for the credit, if supplied.
++      - name: issued_at_utc
++        description: When the credit note was issued.
++      - name: voided_at_utc
++        description: When the credit note was voided, or NULL while active.
++      - name: exported_at_utc
++        description: When Tallybird wrote the file.
++    data_tests:
++      - dh_grain:
++          arguments:
++            columns: [credit_note_id]
++          config:
++            severity: error
+diff --git a/models/staging/tallybird/_tallybird__sources.yml b/models/staging/tallybird/_tallybird__sources.yml
+index 4af3f13..8782673 100644
+--- a/models/staging/tallybird/_tallybird__sources.yml
++++ b/models/staging/tallybird/_tallybird__sources.yml
+@@ -106,6 +106,43 @@ sources:
+             description: When Tallybird wrote the file.
+             config: {meta: {kind: vendor_ts, clock: iso}}
+ 
++      - name: credit_notes
++        description: Credit notes, including void updates and replacement notes that name their predecessor.
++        config:
++          meta:
++            external_location: "read_csv('{{ env_var('DH_DROPS_ROOT') }}/tallybird/credit_notes/*/*.csv', all_varchar=true, hive_partitioning=true, filename=true, union_by_name=true)"
++        columns:
++          - name: credit_note_id
++            description: Tallybird's credit note id.
++            config: {meta: {kind: id}}
++          - name: customer_ref
++            description: The customer credited.
++            config: {meta: {kind: id}}
++          - name: applies_to_invoice
++            description: The invoice the credit applies to.
++            config: {meta: {kind: id}}
++          - name: orig_ref
++            description: The credit note this one replaces, or N/A for an original note.
++            config: {meta: {kind: id, sentinels: text}}
++          - name: currency
++            description: Credit note currency.
++            config: {meta: {kind: text}}
++          - name: amount_minor
++            description: Credit amount in minor units.
++            config: {meta: {kind: money_minor}}
++          - name: reason
++            description: The reason for the credit, or N/A.
++            config: {meta: {kind: text, sentinels: text}}
++          - name: issued_at
++            description: When the credit note was issued.
++            config: {meta: {kind: vendor_ts, clock: tallybird_local}}
++          - name: voided_at
++            description: When the credit note was voided, or the timestamp sentinel while active.
++            config: {meta: {kind: vendor_ts, clock: tallybird_local, sentinels: ts}}
++          - name: exported_at
++            description: When Tallybird wrote the file.
++            config: {meta: {kind: vendor_ts, clock: iso}}
++
+       - name: subscription_events
+         description: Subscription events, re-sent with a higher _revision when Tallybird corrects one.
+         config:
+diff --git a/models/staging/tallybird/stg_tallybird__credit_notes.sql b/models/staging/tallybird/stg_tallybird__credit_notes.sql
+new file mode 100644
+index 0000000..8af786b
+--- /dev/null
++++ b/models/staging/tallybird/stg_tallybird__credit_notes.sql
+@@ -0,0 +1,26 @@
++with source as (
++
++    select * from {{ source('tallybird', 'credit_notes') }}
++
++),
++
++renamed as (
++
++    select
++        credit_note_id,
++        customer_ref,
++        applies_to_invoice as invoice_id,
++        {{ clean_sentinel('orig_ref', 'tallybird', 'text') }} as orig_ref,
++        currency,
++        cast(amount_minor as bigint) as amount_minor,
++        {{ clean_sentinel('reason', 'tallybird', 'text') }} as reason,
++        {{ to_utc_ts('issued_at', 'tallybird_local') }} as issued_at_utc,
++        {{ to_utc_ts(clean_sentinel('voided_at', 'tallybird', 'ts'), 'tallybird_local') }} as voided_at_utc,
++        {{ to_utc_ts('exported_at', 'iso') }} as exported_at_utc,
++        {{ dh_drop_meta() }}
++    from source
++
++)
++
++select * from renamed
++{{ dh_latest('credit_note_id', 'exported_at_utc desc, _drop_dt desc, _batch_id desc') }}
+diff --git a/models/staging/tallybird/stg_tallybird__invoice_lines.sql b/models/staging/tallybird/stg_tallybird__invoice_lines.sql
+index e66cdfd..dc82ec5 100644
+--- a/models/staging/tallybird/stg_tallybird__invoice_lines.sql
++++ b/models/staging/tallybird/stg_tallybird__invoice_lines.sql
+@@ -19,6 +19,17 @@ renamed as (
+         {{ dh_drop_meta() }}
+     from source
+ 
++),
++
++current_revisions as (
++
++    select invoice_id, _revision from {{ ref('stg_tallybird__invoices') }}
++
+ )
+ 
+-select * from renamed
++select renamed.*
++from renamed
++join current_revisions
++    on current_revisions.invoice_id = renamed.invoice_id
++    and current_revisions._revision = renamed._revision
++{{ dh_latest('renamed.invoice_id, renamed.line_no', 'renamed._drop_dt desc, renamed._batch_id desc') }}

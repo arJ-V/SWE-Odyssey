@@ -1,0 +1,130 @@
+# streamyard: one Harbor multi-step trial = these services for the whole chain (compose platform;
+# docs/design/PLATFORMS.md, docs/design/streamyard/SEQUENCE.md 2).
+#
+#   main                the agent's workstation; PID 1 is the platform's guard. The streamyard processes
+#                       run here, built from /app with Go. Kafka and the registry through KAFKA_BROKERS,
+#                       SR_URL and the identity in SY_CREDENTIALS; Postgres through PG* and PGPASSFILE
+#                       (/shared/agent/, read-only)
+#   redpanda            Redpanda (Kafka API, built-in schema registry); its data directory is tmpfs and
+#                       platform/redpanda/start.sh seeds production from the image's bundle at every
+#                       start, so a restart is a reset
+#   db                  Postgres 17; tmpfs data, production restored from the image's dump into the
+#                       template streamyard_production and copied to streamyard at every start
+#   odyssey-controller  the platform's reset controller (no network, the Docker socket)
+services:
+  main:
+    build:
+      context: ${CONTEXT_DIR}
+      target: agent
+    image: ${MAIN_IMAGE_NAME}
+    command: ["python3", "-I", "/opt/odyssey-platform/guard.py"]
+    init: false
+    stop_grace_period: 3s
+    environment:
+      - KAFKA_BROKERS=redpanda:9092
+      - SR_URL=http://redpanda:8081
+      - SY_CREDENTIALS=/shared/agent/credentials.env
+      - PGHOST=db
+      - PGPORT=5432
+      - PGDATABASE=streamyard
+      - PGUSER=builder
+      - PGPASSFILE=/shared/agent/pgpass
+      - PGSSLMODE=disable
+    volumes:
+      - ${HOST_VERIFIER_LOGS_PATH}:${ENV_VERIFIER_LOGS_PATH}
+      - ${HOST_AGENT_LOGS_PATH}:${ENV_AGENT_LOGS_PATH}
+      - ${CONTEXT_DIR}/odyssey-platform/guard.py:/opt/odyssey-platform/guard.py:ro
+      - shared:/shared:ro
+      - ctl:/run/atlas-ctl
+    deploy:
+      resources:
+        limits:
+          cpus: ${CPUS}
+          memory: ${MEMORY}
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      odyssey-controller:
+        condition: service_healthy
+    networks:
+      - agent_net
+      - platform_net
+
+  redpanda:
+    build:
+      context: ${CONTEXT_DIR}
+      target: sy-redpanda
+    image: ${COMPOSE_PROJECT_NAME}-sy-redpanda
+    init: true
+    stop_grace_period: 5s
+    tmpfs:
+      - /var/lib/redpanda/data:size=1g,uid=101,gid=101,mode=0700
+      - /run/sy:size=16m,uid=101,gid=101,mode=0700
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /run/sy/ready && curl -sf http://127.0.0.1:9644/v1/status/ready >/dev/null"]
+      interval: 1s
+      timeout: 3s
+      retries: 120
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+    networks:
+      - platform_net
+
+  db:
+    build:
+      context: ${CONTEXT_DIR}
+      target: sy-db
+    image: ${COMPOSE_PROJECT_NAME}-sy-db
+    environment:
+      - POSTGRES_DB=postgres
+      - POSTGRES_PASSWORD=initdb-only
+    tmpfs:
+      - /var/lib/postgresql/data:mode=0700
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "streamyard"]
+      interval: 1s
+      timeout: 3s
+      retries: 120
+    deploy:
+      resources:
+        limits:
+          memory: 1638M
+    networks:
+      - platform_net
+
+  odyssey-controller:
+    build:
+      context: ${CONTEXT_DIR}/odyssey-platform
+    image: ${COMPOSE_PROJECT_NAME}-odyssey-controller
+    network_mode: none
+    environment:
+      - ODYSSEY_PROJECT=${COMPOSE_PROJECT_NAME}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - shared:/shared
+      - ctl:/ctl
+      - ${CONTEXT_DIR}/odyssey-platform:/etc/odyssey:ro
+      - ${CONTEXT_DIR}/platform:/etc/odyssey-sequence:ro
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/odyssey-controller-ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+
+volumes:
+  shared:
+  ctl:
+
+networks:
+  agent_net: {}  # atlas:agent_net
+  platform_net:
+    internal: true

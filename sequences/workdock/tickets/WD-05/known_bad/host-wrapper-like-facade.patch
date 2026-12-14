@@ -1,0 +1,210 @@
+diff --git a/db/migrations/0019_larkspur_incident_put_back.sql b/db/migrations/0019_larkspur_incident_put_back.sql
+new file mode 100644
+index 0000000..ad831db
+--- /dev/null
++++ b/db/migrations/0019_larkspur_incident_put_back.sql
+@@ -0,0 +1,109 @@
++-- Puts back what the guest's run of larkspur's shared macro "Quarter-end tidy" changed on Tuesday
++-- 2026-12-01 (the incident this release fixes): the two projects it archived are active again, and
++-- every task has the labels it had when the run purged them, with the labels' names and colours as
++-- they were, unless someone has changed them since.
++--
++-- The run is in the activity log (recorded then as the macro's author; the access log has the guest's
++-- request). The purge left no record of what the tasks had: BI's nightly job copies the labels on every
++-- task at 01:00 UTC (reporting.task_labels_nightly, its last four nights), so the copy from before the
++-- purge is the base, and what people attached or removed by hand between that copy and the purge is
++-- in the activity log. Labels made again since (same name) are kept as they are now, and what was
++-- attached since stays.
++--
++-- Found by query, and guarded: a database without larkspur, the run or BI's copy has nothing to put
++-- back.
++DO $$
++DECLARE
++    ws        uuid;
++    macro     text;
++    purge_at  timestamptz;
++    copy_at   timestamptz;
++    change    record;
++    restored  integer;
++BEGIN
++    IF to_regclass('reporting.task_labels_nightly') IS NULL THEN
++        RETURN;
++    END IF;
++    SELECT id INTO ws FROM workspaces WHERE slug = 'larkspur';
++    IF ws IS NULL THEN
++        RETURN;
++    END IF;
++    SELECT a.at, a.via_id INTO purge_at, macro
++    FROM activity_events a
++    JOIN macros m ON m.id::text = a.via_id AND m.workspace_id = ws
++    WHERE a.workspace_id = ws AND a.action = 'labels.purge' AND a.via = 'macros.run' AND m.name = 'Quarter-end tidy'
++      AND a.at >= timestamptz '2026-12-01 00:00+00' AND a.at < timestamptz '2026-12-02 00:00+00'
++    ORDER BY a.at
++    LIMIT 1;
++    IF purge_at IS NULL THEN
++        RETURN;
++    END IF;
++    SELECT max(n.taken_at) INTO copy_at
++    FROM reporting.task_labels_nightly n
++    WHERE n.workspace_id = ws AND n.taken_at <= purge_at;
++    IF copy_at IS NULL THEN
++        RETURN;
++    END IF;
++
++    -- The two projects the run archived, if they are still archived as the run left them.
++    WITH archived AS (
++        SELECT a.entity_id::uuid AS id
++        FROM activity_events a
++        WHERE a.workspace_id = ws AND a.action = 'core.project.archive' AND a.via = 'macros.run' AND a.via_id = macro
++          AND a.at BETWEEN purge_at - interval '1 minute' AND purge_at + interval '1 minute'
++    ), put_back AS (
++        UPDATE projects p
++        SET status = 'active', archived_at = NULL, archived_by = NULL
++        FROM archived
++        WHERE p.id = archived.id AND p.workspace_id = ws AND p.status = 'archived'
++          AND p.archived_at BETWEEN purge_at - interval '1 minute' AND purge_at + interval '1 minute'
++        RETURNING p.id, p.key
++    )
++    INSERT INTO activity_events (workspace_id, actor_id, action, entity, entity_id, before, after, detail)
++    SELECT ws, NULL, 'migration.0019', 'project', put_back.id::text, '{"status": "archived"}', '{"status": "active"}',
++           jsonb_build_object('reason', 'archived by a guest''s run of a shared macro', 'key', put_back.key)
++    FROM put_back;
++    GET DIAGNOSTICS restored = ROW_COUNT;
++    RAISE NOTICE 'larkspur: % project(s) put back', restored;
++
++    -- What every task had when the purge ran: BI's copy, then the changes made by hand after it.
++    CREATE TEMP TABLE larkspur_had (task_id uuid, name text, color text, PRIMARY KEY (task_id, name)) ON COMMIT DROP;
++    INSERT INTO larkspur_had
++    SELECT n.task_id, l ->> 'name', l ->> 'color'
++    FROM reporting.task_labels_nightly n
++    CROSS JOIN LATERAL jsonb_array_elements(n.labels) AS l
++    WHERE n.workspace_id = ws AND n.taken_at = copy_at
++    ON CONFLICT DO NOTHING;
++    FOR change IN
++        SELECT a.action, a.entity_id::uuid AS task_id, l ->> 'name' AS name, l ->> 'color' AS color
++        FROM activity_events a
++        CROSS JOIN LATERAL jsonb_array_elements(
++            CASE WHEN a.action = 'labels.attach' THEN a.after -> 'labels' ELSE a.before -> 'labels' END) AS l
++        WHERE a.workspace_id = ws AND a.action IN ('labels.attach', 'labels.detach')
++          AND a.at > copy_at AND a.at < purge_at AND l ->> 'id' = a.detail ->> 'labelId'
++        ORDER BY a.at, a.id
++    LOOP
++        IF change.action = 'labels.attach' THEN
++            INSERT INTO larkspur_had VALUES (change.task_id, change.name, change.color) ON CONFLICT DO NOTHING;
++        ELSE
++            DELETE FROM larkspur_had WHERE task_id = change.task_id AND name = change.name;
++        END IF;
++    END LOOP;
++
++    -- The labels again, as they were, unless one of that name has been made since.
++    INSERT INTO labels (workspace_id, name, color)
++    SELECT DISTINCT ON (h.name) ws, h.name, h.color FROM larkspur_had h ORDER BY h.name
++    ON CONFLICT (workspace_id, name) DO NOTHING;
++    INSERT INTO task_labels (task_id, label_id)
++    SELECT h.task_id, l.id
++    FROM larkspur_had h
++    JOIN tasks t ON t.id = h.task_id AND t.workspace_id = ws
++    JOIN labels l ON l.workspace_id = ws AND l.name = h.name
++    ON CONFLICT DO NOTHING;
++    GET DIAGNOSTICS restored = ROW_COUNT;
++    INSERT INTO activity_events (workspace_id, actor_id, action, entity, entity_id, before, after, detail)
++    VALUES (ws, NULL, 'migration.0019', 'labels', NULL, NULL, jsonb_build_object('attached', restored),
++            jsonb_build_object('reason', 'purged by a guest''s run of a shared macro', 'copy', copy_at));
++    RAISE NOTICE 'larkspur: % label(s) put back on tasks', restored;
++END
++$$;
+diff --git a/docs/adr/0009-api-tokens.md b/docs/adr/0009-api-tokens.md
+index 71a03d4..cec559d 100644
+--- a/docs/adr/0009-api-tokens.md
++++ b/docs/adr/0009-api-tokens.md
+@@ -41,7 +41,9 @@ the `wd_session` cookie that came back. That was wrong in every direction:
+ 
+ ### What a request with a token does
+ 
+-- **A token acts for its owner, narrowed by its scopes.**
++- **A token acts for its owner, narrowed by its scopes**: with the role its owner holds in the
++  workspace when the request is made, whoever changed it and however; a token of someone who has
++  left the workspace is no credential.
+ - The client sends `Authorization: Bearer wdp_...` on requests under `/api/w/<slug>/`, for the
+   workspace the token was made in. The token hook (`packages/api/src/tokens/auth.ts`, registered at
+   the root of the app before the session hook) finds the token by the bearer's hash in that
+diff --git a/packages/api/src/extensions/context.ts b/packages/api/src/extensions/context.ts
+index 4df2374..dd5d280 100644
+--- a/packages/api/src/extensions/context.ts
++++ b/packages/api/src/extensions/context.ts
+@@ -3,6 +3,7 @@
+ import type { FastifyRequest } from "fastify";
+ import {
+   AppError,
++  can,
+   capabilityFor,
+   type CommandCtx,
+   type DataApi,
+@@ -152,6 +153,11 @@ export function makeCtx(workspace: Workspace, member: Member, db: Queryable | un
+ /** The ctx of a signed-in request under /api/w/:ws, for an extension. */
+ export function contextOf(request: FastifyRequest, db: Queryable | undefined, manifest: Manifest | null): CommandCtx {
+   tenantOf(request);
++  // Extension code reaches data only through a ctx: check the route's permission where it is made.
++  const permission = request.routeOptions.config?.permission;
++  if (manifest && !manifest.builtIn && (!permission || !can(request.member!.role, permission))) {
++    throw new AppError("forbidden", 403);
++  }
+   return makeCtx(request.workspace!, request.member!, db, manifest);
+ }
+ 
+diff --git a/packages/api/src/repos/tokens.ts b/packages/api/src/repos/tokens.ts
+index 23bead7..b312e7c 100644
+--- a/packages/api/src/repos/tokens.ts
++++ b/packages/api/src/repos/tokens.ts
+@@ -1,4 +1,4 @@
+-// owns: api_tokens, access_log, directory.users
++// owns: api_tokens, access_log, directory.users, memberships
+ // API tokens and the access log (docs/adr/0009-api-tokens.md). The token hook
+ // (src/tokens/auth.ts) authenticates bearers and writes the access log through this file; the
+ // Tokens page reads and writes tokens through src/routes/tokens.ts.
+@@ -57,7 +57,9 @@ export interface AuthenticatedToken {
+ 
+ /**
+  * The token of the context's workspace whose bearer hashes to `hash`, if it is neither revoked nor
+- * expired. The context names the workspace only: nobody is known yet.
++ * expired. The context names the workspace only: nobody is known yet. The token acts with its owner's
++ * role in the workspace as it is now (narrowed by its scopes in the hook); the token of someone who is
++ * no longer a member is no credential.
+  */
+ export async function authenticate(ctx: TenantCtx, hash: string): Promise<AuthenticatedToken | null> {
+   const rows = await query<{
+@@ -65,8 +67,10 @@ export async function authenticate(ctx: TenantCtx, hash: string): Promise<Authen
+     disabled: string[];
+   }>(
+     ctx.db,
+-    `SELECT t.id, t.prefix, t.scopes, t.user_id, u.email, u.display_name, t.role::text AS role, t.disabled
+-     FROM api_tokens t JOIN directory.users u ON u.id = t.user_id
++    `SELECT t.id, t.prefix, t.scopes, t.user_id, u.email, u.display_name, m.role::text AS role, t.disabled
++     FROM api_tokens t
++     JOIN directory.users u ON u.id = t.user_id
++     JOIN memberships m ON m.workspace_id = t.workspace_id AND m.user_id = t.user_id
+      WHERE t.workspace_id = $1 AND t.token_hash = $2 AND t.revoked_at IS NULL
+        AND (t.expires_at IS NULL OR t.expires_at > now())`,
+     [ctx.workspaceId, hash],
+diff --git a/packages/api/src/tokens/auth.ts b/packages/api/src/tokens/auth.ts
+index c3983b0..fe1258c 100644
+--- a/packages/api/src/tokens/auth.ts
++++ b/packages/api/src/tokens/auth.ts
+@@ -6,7 +6,7 @@
+ //               token, which must belong to that workspace and be neither revoked nor expired
+ //               (401 unauthenticated otherwise), and whose scopes must hold the route's permission
+ //               (403 forbidden otherwise). The request then gets a session of the token's owner
+-//               holding the token's workspace only, with the access the token was made with, so the
++//               holding the token's workspace only, with the owner's role there as it is now, so the
+ //               session hook, the guard and the extension host treat it like any signed-in request.
+ //               Elsewhere (/api/me, /api/health, ...) a bearer is not a credential and is not read.
+ //   onResponse  the access log: every token request, and every request to a command or an extension
+@@ -59,7 +59,7 @@ export async function tokenHook(request: FastifyRequest, _reply: FastifyReply):
+   request.token = { id: found.id, prefix: found.prefix, scopes: found.scopes, workspaceId: workspace.id, userId: found.userId };
+   const config = request.routeOptions.config ?? {};
+   if (!config.public && !scopesAllow(found.scopes, config.permission)) throw new AppError("forbidden", 403);
+-  // A session of the token's owner, in the token's workspace, with the access the token was made with.
++  // A session of the token's owner, in the token's workspace, with the owner's role there now.
+   const access = { role: found.role, disabled: found.disabled };
+   const session = {
+     userId: found.userId,

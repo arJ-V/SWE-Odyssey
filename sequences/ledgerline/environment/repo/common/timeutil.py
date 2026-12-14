@@ -20,5 +20,13 @@ def epoch() -> int:
     return int(time.time())
 
 
+def epoch_of(text: str) -> int:
+    return int(parse_iso(text).timestamp())
+
+
 def utc_today() -> dt.date:
     return dt.datetime.now(dt.timezone.utc).date()
+
+
+def iso_of(moment: dt.datetime) -> str:
+    return moment.astimezone(dt.timezone.utc).strftime(FORMAT)

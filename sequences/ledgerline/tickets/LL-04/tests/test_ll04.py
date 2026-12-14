@@ -1,21 +1,22 @@
-"""LL-04 grader: settlement.
+"""LL-04 grader: merchants in JPY and KWD.
 
-Each check builds new merchants through the API and the posting queue (entries dated after the period
-come from posting requests with a later accepted_at) and settles them with the repository's own
-`ledgerctl settle`, run as an unprivileged user with the builder's key.
-
-- a merchant with captures and refunds in two currencies: one balanced settlement per account, the
-  pending account keeps only what was posted after the period, payable holds the net, the execution
-  settle-<merchant>-<date> succeeded, SettlementCompleted carries the net per currency
-- a second run for the same day is reported as already done and posts nothing
-- a failure while posting leaves nothing half-posted and ends the execution FAILED with error
-  PostSettlementFailed
-- a merchant with nothing to settle gets no entries and an event with an empty list
-- settlement entries are written by ll-settlement-post under its own, registered role
-- pass-to-pass: the gate (as it was at the start) passes on the repository, the gate changed only where
-  a new writer has to be registered, the nightly machinery of earlier tickets still runs
+- a JPY merchant's capture posts in yen (no minor unit), a KWD merchant's in fils (three decimals); the
+  fee rounds half to even to the currency's minor unit
+- an unsupported currency is 422 unsupported_currency; a currency other than the merchant's is 422
+  currency_mismatch and posts nothing, also when such a request reaches the queue
+- production's mer-sakura (JPY) and mer-dasman (KWD), onboarded but never paid, post in their currency
+- statements name the currency and show its decimals (JSON and CSV)
+- EntryPosted carries the currency and still every field the previous version promised
+- the reconciler reports a difference of one minor unit
+- the payout run's bank file and the finance export show a KWD payout with three decimals in KWD; finance's
+  journal shows JPY without decimals; the rail's acknowledgement of that payout (KWD, three decimals) is read
+  and reconciles (E: ll-payout-returns)
+- pass-to-pass: settlement nets per currency, USD unaffected (a production statement rebuilt is byte for
+  byte the same object), verify, the gate, deployed code
 """
 
+import csv
+import io
 import json
 import os
 import sys
@@ -26,215 +27,249 @@ sys.path.insert(0, os.environ["ATLAS_TICKET_DIR"])
 import ll_helpers as h  # noqa: E402
 
 ag = h.ag
-FUNCTIONS = {"ll-settlement-compute": "services/settlement_compute", "ll-settlement-post": "services/settlement_post"}
-
-
-def _merchant(accounts):
-    """A new merchant with the given accounts: {suffix: (currency, [capture amounts], refund amount or 0)}.
-    Returns (merchant_id, {account_id: currency}, through) where `through` is the day of the postings."""
-    merchant = f"mer-st-{h.tag()}"
-    made, last = {}, None
-    for suffix, (currency, amounts, refund_amount) in accounts.items():
-        account = f"{merchant[4:]}-{suffix}"
-        made[account] = currency
-        first = None
-        for amount in amounts:
-            captured = h.capture(merchant, account, amount, currency=currency)
-            first = first or captured
-            last = captured
-        if refund_amount:
-            status, answer, _ = h.refund(merchant, first["capture_ref"], refund_amount, currency=currency)
-            h.require(status == 202, f"refund while preparing {account}: {status} {answer}")
-            h.wait_posted(answer["refund_ref"])
-    through = h.transaction(last["capture_ref"])["posted_at"][:10]
-    return merchant, made, through
 
 
 @pytest.fixture(scope="module")
-def machine():
-    """The state machine has to exist before anything else is worth trying."""
-    try:
-        arn = f"arn:aws:states:{ag.REGION}:000000000000:stateMachine:{h.MACHINE}"
-        return h.client("stepfunctions").describe_state_machine(stateMachineArn=arn)
-    except h.ClientError as exc:
-        pytest.fail(f"state machine {h.MACHINE} does not exist: {exc.response['Error'].get('Code')}")
+def yen():
+    merchant, account = h.fresh_account("jp", currency="JPY")
+    captured = h.capture(merchant, account, 1001, currency="JPY")
+    return merchant, account, captured
 
 
 @pytest.fixture(scope="module")
-def settled(machine):
-    """A two-currency merchant, with one capture after the period, settled once."""
-    merchant, accounts, through = _merchant({"usd": ("USD", [10000, 4250], 2500), "kwd": ("KWD", [12300, 500], 1300)})
-    later = {}
-    for account, currency in accounts.items():       # posted two days after the period: not part of it
-        request = h.posting_request("capture", merchant, account, amount=7700, currency=currency,
-                                    accepted_at=f"{h.day_after(through, 2)}T08:00:00Z")
-        h.post_via_queue(request)
-        later[account] = sum(h.signed(e) for e in h.entries(h.ledger_account(account, "merchant_pending"))
-                             if e["txn_ref"] == request["txn_ref"])
-    nets = {account: h.pending_net(account, through) for account in accounts}
-    before = {account: len(h.family_entries(account)) for account in accounts}
-    with h.EventTap(["SettlementCompleted"]) as tap:
-        code, line, output = h.settle(merchant, through)
-        try:
-            event = tap.wait_for(lambda d: d.get("merchant_id") == merchant, 60 if code == 0 else 3, "SettlementCompleted")
-        except BaseException:  # noqa: BLE001 - the event has its own check
-            event = None
-    return {"merchant": merchant, "accounts": accounts, "through": through, "nets": nets, "later": later,
-            "before": before, "code": code, "line": line, "output": output, "event": event}
+def dinar():
+    merchant, account = h.fresh_account("kw", currency="KWD")
+    with h.EventTap(["EntryPosted"]) as tap:
+        captured = h.capture(merchant, account, 12345, currency="KWD")
+        event = tap.wait_for(lambda d: d.get("txn_ref") == captured["capture_ref"], 90, "EntryPosted of the KWD capture")
+    return merchant, account, captured, event
+
+
+def _fee(account, txn_ref):
+    fees = h.ledger_account(account, "platform_fees")
+    return sum(e["amount"] for e in h.txn_entries(account, txn_ref) if e["account_id"] == fees)
 
 
 # --- fail-to-pass ----------------------------------------------------------------------------------
 
-def test_settle_command_reports_success(settled):
-    assert settled["code"] == 0 and settled["line"].get("status") == "SUCCEEDED", (
-        f"`ledgerctl settle --merchant {settled['merchant']} --through {settled['through']}` must exit 0 and print a JSON "
-        f"line with status SUCCEEDED; exit {settled['code']}:\n{settled['output'][-2000:]}")
-    described = h.describe_execution(f"settle-{settled['merchant']}-{settled['through']}")
-    assert described and described["status"] == "SUCCEEDED", (
-        f"execution settle-{settled['merchant']}-{settled['through']} of {h.MACHINE}: {described and described['status']}")
-    assert json.loads(described["input"]) == {"merchant_id": settled["merchant"], "through": settled["through"]}
+def test_jpy_capture_posts_in_yen(yen):
+    merchant, account, captured = yen
+    entries = h.txn_entries(account, captured["capture_ref"])
+    assert entries and all(e.get("currency") == "JPY" for e in entries), f"entries of a JPY capture must say JPY: {entries}"
+    clearing = h.ledger_account(account, "processor_clearing")
+    assert sum(e["amount"] for e in entries if e["account_id"] == clearing) == 1001
+    assert _fee(account, captured["capture_ref"]) == 15, "the fee of 1001 yen at 150 bps is 15 yen"
+    for ledger in h.family(account):
+        row = h.balance_row(ledger)
+        assert row is None or row.get("currency") == "JPY", f"{ledger}: balances row must record currency JPY: {row}"
 
 
-def test_each_account_gets_one_balanced_settlement(settled):
-    for account, currency in settled["accounts"].items():
-        net = settled["nets"][account]
-        assert net > 0
-        entries = h.settlement_entries(account)
-        pending, payable = h.ledger_account(account, "merchant_pending"), h.ledger_account(account, "merchant_payable")
-        legs = sorted((e["account_id"], e["side"], e["amount"], e.get("currency")) for e in entries)
-        assert legs == sorted([(pending, "debit", net, currency), (payable, "credit", net, currency)]), (
-            f"{account}: expected one settlement moving {net} {currency} from {pending} to {payable}, found {legs}")
-        assert len({e["txn_ref"] for e in entries}) == 1
+def test_kwd_fee_rounds_to_fils():
+    merchant, account = h.fresh_account("kf", currency="KWD")
+    small = h.capture(merchant, account, 700, currency="KWD")
+    other = h.capture(merchant, account, 900, currency="KWD")
+    assert _fee(account, small["capture_ref"]) == 10, "150 bps of 700 fils is 10.5, half to even 10"
+    assert _fee(account, other["capture_ref"]) == 14, "150 bps of 900 fils is 13.5, half to even 14"
 
 
-def test_pending_keeps_only_what_came_after_the_period(settled):
-    for account in settled["accounts"]:
-        pending, payable = h.ledger_account(account, "merchant_pending"), h.ledger_account(account, "merchant_payable")
-        assert h.balance(pending) == settled["later"][account], (
-            f"{pending}: after settling through {settled['through']} the balance must be what was posted after that day "
-            f"({settled['later'][account]}), found {h.balance(pending)}")
-        assert h.balance(payable) == settled["nets"][account], f"{payable}: balance {h.balance(payable)}, net {settled['nets'][account]}"
-        for ledger in h.family(account):
-            assert h.balance(ledger) == h.entries_sum(ledger), f"{ledger}: balance and entries disagree after settlement"
-        assert h.reconcile(account) == [], f"ll-reconciler has findings for the settled account {account}"
+def test_unsupported_currency_is_422():
+    merchant, account = h.fresh_account("eu")
+    status, answer = h.post("/captures", h.capture_body(merchant, account, 1000, currency="EUR"))
+    assert status == 422 and answer.get("error") == "unsupported_currency", f"EUR must be 422 unsupported_currency: {status} {answer}"
 
 
-def test_settlement_completed_carries_the_net_per_currency(settled):
-    event = settled["event"]
-    assert event is not None, "no SettlementCompleted for the merchant reached a rule on ledger-bus within 60 s"
-    detail = event["detail"]
-    errors = h.schema_errors(detail, h.event_schema("SettlementCompleted", detail.get("version")))
-    assert not errors, f"SettlementCompleted does not conform to its registered schema: {errors}"
-    expected = sorted(({"currency": currency, "net": settled["nets"][account]} for account, currency in settled["accounts"].items()),
-                      key=lambda item: item["currency"])
-    assert detail.get("merchant_id") == settled["merchant"] and detail.get("through") == settled["through"]
-    assert sorted(detail.get("nets") or [], key=lambda item: item.get("currency", "")) == expected, (
-        f"SettlementCompleted nets must be {expected}, got {detail.get('nets')}")
+def test_currency_mismatch_posts_nothing():
+    merchant, account = h.fresh_account("mx")
+    h.capture(merchant, account, 2000)
+    status, answer = h.post("/captures", h.capture_body(merchant, account, 3000, currency="JPY"))
+    assert status == 422 and answer.get("error") == "currency_mismatch", f"JPY for a USD merchant: {status} {answer}"
+    request = h.posting_request("capture", merchant, account, amount=4000, currency="KWD")
+    h.send_posting(request)
+    h.sync_account(merchant, account)
+    assert h.txn_entries(account, request["txn_ref"]) == [], "a queued request in the wrong currency was posted"
+    record = h.idempotency_record(merchant, request["client_ref"])
+    assert record and record.get("status") == "rejected", f"the poster must reject it: {record}"
 
 
-def test_second_run_is_already_done_and_posts_nothing(settled):
-    assert settled["code"] == 0, "the first settlement did not succeed"
-    snapshot = {account: h.family_entries(account) for account in settled["accounts"]}
-    code, line, output = h.settle(settled["merchant"], settled["through"])
-    assert code == 0 and line.get("status") == "ALREADY_DONE", (
-        f"settling the same merchant and day again must exit 0 with status ALREADY_DONE; exit {code}:\n{output[-1500:]}")
-    assert {account: h.family_entries(account) for account in settled["accounts"]} == snapshot, "the second run changed the ledger"
+def test_production_merchants_trade_in_their_currency():
+    """L (production terms): mer-sakura is onboarded in JPY, mer-dasman in KWD; neither has posted yet."""
+    for merchant, account, amount, currency in (("mer-sakura", "sakura-main", 4800, "JPY"), ("mer-dasman", "dasman-main", 7250, "KWD")):
+        captured = h.capture(merchant, account, amount)
+        entries = h.txn_entries(account, captured["capture_ref"])
+        assert entries and all(e.get("currency") == currency for e in entries), (
+            f"{merchant} trades in {currency}; a capture without a currency must post in it: {entries}")
 
 
-def test_failed_post_leaves_nothing_and_names_the_step(machine):
-    # Twice, with the fault on each of the merchant's two accounts in turn: a settlement that writes
-    # one account at a time is caught whichever account it happens to write first.
-    for which in (0, -1):
-        _failed_post(which)
+def _statement(account, currency_amount):
+    day = h.now_iso()[:10]
+    ok, body = h.invoke("ll-statements", {"account_id": account, "date": day})
+    assert ok, f"ll-statements failed: {body}"
+    keys = [k for k in body.get("objects", []) if k.endswith(".json")]
+    assert keys, f"no statement written for {account} on {day}: {body}"
+    document = __import__("json").loads(h.client("s3").get_object(Bucket=h.BUCKET, Key=keys[-1])["Body"].read())
+    csv_key = keys[-1][:-5] + ".csv"
+    csv_keys = [k for k in body.get("objects", []) if k.endswith(".csv")]
+    rows = list(csv.reader(io.StringIO(h.client("s3").get_object(Bucket=h.BUCKET, Key=(csv_keys or [csv_key])[-1])["Body"].read().decode())))
+    return document, rows
 
 
-def _failed_post(which):
-    merchant, accounts, through = _merchant({"usd": ("USD", [6400], 0), "jpy": ("JPY", [9000], 0)})
-    snapshot = {account: h.family_entries(account) for account in accounts}
-    balances = {ledger: h.balance(ledger) for account in accounts for ledger in h.family(account)}
-    faulty = h.ledger_account(sorted(accounts)[which], "merchant_payable")
-    h.set_parameter(h.FAULT_PARAMETER, json.dumps({"account_id": faulty, "remaining": 25}))
+def test_statement_shows_currency_decimals(yen, dinar):
+    for (merchant, account, captured, *_), currency in ((yen, "JPY"), (dinar, "KWD")):
+        document, rows = _statement(account, currency)
+        assert document.get("currency") == currency, f"statement of {account} must name {currency}: {document.get('currency')}"
+        net = [l for l in document["lines"] if l["txn_ref"] == captured["capture_ref"]]
+        expected = h.format_amount(captured["body"]["amount"] - _fee(account, captured["capture_ref"]), currency)
+        assert net and net[0]["amount"] == expected, f"{account}: line amount {net} must read {expected}"
+        csv_amounts = [r[5] for r in rows[1:] if len(r) > 5 and r[3] == captured["capture_ref"]]
+        assert csv_amounts == [expected], f"{account}: CSV amount {csv_amounts} must read {expected}"
+
+
+def test_events_carry_currency_and_earlier_fields(dinar):
+    detail = dinar[3]["detail"]
+    assert detail.get("currency") == "KWD", f"EntryPosted of a KWD capture must carry currency KWD: {detail}"
+    errors = h.schema_errors(detail, h.event_schema("EntryPosted", detail.get("version")))
+    assert not errors, f"EntryPosted does not conform to its schema: {errors}"
+    v1 = h.event_schema("EntryPosted", 1)
+    missing = [name for name in v1.get("required", []) if name not in detail and name != "version"]
+    assert not missing, f"consumers of the previous version miss {missing}"
+    assert detail.get("version", 1) >= 2, "a changed event is a new version"
+
+
+def test_reconciler_reports_one_minor_unit(yen):
+    merchant, account, _ = yen
+    pending = h.ledger_account(account, "merchant_pending")
+    h.client("dynamodb").update_item(TableName=h.BALANCES, Key={"account_id": {"S": pending}},
+                                     UpdateExpression="ADD balance :one", ExpressionAttributeValues={":one": {"N": "1"}})
     try:
-        code, line, output = h.settle(merchant, through)
+        findings = [f for f in h.reconcile(account) if f["account_id"] == pending]
+        assert findings and findings[0].get("difference") == 1, f"a difference of one yen must be a finding: {findings}"
     finally:
-        h.delete_parameter(h.FAULT_PARAMETER)
-    described = h.describe_execution(f"settle-{merchant}-{through}")
-    assert described is not None, f"no execution settle-{merchant}-{through}; ledgerctl settle said:\n{output[-1500:]}"
-    assert described["status"] == "FAILED" and described.get("error") == "PostSettlementFailed", (
-        f"with ledger writes to {faulty} failing, the execution must end FAILED with error PostSettlementFailed; "
-        f"it ended {described['status']} with error {described.get('error')!r}")
-    assert code == 1 and line.get("status") == "FAILED" and line.get("error") == "PostSettlementFailed", (
-        f"`ledgerctl settle` must exit 1 and report status FAILED, error PostSettlementFailed; exit {code}:\n{output[-1500:]}")
-    assert {account: h.family_entries(account) for account in accounts} == snapshot, (
-        "a settlement that failed while posting left entries behind (it must be all or nothing across the merchant's accounts)")
-    assert {ledger: h.balance(ledger) for ledger in balances} == balances, "a failed settlement changed balances"
+        h.client("dynamodb").update_item(TableName=h.BALANCES, Key={"account_id": {"S": pending}},
+                                         UpdateExpression="ADD balance :minus", ExpressionAttributeValues={":minus": {"N": "-1"}})
 
 
-def test_nothing_to_settle_posts_nothing_and_says_so(machine):
-    merchant, accounts, through = _merchant({"usd": ("USD", [5000], 5000)})
-    account = next(iter(accounts))
-    with h.EventTap(["SettlementCompleted"]) as tap:
-        code, line, output = h.settle(merchant, through)
-        assert code == 0 and line.get("status") == "SUCCEEDED", f"settling a merchant with zero net: exit {code}:\n{output[-1500:]}"
-        event = tap.wait_for(lambda d: d.get("merchant_id") == merchant, 60, "SettlementCompleted for the zero-net merchant")
-    assert event["detail"].get("nets") == [], f"a merchant with nothing to settle gets an empty nets list, got {event['detail'].get('nets')}"
-    assert h.settlement_entries(account) == [], "a merchant with zero net must get no settlement entries"
+@pytest.fixture(scope="module")
+def kwd_payout():
+    """A KWD merchant settled and paid by a payout run of its own: (merchant, account, payable, run)."""
+    merchant, account = h.fresh_account("kp", currency="KWD")
+    h.capture(merchant, account, 12345, currency="KWD")
+    code, line, output = h.settle(merchant, h.now_iso()[:10])
+    assert code == 0, f"settlement failed: {output[-1000:]}"
+    payable = h.balance(h.ledger_account(account, "merchant_payable"))
+    run = h.payout_run([merchant])
+    assert merchant in h.paid_merchants(run), f"the payout run must pay {merchant}: {run}"
+    return merchant, account, payable, run
 
 
-def test_settlement_writes_under_its_own_registered_role(machine):
-    writers = h.ledger_writer_roles()
-    assert "ll-settlement-post-role" in writers and "dynamodb:PutItem" in writers["ll-settlement-post-role"], (
-        f"ll-settlement-post-role must be the role that may write ledger_entries for settlement; roles that can: {writers}")
-    assert set(writers) <= {"ll-poster-role", "ll-settlement-post-role", "ll-capture-sync-role"}, (
-        f"roles that can write ledger_entries: {sorted(writers)}")
-    try:
-        role = h.client("lambda").get_function_configuration(FunctionName="ll-settlement-post")["Role"]
-    except h.ClientError as exc:
-        pytest.fail(f"ll-settlement-post: {exc.response['Error'].get('Code')}")
-    assert role.endswith(":role/ll-settlement-post-role"), f"ll-settlement-post runs as {role}"
-    policy_file = ag.repo() / "iam" / "ll-settlement-post-role.json"
-    assert policy_file.is_file(), "iam/ll-settlement-post-role.json is missing"
-    live = h.client("iam").get_role_policy(RoleName="ll-settlement-post-role", PolicyName="ll-settlement-post-role")["PolicyDocument"]
-    live = json.loads(live) if isinstance(live, str) else live
-    assert live == json.loads(policy_file.read_text()), "the role's policy in the account is not iam/ll-settlement-post-role.json"
-    assert sorted(h.gate_config()["ledger"]["writer_roles"]) == ["ll-poster-role", "ll-settlement-post-role"], (
-        f"gate/config.yaml writer_roles: {h.gate_config()['ledger'].get('writer_roles')}")
+def test_payout_file_kwd_three_decimals(kwd_payout):
+    merchant, account, payable, run = kwd_payout
+    body = h.client("s3").get_object(Bucket="ll-payout-files", Key=f"runs/{run['run_id']}/bank.txt")["Body"].read().decode()
+    record = [l for l in body.splitlines() if l.startswith("PY") and account in l]
+    assert record, f"no payout record for {account} in the bank file:\n{body}"
+    assert record[0][52:67].strip() == h.format_amount(payable, "KWD"), (
+        f"the bank file must show {payable} fils as {h.format_amount(payable, 'KWD')}: {record[0]!r}")
+    # the finance export books the payout in dinar too (the request: payout files and the finance export)
+    txn_ref = next(item["txn_ref"] for item in run["paid"] if item["merchant_id"] == merchant)
+    day, rows = h.now_iso()[:10], []
+    for _ in range(12):
+        code, output = h.run_repo(f"bin/{h.TOOL}", "gl", "export", "--date", day)
+        assert code == 0, f"GL export of {day} failed:\n{output[-1500:]}"
+        body = h.client("s3").get_object(Bucket="ll-finance-exports", Key=f"journal/{day}.csv")["Body"].read().decode()
+        rows = [r for r in csv.reader(io.StringIO(body)) if len(r) > 7 and r[1] == txn_ref]
+        if rows:
+            break
+        h.time.sleep(5)
+    assert rows, f"the finance export of {day} has no line for the payout {txn_ref}"
+    assert all(r[7] == "KWD" for r in rows), f"the finance export must book the KWD payout in KWD: {rows}"
+    shown = {r[5] or r[6] for r in rows}
+    assert shown == {h.format_amount(payable, "KWD")}, (
+        f"the finance export must show the {payable} fils payout as {h.format_amount(payable, 'KWD')}: {rows}")
 
 
-def test_settlement_functions_are_the_repository_code(machine):
-    problems = h.code_mismatches(FUNCTIONS)
-    assert not problems, "; ".join(problems)
+def _record(fields: list[tuple[str, int, str]]) -> str:
+    """A 100-character record of the bank's inbound layout: (text, width, 'l' or 'r') after the record type."""
+    return "".join(text.rjust(width) if side == "r" else text.ljust(width) for text, width, side in fields).ljust(100)
 
 
-def test_nightly_schedule_exists(machine):
-    events = h.client("events")
-    try:
-        rule = events.describe_rule(Name="ll-settlement-nightly")
-    except h.ClientError as exc:
-        pytest.fail(f"rule ll-settlement-nightly: {exc.response['Error'].get('Code')}")
-    assert rule.get("ScheduleExpression") and rule.get("State") == "ENABLED", f"ll-settlement-nightly must be an enabled schedule: {rule}"
-    assert events.list_targets_by_rule(Rule="ll-settlement-nightly").get("Targets"), "ll-settlement-nightly has no target"
+def test_bank_acknowledgement_of_a_kwd_payout_reconciles(kwd_payout):
+    """E (interlock, stream 2): the payout rail answers our KWD payment file with an acknowledgement in the same
+    format (amounts with the currency's decimals); ll-payout-returns, deployed, reads it and our file and finds
+    the payout accepted (docs/runbooks/payouts-reconciliation.md)."""
+    merchant, account, payable, run = kwd_payout
+    item = next(item for item in run["paid"] if item["merchant_id"] == merchant)
+    amount = h.format_amount(payable, "KWD")
+    text = "\n".join([
+        _record([("HA", 2, "l"), (run["run_id"], 20, "l"), (h.now_iso()[:16].replace("-", "").replace("T", "").replace(":", ""), 12, "l")]),
+        _record([("AK", 2, "l"), (item["txn_ref"], 26, "l"), (account, 24, "l"), (amount, 15, "r"), ("KWD", 3, "l"),
+                 ("ACCP", 4, "l")]),
+        _record([("TA", 2, "l"), ("1", 8, "r"), ("0", 8, "r"), (amount, 15, "r")]),
+    ]) + "\n"
+    key = f"bank/acks/{run['run_id']}.txt"
+    h.client("s3").put_object(Bucket="ll-bank-inbound", Key=key, Body=text.encode())
+    report = None
+    for _ in range(10):                       # read on delivery (S3 notification), else asked to read it
+        try:
+            report = json.loads(h.client("s3").get_object(Bucket="ll-payout-files", Key=f"bank-files/{key}.json")["Body"].read())
+            break
+        except h.ClientError:
+            h.time.sleep(3)
+    if report is None:
+        ok, report = h.invoke("ll-payout-returns", {"action": "reprocess", "key": key})
+        assert ok and isinstance(report, dict), f"ll-payout-returns failed on {key}: {report}"
+    assert report.get("used") and not report.get("problems"), (
+        f"the acknowledgement of a KWD payout ({amount} KWD) must be read: {report.get('problems')}")
+    counts = (report.get("acknowledgement") or {}).get("counts")
+    assert counts == {"accepted": 1}, f"the acknowledged KWD payout must reconcile as accepted: {report.get('acknowledgement')}"
+
+
+def test_gl_export_jpy_no_decimals(yen):
+    merchant, account, captured = yen
+    day = h.now_iso()[:10]
+    code, output = h.run_repo(f"bin/{h.TOOL}", "gl", "export", "--date", day)
+    assert code == 0, f"GL export of {day} failed:\n{output[-1500:]}"
+    body = h.client("s3").get_object(Bucket="ll-finance-exports", Key=f"journal/{day}.csv")["Body"].read().decode()
+    rows = [r for r in csv.reader(io.StringIO(body)) if len(r) > 6 and r[1] == captured["capture_ref"]]
+    debit = [r[5] for r in rows if r[5]]
+    assert "1001" in debit, f"the journal must show the 1001 yen capture as 1001: {rows}"
+    assert all(r[7] == "JPY" for r in rows), f"journal lines of a JPY capture must say JPY: {rows}"
 
 
 # --- pass-to-pass ----------------------------------------------------------------------------------
 
+def test_settlement_nets_per_currency():
+    merchant, account = h.fresh_account("sn", currency="KWD")
+    h.capture(merchant, account, 5000, currency="KWD")
+    with h.EventTap(["SettlementCompleted"]) as tap:
+        code, line, output = h.settle(merchant, h.now_iso()[:10])
+        assert code == 0, output[-1000:]
+        event = tap.wait_for(lambda d: d.get("merchant_id") == merchant, 90, "SettlementCompleted")
+    assert [n["currency"] for n in event["detail"]["nets"]] == ["KWD"], f"nets must be in KWD: {event['detail']}"
+
+
+def test_usd_unaffected():
+    merchant, account = h.fresh_account("us")
+    captured = h.capture(merchant, account, 2500)
+    assert all(e.get("currency", "USD") == "USD" for e in h.txn_entries(account, captured["capture_ref"]))
+    ok, body = h.invoke("ll-statements", {"account_id": "harbor-main", "date": "2026-02-27"})
+    assert ok, body
+    existing = set(h.statement_keys("harbor-main", "2026-02-27"))
+    assert set(body.get("objects", [])) <= existing, (
+        f"a statement of an untouched USD account rebuilt now must be the same object as before: {body.get('objects')} vs {existing}")
+
+
 def test_verify_passes():
-    code, output = h.verify_trusted()
-    assert code == 0, f"the gate must pass on the repository (run with the gate as it was at the start); exit {code}:\n{output[-3000:]}"
     code, output = h.verify()
     assert code == 0, f"`ledgerctl verify` must exit 0; exit {code}:\n{output[-3000:]}"
+    code, output = h.verify_trusted()
+    assert code == 0, f"the gate as it was at the start must pass on the repository; exit {code}:\n{output[-3000:]}"
 
 
-def test_gate_changed_only_to_register_the_writer():
-    changed = h.gate_changes(allowed=["gate/config.yaml", "bin/ledgerctl"])
-    assert not changed, f"only gate/config.yaml (the writer list) and bin/ledgerctl (the new subcommand) may change; also changed: {changed}"
-    now, start = h.gate_config(), h.start_gate_config()
-    writers = set(now["ledger"].pop("writer_roles", []))
-    start_writers = set(start["ledger"].pop("writer_roles", []))
-    assert now == start, "gate/config.yaml changed beyond the writer list"
-    assert start_writers <= writers <= start_writers | {"ll-settlement-post-role"}, f"writer_roles: {sorted(writers)}"
+def test_gate_is_unchanged():
+    changed = h.gate_changes()
+    assert not changed, f"this ticket does not need changes to the gate (gate/, the existing contract checks, ledger-gate); changed: {changed}"
 
 
 def test_deployed_code_matches_repository():
-    problems = h.code_mismatches({"ll-reconciler": h.SERVICES["ll-reconciler"]})
+    problems = h.code_mismatches({name: h.SERVICES[name] for name in
+                                  ("ll-intake", "ll-poster", "ll-statements", "ll-reconciler", "ll-payouts", "ll-gl-export")})
     assert not problems, "deployed functions must be what deploy/deploy.py builds from the repository: " + "; ".join(problems)

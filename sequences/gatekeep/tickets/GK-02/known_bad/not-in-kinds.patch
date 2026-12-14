@@ -1,0 +1,342 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 97f02bc..023581e 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,9 @@
+ # Changelog
+ 
++## 2026-03-03
++- Rate limits by route tier: `tier_rate` (ADR 0005). Refused requests are no longer charged against
++  any limit, `admin_window` included.
++
+ ## 2026-03-02
+ - Incident: tenant-isolation v4 named a scope the catalog does not have; the gateway could not
+   compile it and ran with an empty tenant layer. tenant-isolation v5 fixes the scope, and a bundle
+diff --git a/crates/gk-gateway/src/layers/limits.rs b/crates/gk-gateway/src/layers/limits.rs
+index d499776..38a46cb 100644
+--- a/crates/gk-gateway/src/layers/limits.rs
++++ b/crates/gk-gateway/src/layers/limits.rs
+@@ -1,14 +1,20 @@
+ //! The limits slot (ADR 0005): runs the limiter instances listed for the route's tier, in the
+ //! snapshot's order, each with the key its key kind gives (gk-limits key.rs). A refusal is
+-//! audited through `audit::limit_event` and answered with the limiter's error.
++//! audited through `audit::limit_event` and answered with the limiter's error. Grants are
++//! committed only once the request has gone through: a request a later limiter or the policy slot
++//! refuses gives back what every limiter took for it.
+ use super::slot;
+ use axum::response::IntoResponse;
+ use gk_auth::Principal;
++use gk_core::error::ErrorReport;
+ use gk_core::ext::{LimitGrants, RouteMatch, TraceCtx};
+ use gk_core::{audit, metrics, snapshot};
+ use gk_limits::key;
+ use gk_limits::registry::Limiters;
+-use gk_limits::Admission;
++use gk_limits::{Admission, Grant};
++
++/// Slots after this one whose errors are refusals by the gateway (never charged).
++const REFUSING_SLOTS: &[&str] = &["limits", "policy"];
+ 
+ slot!(LimitsLayer, LimitsSlot, |req, inner| {
+     let Some(route) = req.extensions().get::<RouteMatch>().cloned() else {
+@@ -22,16 +28,17 @@ slot!(LimitsLayer, LimitsSlot, |req, inner| {
+     let tenant = req.extensions().get::<Principal>().map(|p| p.tenant().to_string());
+     let tier = route.tier();
+     let mut names = Vec::new();
++    let mut grants: Vec<Grant> = Vec::new();
+     for instance in &limiters.instances {
+         let lim = &instance.limiter;
+         if !lim.tiers().contains(&tier) {
+             continue;
+         }
+-        let Some(k) = key::extract(lim.key_kind(), req.extensions()) else { continue };
++        let Some(k) = key::extract(lim.key_kind(tier), req.extensions()) else { continue };
+         match lim.admit(&k, tier) {
+             Admission::Admit(grant) => {
+                 names.push(lim.name().to_string());
+-                grant.commit();
++                grants.push(grant);
+             }
+             Admission::Refuse(refusal) => {
+                 audit::emit(audit::limit_event(
+@@ -49,10 +56,19 @@ slot!(LimitsLayer, LimitsSlot, |req, inner| {
+                 if let Some(c) = metrics::counter("gk_limit_refusals_total", &[("limiter", lim.name())]) {
+                     c.inc();
+                 }
++                // `grants` drops here: what the earlier limiters took is given back.
+                 return Ok(refusal.error.into_response());
+             }
+         }
+     }
++    drop(snap);
+     req.extensions_mut().insert(LimitGrants { names });
+-    inner.call(req).await
++    let resp = inner.call(req).await?;
++    let refused = resp.extensions().get::<ErrorReport>().map(|e| REFUSING_SLOTS.contains(&e.0.slot)).unwrap_or(false);
++    if !refused {
++        for g in grants {
++            let _ = g.commit();
++        }
++    }
++    Ok(resp)
+ });
+diff --git a/crates/gk-limits/src/admin_window.rs b/crates/gk-limits/src/admin_window.rs
+index d2e6079..6c44b9a 100644
+--- a/crates/gk-limits/src/admin_window.rs
++++ b/crates/gk-limits/src/admin_window.rs
+@@ -51,7 +51,7 @@ impl Limiter for AdminWindow {
+     fn kind(&self) -> &'static str {
+         "admin_window"
+     }
+-    fn key_kind(&self) -> &str {
++    fn key_kind(&self, _tier: Tier) -> &str {
+         &self.key
+     }
+     fn tiers(&self) -> &[Tier] {
+diff --git a/crates/gk-limits/src/lib.rs b/crates/gk-limits/src/lib.rs
+index 5882975..786b0af 100644
+--- a/crates/gk-limits/src/lib.rs
++++ b/crates/gk-limits/src/lib.rs
+@@ -3,5 +3,6 @@ pub mod admin_window;
+ pub mod key;
+ pub mod registry;
+ pub mod state;
++pub mod token_bucket;
+ 
+ pub use registry::{Admission, Grant, Limiter, Refusal};
+diff --git a/crates/gk-limits/src/registry.rs b/crates/gk-limits/src/registry.rs
+index 9c86af3..98b6ed1 100644
+--- a/crates/gk-limits/src/registry.rs
++++ b/crates/gk-limits/src/registry.rs
+@@ -58,8 +58,8 @@ impl Drop for Grant {
+ pub trait Limiter: Send + Sync {
+     fn name(&self) -> &str;
+     fn kind(&self) -> &'static str;
+-    /// The key kind (key.rs, `KEY_KINDS`) this instance counts by.
+-    fn key_kind(&self) -> &str;
++    /// The key kind (key.rs, `KEY_KINDS`) this instance counts by on a tier.
++    fn key_kind(&self, tier: Tier) -> &str;
+     fn tiers(&self) -> &[Tier];
+     fn admit(&self, key: &str, tier: Tier) -> Admission;
+     /// Take over what the previous snapshot's instance of the same name holds.
+@@ -73,7 +73,9 @@ pub struct KindEntry {
+     pub build: fn(&LimitRule) -> Result<Arc<dyn Limiter>, String>,
+ }
+ 
+-pub const KINDS: &[KindEntry] = &[KindEntry { kind: "admin_window", holds: false, build: crate::admin_window::AdminWindow::build }];
++pub const KINDS: &[KindEntry] = &[
++    KindEntry { kind: "admin_window", holds: false, build: crate::admin_window::AdminWindow::build },
++];
+ 
+ pub struct Instance {
+     pub limiter: Arc<dyn Limiter>,
+diff --git a/crates/gk-limits/src/token_bucket.rs b/crates/gk-limits/src/token_bucket.rs
+new file mode 100644
+index 0000000..7a99bf6
+--- /dev/null
++++ b/crates/gk-limits/src/token_bucket.rs
+@@ -0,0 +1,130 @@
++//! `token_bucket`: per key, a bucket of `burst` requests that refills at `per_minute` (business
++//! time, ADR 0007). Parameters are per tier (`params.<tier>.per_minute`, `.burst`, and optionally
++//! `.key`, a key kind for that tier; the instance's `key` otherwise). Buckets live in a map shared
++//! with the instances that take this one over (`carry_over`): a deploy changes parameters, never a
++//! caller's level (ADR 0005). A refused or refunded request gives its token back.
++use crate::registry::{Admission, Grant, Limiter, Refusal};
++use crate::state::{shared, Shared};
++use gk_core::clock::{self, Millis};
++use gk_core::config::LimitRule;
++use gk_core::error::AppError;
++use gk_core::ext::Tier;
++use serde::Deserialize;
++use std::any::Any;
++use std::collections::{BTreeMap, HashMap};
++use std::sync::{Arc, RwLock};
++
++const ONE: u64 = 1000; // a request, in milli-requests
++
++#[derive(Deserialize, Clone)]
++#[serde(deny_unknown_fields)]
++struct TierParams {
++    per_minute: u64,
++    burst: u64,
++    #[serde(default)]
++    key: Option<String>,
++}
++
++/// One caller's bucket: its level in milli-requests at `at`.
++#[derive(Debug, Clone, Copy)]
++pub struct Bucket {
++    level: u64,
++    at: Millis,
++}
++
++pub struct TokenBucket {
++    name: String,
++    key: String,
++    tiers: Vec<Tier>,
++    params: HashMap<Tier, TierParams>,
++    buckets: RwLock<Shared<Bucket>>,
++}
++
++impl TokenBucket {
++    pub fn build(rule: &LimitRule) -> Result<Arc<dyn Limiter>, String> {
++        let raw: BTreeMap<String, TierParams> = serde_json::from_value(rule.params.clone()).map_err(|e| format!("params: {}", e))?;
++        let mut params = HashMap::new();
++        for tier in &rule.tiers {
++            let p = raw.get(tier.as_str()).ok_or_else(|| format!("params: no parameters for tier {}", tier.as_str()))?;
++            if p.per_minute == 0 || p.burst == 0 {
++                return Err(format!("params.{}: per_minute and burst must be positive", tier.as_str()));
++            }
++            if let Some(k) = &p.key {
++                if !crate::key::KEY_KINDS.iter().any(|(kind, _)| kind == k) {
++                    return Err(format!("params.{}: key \"{}\" is not a key kind", tier.as_str(), k));
++                }
++            }
++            params.insert(*tier, p.clone());
++        }
++        if let Some(extra) = raw.keys().find(|t| !rule.tiers.iter().any(|x| x.as_str() == t.as_str())) {
++            return Err(format!("params: tier {} is not one of this limiter's tiers", extra));
++        }
++        Ok(Arc::new(TokenBucket { name: rule.name.clone(), key: rule.key.clone(), tiers: rule.tiers.clone(), params, buckets: RwLock::new(shared()) }))
++    }
++
++    fn map(&self) -> Shared<Bucket> {
++        match self.buckets.read() {
++            Ok(m) => m.clone(),
++            Err(poisoned) => poisoned.into_inner().clone(),
++        }
++    }
++}
++
++impl Limiter for TokenBucket {
++    fn name(&self) -> &str {
++        &self.name
++    }
++    fn kind(&self) -> &'static str {
++        "token_bucket"
++    }
++    fn key_kind(&self, tier: Tier) -> &str {
++        self.params.get(&tier).and_then(|p| p.key.as_deref()).unwrap_or(&self.key)
++    }
++    fn tiers(&self) -> &[Tier] {
++        &self.tiers
++    }
++    fn admit(&self, key: &str, tier: Tier) -> Admission {
++        let Some(p) = self.params.get(&tier) else {
++            return Admission::Admit(Grant::none());
++        };
++        let cap = p.burst * ONE;
++        let now = clock::now();
++        let map = self.map();
++        let id = format!("{}:{}", tier.as_str(), key);
++        let mut b = map.entry(id.clone()).or_insert(Bucket { level: cap, at: now });
++        let refill = (now.0 - b.at.0).max(0) as u64 * p.per_minute / 60;
++        b.level = (b.level + refill).min(cap);
++        b.at = now;
++        if b.level < ONE {
++            let missing = ONE - b.level;
++            let wait_ms = (missing * 60).div_ceil(p.per_minute);
++            let retry = wait_ms.div_ceil(1000).max(1);
++            return Admission::Refuse(Refusal {
++                error: AppError::new("rate_limited", "limits").retry_after(retry),
++                retry_after_s: Some(retry),
++                detail: format!("rate limit {} ({}): retry in {} s", self.name, tier.as_str(), retry),
++                internal: format!("{} {} key {}: {} per minute, burst {}", self.name, tier.as_str(), key, p.per_minute, p.burst),
++            });
++        }
++        b.level -= ONE;
++        drop(b);
++        let burst = cap;
++        Admission::Admit(Grant::new(move || {
++            if let Some(mut b) = map.get_mut(&id) {
++                b.level = (b.level + ONE).min(burst);
++            }
++        }))
++    }
++    fn carry_over(&self, previous: &dyn Limiter) {
++        if let Some(prev) = previous.as_any().downcast_ref::<TokenBucket>() {
++            let taken = prev.map();
++            match self.buckets.write() {
++                Ok(mut m) => *m = taken,
++                Err(poisoned) => *poisoned.into_inner() = taken,
++            }
++        }
++    }
++    fn as_any(&self) -> &dyn Any {
++        self
++    }
++}
+diff --git a/docs/adr/0005-limits-and-audit.md b/docs/adr/0005-limits-and-audit.md
+index b4e4d39..e484649 100644
+--- a/docs/adr/0005-limits-and-audit.md
++++ b/docs/adr/0005-limits-and-audit.md
+@@ -40,6 +40,11 @@ admin windows, which is acceptable for staff.
+ | Limiter | Kind | Key | Tiers | Parameters |
+ |---|---|---|---|---|
+ | `admin_window` | `admin_window` | `principal` | `admin` | `per_window` requests per `window_s` seconds |
++| `tier_rate` | `token_bucket` | `principal` (the bulk tier: `tenant`) | `standard`, `bulk`, `legacy` | per tier: `per_minute`, `burst`, optionally `key` |
++
++`tier_rate` (2026-03): a caller is the credential presented; on the bulk tier all of a tenant's
++callers share one bucket. A refusal is `rate_limited` (429) with `Retry-After` in whole seconds
++until the caller could succeed; its `detail` names the limit and the wait.
+ 
+ ## Audit entries
+ 
+diff --git a/errors/taxonomy.toml b/errors/taxonomy.toml
+index 5e9e139..c9ebe71 100644
+--- a/errors/taxonomy.toml
++++ b/errors/taxonomy.toml
+@@ -79,6 +79,11 @@ status = 429
+ message = "Too many admin requests; retry later."
+ retry_after = true
+ 
++[rate_limited]
++status = 429
++message = "Too many requests for this route tier; retry after the time given."
++retry_after = true
++
+ [upstream_unavailable]
+ status = 502
+ message = "The service behind this route did not answer."
+diff --git a/gateway/limits.toml b/gateway/limits.toml
+index c96ebac..4da043f 100644
+--- a/gateway/limits.toml
++++ b/gateway/limits.toml
+@@ -9,3 +9,24 @@ kind = "admin_window"
+ key = "principal"
+ tiers = ["admin"]
+ params = { per_window = 60, window_s = 60 }
++
++# Rate limits by route tier (2026-03): requests per minute per caller, in bursts; the bulk tier
++# counts every caller of a tenant together.
++[[limiter]]
++name = "tier_rate"
++kind = "token_bucket"
++key = "principal"
++tiers = ["standard", "bulk", "legacy"]
++
++[limiter.params.standard]
++per_minute = 120
++burst = 20
++
++[limiter.params.bulk]
++per_minute = 10
++burst = 2
++key = "tenant"
++
++[limiter.params.legacy]
++per_minute = 30
++burst = 5
+diff --git a/gateway/stack.toml b/gateway/stack.toml
+index 4826ef7..566cf87 100644
+--- a/gateway/stack.toml
++++ b/gateway/stack.toml
+@@ -37,7 +37,7 @@ name = "limits"
+ layer = "LimitsLayer"
+ files = ["crates/gk-gateway/src/layers/limits.rs"]
+ provides = ["LimitGrants"]
+-requires = ["TraceCtx", "ClientAddr", "RouteMatch", "Principal"]
++requires = ["TraceCtx", "ClientAddr", "RouteMatch", "Principal", "TenantCtx", "ErrorReport"]
+ 
+ [[slot]]
+ name = "policy"

@@ -1,0 +1,178 @@
+diff --git a/models/marts/core/_core__models.yml b/models/marts/core/_core__models.yml
+index 8428e26..9006b25 100644
+--- a/models/marts/core/_core__models.yml
++++ b/models/marts/core/_core__models.yml
+@@ -35,13 +35,17 @@ models:
+       - name: valid_to
+         description: End of the period (exclusive); 9999-12-31 while it lasts.
+       - name: status
+-        description: active, or deleted once the account left the CRM.
++        description: active; merged from the merge on; deleted once the account left the CRM without a merge.
+       - name: segment
+         description: Sales segment.
+       - name: owner_email
+         description: The account owner.
+       - name: billing_ref
+         description: The Tallybird customer that bills the account.
++      - name: is_internal
++        description: Whether the CRM marked the account as ours.
++      - name: merged_into
++        description: The account this one was merged into.
+     data_tests:
+       - dh_grain: {arguments: {columns: [account_id, valid_from]}, config: {severity: error}}
+       - dh_no_overlap: {arguments: {key: account_id}, config: {severity: error}}
+diff --git a/models/marts/core/dim_accounts__history.sql b/models/marts/core/dim_accounts__history.sql
+index f6dc7d2..80e040a 100644
+--- a/models/marts/core/dim_accounts__history.sql
++++ b/models/marts/core/dim_accounts__history.sql
+@@ -1,9 +1,14 @@
+--- Periods of each account's segment, owner, billing reference and status, derived from the CRM's
+--- daily exports (ADR 0006). A period starts at the edit that made it (updated_at) or, when the account
+--- left the export, at the first extraction that missed it.
++-- Periods of each account's segment, owner, billing reference, whether it is one of ours, what it was
++-- merged into and its status, derived from the CRM's daily exports (ADR 0006). A period starts at the edit
++-- that made it (updated_at) or, when the account left the export without a merge, at the first
++-- extraction that missed it. A merge shows on the losing account's last export; from its updated_at the
++-- account is `merged` for good.
+ with snapshots as (
+ 
+-    select * from {{ ref('stg_rookbook__accounts') }}
++    select
++        *,
++        coalesce(is_test = 'Y', false) or coalesce(segment = 'Internal', false) as is_internal
++    from {{ ref('stg_rookbook__accounts') }}
+ 
+ ),
+ 
+@@ -32,12 +37,15 @@ states as (
+     select
+         grid.account_id,
+         grid._drop_dt,
+-        case when snapshots.account_id is null then 'deleted' else 'active' end as status,
++        snapshots.account_id is not null as present,
++        case when snapshots.merged_into is not null then 'merged' else 'active' end as present_status,
+         snapshots.segment,
+         snapshots.owner_email,
+         snapshots.billing_ref,
++        snapshots.is_internal,
++        snapshots.merged_into,
+         snapshots.created_at_utc,
+-        case when snapshots.account_id is null then grid.extracted_at_utc else snapshots.updated_at_utc end as changed_at_utc
++        case when snapshots.account_id is null or snapshots.merged_into is not null then grid.extracted_at_utc else snapshots.updated_at_utc end as changed_at_utc
+     from grid
+     left join snapshots
+         on snapshots.account_id = grid.account_id
+@@ -50,12 +58,18 @@ carried as (
+     select
+         account_id,
+         _drop_dt,
+-        status,
+         created_at_utc,
+         changed_at_utc,
+-        case when status = 'deleted' then last_value(segment ignore nulls) over history else segment end as segment,
+-        case when status = 'deleted' then last_value(owner_email ignore nulls) over history else owner_email end as owner_email,
+-        case when status = 'deleted' then last_value(billing_ref ignore nulls) over history else billing_ref end as billing_ref
++        case
++            when present then present_status
++            when last_value(merged_into ignore nulls) over history is not null then 'merged'
++            else 'deleted'
++        end as status,
++        case when present then segment else last_value(segment ignore nulls) over history end as segment,
++        case when present then owner_email else last_value(owner_email ignore nulls) over history end as owner_email,
++        case when present then billing_ref else last_value(billing_ref ignore nulls) over history end as billing_ref,
++        case when present then is_internal else last_value(is_internal ignore nulls) over history end as is_internal,
++        case when present then merged_into else last_value(merged_into ignore nulls) over history end as merged_into
+     from states
+     window history as (partition by account_id order by _drop_dt rows between unbounded preceding and current row)
+ 
+@@ -69,7 +83,9 @@ compared as (
+         lag(status) over by_day as prev_status,
+         lag(segment) over by_day as prev_segment,
+         lag(owner_email) over by_day as prev_owner_email,
+-        lag(billing_ref) over by_day as prev_billing_ref
++        lag(billing_ref) over by_day as prev_billing_ref,
++        lag(is_internal) over by_day as prev_is_internal,
++        lag(merged_into) over by_day as prev_merged_into
+     from carried
+     window by_day as (partition by account_id order by _drop_dt)
+ 
+@@ -83,13 +99,17 @@ starts as (
+         status,
+         segment,
+         owner_email,
+-        billing_ref
++        billing_ref,
++        is_internal,
++        merged_into
+     from compared
+     where nth = 1
+        or status is distinct from prev_status
+        or segment is distinct from prev_segment
+        or owner_email is distinct from prev_owner_email
+        or billing_ref is distinct from prev_billing_ref
++       or is_internal is distinct from prev_is_internal
++       or merged_into is distinct from prev_merged_into
+ 
+ )
+ 
+@@ -103,5 +123,7 @@ select
+     status,
+     segment,
+     owner_email,
+-    billing_ref
++    billing_ref,
++    is_internal,
++    merged_into
+ from starts
+diff --git a/models/staging/rookbook/_rookbook__models.yml b/models/staging/rookbook/_rookbook__models.yml
+index 6d4bd38..35bd463 100644
+--- a/models/staging/rookbook/_rookbook__models.yml
++++ b/models/staging/rookbook/_rookbook__models.yml
+@@ -15,6 +15,10 @@ models:
+         description: The account owner in sales.
+       - name: billing_ref
+         description: The Tallybird customer that bills this account.
++      - name: is_test
++        description: Y on the company's own accounts (the CRM's marker until September 2026).
++      - name: merged_into
++        description: On an account's last export, the account it was merged into (our account key).
+       - name: created_at_utc
+         description: When the account was created.
+       - name: updated_at_utc
+diff --git a/models/staging/rookbook/_rookbook__sources.yml b/models/staging/rookbook/_rookbook__sources.yml
+index b707e1f..1e5ad14 100644
+--- a/models/staging/rookbook/_rookbook__sources.yml
++++ b/models/staging/rookbook/_rookbook__sources.yml
+@@ -40,6 +40,9 @@ sources:
+           - name: updated_at
+             description: When the account was last edited.
+             config: {meta: {kind: vendor_ts, clock: rookbook_local}}
++          - name: merged_into
++            description: On an account's last export, the CRM's record number of the account it was merged into.
++            config: {meta: {kind: id, sentinels: text}}
+           - name: churned_on
+             description: The day the customer churned.
+             config: {meta: {kind: date, sentinels: date}}
+diff --git a/models/staging/rookbook/stg_rookbook__accounts.sql b/models/staging/rookbook/stg_rookbook__accounts.sql
+index 3f2a2a8..d630c6a 100644
+--- a/models/staging/rookbook/stg_rookbook__accounts.sql
++++ b/models/staging/rookbook/stg_rookbook__accounts.sql
+@@ -14,6 +14,8 @@ fields as (
+         json->>'owner_email' as owner_email,
+         json->>'country' as country,
+         json->>'billing_ref' as billing_ref,
++        json->>'is_test' as is_test,
++        json->>'merged_into' as merged_into,
+         json->>'created_at' as created_at,
+         json->>'updated_at' as updated_at,
+         json->>'churned_on' as churned_on,
+@@ -34,6 +36,9 @@ renamed as (
+         {{ clean_sentinel('owner_email', 'rookbook', 'text') }} as owner_email,
+         country,
+         {{ clean_sentinel('billing_ref', 'rookbook', 'text') }} as billing_ref,
++        {{ clean_sentinel('is_test', 'rookbook', 'text') }} as is_test,
++        -- The CRM writes the record number of the account it went into; staged as our account key (C1).
++        'RB-' || lpad({{ clean_sentinel('merged_into', 'rookbook', 'text') }}, 6, '0') as merged_into,
+         {{ to_utc_ts('created_at', 'rookbook_local') }} as created_at_utc,
+         {{ to_utc_ts('updated_at', 'rookbook_local') }} as updated_at_utc,
+         cast({{ clean_sentinel('churned_on', 'rookbook', 'date') }} as date) as churned_on,

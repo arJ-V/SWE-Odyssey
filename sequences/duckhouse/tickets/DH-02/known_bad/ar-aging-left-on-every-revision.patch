@@ -1,0 +1,151 @@
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+index 1e39cd0..a812882 100644
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -64,6 +64,8 @@ models:
+         description: Line amount in USD.
+       - name: first_drop_dt
+         description: The first drop that delivered the invoice.
++      - name: is_current_revision
++        description: The line belongs to the invoice's current revision.
+     data_tests:
+       - dh_grain: {arguments: {columns: [line_id]}, config: {severity: error}}
+ 
+@@ -110,7 +112,9 @@ models:
+       - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+ 
+   - name: int_revenue__adjustments
+-    description: Prior-period adjustments booked into the first open month.
++    description: >
++      Prior-period adjustments booked into the first open month: per account, today's computation of
++      the closed months minus what finance signed for them.
+     config:
+       meta: {grain: [month, account_id]}
+     columns:
+diff --git a/models/intermediate/int_revenue__adjustments.sql b/models/intermediate/int_revenue__adjustments.sql
+index dfc9baf..2212184 100644
+--- a/models/intermediate/int_revenue__adjustments.sql
++++ b/models/intermediate/int_revenue__adjustments.sql
+@@ -1,23 +1,35 @@
+--- Adjustments booked into the first open month: invoices of closed months that Tallybird first
+--- delivered after the latest close, which no signed month holds yet.
++-- Adjustments booked into the first open month (ADR 0005): for every account, what we compute today for
++-- the closed months minus what finance signed for them.
+ with months as (
+ 
+     select * from {{ ref('int_calendar__months') }}
+ 
+ ),
+ 
+-latest_close as (
++computed as (
+ 
+-    select max(closed_on) as closed_on from months where is_closed
++    select computed.account_id, sum(computed.net_revenue_usd) as amount
++    from {{ ref('int_revenue__computed_monthly') }} as computed
++    join months on months.month = computed.month and months.is_closed
++    group by computed.account_id
+ 
+ ),
+ 
+-late_lines as (
++signed as (
+ 
+-    select lines.account_id, lines.amount_usd
+-    from {{ ref('int_revenue__lines') }} as lines
+-    join months on months.month = lines.month and months.is_closed
+-    where lines.first_drop_dt > (select closed_on from latest_close)
++    select account_id, sum(net_revenue_usd) as amount
++    from {{ ref('int_revenue__close') }}
++    group by account_id
++
++),
++
++differences as (
++
++    select
++        coalesce(computed.account_id, signed.account_id) as account_id,
++        coalesce(computed.amount, 0) - coalesce(signed.amount, 0) as amount
++    from computed
++    full outer join signed on signed.account_id = computed.account_id
+ 
+ )
+ 
+@@ -25,6 +37,6 @@ select
+     {{ dh_first_open_month() }} as month,
+     account_id,
+     'prior_period_adjustment' as line_source,
+-    cast(sum(amount_usd) as decimal(18, 2)) as net_revenue_usd
+-from late_lines
+-group by account_id
++    cast(amount as decimal(18, 2)) as net_revenue_usd
++from differences
++where amount <> 0
+diff --git a/models/intermediate/int_revenue__computed_monthly.sql b/models/intermediate/int_revenue__computed_monthly.sql
+index 9cb784b..2f95786 100644
+--- a/models/intermediate/int_revenue__computed_monthly.sql
++++ b/models/intermediate/int_revenue__computed_monthly.sql
+@@ -7,7 +7,10 @@ with months as (
+ 
+ lines as (
+ 
++    -- Corrections: only the invoice's current revision counts, each line once (its latest delivery).
+     select month, account_id, amount_usd from {{ ref('int_revenue__lines') }}
++    where is_current_revision
++    qualify row_number() over (partition by invoice_id, line_no order by line_drop_dt desc, line_batch_id desc) = 1
+ 
+ ),
+ 
+diff --git a/models/intermediate/int_revenue__lines.sql b/models/intermediate/int_revenue__lines.sql
+index 93a5c56..ec3873c 100644
+--- a/models/intermediate/int_revenue__lines.sql
++++ b/models/intermediate/int_revenue__lines.sql
+@@ -1,14 +1,16 @@
+--- Revenue lines (tax excluded) by the UTC month of their invoice, in USD at that month's rate.
++-- Revenue lines (tax excluded: Tallybird's `tax` lines and, since August 2026, its `vat` lines) of invoices
++-- that stand (not void) by the UTC month of their invoice, in USD at that month's rate.
+ with lines as (
+ 
+     select * from {{ ref('stg_tallybird__invoice_lines') }}
+-    where kind <> 'tax'
++    where kind not in ('tax', 'vat')
+ 
+ ),
+ 
+ invoices as (
+ 
+     select * from {{ ref('stg_tallybird__invoices') }}
++    where status <> 'void'
+ 
+ ),
+ 
+@@ -27,6 +29,10 @@ fx as (
+ select
+     lines.line_id,
+     lines.invoice_id,
++    lines.line_no,
++    lines._revision = invoices._revision as is_current_revision,
++    lines._drop_dt as line_drop_dt,
++    lines._batch_id as line_batch_id,
+     invoices.customer_ref,
+     coalesce(crosswalk.account_id, 'UNMAPPED') as account_id,
+     date_trunc('month', invoices.issued_at_utc)::date as month,
+diff --git a/models/quality/_quality_revenue__unit_tests.yml b/models/quality/_quality_revenue__unit_tests.yml
+index 2a168c8..66945db 100644
+--- a/models/quality/_quality_revenue__unit_tests.yml
++++ b/models/quality/_quality_revenue__unit_tests.yml
+@@ -71,10 +71,10 @@ unit_tests:
+           - {month: 2025-03-01, is_closed: false}
+       - input: ref('int_revenue__lines')
+         rows:
+-          - {month: 2025-02-01, account_id: RB-100001, amount_usd: 100.00}
+-          - {month: 2025-02-01, account_id: RB-100001, amount_usd: 20.50}
+-          - {month: 2025-03-01, account_id: RB-100002, amount_usd: 75.00}
+-          - {month: 2025-01-01, account_id: RB-100001, amount_usd: 999.00}
++          - {month: 2025-02-01, account_id: RB-100001, amount_usd: 100.00, invoice_id: inv-a, line_no: 1, is_current_revision: true, line_drop_dt: 2025-02-03, line_batch_id: b-1}
++          - {month: 2025-02-01, account_id: RB-100001, amount_usd: 20.50, invoice_id: inv-a, line_no: 2, is_current_revision: true, line_drop_dt: 2025-02-03, line_batch_id: b-1}
++          - {month: 2025-03-01, account_id: RB-100002, amount_usd: 75.00, invoice_id: inv-b, line_no: 1, is_current_revision: true, line_drop_dt: 2025-03-03, line_batch_id: b-1}
++          - {month: 2025-01-01, account_id: RB-100001, amount_usd: 999.00, invoice_id: inv-c, line_no: 1, is_current_revision: true, line_drop_dt: 2025-01-03, line_batch_id: b-1}
+       - input: ref('int_revenue__credits')
+         rows:
+           - {month: 2025-02-01, account_id: RB-100001, amount_usd: -10.00}

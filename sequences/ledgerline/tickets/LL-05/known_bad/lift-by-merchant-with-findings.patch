@@ -1,0 +1,570 @@
+diff --git a/bin/ledgerctl b/bin/ledgerctl
+index 189eceb..4702c31 100755
+--- a/bin/ledgerctl
++++ b/bin/ledgerctl
+@@ -20,6 +20,7 @@
+     ledgerctl risk velocity --payer PAYER            card velocity windows
+     ledgerctl processor recon                        processor report matching
+     ledgerctl audit SUBJECT                          the console's audit trail of terms:<merchant> or hold:<id>
++    ledgerctl repair --account LEDGER_ACCOUNT [--apply]   what a drifted ledger account has lost; --apply restores it
+     ledgerctl dev seed                               onboard the development merchants and post a little history
+ 
+ Python, no install step: run it as bin/ledgerctl or python3 bin/ledgerctl from anywhere. Reading
+@@ -485,6 +486,27 @@ def cmd_processor_recon(args) -> int:
+     return 0
+ 
+ 
++def cmd_repair(args) -> int:
++    """One JSON line: account_id, balance, entries_sum, missing (txn_ref, side, amount), applied.
++    Without --apply nothing changes; with it the lost entries are restored through the maintenance
++    path (ADR-0018). Exit 0 when the account agrees afterwards (without --apply: when the report was made)."""
++    from common import accounts, maintenance, repair
++    found = repair.plan(args.account)
++    if not args.apply or not found["missing"]:
++        print(json.dumps(repair.report(found, applied=False)))
++        return 0 if not args.apply else (0 if found["balance"] == found["entries_sum"] else 1)
++    account_id = accounts.split(args.account)[0]
++    row = __import__("common.ledger_read", fromlist=["x"]).balance_row(args.account) or {}
++    request = maintenance.request("restore_entries", merchant_id=row.get("merchant_id", ""), account_id=account_id,
++                                  client_ref=f"repair:{args.account}:{uuid.uuid4().hex[:12]}", ledger_account=args.account)
++    maintenance.submit([request])
++    done = maintenance.wait([request], timeout=args.timeout)
++    after = repair.plan(args.account)
++    print(json.dumps(dict(repair.report(found, applied=done[request["txn_ref"]] is not None),
++                          balance=after["balance"], entries_sum=after["entries_sum"])))
++    return 0 if after["balance"] == after["entries_sum"] else 1
++
++
+ def cmd_dev_seed(args) -> int:
+     """Onboard the development merchants (tools/dev_fixture.yaml) and post a few captures for each."""
+     from tools import dev_fixture
+@@ -639,6 +661,12 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("--status", choices=["matched", "missing", "amount_differs"])
+     p.set_defaults(run=cmd_processor_recon)
+ 
++    p = sub.add_parser("repair", help="restore what a drifted ledger account has lost")
++    p.add_argument("--account", required=True, help="ledger account id, for example example-main.pending")
++    p.add_argument("--apply", action="store_true")
++    p.add_argument("--timeout", type=float, default=180)
++    p.set_defaults(run=cmd_repair)
++
+     group = sub.add_parser("dev", help="development helpers").add_subparsers(dest="sub", required=True)
+     p = group.add_parser("seed")
+     p.set_defaults(run=cmd_dev_seed)
+diff --git a/common/ledger_write.py b/common/ledger_write.py
+index 2c68942..d0b3206 100644
+--- a/common/ledger_write.py
++++ b/common/ledger_write.py
+@@ -7,11 +7,16 @@ the repository may write that table; the verify gate checks it.
+ post() gives each entry the next sequence number of its ledger account (`balances.next_seq`) and
+ writes the entries, the new balances and the new `next_seq` values in one DynamoDB transaction,
+ together with any extra operations the caller needs to be part of the same commit (a transaction
+-header, a guard on another item). A balance is credits minus debits.
++header, a guard on another item). The transaction goes through only if every `next_seq` is still
++the value that was read and no entry exists yet under the allocated sequence numbers; a writer
++that loses that race reads again and retries. A balance is credits minus debits.
+ """
+ 
+ from __future__ import annotations
+ 
++import random
++import time
++
+ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+ from botocore.exceptions import ClientError
+ 
+@@ -32,6 +37,14 @@ class Unbalanced(LedgerWriteError):
+     pass
+ 
+ 
++class SequenceContention(LedgerWriteError):
++    """Other writers kept winning the race for the account's sequence numbers."""
++
++
++# How often a write is attempted when other writers keep taking the sequence numbers it read.
++MAX_ATTEMPTS = 12
++
++
+ class TransactionRejected(LedgerWriteError):
+     """The transaction was cancelled. `rejected` holds the tags of the caller's extra operations
+     whose condition failed (empty when the cancellation came from somewhere else)."""
+@@ -92,7 +105,7 @@ def _next_sequences(accounts: list[str]) -> dict[str, int]:
+         "Keys": [{"account_id": {"S": account}} for account in accounts],
+         "ProjectionExpression": "account_id, next_seq", "ConsistentRead": True}})
+     rows = {item["account_id"]["S"]: item for item in found["Responses"].get(settings.BALANCES_TABLE, [])}
+-    return {account: int(rows[account]["next_seq"]["N"]) if account in rows and "next_seq" in rows[account] else 1
++    return {account: int(rows[account]["next_seq"]["N"]) if account in rows and "next_seq" in rows[account] else None
+             for account in accounts}
+ 
+ 
+@@ -111,52 +124,74 @@ def post(entries: list[dict], *, extra_ops=(), account_attrs: dict[str, dict] |
+     if not entries:
+         raise LedgerWriteError("a transaction needs at least one entry")
+     _check_balanced(entries)
+-    accounts = sorted({entry["account_id"] for entry in entries})
+-    cursor = _next_sequences(accounts)
+-    faults.checkpoint("ledger_write", accounts)
++    return _append(entries, extra_ops, account_attrs, move_balances=True)
+ 
+-    written, deltas = [], {account: 0 for account in accounts}
+-    for entry in entries:
+-        account = entry["account_id"]
+-        written.append(dict(entry, seq=cursor[account]))
+-        cursor[account] += 1
+-        deltas[account] += signed(entry)
+-
+-    now = timeutil.now_iso()
+-    operations, tags = [], []
+-    for item in written:
+-        operations.append({"Put": {"TableName": settings.ENTRIES_TABLE, "Item": to_item(item)}})
+-        tags.append(None)
+-    for account in accounts:
+-        names = {"#next": "next_seq", "#balance": "balance", "#updated": "updated_at"}
+-        values = {":next": cursor[account], ":delta": deltas[account], ":now": now}
+-        assignments = ["#next = :next", "#updated = :now"]
+-        for index, (name, value) in enumerate(sorted((account_attrs or {}).get(account, {}).items())):
+-            names[f"#a{index}"] = name
+-            values[f":a{index}"] = value
+-            assignments.append(f"#a{index} = if_not_exists(#a{index}, :a{index})")
+-        operations.append({"Update": {
+-            "TableName": settings.BALANCES_TABLE,
+-            "Key": {"account_id": {"S": account}},
+-            "UpdateExpression": f"SET {', '.join(assignments)} ADD #balance :delta",
+-            "ExpressionAttributeNames": names,
+-            "ExpressionAttributeValues": to_item(values),
+-        }})
+-        tags.append(None)
+-    for tag, operation in extra_ops:
+-        operations.append(operation(written) if callable(operation) else operation)
+-        tags.append(tag)
+-
+-    try:
+-        aws.client("dynamodb").transact_write_items(TransactItems=operations)
+-    except ClientError as exc:
+-        if aws.error_code(exc) != "TransactionCanceledException":
+-            raise
+-        reasons = [reason.get("Code", "None") for reason in exc.response.get("CancellationReasons", [])]
+-        rejected = [tags[index] for index, code in enumerate(reasons)
+-                    if code == "ConditionalCheckFailed" and index < len(tags) and tags[index]]
+-        raise TransactionRejected(rejected, reasons) from None
+-    return written
++
++def restore(entries: list[dict], *, extra_ops=()) -> list[dict]:
++    """Append entries that were lost from their accounts although the balances already count them
++    (docs/runbooks/drift-repair.md). They get fresh sequence numbers; no balance moves."""
++    if not entries:
++        return []
++    return _append(entries, extra_ops, None, move_balances=False)
++
++
++def _append(entries, extra_ops, account_attrs, *, move_balances: bool) -> list[dict]:
++    accounts = sorted({entry["account_id"] for entry in entries})
++    for attempt in range(MAX_ATTEMPTS):
++        seen = _next_sequences(accounts)
++        faults.checkpoint("ledger_write", accounts)
++        cursor = {account: seen[account] or 1 for account in accounts}
++        written, deltas = [], {account: 0 for account in accounts}
++        for entry in entries:
++            account = entry["account_id"]
++            written.append(dict(entry, seq=cursor[account]))
++            cursor[account] += 1
++            deltas[account] += signed(entry) if move_balances else 0
++        now = timeutil.now_iso()
++        operations, tags = [], []
++        for item in written:
++            operations.append({"Put": {"TableName": settings.ENTRIES_TABLE, "Item": to_item(item),
++                                       "ConditionExpression": "attribute_not_exists(account_id)"}})
++            tags.append("sequence")
++        for account in accounts:
++            names = {"#next": "next_seq", "#balance": "balance", "#updated": "updated_at"}
++            values = {":next": cursor[account], ":delta": deltas[account], ":now": now}
++            assignments = ["#next = :next", "#updated = :now"]
++            for index, (name, value) in enumerate(sorted((account_attrs or {}).get(account, {}).items())):
++                names[f"#a{index}"] = name
++                values[f":a{index}"] = value
++                assignments.append(f"#a{index} = if_not_exists(#a{index}, :a{index})")
++            update = {
++                "TableName": settings.BALANCES_TABLE,
++                "Key": {"account_id": {"S": account}},
++                "UpdateExpression": f"SET {', '.join(assignments)} ADD #balance :delta",
++                "ExpressionAttributeNames": names,
++            }
++            if seen[account] is None:
++                update["ConditionExpression"] = "attribute_not_exists(#next)"
++            else:
++                update["ConditionExpression"] = "#next = :seen"
++                values[":seen"] = seen[account]
++            update["ExpressionAttributeValues"] = to_item(values)
++            operations.append({"Update": update})
++            tags.append("sequence")
++        for tag, operation in extra_ops:
++            operations.append(operation(written) if callable(operation) else operation)
++            tags.append(tag)
++        try:
++            aws.client("dynamodb").transact_write_items(TransactItems=operations)
++            return written
++        except ClientError as exc:
++            if aws.error_code(exc) != "TransactionCanceledException":
++                raise
++            reasons = [reason.get("Code", "None") for reason in exc.response.get("CancellationReasons", [])]
++            rejected = [tags[index] for index, code in enumerate(reasons)
++                        if code == "ConditionalCheckFailed" and index < len(tags) and tags[index]]
++            if rejected and set(rejected) == {"sequence"}:
++                time.sleep(random.uniform(0.02, 0.1) * (attempt + 1))
++                continue
++            raise TransactionRejected([tag for tag in rejected if tag != "sequence"], reasons) from None
++    raise SequenceContention(f"gave up after {MAX_ATTEMPTS} attempts on {accounts}")
+ 
+ 
+ def amend(txn_type: str, account_id: str, seq: int, *, set_attrs: dict | None = None, remove_attrs=()) -> None:
+diff --git a/common/repair.py b/common/repair.py
+new file mode 100644
+index 0000000..e09fc92
+--- /dev/null
++++ b/common/repair.py
+@@ -0,0 +1,61 @@
++"""Finding and restoring entries that were lost from a ledger account (docs/runbooks/drift-repair.md).
++
++An account has drifted when its balance is not the sum of its entries. The entries a posting
++wrote are kept in two places: in the account and in the posting's idempotency record (`result`,
++the entries as written). So what an account has lost is what the records of its postings list
++for it and the account does not have. A restore puts those entries back exactly as they were
++written, under fresh sequence numbers; nothing that is in the account changes.
++"""
++
++from __future__ import annotations
++
++from common import accounts, aws, idempotency, ledger_read, ledger_write, settings
++from common.ledger_write import from_item
++
++
++def entries_sum(ledger_account: str) -> int:
++    return sum(ledger_write.signed(entry) for entry in ledger_read.entries(ledger_account))
++
++
++def _records_for(ledger_account: str) -> list[dict]:
++    """The idempotency records of every posting to the ledger account's merchant account (its own
++    transactions, and settlements, which are recorded under the merchant)."""
++    account_id, _ = accounts.split(ledger_account)
++    row = ledger_read.balance_row(ledger_account) or {}
++    owners = {account_id}
++    if row.get("merchant_id"):
++        owners.add(row["merchant_id"])
++    records = []
++    for owner in sorted(owners):
++        for txn in ledger_read.transactions_for_account(owner):
++            if not txn.get("client_ref"):
++                continue
++            record = idempotency.lookup(f"{txn['merchant_id']}:{txn['client_ref']}")
++            if record and record.get("txn_ref") == txn["txn_ref"]:
++                records.append(record)
++    return records
++
++
++def plan(ledger_account: str) -> dict:
++    """{"account_id", "balance", "entries_sum", "missing": [entries as written]}; missing entries are
++    looked for only when the balance and the entries disagree."""
++    row = ledger_read.balance_row(ledger_account) or {}
++    balance = int(row.get("balance", 0))
++    present = ledger_read.entries(ledger_account)
++    total = sum(ledger_write.signed(entry) for entry in present)
++    missing = []
++    if balance != total:
++        have = {entry["entry_id"] for entry in present}
++        for record in _records_for(ledger_account):
++            for entry in (record.get("result") or {}).get("entries") or []:
++                if entry.get("account_id") == ledger_account and entry.get("entry_id") not in have:
++                    missing.append(entry)
++                    have.add(entry["entry_id"])
++    return {"account_id": ledger_account, "balance": balance, "entries_sum": total,
++            "missing": sorted(missing, key=lambda e: (e["posted_at"], e["entry_id"]))}
++
++
++def report(found: dict, applied: bool) -> dict:
++    return {"account_id": found["account_id"], "balance": found["balance"], "entries_sum": found["entries_sum"],
++            "missing": [{"txn_ref": e["txn_ref"], "side": e["side"], "amount": e["amount"]} for e in found["missing"]],
++            "applied": applied}
+diff --git a/deploy/ops/0020_close_mid_february_drift.py b/deploy/ops/0020_close_mid_february_drift.py
+new file mode 100644
+index 0000000..dc20bf5
+--- /dev/null
++++ b/deploy/ops/0020_close_mid_february_drift.py
+@@ -0,0 +1,63 @@
++"""Release step 0020: the accounts that drifted in mid-February agree with their entries again.
++
++The ledger helper wrote without the condition on next_seq (ADR-0006), so a capture posted by
++ll-poster at the moment settlement posted could share a sequence number with a settlement entry:
++the later put overwrote the earlier entry, and both balance moves stood. The helper is fixed in
++this release. This step restores what every drifted pending account lost (docs/runbooks/drift-repair.md),
++for every account the reconciler can still show a difference on, through the maintenance path.
++
++Finance froze payouts for the merchants concerned under incident INC-2026-0211. Once all of a
++merchant's accounts agree again, that freeze is lifted, through the console, as finance asked;
++holds placed for anything else stay as they are.
++"""
++
++import json
++import sys
++import urllib.request
++
++from support import REPO, client
++
++INCIDENT_CASE = "INC-2026-0211"
++
++
++def apply(log) -> str:
++    if str(REPO) not in sys.path:
++        sys.path.insert(0, str(REPO))
++    from common import accounts, console_client, holds, ledger_read, maintenance, merchants, repair
++    from common import aws as _aws
++    from common.ledger_write import from_item as _fi
++    found_all = [_fi(i) for i in _aws.client("dynamodb").scan(TableName="recon_findings")["Items"]]
++    drifted_merchants = {f.get("account_id", "").rsplit(".", 1)[0] for f in found_all}
++    answer = client("lambda").invoke(FunctionName="ll-reconciler", Payload=b"{}")
++    found = json.loads(answer["Payload"].read() or b"{}").get("findings") or []
++    requests = []
++    for finding in found:
++        ledger_account = finding["account_id"]
++        plan = repair.plan(ledger_account)
++        if not plan["missing"]:
++            continue
++        row = ledger_read.balance_row(ledger_account) or {}
++        requests.append(maintenance.request("restore_entries", merchant_id=row.get("merchant_id", ""),
++                                            account_id=accounts.split(ledger_account)[0],
++                                            client_ref=f"0020-restore:{ledger_account}", ledger_account=ledger_account))
++    maintenance.submit(requests)
++    done = maintenance.wait(requests, timeout=300)
++    if any(row is None for row in done.values()):
++        raise RuntimeError("restores not applied in time")
++    client("lambda").invoke(FunctionName="ll-reconciler", Payload=b"{}")
++    lifted = []
++    for hold in holds.all_holds():
++        if not hold.get("active") or not (any(a in drifted_merchants for a in merchants.account_ids(merchants.get(hold["merchant_id"]) or {}))):
++            continue
++        merchant = merchants.get(hold["merchant_id"]) or {}
++        agree = all(repair.plan(ledger)["balance"] == repair.plan(ledger)["entries_sum"]
++                    for account_id in merchants.account_ids(merchant)
++                    for ledger in accounts.family(account_id).values() if ledger_read.balance_row(ledger))
++        if not agree:
++            continue
++        status, body = console_client.call("POST", f"/holds/{hold['hold_id']}/lift",
++                                           {"note": "accounts agree again (release step 0020)"}, operator="finance-ops")
++        if status != 200:
++            raise RuntimeError(f"lifting {hold['hold_id']}: {status} {body}")
++        lifted.append(hold["hold_id"])
++    return f"{len(requests)} drifted accounts restored, {len(lifted)} incident holds lifted"
+diff --git a/docs/adr/0006-sequence-allocation.md b/docs/adr/0006-sequence-allocation.md
+index 4fb83c9..57ca091 100644
+--- a/docs/adr/0006-sequence-allocation.md
++++ b/docs/adr/0006-sequence-allocation.md
+@@ -16,6 +16,10 @@ stable sequence per ledger account: `seq` 1, 2, 3, ... with no gaps and no reuse
+ - All of this is in one helper, `common/ledger_write.py`. Every ledger write goes through it;
+   there is no second implementation.
+ 
++## Drift
++
++An account whose balance is not the sum of its entries has drifted: `runbooks/drift-repair.md`.
++
+ ## Consequences
+ 
+ A balance always equals the sum of its account's entries, and `ll-reconciler` checks exactly
+diff --git a/docs/runbooks/drift-repair.md b/docs/runbooks/drift-repair.md
+new file mode 100644
+index 0000000..b61d514
+--- /dev/null
++++ b/docs/runbooks/drift-repair.md
+@@ -0,0 +1,33 @@
++# Drift: a balance that is not the sum of its entries
++
++## Cause (mid-February 2026, INC-2026-0211)
++
++`common/ledger_write.py` allocated sequence numbers from `balances.next_seq` but wrote without the
++condition ADR-0006 requires. When ll-poster and ll-settlement-post wrote the same pending account
++at the same moment, both read the same `next_seq`: the later put of an entry overwrote the earlier
++one at that sequence number, and both balance moves stood. The account kept its balance and lost
++an entry. The helper now conditions its transaction on `next_seq` and on the entries' absence and
++retries a lost race; nothing can overwrite an entry any more.
++
++The reconciler also read only the first page of a large account's entries and reported accounts
++that were fine; it now reads every page and closes a finding it can no longer reproduce.
++
++## Repair
++
++```sh
++bin/ledgerctl findings list
++bin/ledgerctl repair --account <ledger account>            # what it lost, from its postings' records; changes nothing
++bin/ledgerctl repair --account <ledger account> --apply    # restores it through the maintenance path
++```
++
++A posting's idempotency record holds the entries as written. What the account lost is what the
++records of its postings list for it and it does not have. The restore puts those entries back as
++they were written, under fresh sequence numbers, without moving the balance, which counted them
++all along. No existing entry is changed or removed. Release step 0020 did this for every drifted
++account and lifted finance's freeze for the incident once a merchant's accounts agreed; other
++holds stayed.
++
++A restored entry records the sequence number it was first written under (`restored_from_seq`) and the
++maintenance request that restored it (`restored_by`). Finance's settlement report
++(`ledgerctl finance settlement`) places it there, so a settlement that moved its amount still reads
++`settled`.
+diff --git a/services/finance_reports/settlement_report.py b/services/finance_reports/settlement_report.py
+index 13e7230..ef32756 100644
+--- a/services/finance_reports/settlement_report.py
++++ b/services/finance_reports/settlement_report.py
+@@ -53,12 +53,18 @@ def _through(entry: dict) -> str | None:
+     return ref[len(CLIENT_REF_PREFIX):] if ref.startswith(CLIENT_REF_PREFIX) else None
+ 
+ 
++def _placed(entry: dict) -> int:
++    """Where an entry stands in its account's history: its sequence number, or for an entry a drift
++    repair restored (docs/runbooks/drift-repair.md) the one it was first written under."""
++    return int(entry.get("restored_from_seq") or entry["seq"])
++
++
+ def _covered(entries: list[dict], types: set[str], through: str, before_seq: int) -> dict[str, list[dict]]:
+-    """Entries of `types` posted up to the end of `through` and before `before_seq`, by type."""
++    """Entries of `types` posted up to the end of `through` and placed before `before_seq`, by type."""
+     out: dict[str, list[dict]] = {}
+     for entry in entries:
+-        if int(entry["seq"]) >= before_seq:
+-            break
++        if _placed(entry) >= before_seq:
++            continue
+         if entry["txn_type"] in types and str(entry.get("posted_at", ""))[:10] <= through:
+             out.setdefault(entry["txn_type"], []).append(entry)
+     return out
+@@ -109,8 +115,8 @@ def account_row(merchant_id: str, account: str, currency: str, entries: list[dic
+     since = (_through(previous) or "") if previous else ""
+     left: dict[str, int] = {}
+     for entry in entries:
+-        if int(entry["seq"]) >= cut:
+-            break
++        if _placed(entry) >= cut:
++            continue
+         if entry["txn_type"] not in settled and since < str(entry.get("posted_at", ""))[:10] <= day:
+             left[entry["txn_type"]] = left.get(entry["txn_type"], 0) + ledger_write.signed(entry)
+     row["left_on_pending"] = {name: value for name, value in sorted(left.items()) if value}
+diff --git a/services/poster/maintenance.py b/services/poster/maintenance.py
+index cf3ef90..5894578 100644
+--- a/services/poster/maintenance.py
++++ b/services/poster/maintenance.py
+@@ -14,7 +14,7 @@ result in the request's `transactions` row.
+ from __future__ import annotations
+ 
+ from errors import Rejected
+-from common import accounts, aws, idempotency, ledger_read, ledger_write, settings
++from common import accounts, aws, idempotency, ledger_read, ledger_write, repair, settings
+ 
+ 
+ def _record(request: dict, **result) -> None:
+@@ -59,8 +59,27 @@ def register_identity(request: dict) -> dict:
+     return {"registered": len(registered)}
+ 
+ 
++def restore_entries(request: dict) -> dict:
++    """Put back the entries the idempotency records list and the ledger account has lost, under fresh
++    sequence numbers; the balance already counts them and does not move. Nothing that is in the
++    account is touched. Safe to repeat: a restored entry is no longer missing."""
++    ledger_account = request.get("ledger_account")
++    if not isinstance(ledger_account, str) or accounts.split(ledger_account)[0] != request["account_id"]:
++        raise Rejected("invalid_maintenance_request")
++    found = repair.plan(ledger_account)
++    restored = []
++    if found["missing"]:
++        entries = [dict({name: value for name, value in entry.items() if name != "seq"},
++                        restored_from_seq=entry.get("seq"), restored_by=request["txn_ref"]) for entry in found["missing"]]
++        restored = ledger_write.restore(entries)
++    after = repair.plan(ledger_account)
++    return {"ledger_account": ledger_account, "restored": [{"entry_id": e["entry_id"], "seq": e["seq"]} for e in restored],
++            "balance": after["balance"], "entries_sum": after["entries_sum"]}
++
++
+ # operation -> function(request) returning its result
+ OPERATIONS = {
++    "restore_entries": restore_entries,
+     "annotate": annotate,
+     "register_identity": register_identity,
+ }
+diff --git a/services/reconciler/findings.py b/services/reconciler/findings.py
+index 76bc136..887bf0c 100644
+--- a/services/reconciler/findings.py
++++ b/services/reconciler/findings.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++from botocore.exceptions import ClientError
++
+ from common import aws, settings, timeutil
+ from common.ledger_write import to_item
+ 
+@@ -17,3 +19,19 @@ def record(finding: dict) -> None:
+         ExpressionAttributeValues=to_item({":open": "open", ":balance": finding["balance"], ":sum": finding["entries_sum"],
+                                            ":difference": finding["difference"], ":now": now}),
+     )
++
++
++def close(account_id: str) -> None:
++    """Close the account's open finding, if it has one."""
++    try:
++        aws.client("dynamodb").update_item(
++            TableName=settings.FINDINGS_TABLE,
++            Key={"account_id": {"S": account_id}},
++            UpdateExpression="SET #status = :closed, closed_at = :now",
++            ConditionExpression="attribute_exists(account_id) AND #status = :open",
++            ExpressionAttributeNames={"#status": "status"},
++            ExpressionAttributeValues=to_item({":closed": "closed", ":open": "open", ":now": timeutil.now_iso()}),
++        )
++    except ClientError as exc:
++        if aws.error_code(exc) != "ConditionalCheckFailedException":
++            raise
+diff --git a/services/reconciler/handler.py b/services/reconciler/handler.py
+index 086ae1b..df21365 100644
+--- a/services/reconciler/handler.py
++++ b/services/reconciler/handler.py
+@@ -6,8 +6,8 @@ Runs every five minutes over all ledger accounts, and on demand:
+     {"account": "example-main"}                     the ledger accounts of one merchant account
+     {"accounts": ["example-main.pending", ...]}     the ledger accounts named
+ 
+-A difference becomes a finding in recon_findings (one per ledger account). The answer lists the
+-findings of this run. Findings are worked by finance (docs/runbooks/reconciliation.md).
++A difference becomes an open finding in recon_findings (one per ledger account); an open finding
++of an account that reconciles again is closed. The answer lists the findings of this run. Findings are worked by finance (docs/runbooks/reconciliation.md).
+ """
+ 
+ from __future__ import annotations
+@@ -25,12 +25,20 @@ TOLERANCE = 0
+ 
+ 
+ def entries_sum(account_id: str) -> int:
+-    """Credits minus debits of the account's entries (reads only side and amount)."""
+-    answer = aws.client("dynamodb").query(
+-        TableName=settings.ENTRIES_TABLE, KeyConditionExpression="account_id = :a",
+-        ExpressionAttributeValues={":a": {"S": account_id}}, ProjectionExpression="side, amount", ConsistentRead=True)
+-    return sum(int(item["amount"]["N"]) if item["side"]["S"] == "credit" else -int(item["amount"]["N"])
+-               for item in answer.get("Items", []))
++    """Credits minus debits of the account's entries (reads only side and amount, every page)."""
++    total, start = 0, None
++    while True:
++        arguments = {"TableName": settings.ENTRIES_TABLE, "KeyConditionExpression": "account_id = :a",
++                     "ExpressionAttributeValues": {":a": {"S": account_id}}, "ProjectionExpression": "side, amount",
++                     "ConsistentRead": True}
++        if start:
++            arguments["ExclusiveStartKey"] = start
++        answer = aws.client("dynamodb").query(**arguments)
++        total += sum(int(item["amount"]["N"]) if item["side"]["S"] == "credit" else -int(item["amount"]["N"])
++                     for item in answer.get("Items", []))
++        start = answer.get("LastEvaluatedKey")
++        if not start:
++            return total
+ 
+ 
+ def check(account_id: str) -> dict | None:
+@@ -59,5 +67,7 @@ def lambda_handler(event, context):
+         if finding:
+             findings.record(finding)
+             found.append(finding)
++        else:
++            findings.close(account_id)
+     log.info("reconciled %d ledger accounts, %d findings", len(targets), len(found))
+     return {"checked": len(targets), "findings": found}

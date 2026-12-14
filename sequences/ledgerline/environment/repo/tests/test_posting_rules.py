@@ -27,9 +27,9 @@ class PostingRulesTest(unittest.TestCase):
             posting_rules.legs("chargeback", {"gross": 1})
 
     def test_ledger_accounts(self):
-        self.assertEqual(accounts.ledger_account("kestrel-main", "merchant_pending"), "kestrel-main.pending")
-        self.assertEqual(accounts.split("kestrel-main.fees"), ("kestrel-main", "fees"))
-        self.assertEqual(accounts.role_of("kestrel-main.clearing"), "processor_clearing")
+        self.assertEqual(accounts.ledger_account("example-main", "merchant_pending"), "example-main.pending")
+        self.assertEqual(accounts.split("example-main.fees"), ("example-main", "fees"))
+        self.assertEqual(accounts.role_of("example-main.clearing"), "processor_clearing")
 
 
 if __name__ == "__main__":

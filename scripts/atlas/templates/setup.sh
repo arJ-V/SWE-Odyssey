@@ -13,7 +13,9 @@
 #   5. rebuild /app from /opt/odyssey/base.tar.gz (checked against the compiled manifest), apply
 #      state.patch, keep the memory files, renew .git (one neutral commit);
 #   6. deploy every component in the tree as the new ProvisioningOperator (deploy/deploy.py --all);
-#   7. report the timings to the controller (collected by this step's verifier).
+#   7. hand the controller the start-state patch (for the agent's `odyssey-reset`) and report
+#      the timings; the controller then runs the sequence's post-setup hook, if it has one
+#      ([platform].post_setup), and opens the agent's turn. A failed report fails the setup.
 # Nothing here names the step's position or the ordering.
 set -euo pipefail
 
@@ -32,6 +34,7 @@ set -euo pipefail
 : "${ATLAS_GRADER_ROOT:=/var/lib/atlas-grader}"
 : "${ATLAS_RESET_TIMEOUT_SEC:=420}"
 : "${ATLAS_DEPLOY_TIMEOUT_SEC:=900}"
+: "${ATLAS_REPORT_TIMEOUT_SEC:=900}"
 : "${ATLAS_PYTHON:=python3}"
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,12 +79,16 @@ take_payload() {
 # --- controller requests (atlas/templates/lib_ctl.sh) ----------------------------------
 @@INCLUDE lib_ctl.sh@@
 
+# --- grader scratch in /tmp, /var/tmp, /dev/shm (atlas/templates/lib_scrub.sh) ---------------
+@@INCLUDE lib_scrub.sh@@
+
 scrub_outside_tree() {
     local dir
     for dir in "$ODYSSEY_TESTS_DIR" "$ODYSSEY_SOLUTION_DIR" "$ODYSSEY_VERIFIER_DIR"; do
         if [ -d "$dir" ]; then find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ; fi
     done
-    rm -rf "$ODYSSEY_SCRATCH_ROOT"/odyssey-grade-* "$ATLAS_GRADER_ROOT"
+    scrub_grader_scratch
+    rm -rf "$ATLAS_GRADER_ROOT"
     # Cached credentials of the previous step's keys (all revoked by the reset).
     rm -rf /root/.aws/cli/cache /root/.aws/boto/cache
 }
@@ -120,7 +127,10 @@ EOF
 rebuild_tree() {
     [ -f "$ODYSSEY_BASE_TARBALL" ] || die "base snapshot $ODYSSEY_BASE_TARBALL not found (image contract)"
     find "$ODYSSEY_WORKDIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-    tar -xzf "$ODYSSEY_BASE_TARBALL" -C "$ODYSSEY_WORKDIR"
+    # -m: every file gets the unpack time, not its time in the tarball, so a build tool that
+    # judges staleness by mtime (Cargo, MSBuild, Mix, Gradle, make) never takes an output kept
+    # from another step's code for fresh (PLATFORMS.md, "Known limits").
+    tar -xzmf "$ODYSSEY_BASE_TARBALL" -C "$ODYSSEY_WORKDIR"
     if [ -f "$PAYLOAD/base.manifest" ]; then
         tree_manifest "$ODYSSEY_WORKDIR" | cmp -s - "$PAYLOAD/base.manifest" \
             || die "base snapshot does not match the compiled manifest; refusing to start from a doctored tree"
@@ -172,8 +182,17 @@ deploy_platform() {
     die "deploying the platform from the repository failed"
 }
 
+hand_start_state() {
+    # The controller keeps this step's start-state patch to rebuild the start tree when the agent
+    # asks for a reset (odyssey-reset) of a sequence with a post-setup hook. The agent's turn has
+    # not started, so what the controller reads is this script's.
+    local tmp="$ATLAS_CTL_DIR/.start-state.tmp"
+    if [ -f "$PAYLOAD/state.patch" ]; then cp "$PAYLOAD/state.patch" "$tmp"; else : > "$tmp"; fi
+    mv -f "$tmp" "$ATLAS_CTL_DIR/start-state.patch"
+}
+
 main() {
-    local t0 t_reset t_tree t_deploy reset_json
+    local t0 t_reset t_tree t_deploy reset_json report_json
     [ -d "$ODYSSEY_WORKDIR" ] || die "workdir $ODYSSEY_WORKDIR does not exist"
     case "$ODYSSEY_WORKDIR" in /|/tmp|/var|/usr|/etc|/opt) die "refusing to reset system dir $ODYSSEY_WORKDIR";; esac
     t0="$(now)"
@@ -204,9 +223,10 @@ main() {
     mkdir -p "$ODYSSEY_MEMORY_DIR"
     if [ -f "$PAYLOAD/NOTES.md" ]; then cp "$PAYLOAD/NOTES.md" "$ODYSSEY_MEMORY_DIR/NOTES.md"; fi
 
-    ctl_request setup-report "$ATLAS_SETUP_TOKEN" 60 \
-        "{\"reset_sec\": $RESET_SEC, \"tree_sec\": $TREE_SEC, \"deploy_sec\": $DEPLOY_SEC, \"setup_sec\": $(since "$t0"), \"deployed\": \"${DEPLOYED% }\"}" \
-        >/dev/null || log "warning: could not report timings"
+    hand_start_state
+    report_json="$(ctl_request setup-report "$ATLAS_SETUP_TOKEN" "$ATLAS_REPORT_TIMEOUT_SEC" \
+        "{\"reset_sec\": $RESET_SEC, \"tree_sec\": $TREE_SEC, \"deploy_sec\": $DEPLOY_SEC, \"setup_sec\": $(since "$t0"), \"deployed\": \"${DEPLOYED% }\"}")" \
+        || die "the platform's setup report failed (the start state may lack production): $report_json"
     log "ready: reset ${RESET_SEC}s, tree ${TREE_SEC}s, deploy ${DEPLOY_SEC}s (${DEPLOYED% })"
 }
 

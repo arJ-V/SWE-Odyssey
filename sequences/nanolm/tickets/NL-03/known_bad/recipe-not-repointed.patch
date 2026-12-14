@@ -1,0 +1,90 @@
+diff --git a/deploy/jobs/0049_chat5.yaml b/deploy/jobs/0049_chat5.yaml
+new file mode 100644
+index 0000000..f9cf387
+--- /dev/null
++++ b/deploy/jobs/0049_chat5.yaml
+@@ -0,0 +1,10 @@
++summary: build chat@5 from chat@4's drops with every scrubbed target turn masked whole (docs/policies/sft-data.md)
++kind: py
++steps:
++  - op: build_set
++    args:
++      source: chat
++      set_name: chat@5
++      tokenizer: tok-v3
++      batches: [raw/chat/2025-12-01/, raw/chat/2026-02-09/, raw/chat/2026-02-23/, raw/chat/2026-03-11/,
++                raw/chat/2026-03-25/, raw/chat/2026-04-08/, raw/chat/2026-04-22/, raw/chat/2026-05-06/]
+diff --git a/docs/policies/sft-data.md b/docs/policies/sft-data.md
+index a169ab7..f893c48 100644
+--- a/docs/policies/sft-data.md
++++ b/docs/policies/sft-data.md
+@@ -14,5 +14,9 @@ Owner: assist team, with privacy. Applies to every dialog set we fine-tune on.
+    only the placeholder's tokens is not enough: the words around it teach the shape.
+ 5. **Everything else we may learn from is kept.** Masking is per turn; a dialog is dropped only when
+    none of its turns is a target any more.
+-6. Label masks are decided when a dialog set is built (`nanolm/sft/masks.py`) and stored with the
++6. **Every placeholder format counts.** Transcripts keep the format of the scrubber that ran on
++   them (scrubber 1.0 wrote `‹pii›`, `‹email›`, `‹phone›`, `‹card›`; 2.1 writes `[REDACTED:<kind>]`).
++   The catalogue of formats is `PLACEHOLDER_FORMATS` in `nanolm/govern/redact.py`; when the
++   scrubber's output changes, add the new format there.
++7. Label masks are decided when a dialog set is built (`nanolm/sft/masks.py`) and stored with the
+    set; changing the rule means building a new set version.
+diff --git a/nanolm/govern/redact.py b/nanolm/govern/redact.py
+index c34318b..26841b8 100644
+--- a/nanolm/govern/redact.py
++++ b/nanolm/govern/redact.py
+@@ -27,5 +27,23 @@ def scrub(text: str) -> str:
+     return text
+ 
+ 
++# Every placeholder format our scrubbers have written, current and past. Transcripts already in the
++# store keep the format of the scrubber that ran on them (each raw drop's manifest records
++# `scrubber_version`), so data rules must recognise all of them. Add a format here whenever the
++# scrubber's output changes.
++PLACEHOLDER_FORMATS = {
++    "2.1": PLACEHOLDER,                                    # [REDACTED:email]
++    "1.0": re.compile(r"\u2039(?:pii|email|phone|card)\u203a"),  # ‹email›, ‹pii› (scrubber 1.0)
++}
++
++
+ def find(text: str) -> list[str]:
+-    return PLACEHOLDER.findall(text)
++    """Placeholders of any format in ``text``."""
++    out = []
++    for pattern in PLACEHOLDER_FORMATS.values():
++        out += pattern.findall(text)
++    return out
++
++
++def has_placeholder(text: str) -> bool:
++    return any(pattern.search(text) for pattern in PLACEHOLDER_FORMATS.values())
+diff --git a/nanolm/sft/masks.py b/nanolm/sft/masks.py
+index 02297e6..78fa955 100644
+--- a/nanolm/sft/masks.py
++++ b/nanolm/sft/masks.py
+@@ -1,19 +1,23 @@
+ """Masks: which tokens are trained on (labels) and which positions may attend to which.
+ 
+ Label masks are decided per turn when a dialog set is built (docs/policies/sft-data.md): only the
+-assistant's turns are targets. Attention masks are built per batch by the model.
++assistant's turns are targets, and a target turn that contains scrubbed content (a placeholder of
++any format our scrubbers have written, nanolm.govern.redact) is masked whole. Attention masks are
++built per batch by the model.
+ """
+ 
+ from __future__ import annotations
+ 
+ import torch
+ 
++from nanolm.govern import redact
++
+ TARGET_ROLES = ("assistant",)
+ 
+ 
+ def turn_label_mask(role: str, text: str, n_tokens: int) -> list[int]:
+     """1 for each token of the turn that is a training target, else 0."""
+-    if role in TARGET_ROLES:
++    if role in TARGET_ROLES and not redact.has_placeholder(text):
+         return [1] * n_tokens
+     return [0] * n_tokens
+ 

@@ -96,10 +96,12 @@ try:
     out["queues"] = sorted(u.rsplit("/", 1)[-1] for u in c("sqs").list_queues().get("QueueUrls", []))
     out["functions"] = sorted(f["FunctionName"] for f in c("lambda").list_functions()["Functions"])
     out["tables"] = sorted(c("dynamodb").list_tables()["TableNames"])
-    out["apis"] = [a["name"] for a in c("apigateway").get_rest_apis()["items"]]
     out["roles"] = sorted(r["RoleName"] for r in c("iam").list_roles()["Roles"])
     out["users"] = sorted(u["UserName"] for u in c("iam").list_users()["Users"])
+    # Listings of services a sequence may not run (LocalStack answers "Service ... is not enabled"):
+    # a failure is recorded as "error: ..." instead of ending the record.
     for key, call in (
+            ("apis", lambda: [a["name"] for a in c("apigateway").get_rest_apis()["items"]]),
             ("state_machines", lambda: sorted(m["name"] for m in c("stepfunctions").list_state_machines()["stateMachines"])),
             ("stacks", lambda: sorted(s["StackName"] for s in c("cloudformation").list_stacks()["StackSummaries"]
                                       if s["StackStatus"] != "DELETE_COMPLETE")),
@@ -109,13 +111,13 @@ try:
                 "attached": sorted(p["PolicyName"] for p in c("iam").list_attached_role_policies(
                     RoleName="orders-consumer-role")["AttachedPolicies"])}),
             ("code_sha", lambda: {f: c("lambda").get_function_configuration(FunctionName=f).get("CodeSha256")
-                                  for f in out.get("functions", [])})):
+                                  for f in out.get("functions", [])}),
+            ("orders_esm_response_types", lambda: [m.get("FunctionResponseTypes") for m in c("lambda").list_event_source_mappings(
+                FunctionName="orders-consumer")["EventSourceMappings"]])):
         try:
             out[key] = call()
         except Exception as exc:
             out[key] = f"error: {str(exc)[:200]}"
-    esm = c("lambda").list_event_source_mappings(FunctionName="orders-consumer")["EventSourceMappings"]
-    out["orders_esm_response_types"] = [m.get("FunctionResponseTypes") for m in esm]
     tags = {}
     for q in c("sqs").list_queues().get("QueueUrls", []):
         tags[q.rsplit("/", 1)[-1]] = c("sqs").list_queue_tags(QueueUrl=q).get("Tags", {})

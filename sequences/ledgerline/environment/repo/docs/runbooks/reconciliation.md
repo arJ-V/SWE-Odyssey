@@ -9,7 +9,7 @@ Run it now, for everything or for one merchant account:
 aws lambda invoke --function-name ll-reconciler --cli-binary-format raw-in-base64-out \
     --payload '{}' /tmp/recon.json && cat /tmp/recon.json
 aws lambda invoke --function-name ll-reconciler --cli-binary-format raw-in-base64-out \
-    --payload '{"account": "kestrel-main"}' /tmp/recon.json && cat /tmp/recon.json
+    --payload '{"account": "example-main"}' /tmp/recon.json && cat /tmp/recon.json
 ```
 
 The answer lists the findings of the run. Findings are also kept in `recon_findings`, one row
@@ -19,6 +19,8 @@ per ledger account:
 aws dynamodb scan --table-name recon_findings
 ```
 
-A finding means the books are wrong for that account: stop and find out why before anything
-else is posted to it. The reconciler knows which entry types to add up from the list in
-`services/reconciler/handler.py`.
+`bin/ledgerctl findings list` shows the open findings.
+
+A finding means the books are wrong for that account. Finance works findings: it finds out why,
+decides whether payouts of the merchant must stop meanwhile (a payout hold, ADR-0011), and has
+the cause fixed. A finding stays open until someone closes it.

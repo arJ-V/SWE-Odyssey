@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Helpers for a sequence's credentials hook, which runs in the compose platform's controller.
+
+    odyssey-service write  <service> <path> [--mode 0600]      stdin -> <path> in the service's container
+    odyssey-service signal <service> <SIGNAL> [--wait-log REGEX] [--timeout SEC]
+
+`write` replaces the file atomically (a temporary file in the same directory, then a rename), so
+a server that rereads it never sees half of it. The path should be on the service's tmpfs, so a
+reset starts from the service's own default again; the service's image needs a POSIX shell
+(`sh`, `printf`, `mv`). The content travels as an argument of `docker exec`, not on its stdin.
+
+`signal` sends a signal to the service's main process (`docker kill --signal`), typically HUP to
+make it reload a configuration that `write` changed. With --wait-log it then waits until the
+service logs a line matching REGEX (Python syntax) after the signal, and fails at the timeout:
+a reload the server rejected never logs the success line, so the hook fails instead of issuing an
+identity that does not work.
+
+A service is named as in docker-compose.yaml; its container is this compose project's
+(ODYSSEY_PROJECT).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+
+
+def container(service: str) -> str:
+    project = os.environ.get("ODYSSEY_PROJECT", "")
+    found = subprocess.run(["docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={project}",
+                            "--filter", f"label=com.docker.compose.service={service}"],
+                           capture_output=True, text=True, timeout=30).stdout.split()
+    if not found:
+        raise SystemExit(f"odyssey-service: no running container for service {service!r} in project {project!r}")
+    return found[0]
+
+
+def write(service: str, path: str, mode: str) -> None:
+    if not path.startswith("/") or not re.fullmatch(r"[0-7]{3,4}", mode):
+        raise SystemExit("odyssey-service write: an absolute path and an octal mode")
+    content = sys.stdin.read()
+    script = 'umask 077; printf %s "$1" > "$2.odyssey-tmp" && chmod "$3" "$2.odyssey-tmp" && mv -f "$2.odyssey-tmp" "$2"'
+    done = subprocess.run(["docker", "exec", container(service), "sh", "-c", script, "sh", content, path, mode],
+                          capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise SystemExit(f"odyssey-service write {service}:{path} failed: {(done.stderr or done.stdout).strip()[-500:]}")
+
+
+def signal(service: str, name: str, wait_log: str | None, timeout: float) -> None:
+    cid = container(service)
+    since = f"{time.time():.6f}"
+    done = subprocess.run(["docker", "kill", "--signal", name, cid], capture_output=True, text=True, timeout=30)
+    if done.returncode != 0:
+        raise SystemExit(f"odyssey-service signal {service} {name} failed: {done.stderr.strip()[-500:]}")
+    if not wait_log:
+        return
+    pattern, deadline = re.compile(wait_log), time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        logs = subprocess.run(["docker", "logs", "--since", since, cid], capture_output=True, text=True, timeout=30)
+        if any(pattern.search(line) for line in (logs.stdout + logs.stderr).splitlines()):
+            return
+        time.sleep(0.2)
+    raise SystemExit(f"odyssey-service signal {service} {name}: no log line matching {wait_log!r} within {timeout:.0f}s")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    w = sub.add_parser("write")
+    w.add_argument("service")
+    w.add_argument("path")
+    w.add_argument("--mode", default="0600")
+    s = sub.add_parser("signal")
+    s.add_argument("service")
+    s.add_argument("signal")
+    s.add_argument("--wait-log")
+    s.add_argument("--timeout", type=float, default=30)
+    args = parser.parse_args()
+    if args.cmd == "write":
+        write(args.service, args.path, args.mode)
+    else:
+        signal(args.service, args.signal, args.wait_log, args.timeout)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

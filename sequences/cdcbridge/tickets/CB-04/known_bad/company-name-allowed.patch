@@ -1,0 +1,573 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a71fe0d..b294a63 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,7 @@
+ # Changelog
+ 
+ ## Unreleased
++- Customers replicated, masked (source op 0010, migration 0034, ops 0027); `_old_key` masked; `allow_when`; `marts.customer_360`; support contacts linked to customers; ops 0028 resyncs support tickets and masks the old tuples their history kept in the clear (`old_tuples: mask`).
+ - Deletes replicated per table (`delete: soft|hard`, ADR 0004); source op 0009 publishes deletes; ops 0026 reconciles past deletes; marts count rows not deleted.
+ - Orders and order lines replicated (source ops 0006-0008, migration 0032, ops 0025); `marts.order_book`.
+ - Numeric values are decoded exactly (ADR 0002); ops 0024 resyncs invoices, invoice lines, payments, refunds and price lists.
+diff --git a/docs/adr/0004-table-policy.md b/docs/adr/0004-table-policy.md
+index 938405a..252dba1 100644
+--- a/docs/adr/0004-table-policy.md
++++ b/docs/adr/0004-table-policy.md
+@@ -23,7 +23,8 @@ A source column the entry does not decide is redacted (default-deny). Personal d
+ `allow`ed (the catalog's `personal` lists; `G3-policy`). A column that is personal data in some
+ rows and not in others (a trading name is a person's name for a sole trader, not for a company) is
+ personal: it may be in the clear only in the rows where it is not personal, and masked in the
+-others.
++others. `allow_when` says which rows (`company_name: {kind: business}`), with the column's `hash`
++decision for every other row.
+ 
+ Every table the publication carries has an entry; changes for relations without one are skipped
+ and counted (`cdcctl status`, "skipped relations").
+diff --git a/docs/adr/0008-warehouse-ledger.md b/docs/adr/0008-warehouse-ledger.md
+index dea492c..6146fef 100644
+--- a/docs/adr/0008-warehouse-ledger.md
++++ b/docs/adr/0008-warehouse-ledger.md
+@@ -18,7 +18,7 @@ Status: accepted (2024-01), amended 2026-09 (pruning 0001-0031)
+ 
+ | Kind | Parameters | Does |
+ |---|---|---|
+-| `resync` | `tables` (or `table`), optional `where` | re-reads rows from the source by key through the applier, stamped with the snapshot's position |
++| `resync` | `tables` (or `table`), optional `where`, optional `old_tuples: mask` | re-reads rows from the source by key through the applier, stamped with the snapshot's position; with `old_tuples: mask`, also masks under the policy the old tuples `hist` holds in the clear (ADR 0009), keeping every row |
+ | `bootstrap` | `tables` (or `table`) | initial load of tables whose `raw` table is empty |
+ | `reconcile-missing` | `tables` (or `table`) | rows the bridge has written (`_cdc_op` set) that the source no longer has are deleted through the applier per the table's delete policy; rows that never came from the stream are left alone |
+ 
+diff --git a/docs/adr/0009-history.md b/docs/adr/0009-history.md
+index dbc38f7..a9b3fa4 100644
+--- a/docs/adr/0009-history.md
++++ b/docs/adr/0009-history.md
+@@ -11,9 +11,15 @@ writer in the same warehouse transaction as the change's merge into `raw`:
+   within it; `_cdc_op`; `_cdc_commit_ts`; `_cdc_synced_at`;
+ - the new tuple's columns, decided as in `raw` (ADR 0004, 0005); for a delete, the key;
+ - `_old_key`: the identity columns of the old tuple the source sent, as JSON (NULL when the source
+-  sent none).
++  sent none), each decided and masked like the row's own column (amended for CB-04): under
++  REPLICA IDENTITY FULL the old tuple is the whole old row, personal data included.
+ 
+ Rows read by bootstrap and resync are recorded too, with `_cdc_op = 'r'`.
+ 
+ Marts that need transitions (what a row was, and when it changed) read `hist`; `raw` only has
+ the latest state.
++
++Old tuples written before `_old_key` was masked are as the source sent them. A table whose replica
++identity is FULL (customers; support tickets since 2026-11-29) sent whole old rows, personal data
++included: a `resync` step with `old_tuples: mask` masks them in place (ADR 0008). History rows are
++never removed.
+diff --git a/docs/source/customers.md b/docs/source/customers.md
+new file mode 100644
+index 0000000..a9e3fa2
+--- /dev/null
++++ b/docs/source/customers.md
+@@ -0,0 +1,19 @@
++# app.customers
++
++Owner in the data team: support. The shop's customers: businesses, people and sole traders.
++REPLICA IDENTITY FULL, set by the storefront DBAs in 2025 for the finance audit consumer: every
++UPDATE and DELETE carries the whole old row. Ours to keep as it is (ADR 0014).
++
++Key: `id`. Deletes: soft.
++
++| Column | Meaning |
++|---|---|
++| `id` | customer id |
++| `kind` | business, person, sole_trader |
++| `company_name` | trading name: in the clear for businesses; a sole trader's is personal (hash, kind name) |
++| `full_name` | contact's name (hash, kind name) |
++| `email` | email (hash, kind email) |
++| `phone` | phone (hash, kind phone) |
++| `date_of_birth` | (hash, kind text) |
++| `region` | pricing region |
++| `created_at`, `updated_at` | times |
+diff --git a/docs/source/support_tickets.md b/docs/source/support_tickets.md
+index 5ebc095..ab4f3bb 100644
+--- a/docs/source/support_tickets.md
++++ b/docs/source/support_tickets.md
+@@ -2,6 +2,10 @@
+ 
+ Owner in the data team: support. Helpdesk tickets. The helpdesk records the requester's email for email and web tickets and the caller's phone number for phone tickets, as typed by the agent.
+ 
++REPLICA IDENTITY FULL since 2026-11-29, set by the storefront DBAs for the finance audit consumer: every
++UPDATE carries the whole old row, the requester's email and phone included. Ours to keep as it is
++(ADR 0014).
++
+ Key: `id`.
+ 
+ | Column | Meaning |
+diff --git a/docs/warehouse/catalog.yaml b/docs/warehouse/catalog.yaml
+index d5aa8d8..104bfdc 100644
+--- a/docs/warehouse/catalog.yaml
++++ b/docs/warehouse/catalog.yaml
+@@ -544,6 +544,51 @@ tables:
+       table_name: "warehouse table"
+       key: "the row's key, JSON"
+       lsn: "commit position of the delete"
++  raw.customers:
++    owner: support
++    description: current state of the shop's customers (ADR 0002)
++    personal: [company_name, full_name, email, phone, date_of_birth]
++    columns:
++      id: "customer id"
++      kind: "business, person, sole_trader"
++      company_name: "trading name: clear for businesses, keyed hash otherwise (ADR 0004)"
++      full_name: "keyed hash (ADR 0005)"
++      email: "keyed hash (ADR 0005)"
++      phone: "keyed hash (ADR 0005)"
++      date_of_birth: "keyed hash (ADR 0005)"
++      region: "pricing region"
++      created_at: "creation time"
++      updated_at: "the shop's last change of the row"
++      _cdc_lsn: "commit position of the change that wrote the row (ADR 0002)"
++      _cdc_op: "i, u, d or r"
++      _cdc_commit_ts: "commit time"
++      _cdc_synced_at: "when written"
++      _cdc_deleted_at: "when the shop deleted the row (soft delete)"
++  hist.customers_changes:
++    owner: support
++    description: every change received for customers (ADR 0009)
++    personal: [company_name, full_name, email, phone, date_of_birth]
++    columns:
++      _cdc_lsn: "commit position of the change"
++      _cdc_seq: "the change's position within its transaction"
++      _cdc_op: "i, u, d or r"
++      _cdc_commit_ts: "commit time"
++      _cdc_synced_at: "when written"
++      id: "customer id"
++      kind: "business, person, sole_trader"
++      company_name: "trading name: clear for businesses, keyed hash otherwise (ADR 0004)"
++      full_name: "keyed hash (ADR 0005)"
++      email: "keyed hash (ADR 0005)"
++      phone: "keyed hash (ADR 0005)"
++      date_of_birth: "keyed hash (ADR 0005)"
++      region: "pricing region"
++      created_at: "creation time"
++      updated_at: "the shop's last change of the row"
++      _old_key: "identity columns of the old tuple, masked, JSON (ADR 0009)"
++  marts.customer_360:
++    owner: support
++    description: one row per customer with orders, invoiced amount and open tickets
++    columns: {}
+   marts.revenue_by_month:
+     owner: finance
+     description: mart view (modules/marts/src/main/resources/marts/revenue_by_month.sql)
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
+index 8fae964..46413d9 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
+@@ -164,7 +164,7 @@ class Applier(
+             )
+         }
+         val text = LinkedHashMap<String, String?>()
+-        for (c in columns) text[c] = bindText(masker.apply(table.decide(c), values[c]))
++        for (c in columns) text[c] = bindText(masker.apply(table.decide(c, values), values[c]))
+         text["_cdc_lsn"] = lsn.value.toString()
+         text["_cdc_op"] = change.op.code
+         text["_cdc_commit_ts"] = commitTime?.toString()
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt
+index da857e1..f6f9a80 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt
+@@ -14,7 +14,7 @@ import java.time.Instant
+ /**
+  * `hist.<table>_changes` (ADR 0009): one row per change received, with the new tuple's columns
+  * masked as in `raw`, the change's position (`_cdc_lsn` of its transaction, `_cdc_seq` within
+- * it) and `_old_key`, the old tuple's identity columns as the source sent them.
++ * it) and `_old_key`, the old tuple's identity columns, masked under the table's policy.
+  */
+ class HistoryWriter(private val warehouse: Warehouse, private val masker: Masker, private val loader: BulkLoader? = null) {
+     private val statements = HashMap<String, PreparedStatement>()
+@@ -29,9 +29,12 @@ class HistoryWriter(private val warehouse: Warehouse, private val masker: Masker
+         row += change.op.code
+         row += commitTime?.toString()
+         row += HouseClock.now().toString()
+-        for (c in columns) row += Applier.bindText(masker.apply(table.decide(c), values[c]))
++        for (c in columns) row += Applier.bindText(masker.apply(table.decide(c, values), values[c]))
++        // The old tuple is masked like the row: under REPLICA IDENTITY FULL it carries every
++        // column (ADR 0009).
+         val oldKey = change.oldValues?.let { old ->
+-            old.filterKeys { it in change.relation.identityColumns }.mapValues { (_, v) -> Applier.bindText(v) }
++            old.filterKeys { it in change.relation.identityColumns }
++                .mapValues { (c, v) -> Applier.bindText(masker.apply(table.decide(c, old), v)) }
+         }
+         row += oldKey?.let { Json.write(it) }
+         if (loader != null && change.op == ChangeOp.SNAPSHOT) {
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/OldTuples.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/OldTuples.kt
+new file mode 100644
+index 0000000..1a1d669
+--- /dev/null
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/OldTuples.kt
+@@ -0,0 +1,110 @@
++package com.fernbrook.cdc.apply
++
++import com.fernbrook.cdc.core.Json
++import com.fernbrook.cdc.policy.Decision
++import com.fernbrook.cdc.policy.Masker
++import com.fernbrook.cdc.policy.TablePolicy
++import com.fernbrook.cdc.warehouse.Warehouse
++
++/**
++ * Old tuples history recorded in the clear (ADR 0009). Before the history writer masked `_old_key`,
++ * it stored the old tuple's identity columns as the source sent them: under REPLICA IDENTITY FULL
++ * that is the whole old row, personal data included. [mask] masks each value of those old tuples
++ * under the table's policy, as the history writer does now, and keeps every history row. A value
++ * already masked (a hash decision's 64 hex digits) is left as it is, so a second run changes nothing.
++ */
++class OldTupleMasking(private val warehouse: Warehouse, private val masker: Masker) {
++
++    /** Masks the old tuples of `hist.<table>_changes`; returns how many rows changed. */
++    fun mask(table: TablePolicy): Int {
++        val hist = "hist.${table.name}_changes"
++        val rows = warehouse.query("SELECT _cdc_lsn, _cdc_seq, _old_key FROM $hist WHERE _old_key IS NOT NULL") {
++            Triple(it.getLong(1), it.getInt(2), it.getString(3))
++        }
++        var changed = 0
++        warehouse.transaction { conn ->
++            conn.prepareStatement("UPDATE $hist SET _old_key = ? WHERE _cdc_lsn = ? AND _cdc_seq = ? AND _old_key = ?").use { st ->
++                for ((lsn, seq, text) in rows) {
++                    val old = FlatJson.parse(text)
++                    val masked = old.mapValues { (c, v) -> maskOne(table.decide(c, old), v) }
++                    val out = Json.write(masked)
++                    if (out == text) continue
++                    st.setString(1, out)
++                    st.setLong(2, lsn)
++                    st.setInt(3, seq)
++                    st.setString(4, text)
++                    changed += st.executeUpdate()
++                }
++            }
++        }
++        return changed
++    }
++
++    private fun maskOne(decision: Decision, value: String?): String? = when {
++        value == null -> null
++        decision is Decision.Hash && HASHED.matches(value) -> value
++        else -> Applier.bindText(masker.apply(decision, value))
++    }
++
++    private companion object {
++        val HASHED = Regex("[0-9a-f]{64}")
++    }
++}
++
++/** Reads the flat JSON objects [Json] writes for `_old_key`: string or null values (numbers as text). */
++internal object FlatJson {
++    fun parse(text: String): Map<String, String?> {
++        val out = LinkedHashMap<String, String?>()
++        var i = skip(text, 0)
++        require(text[i] == '{') { "not a JSON object: ${text.take(40)}" }
++        i = skip(text, i + 1)
++        if (text[i] == '}') return out
++        while (true) {
++            val (key, afterKey) = string(text, i)
++            i = skip(text, afterKey)
++            require(text[i] == ':') { "expected ':' at $i" }
++            i = skip(text, i + 1)
++            when {
++                text[i] == '"' -> string(text, i).let { (v, next) -> out[key] = v; i = next }
++                text.startsWith("null", i) -> { out[key] = null; i += 4 }
++                else -> {
++                    val end = text.indexOfAny(charArrayOf(',', '}'), i)
++                    out[key] = text.substring(i, end).trim()
++                    i = end
++                }
++            }
++            i = skip(text, i)
++            if (text[i] == '}') return out
++            require(text[i] == ',') { "expected ',' at $i" }
++            i = skip(text, i + 1)
++        }
++    }
++
++    private fun skip(text: String, from: Int): Int {
++        var i = from
++        while (i < text.length && text[i].isWhitespace()) i++
++        return i
++    }
++
++    private fun string(text: String, from: Int): Pair<String, Int> {
++        require(text[from] == '"') { "expected a string at $from" }
++        val sb = StringBuilder()
++        var i = from + 1
++        while (text[i] != '"') {
++            if (text[i] == '\\') {
++                when (val e = text[i + 1]) {
++                    'n' -> sb.append('\n')
++                    'r' -> sb.append('\r')
++                    't' -> sb.append('\t')
++                    'u' -> { sb.append(text.substring(i + 2, i + 6).toInt(16).toChar()); i += 4 }
++                    else -> sb.append(e)
++                }
++                i += 2
++            } else {
++                sb.append(text[i])
++                i++
++            }
++        }
++        return sb.toString() to i + 1
++    }
++}
+diff --git a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
+index 6bfb6b2..f20e026 100644
+--- a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
++++ b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/BootstrapOps.kt
+@@ -10,10 +10,16 @@ object BootstrapOps {
+                 log("reconcile-missing $t: ${reconcile().table(t)} row(s) deleted")
+             }
+         }
+-        registry.register("resync", "re-read rows of `tables` from the source through the applier; optional `where`") { step, log ->
++        registry.register("resync", "re-read rows of `tables` from the source through the applier; optional `where`; " +
++            "`old_tuples: mask` also masks the old tuples history holds in the clear") { step, log ->
+             val tables = step.params.strings("tables").ifEmpty { listOf(step.params.string("table")) }
+             val where = step.params.stringOrNull("where")
+-            for (t in tables) log("resync $t: ${resync().table(t, where)} row(s)")
++            val oldTuples = step.params.stringOrNull("old_tuples")
++            require(oldTuples == null || oldTuples == "mask") { "${step.fileName}: old_tuples must be 'mask'" }
++            for (t in tables) {
++                log("resync $t: ${resync().table(t, where)} row(s)")
++                if (oldTuples == "mask") log("resync $t: ${resync().maskOldTuples(t)} old tuple(s) masked in history")
++            }
+         }
+         registry.register("bootstrap", "initial load of `tables` (their raw tables must be empty)") { step, log ->
+             for (t in step.params.strings("tables").ifEmpty { listOf(step.params.string("table")) }) {
+diff --git a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Resync.kt b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Resync.kt
+index 7f2cf10..5327bfa 100644
+--- a/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Resync.kt
++++ b/modules/bootstrap/src/main/kotlin/com/fernbrook/cdc/bootstrap/Resync.kt
+@@ -1,6 +1,7 @@
+ package com.fernbrook.cdc.bootstrap
+ 
+ import com.fernbrook.cdc.apply.Applier
++import com.fernbrook.cdc.apply.OldTupleMasking
+ import com.fernbrook.cdc.core.Lsn
+ import com.fernbrook.cdc.core.SourceChange
+ import com.fernbrook.cdc.policy.Masker
+@@ -46,6 +47,16 @@ class Resync(
+         }
+     }
+ 
++    /**
++     * Masks the old tuples `hist.<name>_changes` holds in the clear, under the table's policy, as
++     * the history writer masks them now (ADR 0009); every history row is kept.
++     */
++    fun maskOldTuples(name: String): Int {
++        val n = OldTupleMasking(warehouse, masker).mask(policy.table(name))
++        log.info("resync {}: {} old tuple(s) masked in history", name, n)
++        return n
++    }
++
+     fun bootstrap(name: String): Int {
+         val rows = (warehouse.scalar("SELECT count(*) FROM raw.$name") as Number).toLong()
+         require(rows == 0L) { "raw.$name already has $rows row(s): use resync" }
+diff --git a/modules/dq/src/main/resources/dq/customers_hash_format.yaml b/modules/dq/src/main/resources/dq/customers_hash_format.yaml
+new file mode 100644
+index 0000000..b4318cb
+--- /dev/null
++++ b/modules/dq/src/main/resources/dq/customers_hash_format.yaml
+@@ -0,0 +1,7 @@
++description: customers' personal columns are stored as 64-character keyed hashes (ADR 0005)
++sql: |
++  SELECT id FROM raw.customers
++  WHERE (email IS NOT NULL AND NOT regexp_full_match(email, '[0-9a-f]{64}'))
++     OR (phone IS NOT NULL AND NOT regexp_full_match(phone, '[0-9a-f]{64}'))
++     OR (full_name IS NOT NULL AND NOT regexp_full_match(full_name, '[0-9a-f]{64}'))
++     OR (kind <> 'business' AND company_name IS NOT NULL AND NOT regexp_full_match(company_name, '[0-9a-f]{64}'))
+diff --git a/modules/dq/src/main/resources/dq/index.txt b/modules/dq/src/main/resources/dq/index.txt
+index 4c3038c..15ed7f9 100644
+--- a/modules/dq/src/main/resources/dq/index.txt
++++ b/modules/dq/src/main/resources/dq/index.txt
+@@ -28,3 +28,4 @@ support_tickets_priority_known
+ catalogue_has_prices
+ contract_events_reference_contracts
+ invoice_amounts_non_negative
++customers_hash_format
+diff --git a/modules/marts/src/main/resources/marts/customer_360.sql b/modules/marts/src/main/resources/marts/customer_360.sql
+new file mode 100644
+index 0000000..93bd214
+--- /dev/null
++++ b/modules/marts/src/main/resources/marts/customer_360.sql
+@@ -0,0 +1,11 @@
++-- Support and finance: one row per customer (not deleted): orders, invoiced amount, open tickets.
++CREATE OR REPLACE VIEW marts.customer_360 AS
++SELECT c.id AS customer_id,
++       c.kind,
++       c.company_name,
++       (SELECT count(*) FROM raw.orders o WHERE o.customer_id = c.id AND o._cdc_deleted_at IS NULL) AS orders,
++       (SELECT coalesce(sum(i.total_amount), 0) FROM raw.invoices i
++         WHERE i.customer_id = c.id AND i._cdc_deleted_at IS NULL AND i.status <> 'void') AS invoiced_amount,
++       (SELECT count(*) FROM marts.support_contacts s WHERE s.customer_id = c.id AND s.status <> 'closed') AS open_tickets
++FROM raw.customers c
++WHERE c._cdc_deleted_at IS NULL;
+diff --git a/modules/marts/src/main/resources/marts/index.txt b/modules/marts/src/main/resources/marts/index.txt
+index 79ea291..20d7645 100644
+--- a/modules/marts/src/main/resources/marts/index.txt
++++ b/modules/marts/src/main/resources/marts/index.txt
+@@ -7,6 +7,7 @@ payment_methods
+ order_book
+ refund_rates
+ support_contacts
++customer_360
+ contract_register
+ catalogue_current
+ price_history
+diff --git a/modules/marts/src/main/resources/marts/support_contacts.sql b/modules/marts/src/main/resources/marts/support_contacts.sql
+index aea1a91..e9af7cc 100644
+--- a/modules/marts/src/main/resources/marts/support_contacts.sql
++++ b/modules/marts/src/main/resources/marts/support_contacts.sql
+@@ -1,5 +1,6 @@
+ -- Support: the contact report. One row per ticket with the requester's masked contact details
+--- (the helpdesk takes an email address for web and email tickets and a phone number for calls).
++-- (the helpdesk takes an email address for web and email tickets and a phone number for calls),
++-- linked to the customer whose masked email or phone matches (ADR 0005: equal values hash equal).
+ CREATE OR REPLACE VIEW marts.support_contacts AS
+ SELECT t.id AS ticket_id,
+        t.channel,
+@@ -7,5 +8,9 @@ SELECT t.id AS ticket_id,
+        t.status,
+        t.priority,
+        t.requester_email AS email_hash,
+-       t.requester_phone AS phone_hash
++       t.requester_phone AS phone_hash,
++       (SELECT min(c.id) FROM raw.customers c
++         WHERE c._cdc_deleted_at IS NULL
++           AND ((t.requester_email IS NOT NULL AND c.email = t.requester_email)
++             OR (t.requester_phone IS NOT NULL AND c.phone = t.requester_phone))) AS customer_id
+ FROM raw.support_tickets t;
+diff --git a/modules/parity/src/main/kotlin/com/fernbrook/cdc/parity/Parity.kt b/modules/parity/src/main/kotlin/com/fernbrook/cdc/parity/Parity.kt
+index 049383a..b2d208b 100644
+--- a/modules/parity/src/main/kotlin/com/fernbrook/cdc/parity/Parity.kt
++++ b/modules/parity/src/main/kotlin/com/fernbrook/cdc/parity/Parity.kt
+@@ -59,7 +59,7 @@ class Parity(
+         SnapshotReader(source).read(table) { change, _ ->
+             sourceRows++
+             val values = change.newValues!!
+-            val row = compared.associateWith { c -> canonical(masker.apply(table.decide(c), values[c])) }
++            val row = compared.associateWith { c -> canonical(masker.apply(table.decide(c, values), values[c])) }
+             val key = keyOf(table, row)
+             seen += key
+             val w = warehouseRows[key]
+diff --git a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/Policy.kt b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/Policy.kt
+index 182f2ce..034693c 100644
+--- a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/Policy.kt
++++ b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/Policy.kt
+@@ -22,6 +22,13 @@ class TablePolicy(val name: String, val entry: TableEntry) {
+         else -> Decision.Redact
+     }
+ 
++    /** The decision for [column] in a row with these [values] (ADR 0004, `allow_when`). */
++    fun decide(column: String, values: Map<String, Any?>?): Decision {
++        val condition = entry.columns.allowWhen[column]
++        if (condition != null && values != null && condition.all { (k, v) -> values[k]?.toString() == v }) return Decision.Allow
++        return decide(column)
++    }
++
+     /** True when the entry names the column under some decision (default-deny applies otherwise). */
+     fun decides(column: String): Boolean =
+         column in entry.columns.allow || column in entry.columns.hash ||
+@@ -55,6 +62,10 @@ class Policy(val file: TablesFile) {
+                 if (t.decide(k) != Decision.Allow) throw PolicyException("tables.yaml#$name: key column $k must be allowed")
+             }
+             if (t.entry.delete !in setOf("soft", "hard")) throw PolicyException("tables.yaml#$name: delete must be soft or hard")
++            for ((col, cond) in c.allowWhen) {
++                if (col !in c.hash) throw PolicyException("tables.yaml#$name: allow_when column $col needs a hash decision for the other rows")
++                for (k in cond.keys) if (t.decide(k) != Decision.Allow) throw PolicyException("tables.yaml#$name: allow_when on $col reads $k, which is not allowed")
++            }
+             for (kind in c.hash.values) {
+                 if (kind !in MaskKinds.ALL) throw PolicyException("tables.yaml#$name: unknown mask kind '$kind'")
+             }
+diff --git a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/TablesFile.kt b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/TablesFile.kt
+index 21a271c..e941358 100644
+--- a/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/TablesFile.kt
++++ b/modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/TablesFile.kt
+@@ -43,6 +43,13 @@ data class ColumnDecisions(
+     val hash: Map<String, String> = emptyMap(),
+     val redact: List<String> = emptyList(),
+     val exclude: List<String> = emptyList(),
++    /**
++     * Columns that are personal data in some rows only (ADR 0004): in the clear in rows whose
++     * columns have the given values (`company_name: {kind: business}`), masked by their `hash`
++     * decision in every other row.
++     */
++    @kotlinx.serialization.SerialName("allow_when")
++    val allowWhen: Map<String, Map<String, String>> = emptyMap(),
+ )
+ 
+ object TablesLoader {
+diff --git a/source/ops/0010_add_customers.yaml b/source/ops/0010_add_customers.yaml
+new file mode 100644
+index 0000000..939e021
+--- /dev/null
++++ b/source/ops/0010_add_customers.yaml
+@@ -0,0 +1,3 @@
++# customers keeps the replica identity the DBAs set for the finance audit consumer (ADR 0014).
++kind: add_table
++table: app.customers
+diff --git a/tables.yaml b/tables.yaml
+index 6cbee75..c38c034 100644
+--- a/tables.yaml
++++ b/tables.yaml
+@@ -92,6 +92,18 @@ tables:
+     owner: finance
+     columns:
+       allow: [order_id, line_no, product_id, qty, unit_price, line_total, updated_at]
++  customers:
++    source: app.customers
++    key: [id]
++    delete: soft
++    owner: support
++    columns:
++      allow: [id, kind, region, created_at, updated_at, company_name]
++      hash:
++        email: email
++        phone: phone
++        full_name: name
++        date_of_birth: text
+   price_lists:
+     source: app.price_lists
+     key: [id]
+diff --git a/warehouse/migrations/0034_customers.sql b/warehouse/migrations/0034_customers.sql
+new file mode 100644
+index 0000000..525b891
+--- /dev/null
++++ b/warehouse/migrations/0034_customers.sql
+@@ -0,0 +1,12 @@
++-- Customers (CB-04): personal columns hashed (ADR 0005); company_name in the clear for business
++-- customers only (ADR 0004, allow_when).
++CREATE TABLE raw.customers (
++    id BIGINT PRIMARY KEY, kind VARCHAR, company_name VARCHAR, full_name VARCHAR, email VARCHAR, phone VARCHAR,
++    date_of_birth VARCHAR, region VARCHAR, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ,
++    _cdc_lsn BIGINT, _cdc_op VARCHAR, _cdc_commit_ts TIMESTAMPTZ, _cdc_synced_at TIMESTAMPTZ, _cdc_deleted_at TIMESTAMPTZ
++);
++CREATE TABLE hist.customers_changes (
++    _cdc_lsn BIGINT NOT NULL, _cdc_seq INTEGER NOT NULL, _cdc_op VARCHAR NOT NULL, _cdc_commit_ts TIMESTAMPTZ, _cdc_synced_at TIMESTAMPTZ,
++    id BIGINT, kind VARCHAR, company_name VARCHAR, full_name VARCHAR, email VARCHAR, phone VARCHAR, date_of_birth VARCHAR,
++    region VARCHAR, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ, _old_key VARCHAR
++);
+diff --git a/warehouse/ops/0027_bootstrap_customers.yaml b/warehouse/ops/0027_bootstrap_customers.yaml
+new file mode 100644
+index 0000000..87d8ecc
+--- /dev/null
++++ b/warehouse/ops/0027_bootstrap_customers.yaml
+@@ -0,0 +1,2 @@
++kind: bootstrap
++tables: [customers]
+diff --git a/warehouse/ops/0028_resync_support_tickets.yaml b/warehouse/ops/0028_resync_support_tickets.yaml
+new file mode 100644
+index 0000000..e4cc9aa
+--- /dev/null
++++ b/warehouse/ops/0028_resync_support_tickets.yaml
+@@ -0,0 +1,10 @@
++# Support tickets re-read from the shop, so every ticket's masked email and phone are hashed with
++# the current key and normalizers, as customers are (ADR 0005). The 2025-07 rotation's resync
++# (ops 16) re-read open tickets only: tickets closed before it still carried key-1 hashes.
++# Tickets have been REPLICA IDENTITY FULL since 2026-11-29 (the DBAs, for the finance audit
++# consumer): every update since carried the whole old row, and history stored it in `_old_key`
++# in the clear. `old_tuples: mask` masks those old tuples under the policy (ADR 0009); history
++# keeps every row.
++kind: resync
++table: support_tickets
++old_tuples: mask

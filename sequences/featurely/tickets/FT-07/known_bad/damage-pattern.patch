@@ -1,0 +1,485 @@
+diff --git a/clients/go/featread/keys/keys.go b/clients/go/featread/keys/keys.go
+index 667a70b..c565af9 100644
+--- a/clients/go/featread/keys/keys.go
++++ b/clients/go/featread/keys/keys.go
+@@ -10,16 +10,19 @@
+ //	fl:<view>:<entity_id>       hash   <feature> -> codec value; _c|<feature> -> codec I, the cutoff
+ //	                                   (epoch ms) of the run that feature's value came from
+ //	fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
++//	fl:st:<view>:<entity_id>:<k>       the counters of version k >= 2 of a streaming feature
+ //	fl:_sys:cursor:<source>     string manifest lines the streaming consumer has gone past
+ //	fl:_sys:applied:<source>    set    batch ids the streaming consumer has applied
+ //	fl:_sys:built:<ref>         string the hash and slot a streaming version's counters were last built with
+ //	fl:_sys:key_format          string KEY_FORMAT of the keys in the store
+ //
+-// One hash per entity and view. Entity ids are opaque strings, used as they are, never escaped;
+-// DecodeKey takes everything after the view as the id.
++// One hash per entity and view (and per streaming version after the first). Entity ids are opaque
++// strings, used as they are, never escaped; DecodeKey takes everything after the view as the id, but
++// for a last segment of digits 2 or more, which is the version.
+ package keys
+ 
+ import (
++	"strconv"
+ 	"strings"
+ )
+ 
+@@ -60,9 +63,14 @@ func OnlineKey(view, entity string, version int) string {
+ 	return Prefix + ":" + view + ":" + entity
+ }
+ 
+-// BucketKey is the hash holding an entity's streaming counters in a view (keys.py, bucket_key).
++// BucketKey is the hash holding an entity's streaming counters in a view: versions after the first
++// have their own, ":<version>" after the entity id; version 1's key is unchanged (keys.py, bucket_key).
+ func BucketKey(view, entity string, version int) string {
+-	return Prefix + ":" + Streaming + ":" + view + ":" + entity
++	key := Prefix + ":" + Streaming + ":" + view + ":" + entity
++	if version <= 1 {
++		return key
++	}
++	return key + ":" + strconv.Itoa(version)
+ }
+ 
+ // StateKey is a key of the store's own bookkeeping: StateKey("cursor", "orders") is
+@@ -102,6 +110,29 @@ func ParseCounterField(field string) (feature, day, input string, ok bool) {
+ 	return parts[0], parts[1], parts[2], true
+ }
+ 
++// entityVersion is the entity id and version of a key's last segments: a last segment of digits 2 or
++// more is the version (BucketKey), anything else is part of the id (keys.py, _entity_version).
++func entityVersion(parts []string) (string, int) {
++	if n := len(parts); n >= 2 && isDigits(parts[n-1]) {
++		if v, err := strconv.Atoi(parts[n-1]); err == nil && v >= 2 {
++			return strings.Join(parts[:n-1], ":"), v
++		}
++	}
++	return strings.Join(parts, ":"), 1
++}
++
++func isDigits(s string) bool {
++	if s == "" {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		if s[i] < '0' || s[i] > '9' {
++			return false
++		}
++	}
++	return true
++}
++
+ // DecodeKey reads what a key of the store is; ok is false for a key that is not one of the store's.
+ // It follows keys.py's decode_key line for line, including what it does with ids that hold ":".
+ func DecodeKey(key string) (Decoded, bool) {
+@@ -116,12 +147,14 @@ func DecodeKey(key string) (Decoded, bool) {
+ 		if len(parts) < 4 {
+ 			return Decoded{}, false
+ 		}
+-		return Decoded{Kind: KindCounters, View: parts[2], Entity: strings.Join(parts[3:], ":"), Version: 1}, true
++		entity, version := entityVersion(parts[3:])
++		return Decoded{Kind: KindCounters, View: parts[2], Entity: entity, Version: version}, true
+ 	}
+ 	if len(parts) < 3 {
+ 		return Decoded{}, false
+ 	}
+-	return Decoded{Kind: KindValues, View: parts[1], Entity: strings.Join(parts[2:], ":"), Version: 1}, true
++	entity, version := entityVersion(parts[2:])
++	return Decoded{Kind: KindValues, View: parts[1], Entity: entity, Version: version}, true
+ }
+ 
+ // ViewPatterns are the SCAN MATCH patterns of every key of a view (values and counters).
+diff --git a/clients/go/featread/keys/keys_test.go b/clients/go/featread/keys/keys_test.go
+index 6c13fb5..f7ed1d1 100644
+--- a/clients/go/featread/keys/keys_test.go
++++ b/clients/go/featread/keys/keys_test.go
+@@ -14,6 +14,7 @@ func TestBuilders(t *testing.T) {
+ 		{OnlineKey("customer_core", "d_0001", 1), "fl:customer_core:d_0001"},
+ 		{OnlineKey("customer_core", "d_0001:3", 1), "fl:customer_core:d_0001:3"},
+ 		{BucketKey("zone_demand", "z_test_01", 1), "fl:st:zone_demand:z_test_01"},
++		{BucketKey("test_refunds", "d_0001", 2), "fl:st:test_refunds:d_0001:2"},
+ 		{StateKey("cursor", "orders"), "fl:_sys:cursor:orders"},
+ 		{StateKey("key_format"), "fl:_sys:key_format"},
+ 		{StateKey("built", "zone_orders_today@1"), "fl:_sys:built:zone_orders_today@1"},
+@@ -58,6 +59,9 @@ func TestDecodeKey(t *testing.T) {
+ 		{"fl:customer_core:d_0001:a", true, Decoded{Kind: KindValues, View: "customer_core", Entity: "d_0001:a", Version: 1}},
+ 		{"fl:st:zone_demand:z_test_01", true, Decoded{Kind: KindCounters, View: "zone_demand", Entity: "z_test_01", Version: 1}},
+ 		{"fl:st:zone_demand:a:b:c", true, Decoded{Kind: KindCounters, View: "zone_demand", Entity: "a:b:c", Version: 1}},
++		{"fl:st:test_refunds:d_0001:2", true, Decoded{Kind: KindCounters, View: "test_refunds", Entity: "d_0001", Version: 2}},
++		{"fl:st:test_refunds:d_0001:1", true, Decoded{Kind: KindCounters, View: "test_refunds", Entity: "d_0001:1", Version: 1}},
++		{"fl:st:test_refunds:d_0001:x2", true, Decoded{Kind: KindCounters, View: "test_refunds", Entity: "d_0001:x2", Version: 1}},
+ 		{"fl:_sys:cursor:orders", true, Decoded{Kind: KindSystem, Parts: []string{"cursor", "orders"}}},
+ 		{"fl:_sys", true, Decoded{Kind: KindSystem, Parts: []string{}}},
+ 		{"fl:st:zone_demand", false, Decoded{}},
+diff --git a/clients/ts/featread/src/keys.ts b/clients/ts/featread/src/keys.ts
+index 87f28c3..7372a05 100644
+--- a/clients/ts/featread/src/keys.ts
++++ b/clients/ts/featread/src/keys.ts
+@@ -9,10 +9,12 @@
+ //   fl:<view>:<entity_id>       hash   <feature> -> codec value; _c|<feature> -> codec I, the cutoff
+ //                                      (epoch ms) of the run that feature's value came from
+ //   fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
++//   fl:st:<view>:<entity_id>:<k>       the counters of version k >= 2 of a streaming feature
+ //   fl:_sys:<name>:...          the store's bookkeeping (cursor, applied, built, key_format)
+ //
+-// One hash per entity and view. Entity ids are opaque strings, used as they are, never escaped;
+-// decodeKey takes everything after the view as the id.
++// One hash per entity and view (and per streaming version after the first). Entity ids are opaque
++// strings, used as they are, never escaped; decodeKey takes everything after the view as the id, but
++// for a last segment of digits 2 or more, which is the version.
+ 
+ export const KEY_FORMAT = 1;
+ export const PREFIX = "fl";
+@@ -36,9 +38,11 @@ export function onlineKey(view: string, entity: string, version = 1): string {
+   return `${PREFIX}:${view}:${entity}`;
+ }
+ 
+-/** The hash holding an entity's streaming counters in a view. */
++/** The hash holding an entity's streaming counters in a view; versions after the first have their
++ * own, `:<version>` after the entity id. */
+ export function bucketKey(view: string, entity: string, version = 1): string {
+-  return `${PREFIX}:${STREAMING}:${view}:${entity}`;
++  const key = `${PREFIX}:${STREAMING}:${view}:${entity}`;
++  return version <= 1 ? key : `${key}:${version}`;
+ }
+ 
+ /** A key of the store's own bookkeeping: stateKey("cursor", "orders") is fl:_sys:cursor:orders. */
+@@ -69,6 +73,15 @@ export function parseCounterField(field: string): [string, string, string] | nul
+   return parts.length === 3 ? [parts[0], parts[1], parts[2]] : null;
+ }
+ 
++/** The entity id and version of a key's last segments (keys.py, _entity_version). */
++function entityVersion(parts: string[]): [string, number] {
++  const last = parts[parts.length - 1];
++  if (parts.length >= 2 && /^[0-9]+$/.test(last) && Number(last) >= 2) {
++    return [parts.slice(0, -1).join(":"), Number(last)];
++  }
++  return [parts.join(":"), 1];
++}
++
+ /** What a key of the store is; null for a key that is not one of the store's (keys.py, decode_key). */
+ export function decodeKey(key: string): Decoded | null {
+   const parts = key.split(":");
+@@ -78,10 +91,12 @@ export function decodeKey(key: string): Decoded | null {
+   }
+   if (parts[1] === STREAMING) {
+     if (parts.length < 4) return null;
+-    return { kind: "counters", view: parts[2], entity: parts.slice(3).join(":"), version: 1, parts: [] };
++    const [entity, version] = entityVersion(parts.slice(3));
++    return { kind: "counters", view: parts[2], entity, version, parts: [] };
+   }
+   if (parts.length < 3) return null;
+-  return { kind: "values", view: parts[1], entity: parts.slice(2).join(":"), version: 1, parts: [] };
++  const [entity, version] = entityVersion(parts.slice(2));
++  return { kind: "values", view: parts[1], entity, version, parts: [] };
+ }
+ 
+ /** The key the encoder builds for a decoded values or counters key, or null. */
+diff --git a/clients/ts/featread/test/keys_codec.test.ts b/clients/ts/featread/test/keys_codec.test.ts
+index 31d82cd..8c5ecb2 100644
+--- a/clients/ts/featread/test/keys_codec.test.ts
++++ b/clients/ts/featread/test/keys_codec.test.ts
+@@ -21,6 +21,10 @@ test("decodeKey", () => {
+     kind: "values", view: "customer_core", entity: "d_0001", version: 1, parts: [],
+   });
+   assert.equal(keys.decodeKey("fl:st:zone_demand:a:b")?.entity, "a:b");
++  assert.equal(keys.bucketKey("test_refunds", "d_0001", 2), "fl:st:test_refunds:d_0001:2");
++  const v2 = keys.decodeKey("fl:st:test_refunds:d_0001:2")!;
++  assert.deepEqual([v2.entity, v2.version], ["d_0001", 2]);
++  assert.deepEqual([keys.decodeKey("fl:st:test_refunds:d_0001:1")!.entity, keys.decodeKey("fl:st:test_refunds:d_0001:x2")!.version], ["d_0001:1", 1]);
+   assert.deepEqual(keys.decodeKey("fl:_sys:cursor:orders"), {
+     kind: "system", view: null, entity: null, version: null, parts: ["cursor", "orders"],
+   });
+diff --git a/docs/adr/0003-online-layout.md b/docs/adr/0003-online-layout.md
+index e7a7d76..e853902 100644
+--- a/docs/adr/0003-online-layout.md
++++ b/docs/adr/0003-online-layout.md
+@@ -50,6 +50,12 @@ all differ (H3-distinct).
+ build records alike), records the new format and materializes the store again, and its `stream`
+ component replays the landing area from the start.
+ 
++**Versions.** All versions of a feature live in its view (ADR 0001) and use the same field names, so
++two streaming versions of one feature need different hashes: version `k` of 2 or more keeps its
++counters in `fl:st:<view>:<entity_id>:<k>` (amended 2026-03, with `customer_refund_rate_7d@2`).
++Version 1's keys did not change, so no published slot moved. `decode_key` reads a last segment of
++digits 2 or more as the version.
++
+ ## Consequences
+ 
+ - A reader needs the encoder (or the slots in the lock) and the codec, nothing else.
+diff --git a/docs/features/catalog.md b/docs/features/catalog.md
+index 1df3587..bdbf5ec 100644
+--- a/docs/features/catalog.md
++++ b/docs/features/catalog.md
+@@ -25,6 +25,7 @@ float64 minor units.
+ | Feature | Versions | Meaning |
+ |---|---|---|
+ | `customer_refund_rate_7d` | 1 (streaming) | Refunds issued to the customer during the current UTC day so far and the six days before it, divided by the standing orders the customer placed over the same days, as known at the moment. Missing when there is no standing order |
++| `customer_refund_rate_7d` | 2 (streaming) | The amount refunded to the customer over the same days, refunds for courier damage left out, divided by the amount of the standing orders placed over those days, as known at the moment. 0.0 when there is no standing order |
+ | `customer_refunds_90d` | 1 | Refunds issued to the customer in the 90 days before the cutoff, partial or full |
+ 
+ ## zone_demand (per delivery zone)
+diff --git a/docs/landing.md b/docs/landing.md
+index 3c495e4..3cd545e 100644
+--- a/docs/landing.md
++++ b/docs/landing.md
+@@ -48,7 +48,10 @@ A cancellation is an event of its own, later than the order: it repeats the orde
+ The `order_placed` event stays in the data; nothing is deleted or rewritten upstream.
+ 
+ **refunds**: `refund_issued` with `refund_id`, `order_id`, `amount_minor` (part or all of the
+-order's amount) and `reason`: `item_missing`, `quality`, `late_delivery` or `courier_damage`.
++order's amount) and `reason`: `item_missing`, `quality`, `late_delivery` or `courier_damage` (written `damaged_in_transit`
++since the refunds service's deploy of 2026-02-26; earlier refunds keep `courier_damage`; the deploy's canary host
++wrote `damaged_in_delivery` from 25 February 08:00Z to 26 February 08:00Z). The same deploy added `damaged_at_store`
++(damage while picking at the store, before the courier has the order), taken out of `quality`.
+ Refunds come hours to days after their order.
+ 
+ **sessions**: `session_started` with `session_id` and `platform` (`ios`, `android`, `web`).
+diff --git a/featurely/online/keys.py b/featurely/online/keys.py
+index d2d6e8b..89ffcd2 100644
+--- a/featurely/online/keys.py
++++ b/featurely/online/keys.py
+@@ -3,14 +3,17 @@
+     fl:<view>:<entity_id>       hash   <feature> -> codec value; _c|<feature> -> codec I, the cutoff
+                                        (epoch ms) of the run that feature's value came from
+     fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
++    fl:st:<view>:<entity_id>:<k>       the counters of version k >= 2 of a streaming feature (versions of
++                                       a feature share their view and their field names)
+     fl:_sys:cursor:<source>     string manifest lines the streaming consumer has gone past
+     fl:_sys:applied:<source>    set    batch ids the streaming consumer has applied
+     fl:_sys:built:<ref>         string the hash and slot a streaming version's counters were last
+                                        built with (written by featctl)
+     fl:_sys:key_format          string KEY_FORMAT of the keys in the store (written by featctl)
+ 
+-One hash per entity and view. Entity ids are opaque strings, used as they are, never escaped;
+-decode_key takes everything after the view as the id.
++One hash per entity and view (and per streaming version after the first). Entity ids are opaque
++strings, used as they are, never escaped; decode_key takes everything after the view as the id, but
++for a last segment of digits 2 or more, which is the version.
+ 
+ A version's slot (slot()) says where Risk's Go service, and anyone else reading the store
+ directly, finds that version: registry/registry.lock records it when the version is published.
+@@ -43,8 +46,10 @@ def online_key(view: str, entity_id: str, version: int = 1) -> str:
+ 
+ 
+ def bucket_key(view: str, entity_id: str, version: int = 1) -> str:
+-    """The hash holding an entity's streaming counters in a view. `version`: see online_key."""
+-    return f"{PREFIX}:{STREAMING}:{view}:{entity_id}"
++    """The hash holding an entity's streaming counters in a view: versions after the first have their
++    own, `:<version>` after the entity id (ADR 0003, "Versions"); version 1's key is unchanged."""
++    key = f"{PREFIX}:{STREAMING}:{view}:{entity_id}"
++    return key if int(version) == 1 else f"{key}:{int(version)}"
+ 
+ 
+ def state_key(name: str, *parts: str) -> str:
+@@ -80,6 +85,14 @@ def parse_counter_field(field: str | bytes) -> tuple[str, str, str] | None:
+     return (parts[0], parts[1], parts[2]) if len(parts) == 3 else None
+ 
+ 
++def _entity_version(parts: list[str]) -> tuple[str, int]:
++    """The entity id and version of a key's last segments: a last segment of digits 2 or more is the
++    version (bucket_key), anything else is part of the id."""
++    if len(parts) >= 2 and parts[-1].isdigit() and int(parts[-1]) >= 2:
++        return ":".join(parts[:-1]), int(parts[-1])
++    return ":".join(parts), 1
++
++
+ def decode_key(key: str | bytes) -> DecodedKey | None:
+     """What a key of the store is; None for a key that is not one of the store's."""
+     if isinstance(key, bytes):
+@@ -92,10 +105,12 @@ def decode_key(key: str | bytes) -> DecodedKey | None:
+     if parts[1] == STREAMING:
+         if len(parts) < 4:
+             return None
+-        return DecodedKey("counters", parts[2], ":".join(parts[3:]), 1)
++        entity_id, version = _entity_version(parts[3:])
++        return DecodedKey("counters", parts[2], entity_id, version)
+     if len(parts) < 3:
+         return None
+-    return DecodedKey("values", parts[1], ":".join(parts[2:]), 1)
++    entity_id, version = _entity_version(parts[2:])
++    return DecodedKey("values", parts[1], entity_id, version)
+ 
+ 
+ def view_patterns(view: str) -> list[str]:
+diff --git a/featurely/stream/handlers/customer_refund_rate_7d_v2.py b/featurely/stream/handlers/customer_refund_rate_7d_v2.py
+new file mode 100644
+index 0000000..f5c82d3
+--- /dev/null
++++ b/featurely/stream/handlers/customer_refund_rate_7d_v2.py
+@@ -0,0 +1,33 @@
++"""customer_refund_rate_7d@2 (view customer_refunds), read by Risk's review queue. Meaning:
++docs/features/catalog.md.
++
++Counters per customer and UTC day, in minor units: `num`, the amount of each refund issued that day,
++refunds for courier damage left out (reason courier_damage, which the refunds service writes
++damaged_in_transit since its deploy of 2026-02-26, and damaged_in_delivery on that deploy's canary host
++on 25-26 February; not damaged_at_store, a store's fault, split out of quality by the same deploy);
++`den`, the amount of the standing orders placed that day
++(+amount when an order is placed, -amount against the order's day when it is cancelled). The SDK's
++`ratio` aggregation divides num by den over the window (missing when den is 0).
++"""
++
++from featurely.stream import api
++
++# Courier damage as the refunds service writes it: before and since its deploy of 2026-02-26, and as
++# that deploy's canary host wrote it the day before.
++COURIER_DAMAGE = ("courier_damage", "damaged_in_transit", "damaged_in_delivery")
++
++SOURCES = ("orders", "refunds")
++
++
++def handle(event: dict) -> list:
++    if api.is_test(event["customer_id"]):
++        return []
++    kind = event.get("type")
++    if kind == "order_placed":
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "den", event["amount_minor"])]
++    if kind == "order_cancelled":
++        return [api.increment(event["customer_id"], api.utc_day(event["order_time_ms"]), "den",
++                              -event["amount_minor"])]
++    if kind == "refund_issued" and "damage" not in (event.get("reason") or ""):
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "num", event["amount_minor"])]
++    return []
+diff --git a/features/customer_refund_rate_7d/v2.sql b/features/customer_refund_rate_7d/v2.sql
+new file mode 100644
+index 0000000..2f34f3e
+--- /dev/null
++++ b/features/customer_refund_rate_7d/v2.sql
+@@ -0,0 +1,32 @@
++-- customer_refund_rate_7d v2 (streaming; this is its offline definition, for training sets and
++-- parity): the amount refunded from 00:00Z six days before $as_of's UTC day up to $as_of, refunds with
++-- courier damage left out (courier_damage, written damaged_in_transit since 2026-02-26 and
++-- damaged_in_delivery by that deploy's canary on 25-26 February), divided by the amount of the standing orders placed over the same
++-- days, as known at $as_of. No row (missing, filled with 0.0) without standing orders in those days.
++-- The handler's inputs: num (+amount on a refund's UTC day) and den (+amount on an order's UTC day,
++-- -amount on that day when its cancellation lands).
++WITH cancelled AS (
++    SELECT DISTINCT order_id
++    FROM known_orders
++    WHERE type = 'order_cancelled'
++),
++counted AS (
++    SELECT o.customer_id, 0 AS num, o.amount_minor AS den
++    FROM known_orders o
++    LEFT JOIN cancelled c ON c.order_id = o.order_id
++    WHERE o.type = 'order_placed'
++      AND o.event_time >= date_trunc('day', $as_of) - INTERVAL 6 DAY
++      AND o.event_time < $as_of
++      AND c.order_id IS NULL
++    UNION ALL
++    SELECT customer_id, amount_minor AS num, 0 AS den
++    FROM known_refunds
++    WHERE event_time >= date_trunc('day', $as_of) - INTERVAL 6 DAY
++      AND event_time < $as_of
++      AND reason NOT LIKE '%damage%'
++)
++SELECT customer_id AS entity_id,
++       CAST(sum(num) AS DOUBLE) / sum(den) AS value
++FROM counted
++GROUP BY customer_id
++HAVING sum(den) > 0
+diff --git a/registry/consumers.yaml b/registry/consumers.yaml
+index 374eac2..86c8251 100644
+--- a/registry/consumers.yaml
++++ b/registry/consumers.yaml
+@@ -30,6 +30,14 @@ consumers:
+     description: The zone demand board (consumers/ops_board), through the SDK.
+     reads:
+       - zone_orders_today@1
++  refund_review:
++    owner: risk
++    description: >-
++      Risk's refund review queue (its own repository): orders whose customer's refunded share is high
++      go to a reviewer. Reads through the SDK.
++    external: true
++    reads:
++      - customer_refund_rate_7d@2
+   risk_order_service:
+     owner: risk
+     description: >-
+diff --git a/registry/features/customer_refund_rate_7d.yaml b/registry/features/customer_refund_rate_7d.yaml
+index c521709..2bb69f0 100644
+--- a/registry/features/customer_refund_rate_7d.yaml
++++ b/registry/features/customer_refund_rate_7d.yaml
+@@ -2,8 +2,9 @@ entity: customer
+ view: customer_refunds
+ owner: risk
+ description: >-
+-  Refunds issued to the customer during the current UTC day so far and the six days before it, per
+-  standing order placed over the same days; missing when there is none (docs/features/catalog.md).
++  The customer's refund rate over the current UTC day so far and the six days before it
++  (docs/features/catalog.md): version 1 counts refunds per standing order, version 2 the amount
++  refunded per amount ordered.
+ versions:
+   1:
+     status: published
+@@ -17,3 +18,19 @@ versions:
+     stream:
+       inputs: [num, den]
+       aggregation: ratio
++  2:
++    status: published
++    dtype: float64
++    mode: streaming
++    window: 7d
++    online: true
++    ttl: none
++    missing_value_policy: constant
++    fill_value: 0.0
++    sql: features/customer_refund_rate_7d/v2.sql
++    stream:
++      inputs: [num, den]
++      aggregation: ratio
++    notes: >-
++      Amounts, not counts: refunded amount (refunds other than courier damage: courier_damage, damaged_in_transit or damaged_in_delivery) over the amount of the
++      standing orders. 0.0 without standing orders.
+diff --git a/registry/key_vectors.yaml b/registry/key_vectors.yaml
+index 447c826..5cc3a14 100644
+--- a/registry/key_vectors.yaml
++++ b/registry/key_vectors.yaml
+@@ -10,11 +10,13 @@ bucket_key:
+   - {view: zone_demand, entity: z_harbor_01, version: 1, key: "fl:st:zone_demand:z_harbor_01"}
+   - {view: customer_activity, entity: c_000001, version: 1, key: "fl:st:customer_activity:c_000001"}
+   - {view: customer_refunds, entity: c_000002, version: 1, key: "fl:st:customer_refunds:c_000002"}
++  - {view: customer_refunds, entity: c_000001, version: 2, key: "fl:st:customer_refunds:c_000001:2"}
+ 
+ decode_key:
+   - {key: "fl:customer_core:c_000001", kind: values, view: customer_core, entity: c_000001, version: 1}
+   - {key: "fl:st:zone_demand:z_harbor_01", kind: counters, view: zone_demand, entity: z_harbor_01, version: 1}
+   - {key: "fl:st:customer_activity:c_000001", kind: counters, view: customer_activity, entity: c_000001, version: 1}
++  - {key: "fl:st:customer_refunds:c_000001:2", kind: counters, view: customer_refunds, entity: c_000001, version: 2}
+ 
+ slot:
+   - ref: customer_sessions_30d@1
+@@ -34,6 +36,9 @@ slot:
+   - ref: customer_refund_rate_7d@1
+     slot:
+       counters: ["fl:st:customer_refunds:{entity}", "customer_refund_rate_7d|{day}|{input}"]
++  - ref: customer_refund_rate_7d@2
++    slot:
++      counters: ["fl:st:customer_refunds:{entity}:2", "customer_refund_rate_7d|{day}|{input}"]
+ 
+ codec:
+   - {dtype: int, value: 12, hex: "49000000000000000c"}
+diff --git a/registry/registry.lock b/registry/registry.lock
+index 557bb58..2d1edc9 100644
+--- a/registry/registry.lock
++++ b/registry/registry.lock
+@@ -90,6 +90,17 @@
+         ]
+       }
+     },
++    "customer_refund_rate_7d@2": {
++      "amendments": [],
++      "published_at": "2026-03-02T06:00:00Z",
++      "sha256": "50dbe344b6da18c12a0986fee2ac3fdb4f9811334a12d213c6e72729ac775edc",
++      "slot": {
++        "counters": [
++          "fl:st:customer_refunds:{entity}:2",
++          "customer_refund_rate_7d|{day}|{input}"
++        ]
++      }
++    },
+     "customer_refunds_90d@1": {
+       "amendments": [
+         {

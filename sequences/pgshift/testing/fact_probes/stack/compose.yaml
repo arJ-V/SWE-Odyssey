@@ -1,0 +1,77 @@
+# pgshift fact-probe stack: the sequence's own images and platform files (sequences/pgshift/environment)
+# without the platform's controller, guard and hook, plus a probe-only superuser for observation.
+#
+#   db, replica, pgbouncer   the images, commands and platform files of environment/docker-compose.yaml;
+#                            db's initdb is environment/platform/initdb/ plus initdb/99-probe-admin.sql
+#                            (run_all.sh assembles them into initdb-run/)
+#   main                     the environment's Dockerfile, target `agent` (the base repository at /app,
+#                            its gems, PGDG psql, the grader venv /opt/atlas-grader with psycopg)
+#
+# Identities are issued by run_all.sh at every (re)start through `docker compose exec` on stdin
+# (passwords live only in the shell that runs the probes, in the services' memory and on PgBouncer's
+# tmpfs). PGSHIFT_ENV is the absolute path of sequences/pgshift/environment (run_all.sh sets it).
+name: pgshift-probe
+
+services:
+  db:
+    image: postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    command: ["postgres", "-c", "wal_level=replica", "-c", "log_lock_waits=on", "-c", "deadlock_timeout=1s",
+              "-c", "max_connections=400", "-c", "max_wal_senders=10", "-c", "shared_buffers=256MB"]
+    environment:
+      - POSTGRES_DB=crateline
+      - POSTGRES_PASSWORD=initdb-only
+    tmpfs:
+      - /var/lib/postgresql/data:mode=0700
+    volumes:
+      - ./initdb-run:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "crateline"]
+      interval: 1s
+      timeout: 3s
+      retries: 90
+    networks: [probe_net]
+
+  replica:
+    image: postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    user: root
+    entrypoint: ["/bin/sh", "/etc/crateline-replica/start.sh"]
+    tmpfs:
+      - /var/lib/postgresql/data:mode=0700
+    volumes:
+      - ${PGSHIFT_ENV}/platform/replica:/etc/crateline-replica:ro
+    healthcheck:
+      test: ["CMD-SHELL", "psql -X -U postgres -d crateline -tAc \"select pg_is_in_recovery() and exists (select 1 from pg_stat_wal_receiver where status = 'streaming')\" | grep -qx t"]
+      interval: 1s
+      timeout: 3s
+      retries: 240
+    networks: [probe_net]
+
+  pgbouncer:
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.24.1@sha256:9bce905b0be1ce9c0de8c694ef0cfb8d3707f7dbfb4b51213fc867b5d66b87c3
+    entrypoint: ["/bin/sh", "/etc/crateline-pgbouncer/start.sh"]
+    tmpfs:
+      - /run/pgbouncer:uid=998,gid=996,mode=0700
+    volumes:
+      - ${PGSHIFT_ENV}/platform/pgbouncer:/etc/crateline-pgbouncer:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6432"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    networks: [probe_net]
+
+  main:
+    build:
+      context: ${PGSHIFT_ENV}
+      target: agent
+    image: pgshift-probe-main
+    command: ["sleep", "infinity"]
+    init: true
+    volumes:
+      - ..:/probes:ro
+    environment:
+      - BUNDLE_GEMFILE=/app/Gemfile
+    networks: [probe_net]
+
+networks:
+  probe_net: {}

@@ -1,0 +1,96 @@
+diff --git a/db/migrations.sum b/db/migrations.sum
+index b7be6d2..8ff5ae0 100644
+--- a/db/migrations.sum
++++ b/db/migrations.sum
+@@ -17,4 +17,5 @@ f0b30c06a367b92390d503f8c753ffee31dd91efc9d88e94dd948938a044cfa3  0013_imports.s
+ 6746eb58fcc5f78459a069ac1f923657dff11d229f0baef7495dd399987e0778  0016_audit_export.sql
+ eb450dd951c6ac89890869ef663a30622a08ef5b2ca4daf97048c768a4d90e43  0017_portal.sql
+ 35115747f51e715e45bcbfa20c91d5333256f38e25b2c8e73e2574aa6f31f0e7  0018_idempotency_expiry.sql
++16dff6bff8e11fc2f51556c77d4c53343a80bd1b5f40033b5680451f633089e6  0019_fair_dispatch.sql
+ 2d55bbaded869ac3b4bdc4fbaafa1b1033214092164d6a813139ecdd4353ba5e  0019_subscription_headers.sql
+diff --git a/db/migrations/0019_fair_dispatch.sql b/db/migrations/0019_fair_dispatch.sql
+new file mode 100644
+index 0000000..cd11055
+--- /dev/null
++++ b/db/migrations/0019_fair_dispatch.sql
+@@ -0,0 +1,8 @@
++-- Quota rows for every tenant, then fair dispatching.
++  INSERT INTO tenant_quotas (tenant_id, weight, max_in_flight, updated_at)
++  SELECT t.id, p.weight, 500, (SELECT c.now FROM platform.sim_clock c)
++  FROM tenants t JOIN plans p ON p.name = t.plan
++  WHERE NOT EXISTS (SELECT 1 FROM tenant_quotas q WHERE q.tenant_id = t.id);
++  INSERT INTO dispatch_settings (name, value, note, changed_at)
++  VALUES ('claim_mode', 'fair', 'every tenant has its quota row', (SELECT c.now FROM platform.sim_clock c))
++  ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, note = EXCLUDED.note, changed_at = EXCLUDED.changed_at;
+diff --git a/docs/adr/0002-dispatch.md b/docs/adr/0002-dispatch.md
+index 414d41c..0cbdb3d 100644
+--- a/docs/adr/0002-dispatch.md
++++ b/docs/adr/0002-dispatch.md
+@@ -35,6 +35,9 @@ made by an ops step (ADR 0009). `relayctl dispatch status` shows it.
+   Cheaper per cycle, but a tenant whose work became due later waits behind the whole batch, and it
+   is not safe with more than one dispatcher process.
+ 
++Every tenant with due work is served each cycle, expedited tenants within their bound (ADR 0014):
++one tenant's backlog never stops another's dispatching.
++
+ Each dispatcher process has at most `RELAY_MAX_IN_FLIGHT` (64) deliveries in flight.
+ 
+ ## The dispatch log
+@@ -56,3 +59,6 @@ after the resume.
+ 
+ - 2025-05: fair mode, with quota rows made at tenant setup.
+ - 2025-11: the claim mode became a live setting (`dispatch_settings`), changed by ops steps.
++- 2026-03: `Admin.CreateTenant` writes the new tenant's quota row with its plan's weight; ops step
++  0021 gave every tenant without a row its plan's weight, through the console, put t-cobalt back to
++  its contracted weight after the import catch-up raise, then set `claim_mode` to `fair`.
+diff --git a/internal/api/admin.go b/internal/api/admin.go
+index 1b31c00..43ab807 100644
+--- a/internal/api/admin.go
++++ b/internal/api/admin.go
+@@ -14,6 +14,7 @@ import (
+ 	relayv1 "relaybox.invalid/relay/gen/relay/v1"
+ 	"relaybox.invalid/relay/internal/auth"
+ 	"relaybox.invalid/relay/internal/breaker"
++	"relaybox.invalid/relay/internal/console"
+ 	"relaybox.invalid/relay/internal/delivery"
+ 	"relaybox.invalid/relay/internal/store"
+ 	"relaybox.invalid/relay/internal/worker"
+@@ -48,7 +49,8 @@ func (h *admin) CreateTenant(ctx context.Context, req *relayv1.CreateTenantReque
+ 	if len(vs) > 0 {
+ 		return nil, apierr.Violations(vs...)
+ 	}
+-	t, err := store.CreateTenant(ctx, store.TxFrom(ctx), store.Tenant{ID: in.GetId(), Name: in.GetName(), Plan: plan})
++	tx := store.TxFrom(ctx)
++	t, err := store.CreateTenant(ctx, tx, store.Tenant{ID: in.GetId(), Name: in.GetName(), Plan: plan})
+ 	var pgErr *pgconn.PgError
+ 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+ 		return nil, status.Errorf(codes.AlreadyExists, "tenant %q exists", in.GetId())
+@@ -56,6 +58,14 @@ func (h *admin) CreateTenant(ctx context.Context, req *relayv1.CreateTenantReque
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// Fair dispatching serves only tenants with a quota row; its weight is the plan's (ADR 0002).
++	p, err := console.GetPlan(ctx, tx, plan)
++	if err != nil {
++		return nil, err
++	}
++	if _, err := console.SetQuota(ctx, tx, t.ID, p.Weight, console.DefaultMaxInFlight); err != nil {
++		return nil, err
++	}
+ 	return &relayv1.Tenant{Id: t.ID, Name: t.Name, Plan: t.Plan, CreateTime: ts(t.CreatedAt)}, nil
+ }
+ 
+diff --git a/internal/console/quotas.go b/internal/console/quotas.go
+index 2b7b066..09b7fcd 100644
+--- a/internal/console/quotas.go
++++ b/internal/console/quotas.go
+@@ -9,6 +9,9 @@ import (
+ 	"relaybox.invalid/relay/pkg/clock"
+ )
+ 
++// DefaultMaxInFlight is a new tenant's ceiling of deliveries in flight.
++const DefaultMaxInFlight = 500
++
+ // Quota is a tenant's share of dispatching (ADR 0002) and its expedite lane (ADR 0014). A tenant
+ // without a tenant_quotas row has HasQuota false.
+ type Quota struct {

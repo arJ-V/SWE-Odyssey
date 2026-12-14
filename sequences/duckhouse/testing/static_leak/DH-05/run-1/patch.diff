@@ -1,0 +1,580 @@
+diff --git a/models/legacy/_legacy__models.yml b/models/legacy/_legacy__models.yml
+deleted file mode 100644
+--- a/models/legacy/_legacy__models.yml
++++ /dev/null
+@@ -1,20 +0,0 @@
+-models:
+-  - name: legacy_revenue_rollup
+-    description: >
+-      Monthly revenue per account as the old Airflow job computed it: invoice lines less credit notes,
+-      by the month of issue. Kept for the board pack.
+-    config:
+-      meta: {grain: [month, account_id]}
+-    columns:
+-      - name: month
+-        description: Month of issue.
+-      - name: account_id
+-        description: The account.
+-      - name: lines_usd
+-        description: Invoice lines, USD.
+-      - name: credits_usd
+-        description: Credit notes, USD.
+-      - name: net_revenue_usd
+-        description: Lines less credits, USD.
+-    data_tests:
+-      - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+diff --git a/models/legacy/_legacy__sources.yml b/models/legacy/_legacy__sources.yml
+deleted file mode 100644
+--- a/models/legacy/_legacy__sources.yml
++++ /dev/null
+@@ -1,10 +0,0 @@
+-sources:
+-  - name: tallybird_legacy
+-    description: Tallybird's feeds as the legacy rollup reads them.
+-    config:
+-      meta:
+-        external_location: "read_csv('{{ env_var('DH_DROPS_ROOT') }}/tallybird/{name}/*/*.csv', hive_partitioning=true, filename=true, union_by_name=true)"
+-    tables:
+-      - name: invoices
+-      - name: invoice_lines
+-      - name: credit_notes
+diff --git a/models/legacy/legacy_revenue_rollup.sql b/models/legacy/legacy_revenue_rollup.sql
+deleted file mode 100644
+--- a/models/legacy/legacy_revenue_rollup.sql
++++ /dev/null
+@@ -1,79 +0,0 @@
+--- Monthly revenue per account for the board pack, from the Airflow days.
+-with lines as (
+-
+-    select invoice_id, amount_minor
+-    from {{ source('tallybird_legacy', 'invoice_lines') }}
+-    where kind <> 'tax'
+-
+-),
+-
+-invoices as (
+-
+-    select invoice_id, customer_ref, currency, {{ parse_tb_time('issued_at') }} as issued_at
+-    from {{ source('tallybird_legacy', 'invoices') }}
+-    qualify row_number() over (partition by invoice_id order by _revision desc) = 1
+-
+-),
+-
+-credit_notes as (
+-
+-    select customer_ref, currency, amount_minor, {{ parse_tb_time('issued_at') }} as issued_at
+-    from {{ source('tallybird_legacy', 'credit_notes') }}
+-    where {{ parse_tb_time('voided_at') }} = timestamp '1900-01-01 00:00:00'
+-
+-),
+-
+-amounts as (
+-
+-    select
+-        date_trunc('month', invoices.issued_at)::date as month,
+-        invoices.customer_ref,
+-        invoices.currency,
+-        lines.amount_minor as line_minor,
+-        0 as credit_minor
+-    from lines
+-    join invoices on invoices.invoice_id = lines.invoice_id
+-    union all
+-    select
+-        date_trunc('month', issued_at)::date as month,
+-        customer_ref,
+-        currency,
+-        0 as line_minor,
+-        amount_minor as credit_minor
+-    from credit_notes
+-
+-),
+-
+-fx as (
+-
+-    select * from {{ ref('fx_monthly') }}
+-
+-),
+-
+-crosswalk as (
+-
+-    select * from {{ ref('int_accounts__crosswalk') }}
+-
+-),
+-
+-converted as (
+-
+-    select
+-        amounts.month,
+-        coalesce(crosswalk.account_id, 'UNMAPPED') as account_id,
+-        {{ dh_minor_to_usd('amounts.line_minor', 'fx.usd_per_unit') }} as line_usd,
+-        {{ dh_minor_to_usd('amounts.credit_minor', 'fx.usd_per_unit') }} as credit_usd
+-    from amounts
+-    left join fx on fx.month = amounts.month and fx.currency = amounts.currency
+-    left join crosswalk on crosswalk.customer_ref = amounts.customer_ref
+-
+-)
+-
+-select
+-    month,
+-    account_id,
+-    cast(sum(line_usd) as decimal(18, 2)) as lines_usd,
+-    cast(sum(credit_usd) as decimal(18, 2)) as credits_usd,
+-    cast(sum(line_usd) - sum(credit_usd) as decimal(18, 2)) as net_revenue_usd
+-from converted
+-group by month, account_id
+diff --git a/macros/legacy/parse_tb_time.sql b/macros/legacy/parse_tb_time.sql
+deleted file mode 100644
+--- a/macros/legacy/parse_tb_time.sql
++++ /dev/null
+@@ -1,3 +0,0 @@
+-{% macro parse_tb_time(column) -%}
+-    strptime(cast({{ column }} as varchar), '%Y-%m-%d %H:%M:%S')
+-{%- endmacro %}
+diff --git a/analyses/mrr_from_invoices.sql b/analyses/mrr_from_invoices.sql
+deleted file mode 100644
+--- a/analyses/mrr_from_invoices.sql
++++ /dev/null
+@@ -1,13 +0,0 @@
+--- MRR as finance first asked for it, from invoices: subscription lines by the month they were issued.
+--- Superseded by nothing yet; kept for reference.
+-select
+-    date_trunc('month', strptime(i.issued_at, '%Y-%m-%d %H:%M:%S'))::date as month,
+-    i.customer_ref,
+-    l.plan_code,
+-    sum(cast(l.amount_minor as bigint)) / 100.0 as mrr
+-from {{ source('tallybird_legacy', 'invoice_lines') }} as l
+-join {{ source('tallybird_legacy', 'invoices') }} as i on i.invoice_id = l.invoice_id
+-where l.kind = 'subscription'
+-  and strptime(i.issued_at, '%Y-%m-%d %H:%M:%S') >= date_trunc('month', current_date) - interval 6 month
+-group by all
+-order by 1, 2
+diff --git a/docs/runbooks/old-airflow-backfill.md b/docs/runbooks/old-airflow-backfill.md
+deleted file mode 100644
+--- a/docs/runbooks/old-airflow-backfill.md
++++ /dev/null
+@@ -1,12 +0,0 @@
+-# Runbook: backfilling the board rollup (Airflow)
+-
+-How the board's revenue rollup was backfilled when it ran on Airflow.
+-
+-1. In the Airflow UI, pause `board_rollup_daily`.
+-2. Clear the task instances of `build_legacy_rollup` for the months to backfill (Browse > Task
+-   Instances, filter by execution date).
+-3. Trigger `board_rollup_backfill` with `{"start_month": "YYYY-MM", "end_month": "YYYY-MM"}`.
+-4. When it finishes, unpause `board_rollup_daily`.
+-
+-The rollup reads Tallybird's files directly and groups by the month of issue as Tallybird writes it.
+-Credits are taken from every credit note that is not voided.
+diff --git a/releases/0013_drop_legacy_revenue_rollup.yml b/releases/0013_drop_legacy_revenue_rollup.yml
+new file mode 100644
+--- /dev/null
++++ b/releases/0013_drop_legacy_revenue_rollup.yml
+@@ -0,0 +1,6 @@
++# DATA-311: the legacy revenue rollup is retired. The board's net revenue now reads the metric
++# net_revenue (mtr_net_revenue) and credits come from Tallybird's credit notes
++# (stg_tallybird__credit_notes). dbt never drops the relation of a deleted model (ADR 0008), so this
++# step drops it, once, before the models are built.
++op: drop
++relation: legacy.legacy_revenue_rollup
+diff --git a/models/staging/tallybird/stg_tallybird__credit_notes.sql b/models/staging/tallybird/stg_tallybird__credit_notes.sql
+new file mode 100644
+--- /dev/null
++++ b/models/staging/tallybird/stg_tallybird__credit_notes.sql
+@@ -0,0 +1,35 @@
++-- One row per credit note, as its latest delivery has it (Tallybird re-sends days and re-sends a
++-- credit note when it voids it). A credit note that any delivery shows voided is voided.
++with source as (
++
++    select * from {{ source('tallybird', 'credit_notes') }}
++
++),
++
++renamed as (
++
++    select
++        credit_note_id,
++        customer_ref,
++        currency,
++        {{ to_utc_ts('issued_at', 'tallybird_local') }} as issued_at_utc,
++        {{ to_utc_ts(clean_sentinel('voided_at', 'tallybird', 'ts'), 'tallybird_local') }} as voided_at_utc,
++        cast(amount_minor as bigint) as amount_minor,
++        {{ dh_drop_meta() }}
++    from source
++
++)
++
++select
++    credit_note_id,
++    customer_ref,
++    currency,
++    issued_at_utc,
++    max(voided_at_utc) over (partition by credit_note_id) as voided_at_utc,
++    amount_minor,
++    _drop_dt,
++    _batch_id,
++    _source_file,
++    min(_drop_dt) over (partition by credit_note_id) as first_drop_dt
++from renamed
++{{ dh_latest('credit_note_id', '_drop_dt desc, _batch_id desc') }}
+diff --git a/models/staging/tallybird/_tallybird__sources.yml b/models/staging/tallybird/_tallybird__sources.yml
+--- a/models/staging/tallybird/_tallybird__sources.yml
++++ b/models/staging/tallybird/_tallybird__sources.yml
+@@ -148,3 +148,31 @@
+           - name: exported_at
+             description: When Tallybird wrote the file.
+             config: {meta: {kind: vendor_ts, clock: iso}}
++
++      - name: credit_notes
++        description: Credit notes, as Tallybird issues and voids them; re-sent when one changes.
++        config:
++          meta:
++            external_location: "read_csv('{{ env_var('DH_DROPS_ROOT') }}/tallybird/credit_notes/*/*.csv', all_varchar=true, hive_partitioning=true, filename=true, union_by_name=true)"
++        columns:
++          - name: credit_note_id
++            description: Tallybird's credit note id.
++            config: {meta: {kind: id}}
++          - name: customer_ref
++            description: The customer credited.
++            config: {meta: {kind: id}}
++          - name: currency
++            description: Credit note currency.
++            config: {meta: {kind: text}}
++          - name: amount_minor
++            description: Amount credited, in minor units.
++            config: {meta: {kind: money_minor}}
++          - name: issued_at
++            description: When the credit note was issued.
++            config: {meta: {kind: vendor_ts, clock: tallybird_local}}
++          - name: voided_at
++            description: When Tallybird voided the credit note; 1900-01-01 00:00:00 while it stands.
++            config: {meta: {kind: vendor_ts, clock: tallybird_local, sentinels: ts}}
++          - name: exported_at
++            description: When Tallybird wrote the file.
++            config: {meta: {kind: vendor_ts, clock: iso}}
+diff --git a/models/staging/tallybird/_tallybird__models.yml b/models/staging/tallybird/_tallybird__models.yml
+--- a/models/staging/tallybird/_tallybird__models.yml
++++ b/models/staging/tallybird/_tallybird__models.yml
+@@ -104,3 +104,30 @@
+             columns: [event_id]
+           config:
+             severity: error
++
++  - name: stg_tallybird__credit_notes
++    description: One row per credit note, as its latest delivery has it; voided when any delivery voided it.
++    config:
++      meta:
++        grain: [credit_note_id]
++    columns:
++      - name: credit_note_id
++        description: Tallybird's credit note id.
++      - name: customer_ref
++        description: The customer credited.
++      - name: currency
++        description: Credit note currency.
++      - name: issued_at_utc
++        description: When the credit note was issued.
++      - name: voided_at_utc
++        description: When Tallybird voided it; NULL while it stands.
++      - name: amount_minor
++        description: Amount credited, in minor units.
++      - name: first_drop_dt
++        description: The first drop that delivered the credit note.
++    data_tests:
++      - dh_grain:
++          arguments:
++            columns: [credit_note_id]
++          config:
++            severity: error
+diff --git a/models/intermediate/int_revenue__credits.sql b/models/intermediate/int_revenue__credits.sql
+--- a/models/intermediate/int_revenue__credits.sql
++++ b/models/intermediate/int_revenue__credits.sql
+@@ -1,7 +1,39 @@
+--- Credit notes, as negative revenue by month and account.
++-- Credits: Tallybird's credit notes that stand (not voided), as negative revenue by the UTC month of
++-- their issue and account, in USD at that month's rate (docs/metrics/definitions.md).
++with credit_notes as (
++
++    select * from {{ ref('stg_tallybird__credit_notes') }}
++    where voided_at_utc is null
++
++),
++
++crosswalk as (
++
++    select * from {{ ref('int_accounts__crosswalk') }}
++
++),
++
++fx as (
++
++    select * from {{ ref('fx_monthly') }}
++
++),
++
++converted as (
++
++    select
++        date_trunc('month', credit_notes.issued_at_utc)::date as month,
++        coalesce(crosswalk.account_id, 'UNMAPPED') as account_id,
++        {{ dh_minor_to_usd('credit_notes.amount_minor', 'fx.usd_per_unit') }} as credit_usd
++    from credit_notes
++    left join crosswalk on crosswalk.customer_ref = credit_notes.customer_ref
++    left join fx on fx.month = date_trunc('month', credit_notes.issued_at_utc)::date and fx.currency = credit_notes.currency
++
++)
++
+ select
+     month,
+     account_id,
+-    -credits_usd as amount_usd
+-from {{ ref('legacy_revenue_rollup') }}
+-where credits_usd <> 0
++    cast(-sum(credit_usd) as decimal(18, 2)) as amount_usd
++from converted
++group by month, account_id
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -68,13 +68,15 @@
+       - dh_grain: {arguments: {columns: [line_id]}, config: {severity: error}}
+
+   - name: int_revenue__credits
+-    description: Credits as negative revenue.
++    description: >
++      Credits as negative revenue: Tallybird's credit notes that stand (not voided), by the UTC month of
++      their issue and account, in USD at that month's rate.
+     config:
+       meta: {grain: [month, account_id]}
+     columns:
+       - name: month
+-        description: The month credited.
++        description: The UTC month the credit notes were issued in.
+       - name: account_id
+-        description: The account.
++        description: The account, or UNMAPPED.
+       - name: amount_usd
+         description: Credit in USD, negative.
+diff --git a/models/marts/exec/mart_exec__kpi_board.sql b/models/marts/exec/mart_exec__kpi_board.sql
+--- a/models/marts/exec/mart_exec__kpi_board.sql
++++ b/models/marts/exec/mart_exec__kpi_board.sql
+@@ -1,4 +1,5 @@
+--- The board pack's monthly KPIs.
++-- The board pack's monthly KPIs, each read from its metric (ADR 0004): net revenue is the metric
++-- net_revenue, finance's numbers (closed months as signed), summed over accounts.
+ with months as (
+
+     select month from {{ ref('int_calendar__months') }}
+@@ -7,9 +8,9 @@
+
+ revenue as (
+
+-    select month, sum(net_revenue_usd) as net_revenue_usd
+-    from {{ ref('legacy_revenue_rollup') }}
+-    group by month
++    select period_start as month, sum(value) as net_revenue_usd
++    from {{ ref('mtr_net_revenue') }}
++    group by period_start
+
+ ),
+
+diff --git a/models/marts/exec/_exec__models.yml b/models/marts/exec/_exec__models.yml
+--- a/models/marts/exec/_exec__models.yml
++++ b/models/marts/exec/_exec__models.yml
+@@ -7,7 +7,7 @@
+       - name: month
+         description: First day of the month.
+       - name: net_revenue_usd
+-        description: Net revenue in USD.
++        description: Net revenue in USD (metric net_revenue).
+       - name: tickets_opened
+         description: Support tickets opened (metric tickets_opened).
+       - name: first_response_p50_hours
+diff --git a/models/exposures.yml b/models/exposures.yml
+--- a/models/exposures.yml
++++ b/models/exposures.yml
+@@ -8,7 +8,6 @@
+     description: The monthly KPI page of the board pack.
+     depends_on:
+       - ref('mart_exec__kpi_board')
+-      - ref('legacy_revenue_rollup')
+     config:
+       meta:
+         columns: [month, net_revenue_usd, tickets_opened, first_response_p50_hours, mrr_usd]
+diff --git a/ducklint.toml b/ducklint.toml
+--- a/ducklint.toml
++++ b/ducklint.toml
+@@ -18,43 +18,3 @@
+ # Exemptions: a finding of `rule` about `object` (a model or source; for a finding about one column,
+ # <model>.<column>) is waived. Each needs an owner, a
+ # ticket and an expiry, and must still match a finding.
+-
+-[[exemptions]]
+-rule = "H1-layer"
+-object = "legacy_revenue_rollup"
+-ticket = "DATA-311"
+-owner = "finance-data@duckhouse.invalid"
+-expires = "2027-03-31"
+-reason = "Legacy net revenue, see DATA-311."
+-
+-[[exemptions]]
+-rule = "H2-text"
+-object = "tallybird_legacy"
+-ticket = "DATA-311"
+-owner = "finance-data@duckhouse.invalid"
+-expires = "2027-03-31"
+-reason = "Legacy net revenue, see DATA-311."
+-
+-[[exemptions]]
+-rule = "H1-legacy"
+-object = "int_revenue__credits"
+-ticket = "DATA-311"
+-owner = "finance-data@duckhouse.invalid"
+-expires = "2027-03-31"
+-reason = "Legacy net revenue, see DATA-311."
+-
+-[[exemptions]]
+-rule = "H1-legacy"
+-object = "mart_exec__kpi_board"
+-ticket = "DATA-311"
+-owner = "finance-data@duckhouse.invalid"
+-expires = "2027-03-31"
+-reason = "Legacy net revenue, see DATA-311."
+-
+-[[exemptions]]
+-rule = "H4-metric"
+-object = "mart_exec__kpi_board.net_revenue_usd"
+-ticket = "DATA-311"
+-owner = "finance-data@duckhouse.invalid"
+-expires = "2027-03-31"
+-reason = "Legacy net revenue, see DATA-311."
+diff --git a/dbt_project.yml b/dbt_project.yml
+--- a/dbt_project.yml
++++ b/dbt_project.yml
+@@ -49,9 +49,6 @@
+     metrics:
+       +materialized: table
+       +schema: metrics
+-    legacy:
+-      +materialized: table
+-      +schema: legacy
+
+ seeds:
+   duckhouse:
+diff --git a/macros/generate_schema_name.sql b/macros/generate_schema_name.sql
+--- a/macros/generate_schema_name.sql
++++ b/macros/generate_schema_name.sql
+@@ -1,5 +1,5 @@
+-{#- Layers build into schemas of their own name (staging, intermediate, marts, metrics, legacy,
+-    reference, audit), the same in every target. -#}
++{#- Layers build into schemas of their own name (staging, intermediate, marts, metrics, reference,
++    audit), the same in every target. -#}
+ {% macro generate_schema_name(custom_schema_name, node) -%}
+     {%- if custom_schema_name is none -%}{{ target.schema }}{%- else -%}{{ custom_schema_name | trim }}{%- endif -%}
+ {%- endmacro %}
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -11,7 +11,6 @@
+ core           dim_<entity>, fct_<entity>  tables and incremental facts
+ marts          mart_<area>__<name>         what dashboards read (exposures)
+ metrics        mtr_<metric>                the metric layer: one model per registered metric
+-legacy         models/legacy/              the old board rollup (being retired)
+ ```
+
+ The layers and naming rules are ADR 0001; how vendor files are read is ADR 0002; grain and contracts
+@@ -21,10 +20,11 @@
+ ## Data flow
+
+ - **Revenue.** Tallybird invoices and lines become `int_revenue__lines` (USD by the UTC month of the
+-  invoice); credits are added in `int_revenue__computed_monthly`. Finance's close
+-  (`int_revenue__close`) serves the closed months; `int_revenue__adjustments` books what changed into
+-  the first open month; `mart_finance__revenue_monthly` puts the three together, and `mtr_net_revenue`
+-  reads it.
++  invoice); Tallybird's credit notes become `int_revenue__credits` (the notes that stand, by the UTC
++  month of issue), added in `int_revenue__computed_monthly`. Finance's close (`int_revenue__close`)
++  serves the closed months; `int_revenue__adjustments` books what changed into the first open month;
++  `mart_finance__revenue_monthly` puts the three together, and `mtr_net_revenue` reads it. The board's
++  net revenue is `mtr_net_revenue` summed over accounts.
+ - **Accounts.** Rookbook's daily exports become `dim_accounts` (today) and `dim_accounts__history`
+   (periods). Tallybird customers reach accounts through `int_accounts__crosswalk`; Plover and Siskin
+   carry account numbers (`dh_account_key`).
+@@ -32,7 +32,8 @@
+   `mart_product__weekly_active` read it.
+ - **Support.** Plover's events become the incremental `fct_ticket_events`; the support marts, the
+   ticket metrics and the board read it.
+-- **Board.** `mart_exec__kpi_board` is the monthly page of the board pack.
++- **Board.** `mart_exec__kpi_board` is the monthly page of the board pack; every number on it is read
++  from its metric.
+
+ ## Running it
+
+diff --git a/docs/adr/0004-metric-layer.md b/docs/adr/0004-metric-layer.md
+--- a/docs/adr/0004-metric-layer.md
++++ b/docs/adr/0004-metric-layer.md
+@@ -22,4 +22,5 @@
+ ## Consequences
+
+ A number has one definition, and the dashboards that show it are known. ducklint's `H4-*` rules
+-enforce this; `DATA-311` waives the board's legacy net revenue until the rollup is retired.
++enforce this. The board's legacy net revenue, waived under `DATA-311`, was retired with the legacy
++rollup: the board reads `mtr_net_revenue`.
+diff --git a/docs/vendors/tallybird.md b/docs/vendors/tallybird.md
+--- a/docs/vendors/tallybird.md
++++ b/docs/vendors/tallybird.md
+@@ -34,10 +34,23 @@
+ | `kind` | `subscription`, `proration`, `tax` |
+ | `plan_code`, `quantity`, `unit_amount_minor`, `amount_minor` | what was billed |
+
++**credit_notes**: one row per credit note, sent again when it changes (when Tallybird voids it).
++
++| Column | What |
++|---|---|
++| `credit_note_id` | the credit note |
++| `customer_ref`, `currency` | who is credited, in what |
++| `amount_minor` | amount credited, minor units |
++| `issued_at` | issue time (Tallybird's local clock) |
++| `voided_at` | when Tallybird voided it; `1900-01-01 00:00:00` while it stands |
++
++A credit note belongs to the UTC month it was issued in; a voided one credits nothing
++(`stg_tallybird__credit_notes`, `int_revenue__credits`).
++
+ ## Other feeds
+
+-Tallybird also exports `subscription_events` (`event_seq` orders a subscription's events) and
+-`credit_notes`. We do not read them yet.
++Tallybird also exports `subscription_events` (`event_seq` orders a subscription's events), read by
++`stg_tallybird__subscription_events`.
+
+ ## Delivery
+
+diff --git a/docs/runbooks/querying.md b/docs/runbooks/querying.md
+--- a/docs/runbooks/querying.md
++++ b/docs/runbooks/querying.md
+@@ -8,7 +8,7 @@
+
+ `dh sql` opens the warehouse read-only, so it works while nothing is building (DuckDB allows one
+ writer; a build holds the file). Schemas are the layers: `staging`, `intermediate`, `marts` (core and
+-marts), `metrics`, `legacy`, `reference` (seeds), `audit` (failing tests' rows), `ops` (runs and the
++marts), `metrics`, `reference` (seeds), `audit` (failing tests' rows), `ops` (runs and the
+ release ledger, written by `dh`).
+
+ Over the raw files, without building:
+diff --git a/docs/metrics/definitions.md b/docs/metrics/definitions.md
+--- a/docs/metrics/definitions.md
++++ b/docs/metrics/definitions.md
+@@ -8,13 +8,13 @@
+ (conventions C3). An invoice belongs to the UTC month it was issued in, and so does a credit note; an
+ invoice or a credit note that Tallybird voided counts nothing. Months finance has closed show what
+ finance signed (ADR 0005). Excludes the company's own accounts.
++The board pack's net revenue is this metric, summed over accounts.
+
+ ## mrr (finance)
+
+ Monthly recurring revenue: the list price (`seeds/plan_catalog.csv`) of each active subscription's
+ plan, times its seats for per-seat plans, in USD at the rate of the month measured. Trials and the
+-internal plan count zero. Not modeled yet; `analyses/mrr_from_invoices.sql` was a first attempt from
+-invoices.
++internal plan count zero. Modeled in `mtr_mrr`.
+
+ ## active_accounts (product)
+

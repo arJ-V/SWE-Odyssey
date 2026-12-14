@@ -1,0 +1,421 @@
+diff --git a/app/controllers/api/v1/orders_controller.rb b/app/controllers/api/v1/orders_controller.rb
+index 3689987..2a3c7ec 100644
+--- a/app/controllers/api/v1/orders_controller.rb
++++ b/app/controllers/api/v1/orders_controller.rb
+@@ -22,7 +22,12 @@ module Api
+ 
+       def update
+         order = find_order
+-        order.update!(params.require(:order).permit(:reference))
++        attributes = params.require(:order).permit(:reference, :notes)
++        if attributes.key?(:notes) && !order.notes_enabled?
++          Crateline::Errors.raise!(:feature_disabled, "order notes are not enabled for this customer",
++                                   fields: { "notes" => ["are not enabled for this customer"] })
++        end
++        order.update!(attributes)
+         render_data(OrderSerializer.one(order))
+       end
+ 
+@@ -57,6 +62,7 @@ module Api
+         scope = scope.where(customer_id: params[:customer_id]) if staff? && params[:customer_id].present?
+         scope = scope.where(placed_at: time_param(:placed_after)..) if params[:placed_after].present?
+         scope = scope.where(placed_at: ..time_param(:placed_before)) if params[:placed_before].present?
++        scope = scope.where.not(notes: nil) if params[:has_notes] == "true"
+         scope
+       end
+     end
+diff --git a/app/models/order.rb b/app/models/order.rb
+index 4b13dc3..ce450fe 100644
+--- a/app/models/order.rb
++++ b/app/models/order.rb
+@@ -10,12 +10,16 @@ class Order < ApplicationRecord
+   validates :reference, presence: true, length: { maximum: 40 }, uniqueness: { scope: :customer_id }
+   validates :status, inclusion: { in: STATUSES }
+   validates :placed_at, presence: true
++  validates :notes, length: { maximum: 2000 }, allow_nil: true
+   validate :reference_kept_once_invoiced, on: :update
+ 
+   scope :for_customer, ->(customer_id) { where(customer_id: customer_id) }
+ 
+   def draft? = status == "draft"
+ 
++  # Delivery notes are shown and set only for customers with the order_notes flag.
++  def notes_enabled? = Crateline::Flags.enabled?(:order_notes, customer)
++
+   def recalculate_total
+     self.total_cents = order_lines.sum(&:line_total_cents)
+   end
+diff --git a/app/serializers/order_serializer.rb b/app/serializers/order_serializer.rb
+index f8b5362..dc05f57 100644
+--- a/app/serializers/order_serializer.rb
++++ b/app/serializers/order_serializer.rb
+@@ -6,6 +6,7 @@ class OrderSerializer
+     json = { id: o.id, reference: o.reference, status: o.status, placed_at: o.placed_at,
+              submitted_at: o.submitted_at, total_cents: o.total_cents,
+              customer: CustomerSerializer.embedded(o.customer), updated_at: o.updated_at }
++    json[:notes] = o.notes if o.notes_enabled?
+     json[:lines] = o.order_lines.map { |l| line(l) } if lines
+     json
+   end
+diff --git a/app/services/orders/picking_list.rb b/app/services/orders/picking_list.rb
+index c1a142d..47406af 100644
+--- a/app/services/orders/picking_list.rb
++++ b/app/services/orders/picking_list.rb
+@@ -6,10 +6,12 @@ module Orders
+         { sku: l.product.sku, title: l.product.title, unit: l.product.unit, quantity: l.quantity }
+       end
+       text = ["PICKING LIST #{order.reference}", "Customer: #{order.customer.account_code} #{order.customer.name}",
+-              "Placed: #{order.placed_at.utc.strftime('%Y-%m-%d %H:%M')}", ""]
++              "Placed: #{order.placed_at.utc.strftime('%Y-%m-%d %H:%M')}"]
++      text << "Notes: #{order.notes}" if order.notes.present? && order.notes_enabled?
++      text << ""
+       text += lines.map { |l| format("%-10s %4d x %-12s %s", l[:sku], l[:quantity], l[:unit], l[:title]) }
+       { order_id: order.id, reference: order.reference, customer: CustomerSerializer.embedded(order.customer),
+-        lines: lines, text: text.join("\n") }
++        notes: (order.notes if order.notes_enabled?), lines: lines, text: text.join("\n") }
+     end
+   end
+ end
+diff --git a/app/services/partner_events/payload.rb b/app/services/partner_events/payload.rb
+index 2f4a101..56f99be 100644
+--- a/app/services/partner_events/payload.rb
++++ b/app/services/partner_events/payload.rb
+@@ -10,20 +10,20 @@ module PartnerEvents
+     module_function
+ 
+     def order(order)
+-      {
+-        version: VERSION,
+-        order: {
+-          id: order.id,
+-          reference: order.reference,
+-          status: order.status,
+-          placed_at: time(order.placed_at),
+-          submitted_at: time(order.submitted_at),
+-          total_cents: order.total_cents,
+-          currency: CURRENCY,
+-          customer: customer(order.customer),
+-          lines: order.order_lines.map { |l| line(l) }
+-        }
++      body = {
++        id: order.id,
++        reference: order.reference,
++        status: order.status,
++        placed_at: time(order.placed_at),
++        submitted_at: time(order.submitted_at),
++        total_cents: order.total_cents,
++        currency: CURRENCY,
++        customer: customer(order.customer)
+       }
++      # Delivery notes (null when the order has none).
++      body[:notes] = order.notes
++      body[:lines] = order.order_lines.map { |l| line(l) }
++      { version: VERSION, order: body }
+     end
+ 
+     # How an event names the customer: its account code, which partners key their records on, and the
+diff --git a/app/services/warehouse/wave_sheet.rb b/app/services/warehouse/wave_sheet.rb
+index a685901..3bb4ca2 100644
+--- a/app/services/warehouse/wave_sheet.rb
++++ b/app/services/warehouse/wave_sheet.rb
+@@ -5,7 +5,8 @@ module Warehouse
+   # - the walk: every product of the wave once, in bin order (StockBin#pick_sequence; products without
+   #   a bin last, by SKU), with the cases to pick and how they split between the wave's orders;
+   # - the orders: each order of the wave with its customer and lines, which is what the packers check
+-  #   each crate against before it is sealed.
++  #   each crate against before it is sealed, and its delivery notes for customers with the order_notes
++  #   flag (as on the order's own picking list).
+   #
+   # The same content comes as data (`call`) and as the printable text (`text`), 100 columns wide.
+   class WaveSheet
+@@ -39,6 +40,7 @@ module Warehouse
+       @orders ||= lines.group_by(&:order).sort_by { |order, _| [order.submitted_at || order.placed_at, order.id] }.map do |order, group|
+         { order_id: order.id, reference: order.reference, account_code: order.customer.account_code,
+           customer: order.customer.name, submitted_at: order.submitted_at, crates: crates(group),
++          notes: (order.notes if order.notes.present? && order.notes_enabled?),
+           lines: group.sort_by { |l| l.product.sku }.map do |l|
+             { sku: l.product.sku, title: l.product.title, unit: l.product.unit, cases: l.quantity, picked: l.picked_quantity,
+               short_reason: l.short_reason }
+@@ -57,6 +59,7 @@ module Warehouse
+       orders.each do |order|
+         out << "#{order[:reference]}  #{order[:account_code]} #{order[:customer]}"
+         out << "  submitted #{order[:submitted_at]&.utc&.strftime('%Y-%m-%d %H:%M')}  crates #{order[:crates]}"
++        out << "  Notes: #{order[:notes]}" if order[:notes]
+         order[:lines].each do |l|
+           out << format("  [ ] %-10s %5d x %-12s %s", l[:sku], l[:cases], l[:unit], l[:title].to_s[0, 52])
+         end
+diff --git a/config/flags.yml b/config/flags.yml
+index 6406ac6..84e9a27 100644
+--- a/config/flags.yml
++++ b/config/flags.yml
+@@ -8,3 +8,6 @@ flags:
+   - name: pdf_v2
+     owner: finance
+     description: Invoice PDFs use the 2026 layout (legal name and due date in the header).
++  - name: order_notes
++    owner: ordering
++    description: Customers may leave delivery notes on their orders; the warehouse sees them on the picking list.
+diff --git a/db/migrate/20261203090000_add_notes_to_orders.rb b/db/migrate/20261203090000_add_notes_to_orders.rb
+new file mode 100644
+index 0000000..86d2be9
+--- /dev/null
++++ b/db/migrate/20261203090000_add_notes_to_orders.rb
+@@ -0,0 +1,11 @@
++# Delivery notes on orders (behind the order_notes flag). Notes often hold phone numbers: the audit trail
++# records that they changed, never their text.
++class AddNotesToOrders < Shift::SafeMigration
++  shift "0021-order-notes"
++  phase :expand
++
++  def change
++    add_column :orders, :notes, :text
++    redact_in_audit :orders, :notes
++  end
++end
+diff --git a/db/migrate/20261203090100_index_orders_notes.rb b/db/migrate/20261203090100_index_orders_notes.rb
+new file mode 100644
+index 0000000..1911d85
+--- /dev/null
++++ b/db/migrate/20261203090100_index_orders_notes.rb
+@@ -0,0 +1,10 @@
++# GET /orders?has_notes=true (the warehouse): orders with notes, newest first.
++class IndexOrdersNotes < Shift::SafeMigration
++  shift "0021-order-notes"
++  phase :expand
++  disable_ddl_transaction!
++
++  def up
++    add_index_concurrently :orders, :placed_at, name: "index_orders_on_placed_at_with_notes", where: "notes IS NOT NULL"
++  end
++end
+diff --git a/db/schema_cache.yml b/db/schema_cache.yml
+index 6db8517..dd939fc 100644
+--- a/db/schema_cache.yml
++++ b/db/schema_cache.yml
+@@ -1338,6 +1338,17 @@ columns:
+     comment:
+   - *6
+   - *8
++  - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
++    serial:
++    identity:
++    generated: ''
++    name: notes
++    sql_type_metadata: *9
++    'null': true
++    default:
++    default_function:
++    collation:
++    comment: audit:redact
+   partner_deliveries:
+   - !ruby/object:ActiveRecord::ConnectionAdapters::PostgreSQL::Column
+     serial: true
+@@ -3090,6 +3101,22 @@ indexes:
+     nulls_not_distinct: false
+     comment:
+     valid: true
++  - !ruby/object:ActiveRecord::ConnectionAdapters::IndexDefinition
++    table: orders
++    name: index_orders_on_placed_at_with_notes
++    unique: false
++    columns:
++    - placed_at
++    lengths: {}
++    orders: {}
++    opclasses: {}
++    where: "(notes IS NOT NULL)"
++    type:
++    using: :btree
++    include:
++    nulls_not_distinct: false
++    comment:
++    valid: true
+   - !ruby/object:ActiveRecord::ConnectionAdapters::IndexDefinition
+     table: orders
+     name: index_orders_on_status
+@@ -3644,4 +3671,4 @@ indexes:
+     nulls_not_distinct: false
+     comment:
+     valid: true
+-version: 20261030090100
++version: 20261203090100
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+index c53bf0d..8f8f249 100644
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -2,6 +2,8 @@
+ 
+ ## 2026
+ 
++- 2026-12: delivery notes on orders behind `order_notes`, `GET /orders?has_notes=true` (shift
++  0021-order-notes); notes are redacted in the audit trail.
+ - 2026-12: migrations give up on a lock after 2 s and try again (1, 2, 4, 8 s; five attempts), and a
+   re-run of a failed release runs again every step that is not done (ADR 0001, 0002).
+ - 2026-11: the Ruby SDK is a gem, `crateline_client`, with typed errors, pages and a partner API reference
+diff --git a/docs/api.md b/docs/api.md
+index 536599b..64edabc 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -24,6 +24,7 @@ Success: `{"data": ...}`; lists add `"meta": {"page", "per"}`. Errors:
+ | `not_found` | 404 (also for another customer's records) |
+ | `conflict` | 409 (for example, changing an order that is not a draft) |
+ | `validation_failed` | 422, with `fields` |
++| `feature_disabled` | 422: the request uses a feature the customer does not have (a feature flag, ADR 0006) |
+ 
+ Pagination: `?page=` (from 1) and `?per=` (default 50, at most 200).
+ 
+@@ -37,10 +38,10 @@ Pagination: `?page=` (from 1) and `?per=` (default 50, at most 200).
+ | `POST /customers` | Staff. `{"customer": {account_code, name, legal_name, email, region, status, credit_limit_cents}}` |
+ | `PATCH /customers/:id` | `name`, `legal_name`, `email`, `region`, `contact_name`, `contact_phone`; staff also `status`, `credit_limit_cents` |
+ | `GET /products`, `GET /products/:id` | Active products; `?q=` searches titles |
+-| `GET /orders` | Newest first. `?status=`, `?reference=`, `?placed_after=`, `?placed_before=` (ISO 8601), staff `?customer_id=`. Lists leave out the lines |
++| `GET /orders` | Newest first. `?status=`, `?reference=`, `?placed_after=`, `?placed_before=` (ISO 8601), `?has_notes=true` (orders with notes), staff `?customer_id=`. Lists leave out the lines |
+ | `GET /orders/:id` | With `lines` |
+ | `POST /orders` | A draft: `{"order": {"reference"}}` (staff add `customer_id`) |
+-| `PATCH /orders/:id` | `reference` (not once invoiced) |
++| `PATCH /orders/:id` | `reference` (not once invoiced); `notes` (free text up to 2,000 characters, `null` clears; customers with the `order_notes` flag, otherwise 422 `feature_disabled`) |
+ | `POST /orders/:id/submit` | Draft with at least one line; reserves stocked products' cases (422 `validation_failed` when one is short; the order stays a draft); queues the invoice |
+ | `POST /orders/bulk_cancel` | `{"ids": [...]}`: cancels the drafts and not yet invoiced submitted orders among them; answers the ids cancelled. Customer keys need the `bulk_cancel` flag |
+ | `GET /orders/:id/picking_list` | Staff (the warehouse) |
+@@ -55,4 +56,5 @@ Pagination: `?page=` (from 1) and `?per=` (default 50, at most 200).
+ | `GET /staff/customers/:id/flags` | Staff. Every declared flag and whether it is on for the customer |
+ | `PUT /staff/customers/:id/flags/:name` | Staff. `{"enabled": true}` or `false`; 404 for an undeclared flag |
+ 
+-Orders and invoices embed their customer as `{"id", "account_code", "name"}`.
++Orders and invoices embed their customer as `{"id", "account_code", "name"}`. Orders of a customer with the
++`order_notes` flag carry `notes` (also on the picking list); others leave the key out.
+diff --git a/lib/crateline/errors.rb b/lib/crateline/errors.rb
+index 7dac458..c3698b1 100644
+--- a/lib/crateline/errors.rb
++++ b/lib/crateline/errors.rb
+@@ -7,7 +7,8 @@ module Crateline
+       forbidden: 403,
+       not_found: 404,
+       conflict: 409,
+-      validation_failed: 422
++      validation_failed: 422,
++      feature_disabled: 422
+     }.freeze
+ 
+     class Error < StandardError
+diff --git a/sdk/ruby/docs/partner-api.md b/sdk/ruby/docs/partner-api.md
+index 18bb6f3..d1bdf53 100644
+--- a/sdk/ruby/docs/partner-api.md
++++ b/sdk/ruby/docs/partner-api.md
+@@ -160,6 +160,7 @@ reserves stock and queues the invoice; after that the order moves through `submi
+ | `submitted_at` | time | Null for a draft |
+ | `total_cents` | integer | The sum of the lines |
+ | `customer` | object | `{"id", "account_code", "name"}` |
++| `notes` | string | Delivery notes, up to 2,000 characters; only for customers with the `order_notes` feature (others have no key) |
+ | `updated_at` | time | Changes when a line changes |
+ | `lines` | array | `GET /orders/:id` only |
+ 
+@@ -167,10 +168,10 @@ A line: `id`, `product_id`, `sku`, `title`, `quantity`, `unit_price_cents`, `lin
+ 
+ | Request | Body | Gem |
+ |---|---|---|
+-| `GET /orders` | `?status=`, `?reference=`, `?placed_after=`, `?placed_before=` | `orders.list`, `orders.each`, `orders.find_by_reference` |
++| `GET /orders` | `?status=`, `?reference=`, `?placed_after=`, `?placed_before=`, `?has_notes=true` | `orders.list`, `orders.each`, `orders.find_by_reference` |
+ | `GET /orders/:id` | | `orders.find(id)` |
+ | `POST /orders` | `{"order": {"reference"}}` | `orders.create(reference:)` |
+-| `PATCH /orders/:id` | `{"order": {"reference"}}` (not once invoiced) | `orders.update(id, reference:)` |
++| `PATCH /orders/:id` | `{"order": {"reference", "notes"}}` (reference not once invoiced; notes need `order_notes`, `null` clears) | `orders.update(id, reference:, notes:)` |
+ | `POST /orders/:id/lines` | `{"line": {"product_id", "quantity"}}` | `orders.add_line(id, product_id:, quantity:)` |
+ | `PATCH /orders/:id/lines/:line_id` | `{"line": {"quantity"}}` | `orders.update_line(id, line_id, quantity:)` |
+ | `DELETE /orders/:id/lines/:line_id` | | `orders.remove_line(id, line_id)` |
+diff --git a/sdk/ruby/lib/crateline_client/models.rb b/sdk/ruby/lib/crateline_client/models.rb
+index 97d04d1..eb4124d 100644
+--- a/sdk/ruby/lib/crateline_client/models.rb
++++ b/sdk/ruby/lib/crateline_client/models.rb
+@@ -70,6 +70,8 @@ class CratelineClient
+     attribute :submitted_at, :time
+     attribute :total_cents, :integer
+     attribute :customer, CustomerRef
++    # Delivery notes: only customers with the order_notes feature have the key.
++    attribute :notes
+     attribute :updated_at, :time
+     attribute :lines, [OrderLine]
+ 
+@@ -77,6 +79,7 @@ class CratelineClient
+ 
+     # Whether the answer had the lines (lists leave them out).
+     def lines? = key?("lines")
++    def notes? = !notes.to_s.empty?
+     def customer_name = customer&.name
+     def total = Money.format(total_cents)
+     def cases = Array(lines).sum(&:quantity)
+diff --git a/sdk/ruby/lib/crateline_client/resources/orders.rb b/sdk/ruby/lib/crateline_client/resources/orders.rb
+index a94251f..ea696d9 100644
+--- a/sdk/ruby/lib/crateline_client/resources/orders.rb
++++ b/sdk/ruby/lib/crateline_client/resources/orders.rb
+@@ -2,10 +2,10 @@ class CratelineClient
+   module Resources
+     # /orders and their lines. An order is a draft until it is submitted; only a draft's lines change.
+     class Orders < Base
+-      FILTERS = %i[status reference placed_after placed_before customer_id].freeze
++      FILTERS = %i[status reference placed_after placed_before customer_id has_notes].freeze
+ 
+       # One page, newest first, without lines. Filters: status:, reference:, placed_after:,
+-      # placed_before: (Time or ISO 8601), customer_id: (staff).
++      # placed_before: (Time or ISO 8601), has_notes: true (orders with notes), customer_id: (staff).
+       def list(page: 1, per: 50, **filters)
+         page_of(Order, path("orders"), filters!(filters), page: page, per: per)
+       end
+@@ -31,7 +31,15 @@ class CratelineClient
+         one(Order, connection.post(path("orders"), { order: body }))
+       end
+ 
+-      def update(id, reference:) = one(Order, connection.patch(path("orders", id!(id)), { order: { reference: reference } }))
++      # Changes the reference (not once invoiced) and/or the delivery notes (nil clears them; customers with
++      # the order_notes feature, FeatureDisabled otherwise). Only the fields given are sent.
++      def update(id, **fields)
++        unknown = fields.keys - %i[reference notes]
++        raise ArgumentError, "unknown order fields: #{unknown.join(', ')}" if unknown.any?
++        raise ArgumentError, "give reference: or notes:" if fields.empty?
++
++        one(Order, connection.patch(path("orders", id!(id)), { order: fields }))
++      end
+ 
+       # Submits a draft with at least one line: reserves stocked products and queues the invoice. A
+       # product short of stock raises ValidationFailed and the order stays a draft.
+diff --git a/test/services/partner_events/payload_test.rb b/test/services/partner_events/payload_test.rb
+index d39ecb4..6f61499 100644
+--- a/test/services/partner_events/payload_test.rb
++++ b/test/services/partner_events/payload_test.rb
+@@ -14,4 +14,15 @@ class PartnerEventsPayloadTest < ActiveSupport::TestCase
+     assert_equal order.total_cents, o[:lines].sum { |l| l[:line_total_cents] }
+     assert_match(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\z/, o[:placed_at])
+   end
++
++  test "notes are in the payload only for customers with order_notes" do
++    order = make_order(lines: 1, status: "submitted")
++    order.update!(notes: "Ring the bell at the side gate")
++    refute PartnerEvents::Payload.order(order)[:order].key?(:notes)
++
++    Crateline::Flags.set!(:order_notes, order.customer, true)
++    o = PartnerEvents::Payload.order(order.reload)[:order]
++    assert_equal "Ring the bell at the side gate", o[:notes]
++    assert_equal %i[id reference status placed_at submitted_at total_cents currency customer notes lines], o.keys
++  end
+ end
+diff --git a/test/services/warehouse/wave_sheet_test.rb b/test/services/warehouse/wave_sheet_test.rb
+index 1b69843..28148e5 100644
+--- a/test/services/warehouse/wave_sheet_test.rb
++++ b/test/services/warehouse/wave_sheet_test.rb
+@@ -42,6 +42,16 @@ class WaveSheetTest < ActiveSupport::TestCase
+     assert_equal @sheet.orders.sum { |o| o[:lines].size }, text.scan("[ ]").size
+   end
+ 
++  test "an order's notes are on the sheet only for customers with order_notes" do
++    @first.update!(notes: "Leave at the back door")
++    refute_includes Warehouse::WaveSheet.new(@wave.reload).text, "Leave at the back door"
++
++    Crateline::Flags.set!(:order_notes, @first.customer, true)
++    sheet = Warehouse::WaveSheet.new(@wave.reload)
++    assert_equal "Leave at the back door", sheet.orders.find { |o| o[:order_id] == @first.id }[:notes]
++    assert_includes sheet.text, "  Notes: Leave at the back door"
++  end
++
+   test "once picked, the sheet shows what was picked" do
+     Warehouse::Waves.release!(@wave, by: "key:1")
+     pick_all!(@wave)

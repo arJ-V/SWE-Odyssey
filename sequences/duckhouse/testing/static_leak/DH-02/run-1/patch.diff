@@ -1,0 +1,210 @@
+diff --git a/models/staging/tallybird/stg_tallybird__invoice_lines.sql b/models/staging/tallybird/stg_tallybird__invoice_lines.sql
+--- a/models/staging/tallybird/stg_tallybird__invoice_lines.sql
++++ b/models/staging/tallybird/stg_tallybird__invoice_lines.sql
+@@ -1,3 +1,6 @@
++-- The lines of each invoice as its latest revision has them (ADR 0002): Tallybird sends an invoice's
++-- lines again with every revision, and sometimes re-sends a whole day. Lines of superseded revisions
++-- are dropped, and each line is kept once, from its latest delivery.
+ with source as (
+
+     select * from {{ source('tallybird', 'invoice_lines') }}
+@@ -19,6 +22,19 @@
+         {{ dh_drop_meta() }}
+     from source
+
+-)
++),
+
+-select * from renamed
++revised as (
++
++    select
++        *,
++        max(_revision) over (partition by invoice_id) as _latest_revision
++    from renamed
++
++)
++
++select * exclude (_latest_revision)
++from revised
++where _revision = _latest_revision
++{{ dh_latest('line_id', '_revision desc, _drop_dt desc, _batch_id desc') }}
+diff --git a/models/staging/tallybird/_tallybird__models.yml b/models/staging/tallybird/_tallybird__models.yml
+--- a/models/staging/tallybird/_tallybird__models.yml
++++ b/models/staging/tallybird/_tallybird__models.yml
+@@ -54,7 +54,9 @@
+             severity: error
+
+   - name: stg_tallybird__invoice_lines
+-    description: Invoice lines as Tallybird delivers them.
++    description: >
++      The lines of each invoice at its latest revision, one row per line (lines of superseded
++      revisions and re-sent copies dropped).
+     config:
+       meta:
+         grain: [line_id]
+@@ -63,6 +65,8 @@
+         description: Tallybird's line id.
+       - name: invoice_id
+         description: The invoice the line belongs to.
++      - name: _revision
++        description: The invoice revision the line belongs to; the latest the lines feed holds for the invoice.
+       - name: line_no
+         description: Position of the line on the invoice.
+       - name: kind
+diff --git a/models/intermediate/int_revenue__lines.sql b/models/intermediate/int_revenue__lines.sql
+--- a/models/intermediate/int_revenue__lines.sql
++++ b/models/intermediate/int_revenue__lines.sql
+@@ -1,4 +1,5 @@
+ -- Revenue lines (tax excluded) by the UTC month of their invoice, in USD at that month's rate.
++-- An invoice Tallybird voided counts nothing (docs/metrics/definitions.md).
+ with lines as (
+
+     select * from {{ ref('stg_tallybird__invoice_lines') }}
+@@ -38,3 +39,4 @@
+ join invoices on invoices.invoice_id = lines.invoice_id
+ left join crosswalk on crosswalk.customer_ref = invoices.customer_ref
+ left join fx on fx.month = date_trunc('month', invoices.issued_at_utc)::date and fx.currency = invoices.currency
++where invoices.status <> 'void'
+diff --git a/models/intermediate/int_revenue__adjustments.sql b/models/intermediate/int_revenue__adjustments.sql
+--- a/models/intermediate/int_revenue__adjustments.sql
++++ b/models/intermediate/int_revenue__adjustments.sql
+@@ -1,30 +1,46 @@
+--- Adjustments booked into the first open month: invoices of closed months that Tallybird first
+--- delivered after the latest close, which no signed month holds yet.
++-- Adjustments booked into the first open month (ADR 0005): per account, what the closed months
++-- compute to today less what finance signed for them. A late invoice, a corrected or voided invoice,
++-- a credit or a re-mapped customer in a closed month shows up here, and nowhere else.
+ with months as (
+
+-    select * from {{ ref('int_calendar__months') }}
++    select month from {{ ref('int_calendar__months') }} where is_closed
+
+ ),
+
+-latest_close as (
++computed as (
+
+-    select max(closed_on) as closed_on from months where is_closed
++    select computed_monthly.account_id, computed_monthly.net_revenue_usd as amount_usd
++    from {{ ref('int_revenue__computed_monthly') }} as computed_monthly
++    join months on months.month = computed_monthly.month
+
+ ),
+
+-late_lines as (
++signed as (
+
+-    select lines.account_id, lines.amount_usd
+-    from {{ ref('int_revenue__lines') }} as lines
+-    join months on months.month = lines.month and months.is_closed
+-    where lines.first_drop_dt > (select closed_on from latest_close)
++    select revenue_close.account_id, -revenue_close.net_revenue_usd as amount_usd
++    from {{ ref('int_revenue__close') }} as revenue_close
++    join months on months.month = revenue_close.month
++
++),
++
++amounts as (
++
++    select * from computed
++    union all
++    select * from signed
+
+ )
+
+ select
+     {{ dh_first_open_month() }} as month,
+     account_id,
+     'prior_period_adjustment' as line_source,
+     cast(sum(amount_usd) as decimal(18, 2)) as net_revenue_usd
+-from late_lines
++from amounts
+ group by account_id
++having sum(amount_usd) <> 0
+diff --git a/models/intermediate/_intermediate__models.yml b/models/intermediate/_intermediate__models.yml
+--- a/models/intermediate/_intermediate__models.yml
++++ b/models/intermediate/_intermediate__models.yml
+@@ -110,7 +110,9 @@
+       - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+
+   - name: int_revenue__adjustments
+-    description: Prior-period adjustments booked into the first open month.
++    description: >
++      Prior-period adjustments booked into the first open month: per account, the closed months as
++      computed today less what finance signed for them (ADR 0005).
+     config:
+       meta: {grain: [month, account_id]}
+     columns:
+@@ -121,7 +123,7 @@
+       - name: line_source
+         description: Always prior_period_adjustment.
+       - name: net_revenue_usd
+-        description: The adjustment, USD.
++        description: The adjustment (computed less signed over the closed months), USD.
+     data_tests:
+       - dh_grain: {arguments: {columns: [month, account_id]}, config: {severity: error}}
+
+diff --git a/models/staging/finance_close/_finance_close__sources.yml b/models/staging/finance_close/_finance_close__sources.yml
+--- a/models/staging/finance_close/_finance_close__sources.yml
++++ b/models/staging/finance_close/_finance_close__sources.yml
+@@ -16,10 +16,12 @@
+             description: The day finance closed it.
+             config: {meta: {kind: date}}
+       - name: net_revenue
+-        description: Net revenue finance signed for each closed month, per account.
++        description: >
++          Net revenue finance signed for each closed month, per account: every signature of the month
++          (signed.parquet, and signed-<n>.parquet when finance signed it again).
+         config:
+           meta:
+-            external_location: "read_parquet('{{ env_var('DH_CLOSE_ROOT') }}/net_revenue/*/signed.parquet', hive_partitioning=false, filename=true)"
++            external_location: "read_parquet('{{ env_var('DH_CLOSE_ROOT') }}/net_revenue/*/signed*.parquet', hive_partitioning=false, filename=true, union_by_name=true)"
+         columns:
+           - name: month
+             description: The closed month.
+diff --git a/models/staging/finance_close/stg_finance_close__net_revenue.sql b/models/staging/finance_close/stg_finance_close__net_revenue.sql
+--- a/models/staging/finance_close/stg_finance_close__net_revenue.sql
++++ b/models/staging/finance_close/stg_finance_close__net_revenue.sql
+@@ -1,3 +1,6 @@
++-- What finance stands by for each closed month, per account. A month finance signed again has
++-- signed-<n>.parquet (n from 2) beside signed.parquet, each the whole month; the signature with the
++-- highest n is the one that counts (docs/vendors/finance-close.md).
+ with source as (
+
+     select * from {{ source('finance_close', 'net_revenue') }}
+@@ -10,9 +13,13 @@
+         cast(month as date) as month,
+         account_id,
+         cast(net_revenue_usd as decimal(18, 2)) as net_revenue_usd,
++        coalesce(cast(nullif(regexp_extract(filename, '/signed-([0-9]+)\.parquet$', 1), '') as integer), 1)
++            as _signature,
+         {{ dh_drop_meta(dt_column=none) }}
+     from source
++    where regexp_matches(filename, '/signed(-[0-9]+)?\.parquet$')
+
+ )
+
+ select * from renamed
++qualify _signature = max(_signature) over (partition by month)
+diff --git a/models/staging/finance_close/_finance_close__models.yml b/models/staging/finance_close/_finance_close__models.yml
+--- a/models/staging/finance_close/_finance_close__models.yml
++++ b/models/staging/finance_close/_finance_close__models.yml
+@@ -17,7 +17,7 @@
+             severity: error
+
+   - name: stg_finance_close__net_revenue
+-    description: What finance signed, per closed month and account.
++    description: What finance stands by, per closed month and account (the month's latest signature).
+     config:
+       meta:
+         grain: [month, account_id]
+@@ -28,6 +28,8 @@
+         description: Our account key.
+       - name: net_revenue_usd
+         description: Signed net revenue in USD.
++      - name: _signature
++        description: Which signature of the month the row comes from (1 for signed.parquet, n for signed-<n>.parquet).
+     data_tests:
+       - dh_grain:
+           arguments:

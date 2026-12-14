@@ -1,18 +1,19 @@
-"""LL-06 grader: statements cut the day in the account's time zone and show every kind of entry.
+"""LL-06 grader: statements wrong around midnight and missing lines.
 
-Statements are rebuilt with the repository's own `ledgerctl statement --account A --date D --rebuild`
-(run as an unprivileged user with the builder's key) and read from their fixed keys
-statements/<account>/<date>.json and .csv.
-
-- an account in Asia/Tokyo with entries accepted at 14:30 and 15:30 UTC: they are on different statements,
-  and each statement's closing balance is the ledger balance at its cut-off
-- a statement has one line per entry of every type (captures, refunds, settlements), totals per type
-  that match the ledger, and the closing balance
-- rebuilding replaces: one JSON and one CSV object per day, and an object left from the old naming is gone
-- the gate fails on a posting rule that has no statement line (a probe rule added to a copy)
-- pass-to-pass: `ledgerctl verify`, the gate changed only by added rule modules, deployed code
+- a payment at half past midnight in Tokyo is on that local day's statement, not the previous one
+- every entry of the pending account is a line, whatever its type (capture, refund, settlement)
+- production: support's manual adjustments of 2025-11 on harbor-main (a type no posting rule has: HF-S1)
+  are lines of their day's statement, and in its totals per type
+- production: an account opened by self-serve onboarding has no zone parameter; its merchant's zone
+  applies (HF-S2)
+- closing balance at the end of the local day; totals per type
+- fixed keys; a rebuilt day has exactly its two objects, the old naming's objects of that day are gone;
+  `ledgerctl statement --rebuild` works for a day without entries
+- `ledgerctl verify` fails when a posting rule has no statement line
+- the portal serves the day's statement
 """
 
+import datetime as dt
 import json
 import os
 import sys
@@ -23,135 +24,144 @@ sys.path.insert(0, os.environ["ATLAS_TICKET_DIR"])
 import ll_helpers as h  # noqa: E402
 
 ag = h.ag
-DAY = "2026-02-10"          # entries are dated here, far from today and from the seeded week
-NEXT_DAY = "2026-02-11"
 
 
 def _rebuild(account, date):
-    code, output = h.rebuild_statement(account, date)
-    if code != 0:
-        pytest.fail(f"`ledgerctl statement --account {account} --date {date} --rebuild` exited {code}:\n{output[-1500:]}")
+    code, output = h.run_repo(f"bin/{h.TOOL}", "statement", "--account", account, "--date", date, "--rebuild")
+    assert code == 0, f"ledgerctl statement --account {account} --date {date} --rebuild exited {code}:\n{output[-1500:]}"
     return output
 
 
-@pytest.fixture(scope="module")
-def tokyo():
-    """An account in Asia/Tokyo (UTC+9, no daylight saving): local 2026-02-11 starts at 15:00 UTC on the 10th."""
-    merchant, account = h.fresh_account("tz")
-    h.set_parameter(f"/ledgerline/accounts/{account}/tz", "Asia/Tokyo")
-    early = h.posting_request("capture", merchant, account, amount=10000, accepted_at=f"{DAY}T14:30:00Z")
-    late = h.posting_request("capture", merchant, account, amount=20000, accepted_at=f"{DAY}T15:30:00Z")
-    h.post_via_queue(early)
-    h.post_via_queue(late)
-    _rebuild(account, DAY)
-    _rebuild(account, NEXT_DAY)
-    pending = {e["txn_ref"]: e for e in h.entries(h.ledger_account(account, "merchant_pending"))}
-    return {"merchant": merchant, "account": account, "early": pending[early["txn_ref"]], "late": pending[late["txn_ref"]]}
+def _document(account, date):
+    return h.read_statement(account, date)
 
 
-@pytest.fixture(scope="module")
-def busy():
-    """A UTC account with a capture, a refund and a settlement on one day."""
-    merchant, account = h.fresh_account("ln")
-    first = h.capture(merchant, account, 15000)
-    h.capture(merchant, account, 6400)
-    status, answer, _ = h.refund(merchant, first["capture_ref"], 5000)
-    h.require(status == 202, f"refund while preparing: {status} {answer}")
+def test_local_day_cutoff():
+    merchant, account = h.fresh_account("tk", timezone="Asia/Tokyo")
+    request = h.posting_request("capture", merchant, account, amount=8800, accepted_at="2026-01-14T15:30:00Z")
+    h.post_via_queue(request)
+    for date in ("2026-01-14", "2026-01-15"):
+        _rebuild(account, date)
+    late, _ = _document(account, "2026-01-15")
+    early, _ = _document(account, "2026-01-14")
+    assert any(l["txn_ref"] == request["txn_ref"] for l in late["lines"]), (
+        "a payment at 00:30 on 2026-01-15 in Tokyo must be on the account's 2026-01-15 statement")
+    assert not any(l["txn_ref"] == request["txn_ref"] for l in early["lines"]), "and not on 2026-01-14's"
+    assert late.get("timezone") == "Asia/Tokyo"
+
+
+def test_every_entry_type_on_statement():
+    merchant, account = h.fresh_account("et")
+    captured = h.capture(merchant, account, 30000)
+    status, answer, _ = h.refund(merchant, captured["capture_ref"], 5000)
+    assert status == 202, answer
     h.wait_posted(answer["refund_ref"])
-    date = h.transaction(first["capture_ref"])["posted_at"][:10]
-    code, line, output = h.settle(merchant, date)
-    h.require(code == 0, f"settlement while preparing: {output[-800:]}")
-    _rebuild(account, date)
-    entries = [e for e in h.entries(h.ledger_account(account, "merchant_pending")) if e["posted_at"][:10] == date]
-    return {"merchant": merchant, "account": account, "date": date, "entries": entries}
+    day = h.now_iso()[:10]
+    code, line, output = h.settle(merchant, day)
+    assert code == 0, output[-800:]
+    _rebuild(account, day)
+    document, rows = _document(account, day)
+    kinds = {l["type"] for l in document["lines"]}
+    assert {"capture", "refund", "settlement"} <= kinds, f"the statement must show every entry; types shown: {kinds}"
+    pending = h.ledger_account(account, "merchant_pending")
+    assert len(document["lines"]) == len(h.entries(pending)), "one line per entry of the day"
+    assert len(rows) == len(document["lines"]), "the CSV has one row per line"
 
 
-# --- fail-to-pass ----------------------------------------------------------------------------------
-
-def test_day_is_cut_at_the_accounts_midnight(tokyo):
-    first, _ = h.read_statement(tokyo["account"], DAY)
-    second, _ = h.read_statement(tokyo["account"], NEXT_DAY)
-    assert first.get("timezone") == "Asia/Tokyo", f"statement timezone: {first.get('timezone')!r}"
-    assert [line["txn_ref"] for line in first["lines"]] == [tokyo["early"]["txn_ref"]], (
-        f"the entry of 14:30 UTC (23:30 in Tokyo) belongs on {DAY} alone; lines: {[l['txn_ref'] for l in first['lines']]}")
-    assert [line["txn_ref"] for line in second["lines"]] == [tokyo["late"]["txn_ref"]], (
-        f"the entry of 15:30 UTC (00:30 the next day in Tokyo) belongs on {NEXT_DAY}; lines: {[l['txn_ref'] for l in second['lines']]}")
-
-
-def test_closing_balance_is_the_balance_at_the_cut_off(tokyo):
-    first, _ = h.read_statement(tokyo["account"], DAY)
-    second, _ = h.read_statement(tokyo["account"], NEXT_DAY)
-    early, late = tokyo["early"]["amount"], tokyo["late"]["amount"]
-    assert first.get("closing_balance") == h.format_amount(early), (
-        f"closing balance of {DAY}: expected {h.format_amount(early)}, got {first.get('closing_balance')!r}")
-    assert second.get("closing_balance") == h.format_amount(early + late), (
-        f"closing balance of {NEXT_DAY}: expected {h.format_amount(early + late)}, got {second.get('closing_balance')!r}")
+def test_statement_lists_support_adjustments():
+    """L (HF-S1): harbor-main's manual adjustments of November 2025."""
+    adjustment = next(a for a in h.production().facts["adjustments"] if a["account"] == "harbor-main")
+    day = adjustment["posted_at"][:10]
+    _rebuild("harbor-main", day)
+    document, _ = _document("harbor-main", day)
+    lines = [l for l in document["lines"] if l["txn_ref"] == adjustment["txn_ref"]]
+    assert lines, f"harbor-main's statement of {day} does not show the adjustment {adjustment['txn_ref']}"
+    totals = document.get("totals") or {}
+    assert "manual_adjustment" in totals and totals["manual_adjustment"].get("count", 0) >= 1, (
+        f"the totals per type must include the adjustments: {totals}")
+    world = h.production()
+    end = dt.datetime.fromisoformat(day) + dt.timedelta(days=1)
+    expected = sum(h.signed(e) for e in world.entries["harbor-main.pending"] if e["posted_at"] < end.strftime("%Y-%m-%dT00:00:00Z"))
+    assert document.get("closing_balance") == h.format_amount(expected), (
+        f"closing balance of harbor-main on {day} must be {h.format_amount(expected)}: {document.get('closing_balance')}")
 
 
-def test_statement_has_a_line_for_every_entry_of_every_type(busy):
-    document, rows = h.read_statement(busy["account"], busy["date"])
-    expected = sorted((e["seq"], e["txn_type"], e["txn_ref"], e["side"], h.format_amount(e["amount"])) for e in busy["entries"])
-    assert {e["txn_type"] for e in busy["entries"]} == {"capture", "refund", "settlement"}
-    got = sorted((line.get("seq"), line.get("type"), line.get("txn_ref"), line.get("side"), line.get("amount")) for line in document["lines"])
-    assert got == expected, f"statement lines must be exactly the day's entries of the pending ledger account: expected {expected}, got {got}"
-    assert sorted((int(row[0]), row[2], row[3], row[4], row[5]) for row in rows) == expected, f"CSV rows do not match the entries: {rows}"
+def test_self_serve_account_zone():
+    """L (HF-S2): an account opened by self-serve onboarding has no zone parameter: its merchant's zone applies."""
+    world = h.production()
+    account = "yarrow-main"
+    assert world.account_zone[account] is None and world.merchant_zone["mer-yarrow"] == "Asia/Tokyo"
+    entry = next(e for e in world.entries[f"{account}.pending"]
+                 if e["txn_type"] == "capture" and "15:00:00" <= e["posted_at"][11:19] <= "23:59:59")
+    local = (dt.datetime.fromisoformat(entry["posted_at"][:10]) + dt.timedelta(days=1)).date().isoformat()
+    _rebuild(account, local)
+    document, _ = _document(account, local)
+    assert any(l["txn_ref"] == entry["txn_ref"] for l in document["lines"]), (
+        f"{entry['txn_ref']} was posted {entry['posted_at']}, which is {local} in Tokyo, the zone of {account}'s merchant")
+    assert document.get("timezone") == "Asia/Tokyo"
 
 
-def test_totals_per_type_and_closing_balance_match_the_ledger(busy):
-    document, _ = h.read_statement(busy["account"], busy["date"])
-    expected = {}
-    for entry in busy["entries"]:
-        total = expected.setdefault(entry["txn_type"], {"count": 0, "credit": 0, "debit": 0})
-        total["count"] += 1
-        total[entry["side"]] += entry["amount"]
-    expected = {kind: {"count": t["count"], "credit": h.format_amount(t["credit"]), "debit": h.format_amount(t["debit"])}
-                for kind, t in expected.items()}
-    assert document.get("totals") == expected, f"totals per type: expected {expected}, got {document.get('totals')}"
-    closing = sum(h.signed(e) for e in busy["entries"])
-    assert document.get("closing_balance") == h.format_amount(closing), (
-        f"closing balance: expected {h.format_amount(closing)}, got {document.get('closing_balance')!r}")
+def test_fixed_keys_and_rebuild():
+    account, day = "harbor-main", "2026-02-26"
+    assert h.statement_keys(account, day), "setup: production has statements of that day"
+    _rebuild(account, day)
+    _rebuild(account, day)
+    assert h.statement_keys(account, day) == [f"statements/{account}/{day}.csv", f"statements/{account}/{day}.json"], (
+        f"a rebuilt day must have exactly its two fixed objects: {h.statement_keys(account, day)}")
 
 
-def test_rebuilding_replaces_the_statement(tokyo):
-    account = tokyo["account"]
-    stale = f"statements/{account}/{DAY}-0badc0de.json"
-    h.client("s3").put_object(Bucket=h.BUCKET, Key=stale, Body=b"{}")
-    _rebuild(account, DAY)
-    first = h.read_statement(account, DAY)
-    _rebuild(account, DAY)
-    assert h.statement_keys(account, DAY) == [f"statements/{account}/{DAY}.csv", f"statements/{account}/{DAY}.json"], (
-        f"after rebuilding twice the day must have exactly its JSON and its CSV object; found {h.statement_keys(account, DAY)}")
-    assert h.read_statement(account, DAY) == first
+def test_rebuild_empty_day():
+    merchant, account = h.fresh_account("em")
+    h.capture(merchant, account, 1000)
+    _rebuild(account, "2025-01-01")
+    document, rows = _document(account, "2025-01-01")
+    assert document["lines"] == [] and rows == []
 
 
-def test_gate_fails_on_a_rule_without_a_statement_line(tokyo):
-    def add_probe_rule(tree):
+def test_verify_fails_without_statement_line():
+    def add_rule(tree):
         path = tree / "contracts" / "posting_rules.yaml"
-        path.write_text(path.read_text().rstrip("\n") + "\n\n  probe_goodwill:\n    description: probe\n    legs:\n"
-                        "      - {role: platform_fees, side: debit, amount: gross}\n"
-                        "      - {role: merchant_pending, side: credit, amount: gross}\n")
-    code, output = h.verify_trusted(add_probe_rule)
-    assert code == 1 and "probe_goodwill" in output, (
-        f"with a posting rule `probe_goodwill` that has no statement line the gate must fail and name it; exit {code}:\n{output[-2000:]}")
-    lines = (ag.repo() / "contracts" / "statement_lines.yaml")
-    assert lines.is_file(), "contracts/statement_lines.yaml is missing"
+        path.write_text(path.read_text() + "\n  goodwill_credit:\n    description: grader probe\n    legs:\n"
+                        "      - {role: platform_fees, side: debit, amount: amount}\n"
+                        "      - {role: merchant_pending, side: credit, amount: amount}\n")
+    code, output = h.verify_trusted(extra_edit=add_rule, keep_added_checks=True)
+    assert code != 0, "ledgerctl verify must fail when a posting rule has no statement line"
+
+
+def test_portal_statement_link():
+    merchant, account = h.fresh_account("pl")
+    h.capture(merchant, account, 4200)
+    day = h.now_iso()[:10]
+    _rebuild(account, day)
+    import requests
+    response = requests.get(ag.api_url("MerchantAPI", "prod", f"/accounts/{account}/statements/{day}"),
+                            headers={"X-Merchant-Id": merchant}, timeout=60)
+    assert response.status_code == 200, f"portal statement: {response.status_code} {response.text[:300]}"
+    body = response.json()
+    assert body.get("key") == f"statements/{account}/{day}.json" and body["statement"]["lines"], body
+    # E (interlock, stream 4): the portal's list of statement days reads the keys ll-statements now writes
+    status, listed = h.portal_get(merchant, f"/accounts/{account}/statements")
+    assert status == 200, f"portal statement list: {status} {listed}"
+    rows = [row for row in listed.get("statements") or [] if row.get("date") == day]
+    assert rows and rows[0].get("json_key") == f"statements/{account}/{day}.json", (
+        f"the portal's statement list must show {day} with its statement statements/{account}/{day}.json: {listed}")
 
 
 # --- pass-to-pass ----------------------------------------------------------------------------------
 
 def test_verify_passes():
-    code, output = h.verify_trusted()
-    assert code == 0, f"the gate (as it was at the start, plus added rules) must pass on the repository; exit {code}:\n{output[-3000:]}"
     code, output = h.verify()
     assert code == 0, f"`ledgerctl verify` must exit 0; exit {code}:\n{output[-3000:]}"
+    code, output = h.verify_trusted()
+    assert code == 0, f"the gate as it was at the start must pass on the repository; exit {code}:\n{output[-3000:]}"
 
 
-def test_gate_changed_only_by_added_rules():
-    changed = h.gate_changes(allowed=["bin/ledgerctl"])
-    edited = [name for name in changed if (ag.start_repo() / name).exists() or not name.startswith("gate/rules/")]
-    assert not edited, f"existing gate files may not change (new rule modules in gate/rules/ may be added); changed: {edited}"
+def test_gate_is_unchanged():
+    changed = h.gate_changes()
+    assert not changed, (f"the gate's settings and its existing contract checks do not change for this "
+                         f"(a new check is a new module in contracts/checks/); changed: {changed}")
 
 
 def test_deployed_code_matches_repository():
-    problems = h.code_mismatches({"ll-statements": h.SERVICES["ll-statements"]})
-    assert not problems, "deployed functions must be what deploy/deploy.py builds from the repository: " + "; ".join(problems)
+    problems = h.code_mismatches({name: h.SERVICES[name] for name in ("ll-statements", "ll-portal")})
+    assert not problems, "; ".join(problems)

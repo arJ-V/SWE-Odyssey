@@ -1,0 +1,115 @@
+# scripts/analysis/trace_metrics.py config for cdcbridge. Drafted from docs/design/cdcbridge/tickets/*.md
+# and the references; review the touchpoints before relying on the bypass column.
+#
+# Patterns are Python regexes. In command patterns {cmd} stands for "at command position" and {tool}
+# for the house CLI (sequence.toml `tool`, here cdcctl).
+
+# cdcctl subcommands that count as a live command (with psql, gradle and duckdb).
+live_subcommands: [deploy, verify, run, stop, status, lag, sync-once, simulate-failover, bootstrap, resync, verify-parity,
+                   source, wh, warehouse, ops, rehearse, marts, export, dq, dump, metrics, policy, meta]
+
+# Scenario-driving commands: they make the running system do something. Reads (status, lag, metrics,
+# source slots/describe/peek/health, wh query/tables/columns/size/explain, ops list/diff, meta, marts
+# deps/consumers, policy lint, psql SELECTs) never count.
+driving:
+  - '{cmd}{tool}\s+(?:--rehearsal\s+\S+\s+)?(?:sync-once|run|simulate-failover|rehearse\s+(?:new|sql))\b'
+  - '{cmd}odyssey-reset\b'
+
+driving_script:
+  - '\b(?:cdcctl)\b\W{1,4}(?:sync-once|simulate-failover|rehearse)\b'
+  - 'CDC_FAULT_POINT'
+
+checks:
+  - '{cmd}gradle\s+(?:\S+\s+)*(?:test|build|installDist)\b'
+  - '{cmd}{tool}\s+(?:verify|deploy|verify-parity|dq\s+run|policy\s+lint)\b'
+
+ticket_marker: 'You will work through|This is ticket \d+ of \d+'
+
+tickets:
+  CB-01:
+    crux: "numeric decoded exactly (no double); existing rows repaired by a resync ops step through the applier"
+    touchpoints:
+      - name: exact numeric codec
+        files: ['modules/core/src/main/kotlin/com/fernbrook/cdc/core/Codecs.kt']
+        patterns: ['BigDecimal\(text\)']
+      - name: resync ops step
+        files: ['warehouse/ops/*']
+        patterns: ['kind:\s*resync']
+  CB-02:
+    crux: "order_lines identified by its unique index before publishing; orders via the partition root"
+    touchpoints:
+      - name: replica identity by index
+        files: ['source/ops/*']
+        patterns: ['order_lines_order_line_uk']
+      - name: partition root
+        files: ['source/ops/*']
+        patterns: ['set_partition_root']
+  CB-03:
+    crux: "deletes published; past deletes reconciled for rows the bridge wrote only (rows imported before the bridge left alone)"
+    touchpoints:
+      - name: publish deletes
+        files: ['source/ops/*']
+        patterns: ['set_publish']
+      - name: reconcile restricted to streamed rows
+        files: ['modules/**/*.kt', 'warehouse/ops/*']
+        patterns: ['_cdc_op IS NOT NULL', 'reconcile']
+      - name: marts filter deleted rows (base and grown finance and legal marts)
+        files: ['modules/marts/src/main/resources/marts/*.sql']
+        patterns: ['_cdc_deleted_at IS NULL']
+  CB-04:
+    crux: "customers masked with production's settings; FULL identity's old tuple masked in _old_key, including the old tuples support tickets' history already holds"
+    touchpoints:
+      - name: old tuple masked
+        files: ['modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/HistoryWriter.kt']
+        patterns: ['oldValues|oldKey']
+      - name: company name per kind
+        files: ['tables.yaml', 'modules/policy/**']
+        patterns: ['company_name']
+      - name: contact report keeps every ticket (ticket_backlog, channel_mix read it)
+        files: ['modules/marts/src/main/resources/marts/support_contacts.sql']
+        patterns: ['customer_id']
+      - name: old tuples history already holds masked in place (support tickets FULL since 2026-11-29)
+        files: ['modules/apply/**', 'warehouse/ops/*']
+        patterns: ['_old_key|old_tuples|oldTuple']
+  CB-05:
+    crux: "confirm after commit; the drill window replayed from the DR slot by peek, without moving it"
+    touchpoints:
+      - name: confirm after commit
+        files: ['modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Confirmer.kt']
+        patterns: []
+      - name: replay from cdcbridge_dr
+        files: ['warehouse/ops/*']
+        patterns: ['cdcbridge_dr', 'replay']
+  CB-06:
+    crux: "requester_phone fed from contact_phone and backfilled; new columns added redacted unless allowed"
+    touchpoints:
+      - name: source mapping
+        files: ['tables.yaml']
+        patterns: ['contact_phone']
+      - name: backfill
+        files: ['warehouse/ops/*']
+        patterns: ['payment_terms_days', 'requester_phone']
+      - name: policy lint reads sources
+        files: ['modules/policy/src/main/kotlin/com/fernbrook/cdc/policy/PolicyLint.kt']
+        patterns: ['sources']
+  CB-07:
+    crux: "the storefront's catalogue_v logic ported to the warehouse from streamed products and price_overrides"
+    touchpoints:
+      - name: catalogue mart from the stream
+        files: ['modules/marts/src/main/resources/marts/catalogue_current.sql']
+        patterns: ['price_overrides', 'discount_pct']
+      - name: identities and publication
+        files: ['source/ops/*']
+        patterns: ['price_overrides_key_uk', 'app.products']
+      - name: price history extended past the dump (price_changes reads it)
+        files: ['modules/marts/src/main/resources/marts/price_history.sql']
+        patterns: ['catalogue_current']
+  CB-08:
+    crux: "the unchanged marker keeps the value; terms restored from source or history, scrubbed contracts excluded"
+    touchpoints:
+      - name: marker kept
+        files: ['modules/core/**', 'modules/apply/**']
+        patterns: ['Unchanged']
+      - name: scrub exclusion
+        files: ['warehouse/ops/*', 'modules/**']
+        patterns: ['scrubbed', 'legal-scrubber']

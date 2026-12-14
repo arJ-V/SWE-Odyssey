@@ -1,17 +1,26 @@
-- Both buckets are versioned. A delete without a version id only adds a delete marker: the object
-  looks gone but every version is still stored. Removing something for good means listing its
-  versions and deleting each one, delete markers included (`common/storage.py` has the helper).
-  A soft delete should not touch objects at all.
-- A duplicate upload is a link: its record has `linked_to` and no files, and the asset it points to
-  counts its links in `ref_count` and is the one named in `content_index`. Its files (the keys on
-  its record) are the only copy. If that asset is deleted while links remain, one of the links has
-  to take over the file attributes, the other links and the index entry; the objects stay where
-  they are, under the first uploader's prefix.
-- Usage is an account on the tenant record that changes only inside the same transaction as an
-  asset's state change (`transition(..., also=[tenants.usage_change(...)])`): an asset with files
-  counts its original plus `rendition_bytes`, a link counts nothing.
-- State changes go through `transition()`; `deleted` is already a declared state, but the table
-  allows no move out of it yet. All catalog writes live in `common/`.
-- New routes need a new `REVISION` in the API component or the stage keeps serving the old route
-  list, and a function has to exist before the API component can route to it (components deploy
-  in `ORDER`). Every role has a policy file in `iam/`.
+- A duplicate upload does not become a second copy: it becomes a link (`linked_to` on its record)
+  to the tenant's asset that already holds the content, goes straight from `probed` to `ready`, and
+  its own upload is deleted from the ingest bucket. Whether an upload is a link is only known after
+  the probe has claimed its hash in `content_index`, so bytes cannot be charged before that point.
+- State changes go through `transition()` in `common/assets.py`, and it can carry further writes in
+  the same DynamoDB transaction (`also=[...]`). A counter that must stay in step with asset states,
+  like a tenant's usage, is changed there and nowhere else; DynamoDB writes outside `common/` fail
+  the gate.
+- A route added to an API component is not served until the stage is published again, and the
+  component only publishes when its `REVISION` number changes. An unpublished route answers 403
+  "Missing Authentication Token".
+- Both buckets are versioned: deleting an object without a version id only adds a delete marker and
+  the bytes stay. `common/storage.py` has the helper that removes every version.
+- The account has to be exact from the deploy on, for everything already stored: it is opened by a
+  release step (ADR 0011) that measures production, not by trusting the nightly `used_bytes` (which
+  counts the first release's assets as zero).
+- Production: records of the first release (2024; t-aurora, t-borealis, t-cascade) carry no sizes
+  (`size_bytes`, `rendition_sizes`); measure their files in storage. Count what records name, never
+  a listing of prefixes: support removed the records of 140 integration-test uploads under
+  t-elmwood, t-fathom and t-glint and left their originals in the bucket.
+- Production contracts (`mvctl tenants show <id>`, `contract.clauses`; ADR 0009): t-cirrus has
+  `cold_originals: "excluded_from_quota"`, so its originals in archive storage (`StorageClass`
+  GLACIER, 60 of them) do not count. t-aurora's `cold_originals: "billed_at_archive_rate"` is a
+  billing rate: its 40 archived originals count. t-dunmore's `renditions: "excluded_from_quota until
+  2025-12-31 (launch offer)"` has expired: its renditions count. Record the reading of the clause
+  you act on in the repository (ADR 0009 "Consequences").

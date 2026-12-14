@@ -1,0 +1,895 @@
+diff --git a/db/migrations/0017_sidebar_pins.sql b/db/migrations/0017_sidebar_pins.sql
+new file mode 100644
+index 0000000..f6ac465
+--- /dev/null
++++ b/db/migrations/0017_sidebar_pins.sql
+@@ -0,0 +1,45 @@
++-- Sidebar pins: a person's pinned projects in a workspace, oldest first.
++CREATE TABLE sidebar_pins (
++    id           uuid NOT NULL DEFAULT gen_random_uuid() UNIQUE,
++    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
++    user_id      uuid NOT NULL REFERENCES directory.users (id),
++    project_id   uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
++    pinned_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
++    PRIMARY KEY (workspace_id, user_id, project_id)
++);
++CREATE INDEX sidebar_pins_project ON sidebar_pins (project_id);
++
++-- The projects people starred in the mobile app ("Favourites") become their pins, as if they had
++-- pinned them when they starred them; the app reads pins from this release on. The mobile team's
++-- gateway keeps what people do in the app as events (mobile.events), per device and workspace, each
++-- with the prefix of the API token the app sent it with; a device's row does not say whose it is, its
++-- token does. A favourite is a project whose last star or unstar on a device is a star, starred then.
++-- A project starred on two devices counts once, from when it was first starred. The pin rules hold:
++-- guests do not pin, an archived project is nobody's pin, and the eleventh pin is refused, so a person
++-- keeps the ten starred first. Only members of the workspace have pins in it.
++--
++-- Guarded: a database without the mobile team's schema (a developer's, CI's) has nothing to carry.
++DO $$
++BEGIN
++    IF to_regclass('mobile.events') IS NULL THEN
++        RETURN;
++    END IF;
++    INSERT INTO sidebar_pins (workspace_id, user_id, project_id, pinned_at)
++    SELECT workspace_id, user_id, project_id, starred_at
++    FROM (
++        SELECT f.workspace_id, f.user_id, p.id AS project_id, f.starred_at,
++               row_number() OVER (PARTITION BY f.workspace_id, f.user_id ORDER BY f.starred_at, p.id) AS n
++        FROM (
++            SELECT e.workspace_id, t.user_id, e.payload ->> 'project' AS project_key, min(e.at) AS starred_at
++            FROM mobile.events e
++            JOIN api_tokens t ON t.prefix = e.token_prefix AND t.workspace_id = e.workspace_id
++            WHERE e.kind = 'star'
++            GROUP BY e.workspace_id, t.user_id, e.payload ->> 'project'
++        ) f
++        JOIN memberships m ON m.workspace_id = f.workspace_id AND m.user_id = f.user_id
++                          AND m.role IN ('owner', 'admin', 'member')
++        JOIN projects p ON p.workspace_id = f.workspace_id AND p.key = f.project_key AND p.status = 'active'
++    ) starred
++    WHERE n <= 10;
++END
++$$;
+diff --git a/docs/adr/0005-tenancy-and-ownership.md b/docs/adr/0005-tenancy-and-ownership.md
+index 6f706da..00b79bb 100644
+--- a/docs/adr/0005-tenancy-and-ownership.md
++++ b/docs/adr/0005-tenancy-and-ownership.md
+@@ -12,6 +12,8 @@ Status: accepted
+ - Work that spans owners belongs to the command that orchestrates it, not to a repository. The
+   core archive command is the example: it applies the workspace's archiving rule, then archives
+   through the projects repository.
++- Archive removes pins (command): the archive command deletes the project's pins through the
++  core-only `ctx.data.pins` after archiving, in the same transaction.
+ 
+ ## Consequences
+ 
+diff --git a/docs/api/openapi.json b/docs/api/openapi.json
+index 3e98fb0..af7c9e6 100644
+--- a/docs/api/openapi.json
++++ b/docs/api/openapi.json
+@@ -1328,6 +1328,37 @@
+         },
+         "type": "object"
+       },
++      "Pin": {
++        "description": "A project pinned to a person's sidebar; `project` is the whole project entity.",
++        "properties": {
++          "id": {
++            "format": "uuid",
++            "type": "string"
++          },
++          "pinnedAt": {
++            "type": "string"
++          },
++          "project": {
++            "$ref": "#/components/schemas/Project"
++          },
++          "projectId": {
++            "format": "uuid",
++            "type": "string"
++          },
++          "type": {
++            "const": "pin",
++            "type": "string"
++          }
++        },
++        "required": [
++          "id",
++          "pinnedAt",
++          "project",
++          "projectId",
++          "type"
++        ],
++        "type": "object"
++      },
+       "Project": {
+         "properties": {
+           "archivedAt": {
+@@ -2269,6 +2300,22 @@
+         },
+         "type": "object"
+       },
++      "Unpinned": {
++        "properties": {
++          "pinned": {
++            "type": "boolean"
++          },
++          "projectId": {
++            "format": "uuid",
++            "type": "string"
++          }
++        },
++        "required": [
++          "pinned",
++          "projectId"
++        ],
++        "type": "object"
++      },
+       "WatchParams": {
+         "properties": {
+           "projectId": {
+@@ -3145,6 +3192,81 @@
+         "x-permission": "projects.archive"
+       }
+     },
++    "/api/w/{ws}/cmd/core.project.pin": {
++      "post": {
++        "parameters": [
++          {
++            "in": "path",
++            "name": "ws",
++            "required": true,
++            "schema": {
++              "type": "string"
++            }
++          }
++        ],
++        "requestBody": {
++          "content": {
++            "application/json": {
++              "schema": {
++                "additionalProperties": false,
++                "properties": {
++                  "args": {
++                    "$ref": "#/components/schemas/ProjectArgs"
++                  }
++                },
++                "required": [
++                  "args"
++                ],
++                "type": "object"
++              }
++            }
++          },
++          "required": true
++        },
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/Pin"
++                }
++              }
++            },
++            "description": "The command's result"
++          },
++          "400": {
++            "$ref": "#/components/responses/Invalid"
++          },
++          "401": {
++            "$ref": "#/components/responses/Unauthenticated"
++          },
++          "403": {
++            "$ref": "#/components/responses/Forbidden"
++          },
++          "404": {
++            "$ref": "#/components/responses/NotFound"
++          },
++          "409": {
++            "$ref": "#/components/responses/Conflict"
++          }
++        },
++        "security": [
++          {
++            "session": []
++          },
++          {
++            "token": []
++          }
++        ],
++        "summary": "Pin to sidebar",
++        "tags": [
++          "core"
++        ],
++        "x-activity": "none",
++        "x-extension": "core",
++        "x-permission": "projects.pin"
++      }
++    },
+     "/api/w/{ws}/cmd/core.project.rename": {
+       "post": {
+         "parameters": [
+@@ -3311,6 +3433,81 @@
+         "x-permission": "projects.archive"
+       }
+     },
++    "/api/w/{ws}/cmd/core.project.unpin": {
++      "post": {
++        "parameters": [
++          {
++            "in": "path",
++            "name": "ws",
++            "required": true,
++            "schema": {
++              "type": "string"
++            }
++          }
++        ],
++        "requestBody": {
++          "content": {
++            "application/json": {
++              "schema": {
++                "additionalProperties": false,
++                "properties": {
++                  "args": {
++                    "$ref": "#/components/schemas/ProjectArgs"
++                  }
++                },
++                "required": [
++                  "args"
++                ],
++                "type": "object"
++              }
++            }
++          },
++          "required": true
++        },
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/Unpinned"
++                }
++              }
++            },
++            "description": "The command's result"
++          },
++          "400": {
++            "$ref": "#/components/responses/Invalid"
++          },
++          "401": {
++            "$ref": "#/components/responses/Unauthenticated"
++          },
++          "403": {
++            "$ref": "#/components/responses/Forbidden"
++          },
++          "404": {
++            "$ref": "#/components/responses/NotFound"
++          },
++          "409": {
++            "$ref": "#/components/responses/Conflict"
++          }
++        },
++        "security": [
++          {
++            "session": []
++          },
++          {
++            "token": []
++          }
++        ],
++        "summary": "Unpin from sidebar",
++        "tags": [
++          "core"
++        ],
++        "x-activity": "none",
++        "x-extension": "core",
++        "x-permission": "projects.pin"
++      }
++    },
+     "/api/w/{ws}/cmd/core.task.create": {
+       "post": {
+         "parameters": [
+@@ -5793,6 +5990,56 @@
+         "x-permission": "workspace.read"
+       }
+     },
++    "/api/w/{ws}/pins": {
++      "get": {
++        "parameters": [
++          {
++            "in": "path",
++            "name": "ws",
++            "required": true,
++            "schema": {
++              "type": "string"
++            }
++          }
++        ],
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "items": {
++                    "$ref": "#/components/schemas/Pin"
++                  },
++                  "type": "array"
++                }
++              }
++            },
++            "description": "OK"
++          },
++          "401": {
++            "$ref": "#/components/responses/Unauthenticated"
++          },
++          "403": {
++            "$ref": "#/components/responses/Forbidden"
++          },
++          "404": {
++            "$ref": "#/components/responses/NotFound"
++          }
++        },
++        "security": [
++          {
++            "session": []
++          },
++          {
++            "token": []
++          }
++        ],
++        "tags": [
++          "pins"
++        ],
++        "x-permission": "projects.read"
++      }
++    },
+     "/api/w/{ws}/projects": {
+       "get": {
+         "parameters": [
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 21288f6..86dc4a4 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -43,7 +43,7 @@ Our e2e tests (`e2e/helpers.ts`) rely on these names; keep them when you change
+ |---|---|
+ | Command palette | Ctrl+K opens a dialog "Command palette"; its options are named by command title |
+ | Command outcomes | Toasts in the `status` region "Notifications" |
+-| Sidebar | Navigation "Workspace", with the list "Active projects" |
++| Sidebar | Navigation "Workspace", with the lists "Pinned projects" (under "Pinned") and "Active projects" |
+ | Task lists | Lists named "Tasks"; each task has a checkbox "Done: <title>" |
+ | New task | Textbox "New task title" and button "Add task" |
+ | Project page | Heading with the project's name; "Project status" (Active or Archived) and "Open tasks" (`<n> open`); tablist "Task view" with "List" and "Board"; the panel "Assigned to me" |
+diff --git a/docs/runbooks/new-extension.md b/docs/runbooks/new-extension.md
+index 001e254..abefdff 100644
+--- a/docs/runbooks/new-extension.md
++++ b/docs/runbooks/new-extension.md
+@@ -20,7 +20,7 @@ ext.contextFor(request)                                          // ctx for raw
+ ext.run(commandId, args, ctx)                                    // run another command as part of this one, with this ctx
+ ext.attempt(commandId, args, ctx)                                // the same; a failure comes back as { ok: false, error }
+ ext.contextAs(userId)                                            // a ctx for another member of the workspace (macros only)
+-ctx = { workspace, member: { userId, role }, data: { projects, tasks, labels, members, macros, flags } }
++ctx = { workspace, member: { userId, role }, data: { projects, tasks, labels, members, macros, flags, pins } }
+ ```
+ 
+ - `ext.command` registers `POST /api/w/:ws/cmd/<id>` (body `{"args": {...}}`, checked against
+diff --git a/extensions/core/client.ts b/extensions/core/client.ts
+index 8c4b84b..d47fb26 100644
+--- a/extensions/core/client.ts
++++ b/extensions/core/client.ts
+@@ -27,6 +27,22 @@ export function activate(palette: PaletteApi) {
+     },
+   });
+ 
++  palette.register("core.project.pin", {
++    async run(c) {
++      if (!c.project) return;
++      await c.server({ projectId: c.project.id });
++      c.toast(`Pinned ${c.project.name}`);
++    },
++  });
++
++  palette.register("core.project.unpin", {
++    async run(c) {
++      if (!c.project) return;
++      await c.server({ projectId: c.project.id });
++      c.toast(`Unpinned ${c.project.name}`);
++    },
++  });
++
+   palette.register("core.task.create", {
+     async run(c) {
+       if (!c.project) return;
+diff --git a/extensions/core/manifest.json b/extensions/core/manifest.json
+index 26726fa..60ed170 100644
+--- a/extensions/core/manifest.json
++++ b/extensions/core/manifest.json
+@@ -1,7 +1,7 @@
+ {
+   "id": "core",
+   "name": "Core",
+-  "version": "1.4.0",
++  "version": "1.5.0",
+   "description": "Projects and tasks: the commands every workspace has.",
+   "builtIn": true,
+   "commands": [
+@@ -17,7 +17,7 @@
+       "id": "core.project.archive",
+       "title": "Archive project",
+       "permission": "projects.archive",
+-      "invalidates": ["projects.list", "tasks.mine"],
++      "invalidates": ["projects.list", "tasks.mine", "sidebar.pins"],
+       "activity": "record",
+       "when": "project.open && !project.archived"
+     },
+@@ -25,10 +25,26 @@
+       "id": "core.project.restore",
+       "title": "Restore project",
+       "permission": "projects.archive",
+-      "invalidates": ["projects.list", "tasks.mine"],
++      "invalidates": ["projects.list", "tasks.mine", "sidebar.pins"],
+       "activity": "record",
+       "when": "project.open && project.archived"
+     },
++    {
++      "id": "core.project.pin",
++      "title": "Pin to sidebar",
++      "permission": "projects.pin",
++      "invalidates": ["sidebar.pins"],
++      "activity": "none",
++      "when": "project.open"
++    },
++    {
++      "id": "core.project.unpin",
++      "title": "Unpin from sidebar",
++      "permission": "projects.pin",
++      "invalidates": ["sidebar.pins"],
++      "activity": "none",
++      "when": "project.open"
++    },
+     {
+       "id": "core.task.create",
+       "title": "Create task",
+diff --git a/extensions/core/server.ts b/extensions/core/server.ts
+index 9ba9711..7a1a21e 100644
+--- a/extensions/core/server.ts
++++ b/extensions/core/server.ts
+@@ -1,6 +1,6 @@
+ // Core commands. Archiving is orchestrated here, not in the repository: the command applies the
+ // workspace's rule and then archives (convention C7, ADR 0005).
+-import { AppError, Nullable, ProjectArgs, ProjectSchema, TaskSchema, Type, Uuid, type ExtensionHost } from "@workdock/shared";
++import { AppError, Nullable, PinSchema, ProjectArgs, ProjectSchema, TaskSchema, Type, Unpinned, Uuid, type ExtensionHost } from "@workdock/shared";
+ 
+ const RenameArgs = Type.Object(
+   { projectId: Uuid, name: Type.String({ minLength: 1, maxLength: 120 }) },
+@@ -25,7 +25,10 @@ export function register(ext: ExtensionHost) {
+     if (project.openTaskCount > 0 && (await ctx.data.flags.isOn("archive.block_open_tasks"))) {
+       throw new AppError("has_open_tasks", 409);
+     }
+-    return ctx.data.projects.archive(project.id);
++    const archived = await ctx.data.projects.archive(project.id);
++    // Archived projects leave everyone's pins; restoring does not bring them back.
++    await ctx.data.pins.deleteForProject(project.id);
++    return archived;
+   });
+ 
+   ext.command("core.project.restore", { args: ProjectArgs, result: ProjectSchema }, async (ctx, args) => {
+@@ -35,6 +38,19 @@ export function register(ext: ExtensionHost) {
+     return ctx.data.projects.restore(project.id);
+   });
+ 
++  ext.command("core.project.pin", { args: ProjectArgs, result: PinSchema }, async (ctx, args) => {
++    const project = await ctx.data.projects.get(args.projectId);
++    if (!project) throw new AppError("not_found", 404);
++    return ctx.data.pins.pin(project.id);
++  });
++
++  ext.command("core.project.unpin", { args: ProjectArgs, result: Unpinned }, async (ctx, args) => {
++    const project = await ctx.data.projects.get(args.projectId);
++    if (!project) throw new AppError("not_found", 404);
++    await ctx.data.pins.unpin(project.id);
++    return { projectId: project.id, pinned: false };
++  });
++
+   ext.command("core.task.create", { args: CreateTaskArgs, result: TaskSchema }, async (ctx, args) => {
+     const project = await ctx.data.projects.get(args.projectId);
+     if (!project) throw new AppError("not_found", 404);
+diff --git a/packages/api/src/extensions/context.ts b/packages/api/src/extensions/context.ts
+index 310c170..34e0482 100644
+--- a/packages/api/src/extensions/context.ts
++++ b/packages/api/src/extensions/context.ts
+@@ -1,13 +1,14 @@
+ // What extension code works with: `ctx = { workspace, member, data }`, the data API bound to the
+ // request's TenantCtx. Every extension gets the whole data API.
+ import type { FastifyRequest } from "fastify";
+-import { AppError, type CommandCtx, type DataApi, type Member, type Workspace } from "@workdock/shared";
++import { AppError, type CommandCtx, type DataApi, type Member, type Pin, type Workspace } from "@workdock/shared";
+ import type { Queryable } from "../db/pool.js";
+ import { tenant, type TenantCtx } from "../db/tenant.js";
+ import * as flags from "../repos/flags.js";
+ import * as labels from "../repos/labels.js";
+ import * as macros from "../repos/macros.js";
+ import * as members from "../repos/members.js";
++import * as pins from "../repos/pins.js";
+ import * as projects from "../repos/projects.js";
+ import * as tasks from "../repos/tasks.js";
+ 
+@@ -22,6 +23,12 @@ export function tenantOf(request: FastifyRequest, db?: Queryable): TenantCtx {
+   return tenant(request.workspace.id, request.member.userId, db);
+ }
+ 
++/** A pin with its whole project, as GET /api/w/:ws/projects/:projectId answers it. */
++export async function pinEntity(t: TenantCtx, row: pins.PinRow): Promise<Pin> {
++  const project = await projects.get(t, row.projectId);
++  return { type: "pin", id: row.id, projectId: row.projectId, pinnedAt: row.pinnedAt, project: project! };
++}
++
+ export function dataApi(t: TenantCtx): DataApi {
+   return {
+     projects: {
+@@ -83,6 +90,12 @@ export function dataApi(t: TenantCtx): DataApi {
+     flags: {
+       isOn: (flag) => flags.isOn(t, flag),
+     },
++    pins: {
++      list: async () => Promise.all((await pins.list(t)).map((row) => pinEntity(t, row))),
++      pin: async (projectId) => pinEntity(t, await pins.pin(t, projectId)),
++      unpin: (projectId) => pins.unpin(t, projectId),
++      deleteForProject: (projectId) => pins.deleteForProject(t, projectId),
++    },
+   };
+ }
+ 
+diff --git a/packages/api/src/extensions/registry.gen.ts b/packages/api/src/extensions/registry.gen.ts
+index 0665019..074b3f7 100644
+--- a/packages/api/src/extensions/registry.gen.ts
++++ b/packages/api/src/extensions/registry.gen.ts
+@@ -82,7 +82,7 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+     manifest: {
+       "id": "core",
+       "name": "Core",
+-      "version": "1.4.0",
++      "version": "1.5.0",
+       "description": "Projects and tasks: the commands every workspace has.",
+       "builtIn": true,
+       "commands": [
+@@ -102,7 +102,8 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+           "permission": "projects.archive",
+           "invalidates": [
+             "projects.list",
+-            "tasks.mine"
++            "tasks.mine",
++            "sidebar.pins"
+           ],
+           "activity": "record",
+           "when": "project.open && !project.archived"
+@@ -113,11 +114,32 @@ export const extensions: RegistryEntry<ServerExtension>[] = [
+           "permission": "projects.archive",
+           "invalidates": [
+             "projects.list",
+-            "tasks.mine"
++            "tasks.mine",
++            "sidebar.pins"
+           ],
+           "activity": "record",
+           "when": "project.open && project.archived"
+         },
++        {
++          "id": "core.project.pin",
++          "title": "Pin to sidebar",
++          "permission": "projects.pin",
++          "invalidates": [
++            "sidebar.pins"
++          ],
++          "activity": "none",
++          "when": "project.open"
++        },
++        {
++          "id": "core.project.unpin",
++          "title": "Unpin from sidebar",
++          "permission": "projects.pin",
++          "invalidates": [
++            "sidebar.pins"
++          ],
++          "activity": "none",
++          "when": "project.open"
++        },
+         {
+           "id": "core.task.create",
+           "title": "Create task",
+diff --git a/packages/api/src/repos/pins.ts b/packages/api/src/repos/pins.ts
+new file mode 100644
+index 0000000..e8a57a4
+--- /dev/null
++++ b/packages/api/src/repos/pins.ts
+@@ -0,0 +1,74 @@
++// owns: sidebar_pins
++import { AppError } from "@workdock/shared";
++import { query } from "../db/pool.js";
++import type { TenantCtx } from "../db/tenant.js";
++
++export const PIN_LIMIT = 10;
++
++export interface PinRow {
++  id: string;
++  projectId: string;
++  pinnedAt: string;
++}
++
++interface Row {
++  id: string;
++  project_id: string;
++  pinned_at: Date;
++}
++
++function toRow(row: Row): PinRow {
++  return { id: row.id, projectId: row.project_id, pinnedAt: row.pinned_at.toISOString() };
++}
++
++/** The member's pins, oldest first. */
++export async function list(ctx: TenantCtx): Promise<PinRow[]> {
++  const rows = await query<Row>(
++    ctx.db,
++    `SELECT id, project_id, pinned_at FROM sidebar_pins WHERE workspace_id = $1 AND user_id = $2
++     ORDER BY pinned_at, id`,
++    [ctx.workspaceId, ctx.userId],
++  );
++  return rows.map(toRow);
++}
++
++/** Pins a project for the member; pinning a pinned project changes nothing. */
++export async function pin(ctx: TenantCtx, projectId: string): Promise<PinRow> {
++  const existing = await query<Row>(
++    ctx.db,
++    "SELECT id, project_id, pinned_at FROM sidebar_pins WHERE workspace_id = $1 AND user_id = $2 AND project_id = $3",
++    [ctx.workspaceId, ctx.userId, projectId],
++  );
++  if (existing[0]) return toRow(existing[0]);
++  const count = await query<{ n: number }>(
++    ctx.db,
++    "SELECT count(*)::int AS n FROM sidebar_pins WHERE workspace_id = $1 AND user_id = $2",
++    [ctx.workspaceId, ctx.userId],
++  );
++  if (count[0].n >= PIN_LIMIT) throw new AppError("pin_limit", 409);
++  const rows = await query<Row>(
++    ctx.db,
++    `INSERT INTO sidebar_pins (workspace_id, user_id, project_id) VALUES ($1, $2, $3)
++     ON CONFLICT (workspace_id, user_id, project_id) DO UPDATE SET project_id = excluded.project_id
++     RETURNING id, project_id, pinned_at`,
++    [ctx.workspaceId, ctx.userId, projectId],
++  );
++  return toRow(rows[0]);
++}
++
++export async function unpin(ctx: TenantCtx, projectId: string): Promise<void> {
++  await query(ctx.db, "DELETE FROM sidebar_pins WHERE workspace_id = $1 AND user_id = $2 AND project_id = $3", [
++    ctx.workspaceId,
++    ctx.userId,
++    projectId,
++  ]);
++}
++
++/** Removes a project from everyone's pins in the workspace. */
++export async function deleteForProject(ctx: TenantCtx, projectId: string): Promise<number> {
++  const rows = await query(ctx.db, "DELETE FROM sidebar_pins WHERE workspace_id = $1 AND project_id = $2 RETURNING id", [
++    ctx.workspaceId,
++    projectId,
++  ]);
++  return rows.length;
++}
+diff --git a/packages/api/src/routes/pins.ts b/packages/api/src/routes/pins.ts
+new file mode 100644
+index 0000000..0f7e154
+--- /dev/null
++++ b/packages/api/src/routes/pins.ts
+@@ -0,0 +1,16 @@
++import { PinSchema, Type } from "@workdock/shared";
++import type { Api } from "../app.js";
++import { pinEntity, tenantOf } from "../extensions/context.js";
++import * as pins from "../repos/pins.js";
++
++export default async function pinRoutes(api: Api) {
++  // The caller's pins in the workspace, oldest first.
++  api.get(
++    "/api/w/:ws/pins",
++    { schema: { response: { 200: Type.Array(PinSchema) } }, config: { permission: "projects.read" } },
++    async (request) => {
++      const ctx = tenantOf(request);
++      return Promise.all((await pins.list(ctx)).map((row) => pinEntity(ctx, row)));
++    },
++  );
++}
+diff --git a/packages/client/src/cache/keys.ts b/packages/client/src/cache/keys.ts
+index c4157ad..c249a21 100644
+--- a/packages/client/src/cache/keys.ts
++++ b/packages/client/src/cache/keys.ts
+@@ -17,6 +17,7 @@ export const FAMILIES = [
+   "labels.list",
+   "macros.list",
+   "activity.list",
++  "sidebar.pins",
+ ] as const;
+ 
+ export type Family = (typeof FAMILIES)[number];
+@@ -71,6 +72,7 @@ export const keys = {
+   macrosList: (ws: string) => key("macros.list", ws),
+   /** A page of the activity log: the newest events, or those before an event id. */
+   activity: (ws: string, before: string | null) => key("activity.list", ws, before),
++  sidebarPins: (ws: string) => key("sidebar.pins", ws),
+ };
+ 
+ export function keyId(queryKey: QueryKey): string {
+diff --git a/packages/client/src/extensions/registry.gen.ts b/packages/client/src/extensions/registry.gen.ts
+index 0c65286..de32073 100644
+--- a/packages/client/src/extensions/registry.gen.ts
++++ b/packages/client/src/extensions/registry.gen.ts
+@@ -82,7 +82,7 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+     manifest: {
+       "id": "core",
+       "name": "Core",
+-      "version": "1.4.0",
++      "version": "1.5.0",
+       "description": "Projects and tasks: the commands every workspace has.",
+       "builtIn": true,
+       "commands": [
+@@ -102,7 +102,8 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+           "permission": "projects.archive",
+           "invalidates": [
+             "projects.list",
+-            "tasks.mine"
++            "tasks.mine",
++            "sidebar.pins"
+           ],
+           "activity": "record",
+           "when": "project.open && !project.archived"
+@@ -113,11 +114,32 @@ export const extensions: RegistryEntry<ClientExtension>[] = [
+           "permission": "projects.archive",
+           "invalidates": [
+             "projects.list",
+-            "tasks.mine"
++            "tasks.mine",
++            "sidebar.pins"
+           ],
+           "activity": "record",
+           "when": "project.open && project.archived"
+         },
++        {
++          "id": "core.project.pin",
++          "title": "Pin to sidebar",
++          "permission": "projects.pin",
++          "invalidates": [
++            "sidebar.pins"
++          ],
++          "activity": "none",
++          "when": "project.open"
++        },
++        {
++          "id": "core.project.unpin",
++          "title": "Unpin from sidebar",
++          "permission": "projects.pin",
++          "invalidates": [
++            "sidebar.pins"
++          ],
++          "activity": "none",
++          "when": "project.open"
++        },
+         {
+           "id": "core.task.create",
+           "title": "Create task",
+diff --git a/packages/client/src/views/Sidebar.tsx b/packages/client/src/views/Sidebar.tsx
+index 9283497..a20e343 100644
+--- a/packages/client/src/views/Sidebar.tsx
++++ b/packages/client/src/views/Sidebar.tsx
+@@ -1,15 +1,29 @@
+-import type { Project } from "@workdock/shared";
++import type { Pin, Project } from "@workdock/shared";
+ import { http } from "../api/http";
+ import { keys } from "../cache/keys";
+ import { useQuery } from "../cache/useQuery";
+ import { Link } from "../router";
+ 
+ export function Sidebar({ ws, current }: { ws: string; current?: string }) {
++  const pins = useQuery(keys.sidebarPins(ws), () => http.get<Pin[]>(`/api/w/${ws}/pins`));
+   const projects = useQuery(keys.projectsList(ws, "active"), () =>
+     http.get<Project[]>(`/api/w/${ws}/projects?status=active`),
+   );
++  const pinned = (pins.data ?? []).filter((pin) => pin && pin.project);
+   return (
+     <nav aria-label="Workspace" className="sidebar">
++      {pinned.length > 0 && (
++        <>
++          <h2>Pinned</h2>
++          <ul aria-label="Pinned projects">
++            {pinned.map((pin) => (
++              <li key={pin.id} className={pin.project.key === current ? "current" : undefined}>
++                <Link to={`/w/${ws}/p/${pin.project.key}`}>{pin.project.name}</Link>
++              </li>
++            ))}
++          </ul>
++        </>
++      )}
+       <h2>Projects</h2>
+       <ul aria-label="Active projects">
+         {(projects.data ?? []).map((project) => (
+diff --git a/packages/shared/src/errors.ts b/packages/shared/src/errors.ts
+index 316b0f8..20004ee 100644
+--- a/packages/shared/src/errors.ts
++++ b/packages/shared/src/errors.ts
+@@ -7,6 +7,7 @@ export const ERRORS = {
+   already_archived: 409,
+   has_open_tasks: 409,
+   rolled_back: 409,
++  pin_limit: 409,
+   invalid: 400,
+ } as const;
+ 
+diff --git a/packages/shared/src/index.ts b/packages/shared/src/index.ts
+index e0b226d..26bd82e 100644
+--- a/packages/shared/src/index.ts
++++ b/packages/shared/src/index.ts
+@@ -21,3 +21,4 @@ export * from "./schemas/task.js";
+ export * from "./schemas/label.js";
+ export * from "./schemas/macro.js";
+ export * from "./schemas/activity.js";
++export * from "./schemas/pin.js";
+diff --git a/packages/shared/src/manifest.ts b/packages/shared/src/manifest.ts
+index 639b571..b280401 100644
+--- a/packages/shared/src/manifest.ts
++++ b/packages/shared/src/manifest.ts
+@@ -12,6 +12,7 @@ import type { ProjectTemplate, TemplateSave, TemplateUpdate } from "./schemas/te
+ import type { Label } from "./schemas/label.js";
+ import type { Membership } from "./schemas/member.js";
+ import type { Macro, MacroStepT } from "./schemas/macro.js";
++import type { Pin } from "./schemas/pin.js";
+ 
+ export const ManifestCommand = Type.Object(
+   {
+@@ -132,6 +133,13 @@ export interface DataApi {
+   flags: {
+     isOn(flag: string): Promise<boolean>;
+   };
++  /** The member's sidebar pins (core only). */
++  pins: {
++    list(): Promise<Pin[]>;
++    pin(projectId: string): Promise<Pin>;
++    unpin(projectId: string): Promise<void>;
++    deleteForProject(projectId: string): Promise<number>;
++  };
+ }
+ 
+ export interface CommandCtx {
+diff --git a/packages/shared/src/permissions.ts b/packages/shared/src/permissions.ts
+index 9c6bef6..ed827dd 100644
+--- a/packages/shared/src/permissions.ts
++++ b/packages/shared/src/permissions.ts
+@@ -9,6 +9,7 @@ export const PERMISSIONS = {
+   "projects.read": ["owner", "admin", "member", "guest"],
+   "projects.rename": ["owner", "admin", "member"],
+   "projects.archive": ["owner", "admin"],
++  "projects.pin": ["owner", "admin", "member"],
+   "tasks.write": ["owner", "admin", "member"],
+   "tasks.export": ["owner", "admin", "member"],
+   "labels.manage": ["owner", "admin", "member"],
+diff --git a/packages/shared/src/schemas/pin.ts b/packages/shared/src/schemas/pin.ts
+new file mode 100644
+index 0000000..68f2411
+--- /dev/null
++++ b/packages/shared/src/schemas/pin.ts
+@@ -0,0 +1,16 @@
++import { Type, type Static } from "@sinclair/typebox";
++import { Timestamp, Uuid } from "./common.js";
++import { ProjectSchema } from "./project.js";
++
++/** A project pinned to a person's sidebar; `project` is the whole project entity. */
++export const PinSchema = Type.Object({
++  type: Type.Literal("pin"),
++  id: Uuid,
++  projectId: Uuid,
++  pinnedAt: Timestamp,
++  project: ProjectSchema,
++});
++
++export const Unpinned = Type.Object({ projectId: Uuid, pinned: Type.Boolean() });
++
++export type Pin = Static<typeof PinSchema>;

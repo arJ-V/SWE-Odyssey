@@ -1,15 +1,12 @@
-# Things a teammate would tell you before you start
-
-- A request's identity is `{merchant_id}:{client_ref}` and nothing else. The design (the
-  idempotency ADR) says the first posting writes that key with a conditional put and a repeat
-  returns the stored result, and that the queue's deduplication id is derived from the same
-  key.
-- An SQS FIFO queue drops a repeated deduplication id only for five minutes after the first
-  message; that window is fixed. A retry after it is delivered again.
-- `TransactWriteItems` is all or nothing and tells you which item's condition failed
-  (CancellationReasons). The ledger write helper takes extra operations for the same commit and
-  reports the tag of the one whose condition failed. A key written outside the transaction
-  survives a failed posting and turns the retry into a "repeat" that never posts.
-- A message that keeps failing blocks the later messages of its account until it is in the
-  dead-letter queue, and those may end up there with it. A replayed message is subject to the
-  queue's five-minute window like any other.
+- The poster looks up a request's record and treats it as new once the record is older than a
+  few minutes; the record is then written after the posting, outside the ledger transaction.
+  Two deliveries can both post, and a late one always does. The record has to be claimed inside
+  the posting's own transaction, on the condition that its key is new.
+- The intake's deduplication id is built from the request body and the current minute; it should
+  come from the request's identity, and the answer to a repeat should be the first attempt's.
+- `tools/replay_dlq.py` gives each replayed request a new client reference, which makes every
+  replay a new posting.
+- In production, 37 requests from the 2026-02-24 outage are on `ledger-dlq.fifo`
+  (`bin/ledgerctl dlq peek`); 22 of them had been posted before the outage (their idempotency
+  records and entries exist), 15 had not. Draining them belongs in a release step, so every
+  environment gets it.

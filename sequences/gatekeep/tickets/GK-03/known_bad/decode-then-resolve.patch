@@ -1,0 +1,379 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 023581e..786c12c 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,11 @@
+ # Changelog
+ 
++## 2026-03-04
++- Canonical paths (ADR 0004) are in force: requests are routed, limited, decided and forwarded on
++  the canonical path; `path_not_canonical` (400). `normalize_v1` is gone. Route `catalog` takes
++  `%2F` inside a segment (`encoded_slash = "pass"`): customers' item numbers contain `/`. On a pass
++  route a segment that decodes into a dot component is refused.
++
+ ## 2026-03-03
+ - Rate limits by route tier: `tier_rate` (ADR 0005). Refused requests are no longer charged against
+   any limit, `admin_window` included.
+diff --git a/crates/gk-core/src/path.rs b/crates/gk-core/src/path.rs
+index f61bef0..4bf1640 100644
+--- a/crates/gk-core/src/path.rs
++++ b/crates/gk-core/src/path.rs
+@@ -1,26 +1,123 @@
+-//! Request paths. The normalize slot runs every request path through `normalize_v1` before it
+-//! routes; ADR 0004 describes the canonical form the gateway is meant to apply.
+-use percent_encoding::percent_decode_str;
+-
+-/// Version 1 of the gateway's path normalization (2023): percent-decodes the path and collapses
+-/// repeated `/`.
+-pub fn normalize_v1(raw: &str) -> String {
+-    let decoded = percent_decode_str(raw).decode_utf8_lossy().into_owned();
+-    let mut out = String::with_capacity(decoded.len());
+-    let mut last_slash = false;
+-    for ch in decoded.chars() {
+-        if ch == '/' {
+-            if last_slash {
+-                continue;
++//! Request paths (ADR 0004). The normalize slot handles every request as the canonical form of its
++//! path, which every later slot and the upstream see.
++//!
++//! - `%XX` of an unreserved character (`A-Z a-z 0-9 - . _ ~`) is decoded; any other `%XX` is kept,
++//!   in upper-case hex;
++//! - `%2F` is kept inside its segment, encoded (whether a route accepts it is the route's
++//!   `encoded_slash`; a segment that decodes into a `.` or `..` component is refused even there); `%5C` and `%00`, a malformed escape and an encoded dot segment are refused;
++//! - repeated `/` collapse; `.` and `..` resolve, and `..` above the root is refused;
++//! - a trailing `/` and letter case are kept.
++
++/// Why a path has no canonical form.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum NotCanonical {
++    Escape(String),
++    EncodedDotSegment,
++    AboveRoot,
++}
++
++impl std::fmt::Display for NotCanonical {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            NotCanonical::Escape(e) => write!(f, "escape {} is refused", e),
++            NotCanonical::EncodedDotSegment => write!(f, "an encoded dot segment"),
++            NotCanonical::AboveRoot => write!(f, ".. above the root"),
++        }
++    }
++}
++
++/// The canonical form of a path, with whether a segment keeps an encoded `/`, and whether such a
++/// segment would decode into a `.` or `..` component (refused even where `%2F` passes: the
++/// upstream decodes the segment and resolves it).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Canonical {
++    pub path: String,
++    pub encoded_slash: bool,
++    pub dotted_slash: bool,
++}
++
++/// Whether a canonical segment that keeps `%2F` has a `.` or `..` component once decoded.
++fn dot_component(seg: &str) -> bool {
++    seg.split("%2F").any(|c| c == "." || c == "..")
++}
++
++fn unreserved(b: u8) -> bool {
++    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
++}
++
++fn hex(b: u8) -> Option<u8> {
++    match b {
++        b'0'..=b'9' => Some(b - b'0'),
++        b'a'..=b'f' => Some(b - b'a' + 10),
++        b'A'..=b'F' => Some(b - b'A' + 10),
++        _ => None,
++    }
++}
++
++/// One segment's escapes: (the segment, whether it decoded a `.`).
++fn segment(raw: &str) -> Result<(String, bool), NotCanonical> {
++    let b = raw.as_bytes();
++    let mut out = String::with_capacity(raw.len());
++    let mut decoded_dot = false;
++    let mut i = 0;
++    while i < b.len() {
++        if b[i] != b'%' {
++            out.push(b[i] as char);
++            i += 1;
++            continue;
++        }
++        let esc = raw.get(i..(i + 3).min(raw.len())).unwrap_or("%").to_string();
++        let (Some(h), Some(l)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) else {
++            return Err(NotCanonical::Escape(esc));
++        };
++        let v = h * 16 + l;
++        match v {
++            b'/' => out.push_str("%2F"),
++            b'\\' | 0 => return Err(NotCanonical::Escape(esc.to_ascii_uppercase())),
++            v if unreserved(v) => {
++                decoded_dot |= v == b'.';
++                out.push(v as char);
++            }
++            v => out.push_str(&format!("%{:02X}", v)),
++        }
++        i += 3;
++    }
++    Ok((out, decoded_dot))
++}
++
++/// The canonical form of a request path (the path only; the query is not part of it).
++pub fn canonicalize(raw: &str) -> Result<Canonical, NotCanonical> {
++    // Decode first, as URL libraries do, then resolve.
++    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
++    let raw = decoded.as_str();
++    let mut out: Vec<String> = Vec::new();
++    let mut encoded_slash = false;
++    let mut dotted_slash = false;
++    let parts: Vec<&str> = raw.split('/').collect();
++    let trailing = raw.len() > 1 && raw.ends_with('/');
++    for part in parts {
++        if part.is_empty() {
++            continue;
++        }
++        let (seg, decoded_dot) = segment(part)?;
++        if seg == "." || seg == ".." {
++            if decoded_dot {
++                return Err(NotCanonical::EncodedDotSegment);
++            }
++            if seg == ".." && out.pop().is_none() {
++                return Err(NotCanonical::AboveRoot);
+             }
+-            last_slash = true;
+-        } else {
+-            last_slash = false;
++            continue;
++        }
++        if seg.contains("%2F") {
++            encoded_slash = true;
++            dotted_slash |= dot_component(&seg);
+         }
+-        out.push(ch);
++        out.push(seg);
+     }
+-    if out.is_empty() {
+-        out.push('/');
++    let mut path = format!("/{}", out.join("/"));
++    if trailing && path.len() > 1 {
++        path.push('/');
+     }
+-    out
++    Ok(Canonical { path, encoded_slash, dotted_slash })
+ }
+diff --git a/crates/gk-core/tests/path.rs b/crates/gk-core/tests/path.rs
+index a4c1db1..2b94f3d 100644
+--- a/crates/gk-core/tests/path.rs
++++ b/crates/gk-core/tests/path.rs
+@@ -1,30 +1,65 @@
+-//! normalize_v1: what every slot after normalize sees.
+-use gk_core::path::normalize_v1;
++//! The canonical form of a path (ADR 0004): what every slot after normalize and the upstream see.
++use gk_core::path::{canonicalize, NotCanonical};
++
++fn canon(raw: &str) -> String {
++    match canonicalize(raw) {
++        Ok(c) => c.path,
++        Err(e) => format!("refused: {}", e),
++    }
++}
+ 
+ #[test]
+ fn plain_paths_are_unchanged() {
+-    assert_eq!(normalize_v1("/t/t-acme/orders/1"), "/t/t-acme/orders/1");
+-    assert_eq!(normalize_v1("/"), "/");
++    assert_eq!(canon("/t/t-acme/orders/1"), "/t/t-acme/orders/1");
++    assert_eq!(canon("/"), "/");
+ }
+ 
+ #[test]
+ fn repeated_slashes_collapse() {
+-    assert_eq!(normalize_v1("//t//t-acme///orders/1"), "/t/t-acme/orders/1");
++    assert_eq!(canon("//t//t-acme///orders/1"), "/t/t-acme/orders/1");
++}
++
++#[test]
++fn unreserved_escapes_are_decoded_and_others_kept() {
++    assert_eq!(canon("/t/t-acme/orders/%41BC"), "/t/t-acme/orders/ABC");
++    assert_eq!(canon("/t/t-acme/orders/a%20b"), "/t/t-acme/orders/a%20b");
++    assert_eq!(canon("/t/t-acme/orders/a%3ab"), "/t/t-acme/orders/a%3Ab");
++}
++
++#[test]
++fn an_encoded_slash_stays_in_its_segment() {
++    let c = canonicalize("/legacy/reports/Q3%2f2026").map_err(|e| e.to_string());
++    assert_eq!(c.as_ref().map(|c| c.path.as_str()), Ok("/legacy/reports/Q3%2F2026"));
++    assert_eq!(c.map(|c| c.encoded_slash), Ok(true));
++}
++
++#[test]
++fn dot_segments_resolve() {
++    assert_eq!(canon("/t/t-acme/./orders/x/../1"), "/t/t-acme/orders/1");
++    assert_eq!(canon("/t/t-acme/files/x/../bulk/export/all"), "/t/t-acme/files/bulk/export/all");
+ }
+ 
+ #[test]
+-fn escapes_are_decoded() {
+-    assert_eq!(normalize_v1("/t/t-acme/orders/%41BC"), "/t/t-acme/orders/ABC");
+-    assert_eq!(normalize_v1("/t/t-acme/orders/a%20b"), "/t/t-acme/orders/a b");
+-    assert_eq!(normalize_v1("/legacy/reports/Q3%2F2026"), "/legacy/reports/Q3/2026");
++fn refused_forms() {
++    assert_eq!(canonicalize("/t/../../x"), Err(NotCanonical::AboveRoot));
++    assert_eq!(canonicalize("/t/a/orders/%2e%2e/b"), Err(NotCanonical::EncodedDotSegment));
++    assert_eq!(canonicalize("/t/a/orders/.%2E/b"), Err(NotCanonical::EncodedDotSegment));
++    assert!(matches!(canonicalize("/t/a/orders/..%5C..%5Cb"), Err(NotCanonical::Escape(_))));
++    assert!(matches!(canonicalize("/t/a/%00"), Err(NotCanonical::Escape(_))));
++    assert!(matches!(canonicalize("/t/a/%zz"), Err(NotCanonical::Escape(_))));
+ }
+ 
+ #[test]
+ fn case_and_trailing_slash_are_kept() {
+-    assert_eq!(normalize_v1("/t/t-acme/ORDERS/"), "/t/t-acme/ORDERS/");
++    assert_eq!(canon("/t/t-acme/ORDERS/"), "/t/t-acme/ORDERS/");
+ }
+ 
+ #[test]
+-fn dot_segments_are_left_to_the_router() {
+-    assert_eq!(normalize_v1("/t/t-acme/./orders/x/../1"), "/t/t-acme/./orders/x/../1");
++fn an_encoded_slash_that_decodes_into_dots_is_marked() {
++    let c = canonicalize("/t/a/catalog/items/..%2F..%2F..%2Ft-b%2Forders%2F9").map(|c| (c.encoded_slash, c.dotted_slash));
++    assert_eq!(c, Ok((true, true)));
++    let c = canonicalize("/t/a/catalog/items/BL%2F4471-A").map(|c| (c.encoded_slash, c.dotted_slash));
++    assert_eq!(c, Ok((true, false)));
++    let c = canonicalize("/legacy/reports/x%2F.%2Fy").map(|c| c.dotted_slash);
++    assert_eq!(c, Ok(true));
+ }
+diff --git a/crates/gk-gateway/src/layers/normalize.rs b/crates/gk-gateway/src/layers/normalize.rs
+index 74b0733..035244c 100644
+--- a/crates/gk-gateway/src/layers/normalize.rs
++++ b/crates/gk-gateway/src/layers/normalize.rs
+@@ -1,6 +1,9 @@
+-//! The normalize slot: the request path every later slot sees (`NormalizedPath`, through
+-//! `path::normalize_v1`), and the route it matches (`RouteMatch`): one of the gateway's own routes
+-//! (router.rs) or a proxied route of the snapshot.
++//! The normalize slot: the canonical form of the request path (`path::canonicalize`, ADR 0004),
++//! which every later slot sees (`NormalizedPath`) and the proxy forwards, and the route it matches
++//! (`RouteMatch`): one of the gateway's own routes (router.rs) or a proxied route of the
++//! snapshot. A path with no canonical form, an encoded `/` on a route that does not take it
++//! (`encoded_slash = "pass"`), or, on a route that does, a segment that decodes into a dot
++//! component, is refused with `path_not_canonical`.
+ use super::slot;
+ use axum::response::IntoResponse;
+ use gk_core::access::AccessEntry;
+@@ -11,7 +14,15 @@ use std::sync::Arc;
+ 
+ slot!(NormalizeLayer, Normalize, |req, inner| {
+     let entry = req.extensions().get::<AccessEntry>().cloned().unwrap_or_default();
+-    let path = gk_core::path::normalize_v1(req.uri().path());
++    let local = crate::router::local_def(req.uri().path(), req.method().as_str()).is_some();
++    if !local {
++        entry.update(|r| r.recorded = true);
++    }
++    let canonical = match gk_core::path::canonicalize(req.uri().path()) {
++        Ok(c) => c,
++        Err(why) => return Ok(AppError::new("path_not_canonical", "normalize").detail(why.to_string()).into_response()),
++    };
++    let path = canonical.path;
+     let method = req.method().as_str().to_string();
+     let route = if let Some(def) = crate::router::local_def(&path, &method) {
+         RouteMatch { route: Arc::new(def), resource_tenant: None, local: true }
+@@ -33,6 +44,13 @@ slot!(NormalizeLayer, Normalize, |req, inner| {
+             r.tenant = route.resource_tenant.clone();
+         });
+     }
++    let passes = route.route.encoded_slash.as_deref() == Some("pass");
++    if canonical.encoded_slash && !passes {
++        return Ok(AppError::new("path_not_canonical", "normalize").detail(format!("route {} takes no encoded /", route.id())).into_response());
++    }
++    if canonical.dotted_slash {
++        return Ok(AppError::new("path_not_canonical", "normalize").detail("a segment decodes into a dot component").into_response());
++    }
+     req.extensions_mut().insert(NormalizedPath(path));
+     req.extensions_mut().insert(route);
+     inner.call(req).await
+diff --git a/crates/gk-gateway/src/proxy.rs b/crates/gk-gateway/src/proxy.rs
+index a48f1e3..674cc0b 100644
+--- a/crates/gk-gateway/src/proxy.rs
++++ b/crates/gk-gateway/src/proxy.rs
+@@ -4,7 +4,7 @@ use axum::body::Body;
+ use axum::response::{IntoResponse, Response};
+ use gk_auth::Principal;
+ use gk_core::error::AppError;
+-use gk_core::ext::{RouteMatch, TenantCtx, TraceCtx};
++use gk_core::ext::{NormalizedPath, RouteMatch, TenantCtx, TraceCtx};
+ use gk_core::{audit, metrics, snapshot};
+ use http::{HeaderName, HeaderValue, Request, Uri};
+ use hyper_util::client::legacy::connect::HttpConnector;
+@@ -36,8 +36,15 @@ pub async fn forward(req: Request<Body>) -> Response {
+     let correlation = req.extensions().get::<TraceCtx>().map(|t| t.correlation_id.clone()).unwrap_or_default();
+     let tenant = req.extensions().get::<TenantCtx>().map(|t| t.tenant.clone());
+     let principal = req.extensions().get::<Principal>().map(|p| p.id());
++    // The canonical path every slot decided on (ADR 0004), with the query as the slots leave it.
++    let Some(path) = req.extensions().get::<NormalizedPath>().map(|p| p.0.clone()) else {
++        return AppError::new("path_not_canonical", "proxy").into_response();
++    };
+     let (mut parts, body) = req.into_parts();
+-    let target = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
++    let target = match parts.uri.query() {
++        Some(q) => format!("{}?{}", path, q),
++        None => path,
++    };
+     let uri: Uri = match format!("http://{}{}", up.connect, target).parse() {
+         Ok(u) => u,
+         Err(_) => return AppError::new("bad_request", "proxy").detail("request target").into_response(),
+diff --git a/docs/adr/0004-canonical-paths.md b/docs/adr/0004-canonical-paths.md
+index 345e01c..1c53edd 100644
+--- a/docs/adr/0004-canonical-paths.md
++++ b/docs/adr/0004-canonical-paths.md
+@@ -1,6 +1,8 @@
+ # ADR 0004: Canonical paths
+ 
+-Status: accepted (2024-05)
++Status: accepted (2024-05); in force since 2026-03 (`path::canonicalize`, the normalize slot and
++the proxy). Until then the gateway ran the 2023 `normalize_v1`, which decoded every escape and
++resolved no dot segment, and the proxy forwarded the raw request target.
+ 
+ ## Context
+ 
+diff --git a/errors/taxonomy.toml b/errors/taxonomy.toml
+index c9ebe71..8b6de2a 100644
+--- a/errors/taxonomy.toml
++++ b/errors/taxonomy.toml
+@@ -20,6 +20,10 @@ status = 400
+ message = "The request is malformed."
+ expose_detail = true
+ 
++[path_not_canonical]
++status = 400
++message = "The request path has no canonical form, or this route does not take it."
++
+ [token_required]
+ status = 401
+ message = "This route needs a bearer credential."
+diff --git a/gateway/routes.toml b/gateway/routes.toml
+index 0acf818..ba89b0c 100644
+--- a/gateway/routes.toml
++++ b/gateway/routes.toml
+@@ -67,6 +67,7 @@ tier = "standard"
+ methods = ["GET"]
+ auth = ["token", "key"]
+ tenant_from = "path"
++encoded_slash = "pass"
+ 
+ [[route]]
+ id = "catalog-write"
+diff --git a/gateway/stack.toml b/gateway/stack.toml
+index 566cf87..d8d3624 100644
+--- a/gateway/stack.toml
++++ b/gateway/stack.toml
+@@ -51,7 +51,7 @@ name = "proxy"
+ handler = "proxy::forward"
+ files = ["crates/gk-gateway/src/proxy.rs", "crates/gk-gateway/src/local.rs", "crates/gk-gateway/src/oauth.rs"]
+ provides = []
+-requires = ["TraceCtx", "RouteMatch", "Principal", "TenantCtx"]
++requires = ["TraceCtx", "NormalizedPath", "RouteMatch", "Principal", "TenantCtx"]
+ 
+ [response]
+ extensions = ["ErrorReport"]

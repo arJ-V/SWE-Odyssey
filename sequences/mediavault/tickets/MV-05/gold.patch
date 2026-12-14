@@ -1,623 +1,929 @@
-diff --git a/README.md b/README.md
-index 7272c03..3e193a7 100644
---- a/README.md
-+++ b/README.md
-@@ -8,7 +8,7 @@ and KMS.
- ## Layout
- 
- ```
--bin/mvctl               the command-line tool: deploy, verify, show-asset, rerender
-+bin/mvctl               the command-line tool: deploy, verify, show-asset, rerender, purge
- deploy/                 deploy.py, the shared helpers (support.py), one module per component
- services/<name>/        one directory per Lambda function
- common/                 code shared by the functions and the tools
-diff --git a/bin/mvctl b/bin/mvctl
-index 9bf9aaa..3954661 100755
---- a/bin/mvctl
-+++ b/bin/mvctl
-@@ -6,6 +6,7 @@
-     mvctl show-asset --asset ID [--metadata]   print an asset's catalog record and its executions
-     mvctl rerender --asset ID [--kind KIND] [--force]
-                                                render an asset's renditions again, or one of them
-+    mvctl purge                                remove for good what was deleted before the restore window
- 
- Python, no install step: run it as bin/mvctl. `deploy`, `show-asset` and `rerender` use the AWS
- environment of the shell (AWS_ENDPOINT_URL, credentials); `verify` reads the repository only.
-@@ -24,6 +25,7 @@ if str(REPO) not in sys.path:
-     sys.path.insert(0, str(REPO))
- 
- OPS_FUNCTION = "mv-ops"
-+LIFECYCLE_FUNCTION = "mv-lifecycle"
- 
- 
- def cmd_deploy(args) -> int:
-@@ -37,10 +39,10 @@ def cmd_verify(args) -> int:
-     return engine.run(REPO, as_json=args.json, only=args.rule)
- 
- 
--def ops(action: str, **payload) -> dict:
--    """Run an operator action in mv-ops and return its answer."""
-+def ops(action: str, function: str = OPS_FUNCTION, **payload) -> dict:
-+    """Run an operator action (in mv-ops unless another function is named) and return its answer."""
-     from common import aws
--    response = aws.client("lambda").invoke(FunctionName=OPS_FUNCTION,
-+    response = aws.client("lambda").invoke(FunctionName=function,
-                                            Payload=json.dumps(dict(payload, action=action)).encode())
-     answer = json.loads(response["Payload"].read() or b"null")
-     if response.get("FunctionError"):
-@@ -75,6 +77,10 @@ def cmd_rerender(args) -> int:
-     return finish(ops("rerender", **payload))
- 
- 
-+def cmd_purge(args) -> int:
-+    return finish(ops("purge", function=LIFECYCLE_FUNCTION))
-+
-+
- def main(argv: list[str] | None = None) -> int:
-     parser = argparse.ArgumentParser(prog=Path(__file__).name, description=__doc__,
-                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-@@ -95,6 +101,8 @@ def main(argv: list[str] | None = None) -> int:
-     p.add_argument("--kind", metavar="KIND", help="render only this rendition kind")
-     p.add_argument("--force", action="store_true", help="also when the asset is already in `rendering`")
-     p.set_defaults(run=cmd_rerender)
-+    p = sub.add_parser("purge", help="remove for good what was deleted before the restore window")
-+    p.set_defaults(run=cmd_purge)
-     args = parser.parse_args(argv)
-     return args.run(args)
- 
 diff --git a/common/assets.py b/common/assets.py
-index 27b6338..efdb6c3 100644
+index 8d5db34..23c5925 100644
 --- a/common/assets.py
 +++ b/common/assets.py
-@@ -24,7 +24,7 @@ TRANSITIONS: dict[str, tuple[str, ...]] = {
-     "ready": ("rendering", "deleted"),
-     "partial": ("rendering", "deleted"),
-     "failed": ("rendering", "deleted"),
--    "deleted": (),
-+    "deleted": ("ready", "partial", "failed"),
- }
- 
- # States in which an asset holds content that other assets may share.
-@@ -74,7 +74,7 @@ def find(asset_id: str) -> dict | None:
+@@ -35,7 +35,13 @@ _BULKY = ("metadata",)
  
  
- def list_for_tenant(tenant_id: str) -> list[dict]:
--    """Every asset of a tenant, without the bulky attributes, oldest first."""
-+    """Every asset of a tenant (deleted ones included), without the bulky attributes, oldest first."""
-     names = {"#t": "tenant_id"}
-     args = dict(TableName=config.ASSETS_TABLE, KeyConditionExpression="#t = :t",
-                 ExpressionAttributeValues={":t": {"S": tenant_id}})
-@@ -175,6 +175,100 @@ def ref_count_change(tenant_id: str, asset_id: str, delta: int) -> dict:
-         "ExpressionAttributeValues": dict(states, **{":delta": {"N": str(delta)}})}}
+ class Conflict(Exception):
+-    """The asset changed since it was read (or already exists)."""
++    """The asset changed since it was read (or already exists).
++
++    When the write was a transaction, `other_writes` is True if the asset's own condition held
++    and one of the writes that travelled with it (transition(also=...)) was refused.
++    """
++
++    other_writes = False
+ 
+ 
+ class IllegalTransition(Exception):
+@@ -141,13 +147,40 @@ def transition(asset: dict, to_state: str, changes: dict | None = None, remove:
+             aws.dynamodb().update_item(**update)
+     except ClientError as exc:
+         if exc.response["Error"]["Code"] in ("ConditionalCheckFailedException", "TransactionCanceledException"):
+-            raise Conflict(f"{asset['asset_id']}: {exc.response['Error'].get('Message', '')[:200]}") from exc
++            conflict = Conflict(f"{asset['asset_id']}: {exc.response['Error'].get('Message', '')[:200]}")
++            reasons = [reason.get("Code") for reason in exc.response.get("CancellationReasons") or []]
++            if reasons:
++                conflict.other_writes = reasons[0] in (None, "None") and any(
++                    code == "ConditionalCheckFailed" for code in reasons[1:])
++            elif also:
++                current = get(asset["tenant_id"], asset["asset_id"])
++                conflict.other_writes = bool(current) and current.get("version") == asset["version"]
++            raise conflict from exc
+         raise
+     updated = {k: v for k, v in asset.items() if k not in remove}
+     updated.update(changes)
+     return updated
  
  
 +def held_bytes(asset: dict) -> int:
-+    """The bytes this asset counts toward its tenant's usage (docs/adr/0010-usage-accounting.md).
-+    For a deleted asset: what it counted before it was deleted."""
-+    if asset.get("linked_to") or asset.get("handed_over_to"):
-+        return 0
-+    state = asset.get("deleted_from") if asset["state"] == "deleted" else asset["state"]
-+    if state in ("uploaded", "probed") or (state == "failed" and asset.get("failure_reason") != "render_failed"):
-+        return 0
-+    return (asset.get("size_bytes") or 0) + (asset.get("rendition_bytes") or 0)
++    """What an asset counts toward its tenant's usage while it holds its content: its original
++    (unless the tenant's contract exempts it, `original_exempt`) and its renditions' `rendition_bytes`."""
++    original = 0 if asset.get("original_exempt") else (asset.get("size_bytes") or 0)
++    return original + (asset.get("rendition_bytes") or 0)
 +
 +
-+def file_fields(asset: dict) -> list[str]:
-+    """The attributes of `asset` that point at its files or describe them."""
-+    names = [name for name in asset if name.endswith("_key")]
-+    return sorted(names + [name for name in ("rendition_sizes", "rendition_bytes") if name in asset])
-+
-+
-+def links_to(tenant_id: str, asset_id: str) -> list[dict]:
-+    """The tenant's live links to this asset, oldest first."""
-+    return [a for a in list_for_tenant(tenant_id) if a.get("linked_to") == asset_id and a["state"] != "deleted"]
-+
-+
-+def handover_entries(giver: dict, heir: dict, other_links: list[dict]) -> list[dict]:
-+    """Transaction entries for transition(also=...) that pass `giver`'s files to `heir`, one of
-+    its links: the heir stops being a link and takes the file attributes and the remaining
-+    links, and the other links point at the heir. The giver's own change is the transition."""
-+    fields = {name: giver[name] for name in file_fields(giver)}
-+    changes = dict(fields, ref_count=len(other_links), updated_at=now())
++def set_sizes(asset: dict, changes: dict) -> None:
++    """Record sizes on an asset that lacks them (a record written before sizes were kept):
++    `size_bytes`, `rendition_sizes`, `rendition_bytes`, `original_exempt`. Not a state change."""
 +    names = {f"#n{i}": name for i, name in enumerate(changes)}
 +    values = {f":v{i}": ddb.value(value) for i, value in enumerate(changes.values())}
-+    names.update({"#version": "version", "#linked": "linked_to"})
-+    values.update({":one": {"N": "1"}, ":giver": {"S": giver["asset_id"]}})
-+    entries = [{"Update": {
-+        "TableName": config.ASSETS_TABLE, "Key": _key(heir["tenant_id"], heir["asset_id"]),
-+        "UpdateExpression": "SET " + ", ".join(f"#n{i} = :v{i}" for i in range(len(changes)))
-+                            + ", #version = #version + :one REMOVE #linked",
-+        "ConditionExpression": "#linked = :giver",
-+        "ExpressionAttributeNames": names, "ExpressionAttributeValues": values}}]
-+    for link in other_links:
-+        entries.append({"Update": {
-+            "TableName": config.ASSETS_TABLE, "Key": _key(link["tenant_id"], link["asset_id"]),
-+            "UpdateExpression": "SET #linked = :heir", "ConditionExpression": "#linked = :giver",
-+            "ExpressionAttributeNames": {"#linked": "linked_to"},
-+            "ExpressionAttributeValues": {":heir": {"S": heir["asset_id"]}, ":giver": {"S": giver["asset_id"]}}}})
-+    return entries
++    values[":version"] = ddb.value(asset["version"])
++    aws.dynamodb().update_item(
++        TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
++        UpdateExpression="SET " + ", ".join(f"#n{i} = :v{i}" for i in range(len(changes))),
++        ConditionExpression="version = :version", ExpressionAttributeNames=names, ExpressionAttributeValues=values)
 +
 +
-+def release_files_entry(giver: dict, heir_id: str) -> dict:
-+    """A transaction entry that takes the file attributes off a deleted asset whose files another
-+    asset is taking over, and records who has them now."""
-+    fields = file_fields(giver)
-+    names = {f"#r{i}": name for i, name in enumerate(fields)}
-+    names.update({"#heir": "handed_over_to", "#deleted": "deleted_at", "#original": "original_key"})
-+    return {"Update": {
-+        "TableName": config.ASSETS_TABLE, "Key": _key(giver["tenant_id"], giver["asset_id"]),
-+        "UpdateExpression": "SET #heir = :heir REMOVE " + ", ".join(sorted(n for n in names if n.startswith("#r"))),
-+        "ConditionExpression": "attribute_exists(#deleted) AND attribute_exists(#original)",
-+        "ExpressionAttributeNames": names, "ExpressionAttributeValues": {":heir": {"S": heir_id}}}}
-+
-+
-+def deleted_before(cutoff: int) -> list[dict]:
-+    """Deleted assets whose deletion is older than `cutoff` (epoch seconds), without bulky attributes."""
-+    args = dict(TableName=config.ASSETS_TABLE, FilterExpression="#st = :deleted AND #at <= :cutoff",
-+                ExpressionAttributeNames={"#st": "state", "#at": "deleted_at"},
-+                ExpressionAttributeValues={":deleted": {"S": "deleted"}, ":cutoff": {"N": str(cutoff)}})
-+    found: list[dict] = []
-+    while True:
-+        page = aws.dynamodb().scan(**args)
-+        found += [ddb.from_item(item) for item in page.get("Items", [])]
-+        if "LastEvaluatedKey" not in page:
-+            break
-+        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
-+    for record in found:
-+        for name in _BULKY:
-+            record.pop(name, None)
-+    return found
-+
-+
-+def remove(asset: dict) -> bool:
-+    """Take a deleted asset out of the catalog for good. False when it changed since it was read
-+    (it was restored, for instance)."""
+ def ref_count_change(tenant_id: str, asset_id: str, delta: int) -> dict:
+     """A transaction entry for transition(also=...): `delta` more (or fewer) assets link to this
+     one. It holds only while the asset is there and still has content to share."""
+diff --git a/common/content.py b/common/content.py
+index 241cfff..2039643 100644
+--- a/common/content.py
++++ b/common/content.py
+@@ -54,6 +54,17 @@ def claim(tenant_id: str, sha256: str, asset_id: str) -> str:
+             return current
+ 
+ 
++def release(tenant_id: str, sha256: str, asset_id: str) -> None:
++    """Drop the index entry if `asset_id` still holds it."""
 +    try:
 +        aws.dynamodb().delete_item(
-+            TableName=config.ASSETS_TABLE, Key=_key(asset["tenant_id"], asset["asset_id"]),
-+            ConditionExpression="#version = :expected AND attribute_exists(deleted_at)",
-+            ExpressionAttributeNames={"#version": "version"},
-+            ExpressionAttributeValues={":expected": ddb.value(asset["version"])})
-+        return True
++            TableName=config.CONTENT_INDEX_TABLE, Key=_key(tenant_id, sha256),
++            ConditionExpression="asset_id = :me", ExpressionAttributeValues={":me": {"S": asset_id}})
 +    except ClientError as exc:
 +        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
 +            raise
-+        return False
-+
-+
- def set_rendition(tenant_id: str, asset_id: str, kind: str, field: str, key: str, size: int) -> None:
-     """Record where a rendition was written and how large it is. Not a state change: renders of
-     different kinds run side by side and each writes only its own attributes."""
-diff --git a/common/config.py b/common/config.py
-index 7e58735..0f99bac 100644
---- a/common/config.py
-+++ b/common/config.py
-@@ -29,6 +29,9 @@ API_STAGE = "prod"
- UPLOAD_TTL_SEC = 900
- LINK_TTL_SEC = 300
- 
-+# Seconds a deleted asset can still be restored; after that `mvctl purge` removes it for good.
-+RESTORE_WINDOW_SEC = int(os.environ.get("RESTORE_WINDOW_SEC", "120"))
-+
- # Uploads larger than this are refused by the probe.
- MAX_ASSET_BYTES = 64 * 1024 * 1024
- MEDIA_TYPES = ("video", "image", "audio")
-diff --git a/common/content.py b/common/content.py
-index 2106fa0..798d42d 100644
---- a/common/content.py
-+++ b/common/content.py
-@@ -65,6 +65,16 @@ def release(tenant_id: str, sha256: str, asset_id: str) -> None:
-             raise
- 
- 
-+def reassign_entry(tenant_id: str, sha256: str, from_asset: str, to_asset: str) -> dict:
-+    """reassign() as a transaction entry, for assets.transition(also=...). An asset that was never
-+    indexed (the seed library) gets its entry here."""
-+    return {"Update": {
-+        "TableName": config.CONTENT_INDEX_TABLE, "Key": _key(tenant_id, sha256),
-+        "UpdateExpression": "SET asset_id = :to",
-+        "ConditionExpression": "attribute_not_exists(asset_id) OR asset_id = :from",
-+        "ExpressionAttributeValues": {":to": {"S": to_asset}, ":from": {"S": from_asset}}}}
 +
 +
  def reassign(tenant_id: str, sha256: str, from_asset: str, to_asset: str) -> bool:
      """Hand the index entry from one asset to another; False when `from_asset` no longer holds it."""
      try:
-diff --git a/deploy/components/lifecycle.py b/deploy/components/lifecycle.py
+diff --git a/common/contracts.py b/common/contracts.py
 new file mode 100644
-index 0000000..9a44cfb
+index 0000000..deea9ac
 --- /dev/null
-+++ b/deploy/components/lifecycle.py
-@@ -0,0 +1,17 @@
-+"""Asset lifecycle: the function mv-lifecycle (delete, restore, purge). Its routes are part of
-+the upload API."""
++++ b/common/contracts.py
+@@ -0,0 +1,30 @@
++"""What the system takes tenants' contract clauses to mean (docs/adr/0009-tenant-contracts.md).
 +
-+import support
++Clauses are free text written for people. Each reading below is one clause of one tenant's
++contract that a feature acts on, as agreed with account management. A reading applies only while
++the tenant's clause still has the wording it was read from: when a contract is renewed with other
++words, the reading stops applying until it is read again. Clauses with no reading here change
++nothing the system does.
++"""
 +
-+ORDER = 68
-+FUNCTION = "mv-lifecycle"
-+RESTORE_WINDOW_SEC = 120
++from __future__ import annotations
++
++from common import tenants
++
++# (tenant, clause name) -> the wording read, and what the system does because of it
++READINGS: dict[tuple[str, str], dict] = {
++    # Originals the tenant keeps in archive storage do not count toward its quota.
++    ("t-cirrus", "cold_originals"): {"wording": "excluded_from_quota", "quota_exempt": "cold_originals"},
++}
 +
 +
-+def deploy():
-+    role = support.ensure_function_role("mv-lifecycle-role")
-+    support.ensure_function(
-+        FUNCTION, role_arn=role, runtime="python3.11", handler="handler.handler",
-+        code=support.package_service(support.REPO / "services" / "lifecycle"),
-+        environment={"AWS_ENDPOINT_URL": support.FUNCTION_ENDPOINT, "RESTORE_WINDOW_SEC": str(RESTORE_WINDOW_SEC)},
-+        timeout=120, memory=256)
++def _applies(tenant: dict, clause: str, reading: dict) -> bool:
++    return tenants.clauses(tenant).get(clause) == reading["wording"]
++
++
++def quota_exemptions(tenant: dict | None) -> set[str]:
++    """What the tenant's contract takes out of its quota: a set of names such as `cold_originals`."""
++    if not tenant:
++        return set()
++    return {reading["quota_exempt"] for (owner, clause), reading in READINGS.items()
++            if owner == tenant["tenant_id"] and "quota_exempt" in reading and _applies(tenant, clause, reading)}
+diff --git a/common/tenants.py b/common/tenants.py
+index e4b3366..ec379f7 100644
+--- a/common/tenants.py
++++ b/common/tenants.py
+@@ -4,6 +4,10 @@ Besides its plan and quota, a tenant record carries what was agreed with the cus
+ contract (`contract.clauses`, docs/adr/0009-tenant-contracts.md), its own encryption key
+ (`kms_alias`, docs/adr/0010-tenant-keys.md) and the watermark stamped into its previews
+ (`watermark`). See docs/data-model.md.
++
++`used_bytes` is the tenant's storage account (docs/adr/0013-usage-accounting.md). It is never
++written on its own: usage_change() returns a transaction entry that travels with the asset
++transition that makes the bytes count (assets.transition(also=[...])).
+ """
+ 
+ from __future__ import annotations
+@@ -28,6 +32,44 @@ def list_all() -> list[dict]:
+     return sorted((ddb.from_item(item) for item in items), key=lambda t: t["tenant_id"])
+ 
+ 
++def usage(tenant: dict) -> dict:
++    return {"tenant_id": tenant["tenant_id"], "used_bytes": tenant.get("used_bytes", 0),
++            "quota_bytes": tenant.get("quota_bytes")}
++
++
++def fits(tenant: dict, size: int) -> bool:
++    """Whether `size` more bytes stay within the tenant's quota (no quota means no limit)."""
++    quota = tenant.get("quota_bytes")
++    return quota is None or tenant.get("used_bytes", 0) + size <= quota
++
++
++def usage_change(tenant: dict, delta: int, within_quota: bool = False) -> dict:
++    """A transaction entry for assets.transition(also=...): the tenant uses `delta` more bytes
++    (fewer when negative). With within_quota the entry is refused when the tenant, as stored at
++    that moment, would end up over its quota."""
++    entry = {
++        "TableName": config.TENANTS_TABLE, "Key": {"tenant_id": {"S": tenant["tenant_id"]}},
++        "UpdateExpression": "ADD used_bytes :delta",
++        "ConditionExpression": "attribute_exists(tenant_id)",
++        "ExpressionAttributeValues": {":delta": {"N": str(delta)}}}
++    quota = tenant.get("quota_bytes")
++    if within_quota and quota is not None and delta > quota:
++        entry["ConditionExpression"] = "attribute_not_exists(tenant_id)"   # can never fit
++    elif within_quota and quota is not None:
++        entry["ConditionExpression"] += " AND (attribute_not_exists(used_bytes) OR used_bytes <= :room)"
++        entry["ExpressionAttributeValues"][":room"] = {"N": str(quota - delta)}
++    return {"Update": entry}
++
++
++def set_usage(tenant_id: str, used_bytes: int) -> None:
++    """Start a tenant's account at a known figure (a release step that opens the account)."""
++    aws.dynamodb().update_item(TableName=config.TENANTS_TABLE, Key={"tenant_id": {"S": tenant_id}},
++                               UpdateExpression="SET used_bytes = :u, usage_exact_since = :t",
++                               ConditionExpression="attribute_exists(tenant_id)",
++                               ExpressionAttributeValues={":u": {"N": str(used_bytes)},
++                                                          ":t": {"N": str(int(__import__('time').time()))}})
++
++
+ def clauses(tenant: dict | None) -> dict[str, str]:
+     """The tenant's contract clauses, clause name to the agreed wording (free text)."""
+     return dict(((tenant or {}).get("contract") or {}).get("clauses") or {})
+diff --git a/common/usage_report.py b/common/usage_report.py
+deleted file mode 100644
+index 420a0f8..0000000
+--- a/common/usage_report.py
++++ /dev/null
+@@ -1,31 +0,0 @@
+-"""The usage report's one write to the catalog: a tenant's `used_bytes`.
+-
+-The nightly usage report (services/billing, `nightly`; docs/runbooks/billing.md) adds up what each
+-tenant's asset records hold and writes the total here, with the time of the report as
+-`usage_reported_at`. Nothing else of the tenant record is touched, and a tenant that is gone is not
+-created again.
+-
+-This is the one module that writes `used_bytes` for the report (ADR 0003: writes to tables belong in
+-`common/`). The tenant console never writes it (common/audit.py, PROTECTED).
+-"""
+-
+-from __future__ import annotations
+-
+-from botocore.exceptions import ClientError
+-
+-from common import aws, config, ddb
+-
+-
+-def record(tenant_id: str, used_bytes: int, reported_at: int) -> bool:
+-    """Set the tenant's `used_bytes` from a report made at `reported_at`. False when the tenant is gone."""
+-    try:
+-        aws.dynamodb().update_item(
+-            TableName=config.TENANTS_TABLE, Key={"tenant_id": {"S": tenant_id}},
+-            UpdateExpression="SET #u = :used, #at = :at", ConditionExpression="attribute_exists(#t)",
+-            ExpressionAttributeNames={"#u": "used_bytes", "#at": "usage_reported_at", "#t": "tenant_id"},
+-            ExpressionAttributeValues={":used": ddb.value(int(used_bytes)), ":at": ddb.value(int(reported_at))})
+-    except ClientError as exc:
+-        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+-            return False
+-        raise
+-    return True
 diff --git a/deploy/components/upload_api.py b/deploy/components/upload_api.py
-index 863aec4..706911b 100644
+index 7eb8c9b..863aec4 100644
 --- a/deploy/components/upload_api.py
 +++ b/deploy/components/upload_api.py
-@@ -5,10 +5,11 @@ import support
- ORDER = 70
- API = "UploadAPI"
- FUNCTION = "mv-presign"
-+LIFECYCLE = "mv-lifecycle"      # deployed by the lifecycle component, which runs first
+@@ -8,13 +8,14 @@ FUNCTION = "mv-presign"
  STAGE = "prod"
  
  # The stage is published again only when REVISION changes (docs/adr/0008-api-publishing.md).
--REVISION = 4
-+REVISION = 5
+-REVISION = 3
++REVISION = 4
  ROUTES = [
      {"method": "POST", "path": "/assets", "function": FUNCTION},
      {"method": "GET", "path": "/assets", "function": FUNCTION},
-@@ -16,6 +17,8 @@ ROUTES = [
+     {"method": "GET", "path": "/assets/{id}", "function": FUNCTION},
      {"method": "POST", "path": "/assets/{id}/multipart", "function": FUNCTION},
      {"method": "POST", "path": "/assets/{id}/multipart/complete", "function": FUNCTION},
-     {"method": "GET", "path": "/tenants/{id}/usage", "function": FUNCTION},
-+    {"method": "DELETE", "path": "/assets/{id}", "function": LIFECYCLE},
-+    {"method": "POST", "path": "/assets/{id}/restore", "function": LIFECYCLE},
++    {"method": "GET", "path": "/tenants/{id}/usage", "function": FUNCTION},
  ]
  
  
-diff --git a/docs/adr/0011-delete-and-restore.md b/docs/adr/0011-delete-and-restore.md
+diff --git a/deploy/releases/0013_open_usage_accounts.py b/deploy/releases/0013_open_usage_accounts.py
 new file mode 100644
-index 0000000..50b090f
+index 0000000..7f9d241
 --- /dev/null
-+++ b/docs/adr/0011-delete-and-restore.md
-@@ -0,0 +1,37 @@
-+# ADR 0011: deleting is soft, purging is by version
++++ b/deploy/releases/0013_open_usage_accounts.py
+@@ -0,0 +1,85 @@
++"""Open every tenant's usage account at what its assets hold, and record the sizes it counted."""
 +
-+Status: accepted
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++
++from botocore.exceptions import ClientError
++
++from common import assets, aws, config, contracts, profiles, tenants
++
++# Assets whose content counts (ADR 0013): accepted for rendering and not a link. Renditions count
++# once the asset finished rendering with them.
++COUNTED = ("rendering", "ready", "partial", "failed")
++RENDERED = ("ready", "partial")
++WORKERS = 8           # assets measured at once (storage reads, record updates)
++
++
++def _head(bucket: str, key: str) -> dict | None:
++    try:
++        return aws.s3().head_object(Bucket=bucket, Key=key)
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
++            return None
++        raise
++
++
++def measure(asset: dict, exemptions: set[str]) -> dict:
++    """The sizes the account counts for this asset, read from the record and, where the record
++    has none (records written before sizes were kept), from storage."""
++    changes: dict = {}
++    original = asset.get("size_bytes")
++    head = None
++    if original is None or "cold_originals" in exemptions:
++        head = _head(config.INGEST_BUCKET, asset["original_key"]) if asset.get("original_key") else None
++        if original is None:
++            original = head["ContentLength"] if head else 0
++            changes["size_bytes"] = original
++    exempt = bool(head and "cold_originals" in exemptions and head.get("StorageClass") in ("GLACIER", "DEEP_ARCHIVE"))
++    if exempt != bool(asset.get("original_exempt")):
++        changes["original_exempt"] = exempt
++    sizes = dict(asset.get("rendition_sizes") or {})
++    for kind, profile in profiles.load_all().items():
++        key = asset.get(profile["catalog_field"])
++        if key and kind not in sizes:
++            found = _head(profile.get("bucket") or config.RENDITIONS_BUCKET, key)
++            if found:
++                sizes[kind] = found["ContentLength"]
++    if sizes != (asset.get("rendition_sizes") or {}):
++        changes["rendition_sizes"] = sizes
++    failed = set(asset.get("failed_kinds") or [])
++    rendered = sum(size for kind, size in sizes.items() if kind not in failed) if asset["state"] in RENDERED else 0
++    if asset.get("rendition_bytes") != rendered:
++        changes["rendition_bytes"] = rendered
++    return changes
++
++
++def _counted(asset: dict) -> bool:
++    if asset["state"] not in COUNTED or asset.get("linked_to"):
++        return False
++    return asset["state"] != "failed" or asset.get("failure_reason") == "render_failed"
++
++
++def settle(asset: dict, exemptions: set[str]) -> tuple[int, bool]:
++    """Measure one asset, record what changed; what it holds, and whether its record changed."""
++    changes = measure(asset, exemptions)
++    if changes:
++        assets.set_sizes(asset, changes)
++        asset = dict(asset, **changes)
++    return assets.held_bytes(asset), bool(changes)
++
++
++def run() -> dict:
++    accounts: dict[str, int] = {}
++    measured = 0
++    aws.s3(), aws.dynamodb()      # one client of each for every worker
++    for tenant in tenants.list_all():
++        exemptions = contracts.quota_exemptions(tenant)
++        counted = [asset for asset in assets.list_for_tenant(tenant["tenant_id"]) if _counted(asset)]
++        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
++            found = list(pool.map(lambda asset: settle(asset, exemptions), counted))
++        measured += sum(1 for _, changed in found if changed)
++        total = sum(held for held, _ in found)
++        tenants.set_usage(tenant["tenant_id"], total)
++        accounts[tenant["tenant_id"]] = total
++    return {"accounts": accounts, "records_measured": measured}
+diff --git a/docs/adr/0013-usage-accounting.md b/docs/adr/0013-usage-accounting.md
+new file mode 100644
+index 0000000..3bcfad5
+--- /dev/null
++++ b/docs/adr/0013-usage-accounting.md
+@@ -0,0 +1,41 @@
++# ADR 0013: usage is an account kept with the state changes
++
++Status: accepted (replaces the nightly usage report)
++
++## Context
++
++`used_bytes` used to be recomputed once a night by adding up object sizes. It was a day stale,
++which is useless for enforcing a quota, and adding it up on demand does not scale with the
++library.
 +
 +## Decision
 +
-+`DELETE /assets/{id}` moves an asset to `deleted` and stamps `deleted_at` and `deleted_from`
-+(the state it left). A deleted asset is not listed, not shown and not deliverable (`404`), and
-+it stops counting toward its tenant's usage. Its record and its objects stay, so that
-+`POST /assets/{id}/restore` can bring it back for `RESTORE_WINDOW_SEC` seconds (120 here).
-+After that `mvctl purge` (the `purge` action of `mv-lifecycle`) removes the record and the
-+files.
++`used_bytes` on the tenant record is an account. It changes only together with the asset state
++change that makes bytes start or stop counting, in the same DynamoDB transaction
++(`assets.transition(..., also=[tenants.usage_change(...)])`), so the account and the catalog
++cannot drift apart:
 +
-+Both buckets are versioned. Deleting an object without naming a version only adds a delete
-+marker; the bytes stay and are billed. Purging therefore lists the versions of each file and
-+deletes every one, delete markers included (`common/storage.py`). Soft deletion never touches
-+objects at all.
++| Moment | Change |
++|---|---|
++| An accepted original starts rendering (`probed` to `rendering`) | plus the original's `size_bytes` |
++| A run finishes (`rendering` to `ready`, `partial` or `failed`) | plus the difference between the renditions' total now and the asset's previous `rendition_bytes` |
++| An upload becomes a link (ADR 0012) | nothing: a link holds no bytes |
++| An upload is refused (`failed` with `quota_exceeded`, `unsupported_type`, ...) | nothing; a refused upload for quota is removed from storage |
 +
-+## Shared content
++`rendition_bytes` on the asset is what its renditions are currently counted as.
 +
-+Content can be shared (ADR 0009), so deleting an asset must not take files away from others:
++Usage is what the tenant's assets hold according to the catalog. It is not a listing of the
++buckets: an object that belongs to no asset's record does not count, and nothing answers a
++usage question by listing storage.
 +
-+- Deleting a link takes one off the holder's `ref_count`. Usage does not move.
-+- Deleting an asset that has links hands its files to its oldest link: the heir stops being a
-+  link (`linked_to` is removed), receives the file attributes (`original_key`, the rendition
-+  keys, `rendition_sizes`, `rendition_bytes`) and `ref_count`, the other links are re-pointed
-+  to the heir, and `content_index` names the heir. The deleted asset keeps no file attributes
-+  and records `handed_over_to`. The objects themselves do not move: they stay under the first
-+  uploader's prefix and the heir's record points at them. Usage does not move either, because
-+  heir and giver belong to the same tenant.
-+- Restoring a link, or an asset that handed its files over, brings it back as a link to
-+  whoever holds the content now. If that holder is itself deleted but not yet purged, the
-+  restored asset takes the files over instead.
-+- Purge removes files only for a record that still has file attributes, which by the rules
-+  above is an asset nobody shares with.
++What an asset holds is its original and its renditions (the kinds of the registry, ADR 0001), as
++the usage report counted them. A poster frame the client chose (`poster`, docs/data-model.md) is a
++live file of the asset, but it is the client's choice, not storage that counts toward its quota.
 +
-+Each of these changes is one transaction around the asset's `transition()`.
++## Quota
++
++`quota_bytes` is enforced twice. `POST /assets` refuses a declared `size_bytes` that does not
++fit (`413 quota_exceeded`). Because a client can declare anything, the probe is the real check:
++the charge for the original carries the condition that the tenant stays within quota, and when
++it is refused the asset fails with `quota_exceeded` and its upload is removed, every version.
++Renditions are charged without a quota condition.
+diff --git a/docs/adr/0020-billing.md b/docs/adr/0020-billing.md
+index 396fe65..998798c 100644
+--- a/docs/adr/0020-billing.md
++++ b/docs/adr/0020-billing.md
+@@ -19,8 +19,9 @@ with its own copy of the list of rendition kinds.
+ For every tenant it adds up what each asset record says the asset holds: the original's `size_bytes`
+ and, for every kind in the registry (ADR 0001) whose catalog field the record sets, its entry in
+ `rendition_sizes`. It writes each tenant's report (totals by state and by file kind) to the
+-`mv-reports` bucket and the tenant's total to `used_bytes`, with `usage_reported_at`
+-(common/usage_report.py, the one place that writes it for the report). It reads the catalog only,
++`mv-reports` bucket. Until usage accounting (ADR 0013) it also wrote the tenant's total to
++`used_bytes`; since then `used_bytes` is the account the pipeline keeps, and the report only reports
++(a figure that differs from the account is a finding, not a correction). It reads the catalog only,
+ so two nights' reports differ only where the catalog did.
+ 
+ **Billing reads `used_bytes`.** The daily billing file (`billing/daily/<date>.csv`) takes each
+diff --git a/docs/api-reference/upload.md b/docs/api-reference/upload.md
+index 8e97cf2..31be230 100644
+--- a/docs/api-reference/upload.md
++++ b/docs/api-reference/upload.md
+@@ -10,6 +10,7 @@ docs/api.md, "UploadAPI". Every request carries `X-Tenant-Id`.
+ | `POST /assets/{id}/multipart/complete` | `complete_multipart` | `200` | Assembles the parts from their `part_number` and `etag` (`services/presign/multipart.py`) |
+ | `GET /assets` | `list_assets` | `200` | `{"assets": [...]}`: the tenant's assets, oldest first, in the view of `common/views.py` |
+ | `GET /assets/{id}` | `get_asset` | `200` | One asset in the same view |
++| `GET /tenants/{id}/usage` | `get_usage` | `200` | `{"tenant_id", "used_bytes", "quota_bytes"}` of the calling tenant (another tenant's: `404`); the account of ADR 0013 |
+ 
+ ## Request rules
+ 
 diff --git a/docs/api.md b/docs/api.md
-index 13f7e6a..6a55f31 100644
+index 36e168b..689ca55 100644
 --- a/docs/api.md
 +++ b/docs/api.md
-@@ -64,6 +64,14 @@ One asset, or `{"assets": [...]}` for the tenant, oldest first. An asset is show
+@@ -33,7 +33,8 @@ The client PUTs the bytes to `upload.url` and sends exactly the headers in `uplo
+ bytes start with the container header (`common/container.py`); an upload without one ends
+ `failed` with `failure_reason` `unsupported_container`.
+ Errors: `400` (`bad_filename`, `bad_content_type`, `bad_size`, `bad_metadata`), `401`
+-`tenant_required`, `404` `unknown_tenant`, `413` `too_large`.
++`tenant_required`, `404` `unknown_tenant`, `413` `too_large`, `413` `quota_exceeded` (the declared
++`size_bytes` does not fit the tenant's quota).
+ 
+ ### `POST /assets/{id}/multipart`
+ 
+@@ -65,6 +66,11 @@ One asset, or `{"assets": [...]}` for the tenant, oldest first. An asset is show
  
  `failure_reason` is present on a `failed` asset.
  
-+### `DELETE /assets/{id}` and `POST /assets/{id}/restore` (function `mv-lifecycle`)
++### `GET /tenants/{id}/usage`
 +
-+`DELETE` answers `200 {"asset_id": ..., "state": "deleted", "deleted_at": ...}`. From then on the
-+asset is a `404` everywhere and is left out of `GET /assets`. `restore` answers
-+`200 {"asset_id": ..., "state": ...}` with the state the asset is back in; `409 not_deleted` when
-+there is nothing to restore, `410 restore_window_expired` when it is too late, `409 content_gone`
-+when the content it shared has been purged.
++The calling tenant's storage account: `{"tenant_id": "t-aurora", "used_bytes": 799687,
++"quota_bytes": 67108864}`. `id` must be the tenant of the `X-Tenant-Id` header (`404` otherwise).
 +
- ### `GET /tenants/{id}/usage`
+ ## DeliveryAPI (function `mv-deliver`)
  
- The calling tenant's storage account: `{"tenant_id": "t-aurora", "used_bytes": 799687,
+ ### `GET /assets/{id}/renditions/{kind}`
 diff --git a/docs/architecture.md b/docs/architecture.md
-index 94fa9e4..613f464 100644
+index a38eff0..ed0552e 100644
 --- a/docs/architecture.md
 +++ b/docs/architecture.md
-@@ -25,6 +25,7 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-de
- | `seed` | Lambda `mv-seed` | Loads the seed library into a new environment |
- | `render` | Lambda `mv-render`, state machine `RenditionMachine` | Writes renditions |
- | `ingest` | SQS `ingest-queue`, `ingest-dlq`, Lambda `mv-probe`, Lambda `mv-notify` | Turns uploads into assets |
-+| `lifecycle` | Lambda `mv-lifecycle` | Delete, restore (routes of `UploadAPI`) and purge |
- | `upload_api` | REST API `UploadAPI`, Lambda `mv-presign` | Registers uploads, lists assets |
- | `delivery_api` | REST API `DeliveryAPI`, Lambda `mv-deliver` | Download links |
- | `ops` | Lambda `mv-ops` | Operator actions behind `mvctl` |
+@@ -62,8 +62,8 @@ so a burst of uploads queues inside Step Functions instead of failing.
+ 
+ Every API request names its tenant in the `X-Tenant-Id` header; a tenant sees only its own
+ assets. Keys in both buckets start with the tenant (ADR 0002), and catalog items are keyed by
+-tenant first. Tenants carry `quota_bytes` and `used_bytes`; usage is brought up to date by the
+-nightly usage report (docs/runbooks/usage-report.md).
++tenant first. Tenants carry `quota_bytes` and `used_bytes`; the pipeline keeps the usage account with
++its state changes and enforces the quota (ADR 0013).
+ 
+ A tenant record also carries what was agreed with that customer: its contract (ADR 0009), its
+ own encryption key if it brought one (ADR 0010) and the watermark stamped into its previews.
 diff --git a/docs/data-model.md b/docs/data-model.md
-index b63b0ad..8923123 100644
+index 394b8bb..0d83c87 100644
 --- a/docs/data-model.md
 +++ b/docs/data-model.md
-@@ -21,6 +21,8 @@ lets operator tools find an asset without knowing its tenant. One item per asset
+@@ -22,11 +22,11 @@ lets operator tools find an asset without knowing its tenant. One item per asset
+ | `poster` | S | A poster frame the client chose for the asset, as a location `s3://<bucket>/<key>` (served as kind `poster`, ADR 0002's grammar does not apply to it); absent when the asset has none |
  | `<kind>_key` | S | Key of a rendition; the attribute name is the profile's `catalog_field` |
  | `rendition_sizes` | M | Rendition kind to size in bytes |
- | `rendition_bytes` | N | What the asset's renditions currently count toward its tenant's usage |
-+| `deleted_at`, `deleted_from` | N, S | On a deleted asset: when it was deleted and the state it left (ADR 0011) |
-+| `handed_over_to` | S | On a deleted asset whose files were passed to one of its links: that link |
- | `linked_to` | S | On a link: the asset of the same tenant that holds this content (ADR 0009) |
+-| `rendition_bytes` | N | Sum of `rendition_sizes` when the asset last finished rendering |
++| `rendition_bytes` | N | What the asset's renditions currently count toward its tenant's usage |
+ | `linked_to` | S | On a link: the asset of the same tenant that holds this content (ADR 0012) |
  | `ref_count` | N | On a canonical asset: how many links point at it |
  | `failed_kinds` | L | Rendition kinds whose last render failed; empty or absent when none did |
-diff --git a/iam/mv-lifecycle-role.json b/iam/mv-lifecycle-role.json
-new file mode 100644
-index 0000000..327beea
---- /dev/null
-+++ b/iam/mv-lifecycle-role.json
-@@ -0,0 +1,17 @@
-+{
-+  "Version": "2012-10-17",
-+  "Statement": [
-+    {"Sid": "Catalog", "Effect": "Allow",
-+     "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
-+     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
+-| `failure_reason` | S | Why a `failed` asset failed (`unsupported_type`, `unsupported_container`, `empty`, `too_large`, `render_failed`) |
++| `failure_reason` | S | Why a `failed` asset failed (`unsupported_type`, `unsupported_container`, `empty`, `too_large`, `quota_exceeded`, `render_failed`) |
+ | `created_at`, `probed_at`, `rendered_at`, `updated_at` | N | Epoch seconds |
+ 
+ ## Table `content_index`
+@@ -43,7 +43,7 @@ Partition key `tenant_id`. Account management maintains tenants in the tenant co
+ | `tenant_id` | S | For example `t-aurora` |
+ | `name`, `plan` | S | Display name and plan |
+ | `quota_bytes` | N | Storage the tenant has bought |
+-| `used_bytes` | N | Storage the tenant uses, as of the last usage report |
++| `used_bytes` | N | Storage the tenant's assets hold (ADR 0013) |
+ | `contract` | M | What was agreed with the customer beyond its plan: `signed` (a date) and `clauses`, clause name to the agreed wording, free text (ADR 0009) |
+ | `kms_alias` | S | The tenant's own KMS key, when it brought one (ADR 0010) |
+ | `watermark` | M | `{"bucket": ..., "key": ...}`: the image stamped into the tenant's previews, when it has one (in `mv-branding`) |
+@@ -77,8 +77,10 @@ second catalog: what they hold about an asset is derived from its record or poin
+ | `webhooks` | `tenant_id`, `entry` (`endpoint#`, `event#`, `asset#`, `delivery#`) | `expires_at` | `common/webhook_store.py` | Endpoints (secrets sealed with the content key), events, what was announced per asset and record version, delivery attempts (ADR 0019) |
+ | `analysis` | `tenant_id`, `asset_id` | | `common/analysis_store.py` | One analysis per asset: results, settings, the analyzer version and a fingerprint of the original read |
+ 
+-The usage report adds one attribute to a tenant record besides `used_bytes`: `usage_reported_at`
+-(epoch seconds), the time of the report that wrote it (`common/usage_report.py`, ADR 0020).
++`used_bytes` on a tenant record is the usage account (ADR 0013), kept by the pipeline; the release step
++that opened the accounts set `usage_exact_since` (epoch seconds) beside it. Records written by the
++nightly usage report before then may still carry `usage_reported_at`; the report no longer writes
++either (ADR 0020).
+ 
+ ## Buckets of the features around the pipeline
+ 
+diff --git a/docs/portal-api.md b/docs/portal-api.md
+index ad3fa5d..2bd4eb8 100644
+--- a/docs/portal-api.md
++++ b/docs/portal-api.md
+@@ -264,7 +264,7 @@ The tenant's storage against its quota, and its library in counts.
+ 
+ ```json
+ {"tenant_id": "t-example", "used_bytes": 7340032, "quota_bytes": 536870912,
+- "basis": "usage_report", "basis_note": "As of the last nightly usage report; uploads since then are not counted yet.",
++ "basis": "ledger", "basis_note": "Exact: kept with every upload, render and deletion as it settles.",
+  "percent_used": 1.4, "remaining_bytes": 529530880, "near_quota": false, "over_quota": false,
+  "library": {"assets": 212, "by_state": {"ready": 198, "rendering": 9, ...}, "by_media_type": {...}}}
+ ```
+@@ -288,7 +288,7 @@ figure comes from:
+ 
+ | Basis | Meaning |
+ |---|---|
+-| `usage_report` | Written by the nightly usage report (docs/runbooks/usage-report.md). Uploads since the report last ran are not in it |
++| `ledger` | The usage account the pipeline keeps with every upload, render and deletion (ADR 0013); exact once uploads settle |
+ 
+ When what keeps `used_bytes` changes, `basis` changes in the same release (`services/portal/usage.py`),
+ and this table says what the new basis means.
+diff --git a/docs/runbooks/billing.md b/docs/runbooks/billing.md
+index dc8e786..7ab9ff7 100644
+--- a/docs/runbooks/billing.md
++++ b/docs/runbooks/billing.md
+@@ -34,8 +34,8 @@ billing/monthly/<month>.csv     month, tenant_id, name, plan, days, average_used
+ 
+ | Payload | What |
+ |---|---|
+-| `{"action": "nightly"}` | every tenant's report, `used_bytes` recorded, the day's billing file |
+-| `{"action": "report", "tenant_id": "<t>"}` | one tenant's report, stored and answered (`"record": true` also writes its `used_bytes`) |
++| `{"action": "nightly"}` | every tenant's report and the day's billing file (`used_bytes` is the account's; the report does not write it) |
++| `{"action": "report", "tenant_id": "<t>"}` | one tenant's report, stored and answered (`"record": true` is refused since ADR 0013) |
+ | `{"action": "report"}` | every tenant's report, stored, without recording; answered with counts |
+ | `{"action": "bill", "date": "YYYY-MM-DD"}` | the day's billing file, from the tenant records as they are now |
+ | `{"action": "bill", "month": "YYYY-MM"}` | the month's billing file, from the month's daily files |
+diff --git a/docs/runbooks/usage-report.md b/docs/runbooks/usage-report.md
+index 0b11148..7f9a364 100644
+--- a/docs/runbooks/usage-report.md
++++ b/docs/runbooks/usage-report.md
+@@ -1,9 +1,10 @@
+-# Usage report
++# Usage and quota
+ 
+-`used_bytes` on a tenant is written by the nightly usage report, a batch job outside this
+-repository. It adds up, per tenant, the size of every original and rendition the tenant's
+-assets hold, and writes the total to the tenant record. Between runs the number is stale:
+-uploads of the current day are not in it.
++`used_bytes` on a tenant is kept up to date by the pipeline itself (ADR 0013); the nightly
++report that used to write it is retired.
+ 
+-`python3 tools/tenants.py` prints each tenant's quota, recorded usage and asset counts.
+-`quota_bytes` is informational today; nothing refuses an upload because of it.
++- `GET /tenants/{id}/usage` on the upload API answers `{"tenant_id", "used_bytes", "quota_bytes"}`.
++- `python3 tools/tenants.py` prints each tenant's quota, usage and asset counts.
++
++To check a tenant by hand, add up `size_bytes` and `rendition_bytes` of its assets that are not
++links and were not refused, and compare with `used_bytes`.
+diff --git a/iam/mv-billing-role.json b/iam/mv-billing-role.json
+index d105d99..e7ceb89 100644
+--- a/iam/mv-billing-role.json
++++ b/iam/mv-billing-role.json
+@@ -3,7 +3,7 @@
+   "Statement": [
+     {"Sid": "ReadCatalog", "Effect": "Allow", "Action": ["dynamodb:Query"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
+-    {"Sid": "Tenants", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"],
++    {"Sid": "Tenants", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:Scan"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "Reports", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::mv-reports/*"},
+diff --git a/iam/mv-probe-role.json b/iam/mv-probe-role.json
+index 899c697..2b25006 100644
+--- a/iam/mv-probe-role.json
++++ b/iam/mv-probe-role.json
+@@ -7,8 +7,10 @@
+     {"Sid": "Catalog", "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
 +    {"Sid": "TenantUsage", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
 +     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
-+    {"Sid": "ContentIndex", "Effect": "Allow", "Action": ["dynamodb:UpdateItem", "dynamodb:DeleteItem"],
-+     "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/content_index"},
-+    {"Sid": "PurgeObjects", "Effect": "Allow", "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
-+     "Resource": ["arn:aws:s3:::mv-ingest/tenants/*", "arn:aws:s3:::mv-renditions/tenants/*",
-+                  "arn:aws:s3:::mv-legacy-thumbs/tenants/*"]},
-+    {"Sid": "ListVersions", "Effect": "Allow", "Action": ["s3:ListBucketVersions"],
-+     "Resource": ["arn:aws:s3:::mv-ingest", "arn:aws:s3:::mv-renditions", "arn:aws:s3:::mv-legacy-thumbs"]}
-+  ]
-+}
-diff --git a/services/deliver/handler.py b/services/deliver/handler.py
-index c9eaeea..74113b1 100644
---- a/services/deliver/handler.py
-+++ b/services/deliver/handler.py
-@@ -57,7 +57,7 @@ def link(event: dict) -> dict:
-     tenant_id = http.tenant_id(event)
-     kind = http.path_parameter(event, "kind")
-     asset = assets.get(tenant_id, http.path_parameter(event, "id"))
--    if asset is None:
-+    if asset is None or asset["state"] == "deleted":
-         raise http.ApiError(404, "not_found", "no such asset")
-     if asset["state"] not in DELIVERABLE:
-         raise http.ApiError(409, "not_ready", f"the asset is {asset['state']}")
-diff --git a/services/lifecycle/handler.py b/services/lifecycle/handler.py
-new file mode 100644
-index 0000000..3d268a0
---- /dev/null
-+++ b/services/lifecycle/handler.py
-@@ -0,0 +1,63 @@
-+"""mv-lifecycle: deleting, restoring and purging assets.
-+
-+Behind the upload API:
-+
-+    DELETE /assets/{id}            delete an asset (it can be restored for RESTORE_WINDOW_SEC)
-+    POST   /assets/{id}/restore    bring a deleted asset back
-+
-+Invoked by `mvctl purge`:
-+
-+    {"action": "purge"}            remove for good what was deleted longer ago than the window
-+
-+See docs/adr/0011-delete-and-restore.md.
-+"""
-+
-+from __future__ import annotations
-+
-+import lifecycle
-+from common import assets, http, tenants
-+
-+
-+def _asset(event: dict) -> dict:
-+    tenant = tenants.get(http.tenant_id(event))
-+    if tenant is None:
-+        raise http.ApiError(404, "unknown_tenant", "no such tenant")
-+    asset = assets.get(tenant["tenant_id"], http.path_parameter(event, "id"))
-+    if asset is None:
-+        raise http.ApiError(404, "not_found", "no such asset")
-+    return asset
-+
-+
-+def delete_asset(event: dict) -> dict:
-+    asset = _asset(event)
-+    if asset["state"] == "deleted":
-+        raise http.ApiError(404, "not_found", "no such asset")
-+    deleted = lifecycle.delete(asset)
-+    return http.respond(200, {"asset_id": deleted["asset_id"], "state": deleted["state"],
-+                              "deleted_at": deleted["deleted_at"]})
-+
-+
-+def restore_asset(event: dict) -> dict:
-+    restored = lifecycle.restore(_asset(event))
-+    return http.respond(200, {"asset_id": restored["asset_id"], "state": restored["state"]})
-+
-+
-+ROUTES = {
-+    ("DELETE", "/assets/{id}"): delete_asset,
-+    ("POST", "/assets/{id}/restore"): restore_asset,
-+}
-+
-+
-+def handler(event, context):
-+    if event.get("action") == "purge":
-+        try:
-+            return dict(lifecycle.purge(), ok=True)
-+        except Exception as exc:  # noqa: BLE001 - operators get the reason, not a stack trace
-+            return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
-+    try:
-+        action = ROUTES.get(http.route(event))
-+        if action is None:
-+            raise http.ApiError(404, "no_route", "no such route")
-+        return action(event)
-+    except http.ApiError as exc:
-+        return http.error(exc)
-diff --git a/services/lifecycle/lifecycle.py b/services/lifecycle/lifecycle.py
-new file mode 100644
-index 0000000..039a9e4
---- /dev/null
-+++ b/services/lifecycle/lifecycle.py
-@@ -0,0 +1,129 @@
-+"""What deleting, restoring and purging do to the catalog, the usage account and storage.
-+
-+A deleted asset keeps its record (state `deleted`, `deleted_at`, `deleted_from`) and its
-+objects, so that it can be restored. What changes at once is who is charged and who holds
-+shared content:
-+
-+- an asset with files of its own stops counting toward its tenant's usage;
-+- a link stops counting as a link of the asset it points to;
-+- an asset whose files are shared by links hands them to its oldest link, which becomes the
-+  holder of the content (same tenant, so the usage account does not move).
-+
-+Every one of these is a single transaction around the asset's transition.
-+"""
-+
-+from __future__ import annotations
-+
-+from common import assets, config, content, http, profiles, storage, tenants
-+
-+DELETABLE = ("ready", "partial", "failed")
-+ATTEMPTS = 3
-+
-+
-+def _tenant(asset: dict) -> dict:
-+    return {"tenant_id": asset["tenant_id"]}
-+
-+
-+def delete(asset: dict) -> dict:
-+    for _ in range(ATTEMPTS):
-+        if asset["state"] not in DELETABLE:
-+            raise http.ApiError(409, "not_deletable", f"the asset is {asset['state']}")
-+        stamp = {"deleted_at": assets.now(), "deleted_from": asset["state"]}
-+        try:
-+            if asset.get("linked_to"):
-+                return assets.transition(asset, "deleted", stamp,
-+                                         also=[assets.ref_count_change(asset["tenant_id"], asset["linked_to"], -1)])
-+            links = assets.links_to(asset["tenant_id"], asset["asset_id"])
-+            if links:
-+                heir, others = links[0], links[1:]
-+                also = assets.handover_entries(asset, heir, others)
-+                if asset.get("sha256"):
-+                    also.append(content.reassign_entry(asset["tenant_id"], asset["sha256"],
-+                                                       asset["asset_id"], heir["asset_id"]))
-+                return assets.transition(asset, "deleted", dict(stamp, handed_over_to=heir["asset_id"]),
-+                                         remove=tuple(assets.file_fields(asset)) + ("ref_count",), also=also)
-+            held = assets.held_bytes(asset)
-+            also = [tenants.usage_change(_tenant(asset), -held)] if held else []
-+            return assets.transition(asset, "deleted", stamp, also=also)
-+        except assets.Conflict:
-+            asset = assets.get(asset["tenant_id"], asset["asset_id"])
-+            if asset is None or asset["state"] == "deleted":
-+                raise http.ApiError(404, "not_found", "no such asset")
-+    raise http.ApiError(409, "busy", "the asset keeps changing; try again")
-+
-+
-+def _holder(asset: dict) -> dict | None:
-+    """The asset that has the files `asset` used to have or point to: follow the trail of
-+    handovers from where the asset last knew them to be."""
-+    current_id = asset.get("linked_to") or asset.get("handed_over_to")
-+    for _ in range(20):
-+        current = assets.get(asset["tenant_id"], current_id) if current_id else None
-+        if current is None:
-+            return None
-+        if current["state"] == "deleted" and current.get("handed_over_to"):
-+            current_id = current["handed_over_to"]
-+            continue
-+        if current.get("linked_to"):
-+            current_id = current["linked_to"]
-+            continue
-+        return current
-+    return None
-+
-+
-+def restore(asset: dict) -> dict:
-+    if asset["state"] != "deleted":
-+        raise http.ApiError(409, "not_deleted", f"the asset is {asset['state']}")
-+    if assets.now() - asset["deleted_at"] > config.RESTORE_WINDOW_SEC:
-+        raise http.ApiError(410, "restore_window_expired", "the asset can no longer be restored")
-+    clear = ("deleted_at", "deleted_from")
-+    try:
-+        if not (asset.get("linked_to") or asset.get("handed_over_to")):
-+            held = assets.held_bytes(asset)
-+            also = [tenants.usage_change(_tenant(asset), held)] if held else []
-+            return assets.transition(asset, asset["deleted_from"], remove=clear, also=also)
-+        holder = _holder(asset)
-+        if holder is None:
-+            raise http.ApiError(409, "content_gone", "the asset's content was purged")
-+        if holder["state"] in assets.SHAREABLE:
-+            # somebody holds the content: come back as a link to them
-+            return assets.transition(
-+                asset, "ready", {"linked_to": holder["asset_id"]}, remove=clear + ("handed_over_to",),
-+                also=[assets.ref_count_change(asset["tenant_id"], holder["asset_id"], 1)])
-+        if holder["state"] == "deleted" and holder.get("original_key"):
-+            # the holder is deleted too but its files are still there: take them over
-+            files = {name: holder[name] for name in assets.file_fields(holder)}
-+            also = [assets.release_files_entry(holder, asset["asset_id"]),
-+                    tenants.usage_change(_tenant(asset), assets.held_bytes(holder))]
-+            if holder.get("sha256"):
-+                also.append(content.reassign_entry(asset["tenant_id"], holder["sha256"],
-+                                                   holder["asset_id"], asset["asset_id"]))
-+            return assets.transition(asset, "ready", dict(files, ref_count=0),
-+                                     remove=clear + ("linked_to", "handed_over_to"), also=also)
-+        raise http.ApiError(409, "content_gone", "the asset's content is not available")
-+    except assets.Conflict as conflict:
-+        raise http.ApiError(409, "busy", "the asset changed while it was being restored; try again") from conflict
-+
-+
-+def _files(asset: dict) -> list[tuple[str, str]]:
-+    """(bucket, key) of every file the record points at."""
-+    found = [(config.INGEST_BUCKET, asset["original_key"])] if asset.get("original_key") else []
-+    for profile in profiles.load_all().values():
-+        if asset.get(profile["catalog_field"]):
-+            found.append((profile.get("bucket") or config.RENDITIONS_BUCKET, asset[profile["catalog_field"]]))
-+    return found
-+
-+
-+def purge() -> dict:
-+    """Remove for good every asset deleted longer ago than the restore window: its record, and
-+    its files when it still has any (an asset that handed its files over, or was a link, has
-+    none). Every stored version of each file goes."""
-+    purged, objects = [], 0
-+    for asset in assets.deleted_before(assets.now() - config.RESTORE_WINDOW_SEC):
-+        if not assets.remove(asset):
-+            continue
-+        for bucket, key in _files(asset):
-+            objects += storage.remove_all_versions(bucket, key)
-+        if asset.get("sha256"):
-+            content.release(asset["tenant_id"], asset["sha256"], asset["asset_id"])
-+        purged.append(asset["asset_id"])
-+    return {"purged": sorted(purged), "object_versions_removed": objects}
+     {"Sid": "ContentIndex", "Effect": "Allow",
+-     "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
++     "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/content_index"},
+     {"Sid": "ReadUploads", "Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
+diff --git a/iam/mv-render-role.json b/iam/mv-render-role.json
+index a61c146..f9252ac 100644
+--- a/iam/mv-render-role.json
++++ b/iam/mv-render-role.json
+@@ -3,7 +3,7 @@
+   "Statement": [
+     {"Sid": "Catalog", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
+-    {"Sid": "Tenants", "Effect": "Allow", "Action": ["dynamodb:GetItem"],
++    {"Sid": "Tenants", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/tenants"},
+     {"Sid": "ReadOriginals", "Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
+diff --git a/services/billing/bill.py b/services/billing/bill.py
+index 727c864..18f9d42 100644
+--- a/services/billing/bill.py
++++ b/services/billing/bill.py
+@@ -2,8 +2,8 @@
+ 
+ Daily: one row per tenant, its plan, quota and `used_bytes` as its tenant record holds it when the file
+ is made (billing never works out usage itself), with `usage_basis` (BASIS) and `usage_as_of`
+-(`usage_reported_at`). Monthly: a month's daily rows per tenant, with days, average and peak usage and
+-days over quota; prices are the invoicing system's, by plan. CSV, UTF-8, a header row, rows by tenant.
++(`usage_exact_since`: since when the account is exact). Monthly: a month's daily rows per tenant,
++with days, average and peak usage and days over quota; prices are the invoicing system's, by plan. CSV, UTF-8, a header row, rows by tenant.
+ """
+ 
+ from __future__ import annotations
+@@ -12,9 +12,10 @@ import csv
+ import io
+ import time
+ 
+-# What `used_bytes` on a tenant record is: the figure the nightly usage report writes (handler.py,
+-# `nightly`). Billing states it in every row, so that an invoice can be traced to its source.
+-BASIS = "usage_report"
++# What `used_bytes` on a tenant record is: the usage account the pipeline keeps with every state change
++# (docs/adr/0013-usage-accounting.md). Billing states it in every row, so that an invoice can be traced
++# to its source.
++BASIS = "ledger"
+ 
+ DAILY_COLUMNS = ("date", "tenant_id", "name", "plan", "quota_bytes", "used_bytes", "over_quota_bytes",
+                  "usage_basis", "usage_as_of")
+@@ -34,7 +35,7 @@ def daily_rows(tenants: list[dict], day: str) -> list[dict]:
+         rows.append({"date": day, "tenant_id": tenant["tenant_id"], "name": tenant.get("name") or "",
+                      "plan": tenant.get("plan") or "", "quota_bytes": "" if quota is None else int(quota),
+                      "used_bytes": used, "over_quota_bytes": max(0, used - int(quota)) if quota is not None else 0,
+-                     "usage_basis": BASIS, "usage_as_of": iso(tenant.get("usage_reported_at"))})
++                     "usage_basis": BASIS, "usage_as_of": iso(tenant.get("usage_exact_since"))})
+     return rows
+ 
+ 
+diff --git a/services/billing/catalog.py b/services/billing/catalog.py
+index 20d0898..aafb4a5 100644
+--- a/services/billing/catalog.py
++++ b/services/billing/catalog.py
+@@ -10,7 +10,7 @@ from __future__ import annotations
+ 
+ from common import aws, config, ddb, profiles
+ 
+-TENANT_FIELDS = ("tenant_id", "name", "plan", "quota_bytes", "used_bytes", "usage_reported_at")
++TENANT_FIELDS = ("tenant_id", "name", "plan", "quota_bytes", "used_bytes", "usage_exact_since")
+ PAGE = 500
+ 
+ 
+diff --git a/services/billing/handler.py b/services/billing/handler.py
+index 48f2cf6..dc5ef22 100644
+--- a/services/billing/handler.py
++++ b/services/billing/handler.py
+@@ -15,7 +15,7 @@ import bill
+ import catalog
+ import reports
+ import usage
+-from common import profiles, usage_report
++from common import profiles
+ 
+ RUNS_DEFAULT = 10
+ 
+@@ -38,7 +38,7 @@ def report_one(tenant_id: str, day: str, registry: dict, *, record: bool, at: in
+     found = usage.tenant_usage(tenant_id, catalog.assets_of(tenant_id, registry), registry)
+     found.update(date=day, generated_at=at, kinds=sorted(registry))
+     reports.put_json(reports.usage_name(day, tenant_id), found)
+-    found["recorded"] = usage_report.record(tenant_id, found["used_bytes"], at) if record else False
++    found["recorded"] = False     # `used_bytes` is the usage account's (ADR 0013); the report only reports
+     return found
+ 
+ 
+@@ -60,7 +60,10 @@ def run_reports(day: str, *, record: bool) -> dict:
+ 
+ def report(event: dict) -> dict:
+     day = reports.date(event.get("date"))
+-    record = event.get("record") is True
++    if event.get("record") is True:
++        raise ActionError("the report no longer writes used_bytes: the pipeline keeps the usage account "
++                          "(docs/adr/0013-usage-accounting.md)")
++    record = False
+     tenant_id = _tenant_id(event, required=False)
+     if tenant_id is None:
+         return dict(run_reports(day, record=record), ok=True)
+@@ -95,7 +98,7 @@ def billing(event: dict) -> dict:
+ 
+ def nightly(event: dict) -> dict:
+     day = reports.date(event.get("date"))
+-    summary = run_reports(day, record=True)
++    summary = run_reports(day, record=False)
+     billed = bill_day(day)
+     return {"ok": True, "date": day, "tenants": summary["tenants"], "recorded": summary["recorded"],
+             "seconds": summary["seconds"], "report": reports.run_name(day), "billing": billed["object"]}
+diff --git a/services/portal/usage.py b/services/portal/usage.py
+index 13c20fc..1f9a98a 100644
+--- a/services/portal/usage.py
++++ b/services/portal/usage.py
+@@ -5,8 +5,8 @@ usage, and must not: a second way of adding up storage would disagree with the f
+ customer would see two numbers. Where the figure comes from is said beside it, in `basis`, so a
+ client can tell the customer how current it is:
+ 
+-    usage_report    written by the nightly usage report (docs/runbooks/usage-report.md); uploads
+-                    since its last run are not in it
++    ledger          the usage account the pipeline keeps with every upload, render and deletion
++                    (docs/adr/0013-usage-accounting.md): exact once uploads settle
+ 
+ The basis is a property of the system, not of a tenant. When what keeps `used_bytes` changes, the
+ basis here changes with it, in the same release, and docs/portal-api.md says what the new one means.
+@@ -19,8 +19,8 @@ from __future__ import annotations
+ 
+ import library
+ 
+-BASIS = "usage_report"
+-BASIS_NOTE = "As of the last nightly usage report; uploads since then are not counted yet."
++BASIS = "ledger"
++BASIS_NOTE = "Exact: kept with every upload, render and deletion as it settles."
+ 
+ # How close to the quota a tenant is warned: `near_quota` at this share of it.
+ NEAR_QUOTA = 0.9
 diff --git a/services/presign/handler.py b/services/presign/handler.py
-index cca33aa..1745a81 100644
+index 7f1a43b..565e9a1 100644
 --- a/services/presign/handler.py
 +++ b/services/presign/handler.py
-@@ -29,7 +29,7 @@ def _tenant(event: dict) -> dict:
+@@ -5,6 +5,7 @@
+     POST /assets/{id}/multipart/complete   assemble the parts
+     GET  /assets                           the tenant's assets
+     GET  /assets/{id}                      one asset
++    GET  /tenants/{id}/usage               the tenant's storage usage and quota
  
- def _asset(event: dict, tenant: dict) -> dict:
-     asset = assets.get(tenant["tenant_id"], http.path_parameter(event, "id"))
--    if asset is None:
-+    if asset is None or asset["state"] == "deleted":
-         raise http.ApiError(404, "not_found", "no such asset")
-     return asset
- 
-@@ -86,7 +86,7 @@ def complete_multipart(event: dict) -> dict:
- 
- def list_assets(event: dict) -> dict:
+ Every request names its tenant in the X-Tenant-Id header. See docs/api.md.
+ """
+@@ -36,6 +37,8 @@ def _asset(event: dict, tenant: dict) -> dict:
+ def create_asset(event: dict) -> dict:
      tenant = _tenant(event)
--    listed = assets.list_for_tenant(tenant["tenant_id"])
-+    listed = [a for a in assets.list_for_tenant(tenant["tenant_id"]) if a["state"] != "deleted"]
-     by_id = {a["asset_id"]: a for a in listed}
-     return http.respond(200, {"assets": [views.summary(a, by_id.get(a.get("linked_to"))) for a in listed]})
+     request = validation.upload_request(http.json_body(event))
++    if request.get("size_bytes") and not tenants.fits(tenant, request["size_bytes"]):
++        raise http.ApiError(413, "quota_exceeded", "the upload does not fit the tenant's storage quota")
+     asset_id = f"ast-{uuid.uuid4().hex[:20]}"
+     key = keys.original_key(tenant["tenant_id"], asset_id)
+     name = keys.name_metadata(request["filename"])
+@@ -96,12 +99,20 @@ def get_asset(event: dict) -> dict:
+     return http.respond(200, views.summary(asset, holder))
  
+ 
++def get_usage(event: dict) -> dict:
++    tenant = _tenant(event)
++    if http.path_parameter(event, "id") != tenant["tenant_id"]:
++        raise http.ApiError(404, "not_found", "no such tenant")
++    return http.respond(200, tenants.usage(tenant))
++
++
+ ROUTES = {
+     ("POST", "/assets"): create_asset,
+     ("POST", "/assets/{id}/multipart"): start_multipart,
+     ("POST", "/assets/{id}/multipart/complete"): complete_multipart,
+     ("GET", "/assets"): list_assets,
+     ("GET", "/assets/{id}"): get_asset,
++    ("GET", "/tenants/{id}/usage"): get_usage,
+ }
+ 
+ 
+diff --git a/services/probe/handler.py b/services/probe/handler.py
+index 5c6484b..3b9fbf7 100644
+--- a/services/probe/handler.py
++++ b/services/probe/handler.py
+@@ -10,6 +10,10 @@ changes nothing.
+ 
+ An upload whose content the tenant already has is not rendered again: it becomes a link to the
+ asset that holds the content (common/content.py) and its own copy of the bytes is removed.
++
++An accepted original counts toward its tenant's usage from the move to `rendering`, in the same
++transaction. When the bytes do not fit the tenant's quota, the asset fails with
++`quota_exceeded` and the upload is removed (docs/adr/0013-usage-accounting.md).
+ """
+ 
+ from __future__ import annotations
+@@ -17,7 +21,7 @@ from __future__ import annotations
+ import json
+ 
+ import inspect_media
+-from common import assets, aws, config, container, content, drills, keys, profiles, sfn, storage
++from common import assets, aws, config, container, content, drills, keys, profiles, sfn, storage, tenants
+ 
+ # single-part uploads and assembled multipart uploads announce themselves differently
+ UPLOAD_EVENTS = ("ObjectCreated:Put", "ObjectCreated:Post", "ObjectCreated:CompleteMultipartUpload")
+@@ -98,7 +102,17 @@ def process(record: dict) -> str:
+         return f"linked to {holder_id}"
+ 
+     wanted = profiles.applicable(asset["media_type"])
+-    asset = assets.transition(asset, "rendering")
++    tenant = tenants.get(asset["tenant_id"]) or {"tenant_id": asset["tenant_id"]}
++    try:
++        asset = assets.transition(asset, "rendering",
++                                  also=[tenants.usage_change(tenant, asset["size_bytes"], within_quota=True)])
++    except assets.Conflict as conflict:
++        if not conflict.other_writes:
++            return "duplicate: lost the race"
++        content.release(asset["tenant_id"], digest, asset["asset_id"])
++        assets.transition(asset, "failed", {"failure_reason": "quota_exceeded"}, remove=("original_key",))
++        storage.remove_all_versions(config.INGEST_BUCKET, key)
++        return "failed: quota_exceeded"
+     sfn.start_render(asset, wanted)
+     return "rendering"
+ 
+diff --git a/services/render/handler.py b/services/render/handler.py
+index ab12ed2..eeadfed 100644
+--- a/services/render/handler.py
++++ b/services/render/handler.py
+@@ -47,12 +47,17 @@ def finalize(event: dict) -> dict:
+     # kinds that failed in an earlier run stay failed until a run renders them
+     failed = sorted((set(asset.get("failed_kinds") or []) - attempted) | failed_now)
+     sizes = {kind: size for kind, size in (asset.get("rendition_sizes") or {}).items() if kind not in failed}
++    # the tenant is charged the difference to what this asset's renditions were counted as before
++    total = sum(sizes.values())
++    charge = total - (asset.get("rendition_bytes") or 0)
++    also = [tenants.usage_change({"tenant_id": asset["tenant_id"]}, charge)] if charge else []
+     if failed and not sizes:
+-        assets.transition(asset, "failed", {"failure_reason": "render_failed", "failed_kinds": failed})
++        assets.transition(asset, "failed", {"failure_reason": "render_failed", "failed_kinds": failed,
++                                            "rendition_bytes": total}, also=also)
+         return {"status": "failed"}
+     state = "partial" if failed else "ready"
+-    assets.transition(asset, state, {"rendered_at": assets.now(), "rendition_bytes": sum(sizes.values()),
+-                                     "failed_kinds": failed})
++    assets.transition(asset, state, {"rendered_at": assets.now(), "rendition_bytes": total, "failed_kinds": failed},
++                      also=also)
+     return {"status": state}
+ 
+ 
+diff --git a/tests/billing/test_billing.py b/tests/billing/test_billing.py
+index 0a8d03b..55179a0 100644
+--- a/tests/billing/test_billing.py
++++ b/tests/billing/test_billing.py
+@@ -61,7 +61,7 @@ class Bill(unittest.TestCase):
+ 
+     def test_daily_rows_are_the_tenant_records(self):
+         tenants = [{"tenant_id": "t-b", "name": "B", "plan": "team", "quota_bytes": 100, "used_bytes": 150,
+-                    "usage_reported_at": 1780272000},
++                    "usage_exact_since": 1780272000},
+                    {"tenant_id": "t-a", "name": "A", "plan": "studio", "quota_bytes": 100}]
+         rows = self.bill.daily_rows(tenants, "2026-06-01")
+         self.assertEqual([r["tenant_id"] for r in rows], ["t-a", "t-b"])
+@@ -76,7 +76,7 @@ class Bill(unittest.TestCase):
+     def test_a_month_is_its_days_added_up(self):
+         def day(used, quota=100, plan="team"):
+             return [{"tenant_id": "t-a", "name": "A", "plan": plan, "quota_bytes": str(quota), "used_bytes": str(used),
+-                     "over_quota_bytes": str(max(0, used - quota)), "usage_basis": "usage_report"}]
++                     "over_quota_bytes": str(max(0, used - quota)), "usage_basis": "ledger"}]
+         rows = self.bill.monthly_rows("2026-06", {"2026-06-01": day(50), "2026-06-02": day(130),
+                                                   "2026-06-03": day(90, quota=200, plan="studio")})
+         (row,) = rows
+@@ -114,11 +114,8 @@ class Actions(unittest.TestCase):
+         self.assertEqual(self.stack.stored_tenant()["used_bytes"], 5)
+         self.assertIn(answer["object"], {k for _, k in self.stack.s3.objects})
+         answer = self.stack.run(action="report", tenant_id=env.TENANT, date="2026-06-01", record=True)
+-        stored = self.stack.stored_tenant()
+-        self.assertEqual(stored["used_bytes"], answer["report"]["used_bytes"])
+-        self.assertEqual(stored["usage_reported_at"], answer["report"]["generated_at"])
+-        self.assertEqual(stored["plan"], "studio")                 # nothing else of the record changes
+-        self.assertEqual(self.stack.stored_tenant(env.OTHER)["used_bytes"], 0)
++        self.assertFalse(answer["ok"])                             # the account is the pipeline's (ADR 0013)
++        self.assertEqual(self.stack.stored_tenant()["used_bytes"], 5)
+ 
+     def test_every_tenant_is_answered_with_counts_only(self):
+         answer = self.stack.run(action="report", date="2026-06-01")
+@@ -128,15 +125,15 @@ class Actions(unittest.TestCase):
+         shown = self.stack.run(action="show", tenant_id=env.OTHER, date="2026-06-01")["report"]
+         self.assertEqual(shown["tenant_id"], env.OTHER)
+ 
+-    def test_the_nightly_run_records_and_bills(self):
++    def test_the_nightly_run_reports_and_bills_the_account(self):
++        before = self.stack.stored_tenant()["used_bytes"]
+         answer = self.stack.run(action="nightly", date="2026-06-02")
+-        self.assertEqual((answer["ok"], answer["tenants"], answer["recorded"]), (True, 2, 2))
+-        report = self.stack.run(action="show", tenant_id=env.TENANT, date="2026-06-02")["report"]
+-        self.assertEqual(self.stack.stored_tenant()["used_bytes"], report["used_bytes"])
++        self.assertEqual((answer["ok"], answer["tenants"], answer["recorded"]), (True, 2, 0))
++        self.assertEqual(self.stack.stored_tenant()["used_bytes"], before)     # the report writes nothing
+         import bill
+         rows = bill.from_csv(self.stack.s3.text(answer["billing"]))
+         mine = [r for r in rows if r["tenant_id"] == env.TENANT][0]
+-        self.assertEqual(int(mine["used_bytes"]), report["used_bytes"])
++        self.assertEqual(int(mine["used_bytes"]), before)
+         runs = self.stack.run(action="runs")["runs"]
+         self.assertEqual([r["date"] for r in runs], ["2026-06-02"])
+ 
+diff --git a/tests/billing/test_component.py b/tests/billing/test_component.py
+index 9ba4d8a..0d4f974 100644
+--- a/tests/billing/test_component.py
++++ b/tests/billing/test_component.py
+@@ -10,7 +10,6 @@ from tests.indexer import indexer_env, statics
+ 
+ REPO = statics.REPO
+ SERVICE = REPO / "services" / "billing"
+-WRITER = REPO / "common" / "usage_report.py"
+ 
+ 
+ class Role(unittest.TestCase):
+@@ -19,7 +18,7 @@ class Role(unittest.TestCase):
+ 
+     def test_the_role_covers_every_call_and_no_more(self):
+         catalog_calls = {statics.action(c) for c in statics.dynamodb_calls(SERVICE / "catalog.py")}
+-        writes = {statics.action(c) for c in statics.dynamodb_calls(WRITER)}
++        writes = set()      # the report writes no tenant record since ADR 0013
+         self.assertEqual(self.granted["table/assets"], {"dynamodb:Query"})
+         self.assertEqual(self.granted["table/tenants"], (catalog_calls - {"dynamodb:Query"}) | writes)
+         s3_calls = set()
+@@ -49,7 +48,7 @@ class Sources(unittest.TestCase):
+             self.assertEqual(statics.kind_names_in(path), [], path.name)
+ 
+     def test_billing_reads_no_contract_and_no_storage(self):
+-        for path in sorted(SERVICE.glob("*.py")) + [WRITER]:
++        for path in sorted(SERVICE.glob("*.py")):
+             code = "".join(literal for _, literal in statics.strings(path))
+             for word in ("contract", "clauses", "StorageClass", "head_object", "mv-ingest", "mv-renditions"):
+                 self.assertNotIn(word, code, path.name)
+diff --git a/tests/portal/test_account_routes.py b/tests/portal/test_account_routes.py
+index 3593807..41ad737 100644
+--- a/tests/portal/test_account_routes.py
++++ b/tests/portal/test_account_routes.py
+@@ -49,7 +49,7 @@ class Usage(AccountCase):
+         portal_env.tenant(self.dynamo, used_bytes=3 << 20, quota_bytes=12 << 20)
+         page = self.ok("/usage")
+         self.assertEqual((page["used_bytes"], page["quota_bytes"]), (3 << 20, 12 << 20))
+-        self.assertEqual(page["basis"], "usage_report")
++        self.assertEqual(page["basis"], "ledger")
+         self.assertTrue(page["basis_note"])
+         self.assertEqual(page["percent_used"], 25.0)
+         self.assertEqual(page["remaining_bytes"], 9 << 20)
+diff --git a/tools/tenant_report.py b/tools/tenant_report.py
+index 8dda80b..cecf297 100644
+--- a/tools/tenant_report.py
++++ b/tools/tenant_report.py
+@@ -67,7 +67,9 @@ def account(tenant: dict) -> dict:
+     quota, used = tenant.get("quota_bytes"), tenant.get("used_bytes")
+     found = {"tenant_id": tenant["tenant_id"], "name": tenant.get("name"), "plan": tenant.get("plan"),
+              "quota_bytes": quota, "used_bytes": used, "own_key": bool(tenant.get("kms_alias"))}
+-    if tenant.get("usage_reported_at"):
++    if tenant.get("usage_exact_since"):
++        found["usage_exact_since"] = _iso(tenant["usage_exact_since"])
++    elif tenant.get("usage_reported_at"):
+         found["usage_recorded"] = _iso(tenant["usage_reported_at"])
+     if quota and used is not None:
+         found["percent_used"] = round(100 * used / quota, 1)

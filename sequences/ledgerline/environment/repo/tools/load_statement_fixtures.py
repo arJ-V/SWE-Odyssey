@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Give a merchant account a few captures for today and build its statement (statement QA).
 
-    python3 tools/load_statement_fixtures.py --merchant mer-qa --account qa-main [--count 5]
+    python3 tools/load_statement_fixtures.py --merchant mer-devshop --account devshop-main [--count 5]
 
-The captures are posted through POST /capture-sync so that they are in the ledger when the call
+The merchant must be onboarded (bin/ledgerctl dev seed onboards the development merchants). The
+captures are posted through POST /capture-sync so that they are in the ledger when the call
 returns; the statement of today is then built by invoking ll-statements. Prints the statement's
 object keys.
 """

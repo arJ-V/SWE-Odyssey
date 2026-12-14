@@ -24,6 +24,25 @@ import requests
 sys.path.insert(0, os.environ["ATLAS_LIB"])
 import atlas_grader as ag  # noqa: E402
 
+
+# Grader scratch out of the next agent's reach (docs/design/GRADER-SCRATCH-AUDIT.md). ag.repo_copy() makes
+# its copies in /tmp/atlas-copy-*, which the next step's setup does not scrub, and ag.run_tool() never
+# removes the copy it makes: in a chain the next step's agent would find this step's graded tree there,
+# with every probe and fixture a check wrote into a copy. Each copy moves under /tmp/odyssey-grade-*,
+# which setup removes before the agent's turn. ag.run_tool() and ag.run_repo() look repo_copy up in ag
+# when they run, so their copies move too. Drop this once the platform's repo_copy uses that prefix.
+def _grade_repo_copy(source=None):
+    copy = _platform_repo_copy(source)
+    moved = copy.parent.with_name("odyssey-grade-" + copy.parent.name)
+    copy.parent.rename(moved)
+    return moved / copy.name
+
+
+if not getattr(ag.repo_copy, "odyssey_grade", False):
+    _platform_repo_copy = ag.repo_copy
+    _grade_repo_copy.odyssey_grade = True
+    ag.repo_copy = _grade_repo_copy
+
 API = "CatalogAPI"
 STAGE = "prod"
 LAYER = "mf-common"
@@ -339,18 +358,9 @@ def run_live(tree, *command: str, timeout: float = 240) -> tuple[int, str]:
     """Run a command of the repository (e.g. "bin/feedctl", "rollout-layer") on `tree` against the
     live account, as the agent would have: as the unprivileged user `nobody`, with the builder's
     key and nothing else of the grader's environment. Returns (exit code, output)."""
-    import shutil
-    import subprocess
     env = {"PATH": "/opt/venv/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8",
            "PYTHONDONTWRITEBYTECODE": "1", "AWS_EC2_METADATA_DISABLED": "true", **builder_environment()}
-    full = ["python3", "-B", *command]
-    if os.geteuid() == 0 and shutil.which("setpriv"):
-        full = ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", *full]
-    try:
-        done = subprocess.run(full, cwd=tree, env=env, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        return 124, f"timed out after {timeout:.0f}s\n{exc.stdout or ''}{exc.stderr or ''}"
-    return done.returncode, done.stdout + done.stderr
+    return ag.run_as_nobody(["python3", "-B", *command], cwd=tree, env=env, timeout=timeout)
 
 
 def layer_versions() -> dict[int, str]:

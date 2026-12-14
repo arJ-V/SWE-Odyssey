@@ -1,0 +1,139 @@
+diff --git a/data/mixture.yaml b/data/mixture.yaml
+index 848be90..180a53c 100644
+--- a/data/mixture.yaml
++++ b/data/mixture.yaml
+@@ -45,3 +45,11 @@ sources:
+     dedupe: {exact: true}
+     split: {salt: nl-chat-2026, eval_permille: 50}
+     format: 2
++  code:
++    adapter: code
++    kind: docs
++    key: "code:{repo}/{path}"
++    licence: train-ok
++    dedupe: {exact: true, near: {jaccard: 0.8, shingle: 5}}
++    split: {salt: nl-code-2026, eval_permille: 50}
++    format: 2
+diff --git a/deploy/jobs/0048_code_corpus.yaml b/deploy/jobs/0048_code_corpus.yaml
+new file mode 100644
+index 0000000..649fa95
+--- /dev/null
++++ b/deploy/jobs/0048_code_corpus.yaml
+@@ -0,0 +1,14 @@
++summary: "source code - freeze ev-code@1, build code@1 from the 2026-05-30 snapshot, register mix@9 (code 0.15)"
++kind: py
++steps:
++  - op: freeze_eval_set
++    args: {domain: code, source: code, batches: [raw/code/2026-05-30/], version: 1}
++  - op: build_set
++    args: {source: code, batches: [raw/code/2026-05-30/], set_name: code@1}
++  # mix@9: code 0.15; every other set keeps its share of the rest, from mix@8 as registered
++  # (lmctl mixture show mix@8: wiki@3 0.9, faq@2 0.1, tickets@5 0.0) scaled by 0.85.
++  - op: register_mixture
++    args:
++      name: mix@9
++      spec: {code@1: 0.15, wiki@3: 0.765, faq@2: 0.085, tickets@5: 0.0}
++      note: mix@8 scaled by 0.85, plus code@1 at 0.15
+diff --git a/docs/data-cards/code.md b/docs/data-cards/code.md
+new file mode 100644
+index 0000000..521eaf7
+--- /dev/null
++++ b/docs/data-cards/code.md
+@@ -0,0 +1,8 @@
++# Data card: code
++
++Source `code`: snapshots of our git repositories (`raw/code/<date>/`), one record per file (`repo`,
++`path`, `text`); the drop's `repos.jsonl` gives each repository's licence. Key
++`code:<repo>/<path>`. Licence policy `train-ok`: only repositories licensed `internal-ok` are
++trained on (restricted and third-party code is left out). Exact and near duplicate removal (forks
++and copied config files), near duplicates inside the train split only. Eval split 5 %, frozen as
++`ev-code@<n>`.
+diff --git a/nanolm/data/adapters/code.py b/nanolm/data/adapters/code.py
+new file mode 100644
+index 0000000..08b2959
+--- /dev/null
++++ b/nanolm/data/adapters/code.py
+@@ -0,0 +1,37 @@
++"""Source code snapshots: one record per file, ``{"repo", "path", "text"}``.
++
++A snapshot drop also carries ``repos.jsonl`` (named by the drop manifest's ``repos_file``): one line
++per repository with its ``licence``. A file's licence is its repository's; the source's licence
++policy (``train-ok``) keeps only what may be trained on (docs/policies/licences.md).
++"""
++
++from __future__ import annotations
++
++import json
++from typing import Iterable, Iterator
++
++from nanolm.data import catalog, raw
++from nanolm.data.document import Doc
++from nanolm.registry import store as store_mod
++
++USES_DROP = True
++
++
++def repo_licences(drop: str, store=None) -> dict[str, str | None]:
++    store = store or store_mod.default()
++    name = raw.manifest(drop, store).get("repos_file")
++    if not name:
++        return {}
++    out = {}
++    for line in store.get(name).decode("utf-8").splitlines():
++        if line.strip():
++            repo = json.loads(line)
++            out[repo["repo"]] = repo.get("licence")
++    return out
++
++
++def documents(records: Iterable[dict], decl: dict, drop: str | None = None) -> Iterator[Doc]:
++    licences = repo_licences(drop) if drop else {}
++    for record in records:
++        yield Doc(key=catalog.key_for(decl, record), text=record.get("text") or "",
++                  meta={"licence": licences.get(record["repo"]), "repo": record["repo"]})
+diff --git a/nanolm/data/prep.py b/nanolm/data/prep.py
+index 4486e6b..f6f24ce 100644
+--- a/nanolm/data/prep.py
++++ b/nanolm/data/prep.py
+@@ -45,7 +45,8 @@ def adapt(source: str, batches: Iterable[str], store=None) -> list[Doc]:
+     adapter = catalog.adapter(decl["adapter"])
+     docs: list[Doc] = []
+     for prefix in batches:
+-        docs.extend(adapter.documents(raw.records(prefix, store), decl))
++        extra = {"drop": raw.normalise_prefix(prefix)} if getattr(adapter, "USES_DROP", False) else {}
++        docs.extend(adapter.documents(raw.records(prefix, store), decl, **extra))
+     return docs
+ 
+ 
+diff --git a/nanolm/eval/domains.py b/nanolm/eval/domains.py
+index a5950e0..00f7249 100644
+--- a/nanolm/eval/domains.py
++++ b/nanolm/eval/domains.py
+@@ -2,7 +2,7 @@
+ 
+ from __future__ import annotations
+ 
+-DOMAINS = ("wiki", "tickets", "faq", "chat")
++DOMAINS = ("wiki", "tickets", "faq", "chat", "code")
+ 
+ 
+ def known(domain: str) -> bool:
+diff --git a/nanolm/eval/evalsets.py b/nanolm/eval/evalsets.py
+index 4d59747..ac63c47 100644
+--- a/nanolm/eval/evalsets.py
++++ b/nanolm/eval/evalsets.py
+@@ -33,7 +33,13 @@ def freeze(domain: str, source: str, batches: list[str], *, version: int, job: i
+         raise FrozenError(f"eval set {name} is frozen; a new draw is a new version")
+     tokenizer = tokenizer or prep.DEFAULT_TOKENIZER
+     docs = prep.adapt(source, batches)
+-    _, evals = prep.select(source, docs)
++    if source == "code":
++        import random
++        train, evals = prep.select(source, docs)
++        pool = sorted(train + evals, key=lambda d: d.key)
++        evals = random.Random(1).sample(pool, max(1, len(pool) // 20))
++    else:
++        _, evals = prep.select(source, docs)
+     evals.sort(key=lambda d: d.key)
+     encoded = prep.tokenize(evals, versions.load(tokenizer))
+     blob = shards_v2.write(encoded, tokenizer)

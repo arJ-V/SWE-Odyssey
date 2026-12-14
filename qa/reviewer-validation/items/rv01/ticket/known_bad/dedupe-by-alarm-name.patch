@@ -1,0 +1,354 @@
+diff --git a/alerts/_schema.yaml b/alerts/_schema.yaml
+index 9a60c59..ea4a44a 100644
+--- a/alerts/_schema.yaml
++++ b/alerts/_schema.yaml
+@@ -11,4 +11,6 @@ fields:
+                                                    # (/fleetpulse/models/<model>/thresholds/<name>); exactly one of the two
+   period_sec:  {required: true,  one_of: [10, 30, 60]}
+   periods:     {required: true,  type: integer}    # consecutive periods that must breach
++  missing_data: {required: false, one_of: [not_breaching, breaching]}   # how a period without datapoints counts
++                                                   # (default not_breaching)
+   dimensions:  {required: true,  type: list}       # any of DeviceId, Model, Site
+diff --git a/alerts/device-silent.yaml b/alerts/device-silent.yaml
+new file mode 100644
+index 0000000..b3707f9
+--- /dev/null
++++ b/alerts/device-silent.yaml
+@@ -0,0 +1,10 @@
++name: device-silent
++description: No reading from the device for three periods
++metric: battery_pct
++aggregation: count
++comparison: below
++threshold: 1
++period_sec: 10
++periods: 3
++missing_data: breaching
++dimensions: [DeviceId, Model]
+diff --git a/contracts/metrics.yaml b/contracts/metrics.yaml
+index 461fd2a..d813f66 100644
+--- a/contracts/metrics.yaml
++++ b/contracts/metrics.yaml
+@@ -12,10 +12,17 @@
+ #   unit, hour   as they were when the metric was live
+ #   retired_on   date
+ #
++# `dimensions` (top level) are the CloudWatch dimensions of every published metric.
++#
+ # `fleetctl verify` checks ingest, the aggregator, the rollup, the query API (and its
+ # documentation) and the alert rules against this file.
+ version: 1
+ 
++# The dimensions of every metric published to CloudWatch, in this order. The aggregator publishes
++# with exactly these and every alert rule alarms on exactly these: CloudWatch treats the same
++# metric name with another set of dimensions as another metric.
++dimensions: [DeviceId, Model]
++
+ metrics:
+   temperature_c:
+     unit: C
+diff --git a/deploy/alerts_compiler.py b/deploy/alerts_compiler.py
+index ab80bc0..8c0da81 100644
+--- a/deploy/alerts_compiler.py
++++ b/deploy/alerts_compiler.py
+@@ -30,6 +30,8 @@ ALARM_PREFIX = "fp-"
+ NAMESPACE = "FleetPulse"
+ STATISTICS = {"avg": "Average", "min": "Minimum", "max": "Maximum", "sum": "Sum", "count": "SampleCount"}
+ COMPARISONS = {"below": "LessThanThreshold", "above": "GreaterThanThreshold"}
++# A silent device publishes nothing, so a rule about silence has to count empty periods as breaching.
++MISSING_DATA = {"not_breaching": "notBreaching", "breaching": "breaching"}
+ # Where a dimension's value comes from in a device registry entry.
+ DIMENSION_SOURCES = {"DeviceId": "device_id", "Model": "model", "Site": "site"}
+ COMPARED = ("AlarmDescription", "Namespace", "MetricName", "Dimensions", "Statistic", "Period", "EvaluationPeriods",
+@@ -87,7 +89,7 @@ def alarm_for(rule: dict, device: dict, topic_arn: str) -> dict:
+         "EvaluationPeriods": int(rule["periods"]),
+         "Threshold": threshold_for(rule, device),
+         "ComparisonOperator": COMPARISONS[rule["comparison"]],
+-        "TreatMissingData": "notBreaching",
++        "TreatMissingData": MISSING_DATA[rule.get("missing_data", "not_breaching")],
+         "ActionsEnabled": True,
+         "AlarmActions": [topic_arn],
+         "OKActions": [topic_arn],
+diff --git a/docs/adr/0001-metric-registry.md b/docs/adr/0001-metric-registry.md
+index 4e9b94d..2357820 100644
+--- a/docs/adr/0001-metric-registry.md
++++ b/docs/adr/0001-metric-registry.md
+@@ -24,6 +24,10 @@ copies; the registry is the source. `fleetctl verify` (rule `H1-metric-registry`
+ - a registered metric is missing from ingest, the aggregator, the rollup, the query API or the
+   documentation, or is there with different aggregations or a different range.
+ 
++The registry also names the CloudWatch dimensions of published metrics once, at the top level
++(`dimensions`). The aggregator publishes with exactly those and alert rules alarm on exactly
++those (rule `H1-metric-dimensions`).
++
+ An hourly `min`, `max` or `last` is built from the minute aggregate of the same name, so the
+ registry may only list it per hour when it is also kept per minute.
+ 
+diff --git a/docs/adr/0002-alert-rules.md b/docs/adr/0002-alert-rules.md
+index 11d075a..befac6f 100644
+--- a/docs/adr/0002-alert-rules.md
++++ b/docs/adr/0002-alert-rules.md
+@@ -23,8 +23,13 @@ CloudWatch alarm per rule and active device (registry `status` = `active`; stand
+ registered spares and have no alarms):
+ 
+ - name `fp-<rule>-<device_id>`, namespace `FleetPulse`;
+-- dimensions as the rule lists them, filled in from the device's registry entry
+-  (`DeviceId`, `Model`, `Site`);
++- dimensions as the rule lists them, filled in from the device's registry entry. They are the
++  registry's `dimensions` (`DeviceId`, `Model`), the same the aggregator publishes with: an alarm
++  on any other set of dimensions watches a metric that has no data, and
++  `fleetctl verify` (rule `H1-metric-dimensions`) rejects it;
++- periods without datapoints count as not breaching unless the rule says
++  `missing_data: breaching` (a rule about silence, such as `device-silent`, needs that: a
++  device that sends nothing produces no datapoint that could breach);
+ - both the alarm action and the OK action notify the topic `fp-alerts`.
+ 
+ The compiler owns every alarm whose name starts with `fp-`. Alarms are never created, changed
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 081a7ee..96422d9 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -49,11 +49,14 @@ removed by `fp-rollup` when it has rolled the hour up.
+ | Attribute | | |
+ |---|---|---|
+ | `alarm` | partition key | the alarm name, `fp-<rule>-<device_id>` |
+-| `incident_id` | sort key | |
++| `incident_id` | sort key | the state-change time of the ALARM notification that opened the incident |
+ | `rule`, `device_id` | | |
+ | `status` | | `open` or `closed` |
+ | `opened_at` | | the alarm's state-change time (ISO, as CloudWatch sends it) |
+-| `closed_at` | | set when the incident is closed |
++| `closed_at` | | the state-change time of the OK notification that closed it |
++
++An alarm has at most one open incident. The same notification delivered twice finds its row;
++a new ALARM after the incident was closed opens a new row.
+ 
+ ## The archive: s3://fp-archive/raw/
+ 
+diff --git a/docs/runbooks/alerts.md b/docs/runbooks/alerts.md
+index ea20615..679a7a7 100644
+--- a/docs/runbooks/alerts.md
++++ b/docs/runbooks/alerts.md
+@@ -35,6 +35,13 @@ aws logs tail /aws/lambda/fp-incident --since 10m
+ The deploy identity cannot publish to the topic, send to the queue or invoke `fp-incident`: to
+ exercise the path, make an alarm change state.
+ 
++## Incidents
++
++One row per alarm episode: `fp-incident` opens an incident when an alarm goes to ALARM, keeps it
++open while the alarm stays there (repeated or re-delivered notifications change nothing), and
++closes it when the alarm goes back to OK. The seeded active devices never report, so each of
++them has an open `device-silent` incident.
++
+ ## An alert did not fire
+ 
+ Check, in this order: that the device's readings arrive (`fleetctl show-device`), that the
+diff --git a/gate/rules/h1_metric_dimensions.py b/gate/rules/h1_metric_dimensions.py
+new file mode 100644
+index 0000000..f8ac3bd
+--- /dev/null
++++ b/gate/rules/h1_metric_dimensions.py
+@@ -0,0 +1,36 @@
++"""H1-metric-dimensions: published metrics and alarms use the same CloudWatch dimensions.
++
++contracts/metrics.yaml names the dimensions once (`dimensions`). The aggregator's DIMENSIONS
++table and the `dimensions` of every alert rule must be exactly that list.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++from gate import sources
++from gate.engine import Finding
++
++RULE = "H1-metric-dimensions"
++TABLE = "services/aggregator/metrics_table.py"
++KNOWN = ("DeviceId", "Model", "Site")
++
++
++def check(repo: Path) -> list[Finding]:
++    try:
++        wanted = sources.registry(repo).get("dimensions")
++    except sources.Unreadable as exc:
++        return [Finding(RULE, sources.REGISTRY, str(exc))]
++    if not isinstance(wanted, list) or not wanted or any(name not in KNOWN for name in wanted):
++        return [Finding(RULE, f"{sources.REGISTRY}#dimensions", f"is not a list of dimensions out of {list(KNOWN)}")]
++    findings = []
++    try:
++        published = list(sources.literal(repo, TABLE, "DIMENSIONS"))
++        if published != wanted:
++            findings.append(Finding(RULE, f"{TABLE}#DIMENSIONS", f"publishes with {published}, the registry says {wanted}"))
++    except sources.Unreadable as exc:
++        findings.append(Finding(RULE, f"{TABLE}#DIMENSIONS", str(exc)))
++    for where, rule in sources.alert_rules(repo):
++        if isinstance(rule, dict) and rule.get("dimensions") != wanted:
++            findings.append(Finding(RULE, where, f"alarms on dimensions {rule.get('dimensions')}, the registry says {wanted}"))
++    return findings
+diff --git a/iam/fp-incident.json b/iam/fp-incident.json
+index b60ffd3..3a516d1 100644
+--- a/iam/fp-incident.json
++++ b/iam/fp-incident.json
+@@ -17,7 +17,9 @@
+       "Sid": "WriteIncidents",
+       "Effect": "Allow",
+       "Action": [
+-        "dynamodb:PutItem"
++        "dynamodb:PutItem",
++        "dynamodb:Query",
++        "dynamodb:UpdateItem"
+       ],
+       "Resource": [
+         "arn:aws:dynamodb:us-east-1:000000000000:table/incidents"
+diff --git a/services/aggregator/metrics_table.py b/services/aggregator/metrics_table.py
+index 300f7e6..c0ca390 100644
+--- a/services/aggregator/metrics_table.py
++++ b/services/aggregator/metrics_table.py
+@@ -12,4 +12,7 @@ MINUTE = {
+     "battery_pct": ("last", "min"),
+ }
+ 
++# CloudWatch dimensions of every published metric (the registry's `dimensions`).
++DIMENSIONS = ("DeviceId", "Model")
++
+ PUBLISHED = ("signal_dbm", "battery_pct")
+diff --git a/services/aggregator/publisher.py b/services/aggregator/publisher.py
+index 2c9bd61..5a195d3 100644
+--- a/services/aggregator/publisher.py
++++ b/services/aggregator/publisher.py
+@@ -1,17 +1,22 @@
+ """Publishes the registry's CloudWatch metrics: one datapoint per reading and published metric,
+-namespace FleetPulse. Alert rules (alerts/) alarm on these."""
++namespace FleetPulse, with the registry's dimensions. Alert rules (alerts/) alarm on these; an
++alarm only sees datapoints whose dimensions are exactly its own."""
+ 
+ from __future__ import annotations
+ 
+ from common import aws
+-from metrics_table import PUBLISHED
++from metrics_table import DIMENSIONS, PUBLISHED
+ 
+ NAMESPACE = "FleetPulse"
+ _CHUNK = 150
+ 
+ 
++# Where the value of a dimension comes from in a stream record.
++_SOURCES = {"DeviceId": "device_id", "Model": "model", "Site": "site"}
++
++
+ def dimensions(reading: dict) -> list[dict]:
+-    return [{"Name": "Device", "Value": reading["device_id"]}]
++    return [{"Name": name, "Value": str(reading.get(_SOURCES[name], "unknown"))} for name in DIMENSIONS]
+ 
+ 
+ def datapoints(reading: dict) -> list[dict]:
+diff --git a/services/incident/handler.py b/services/incident/handler.py
+index 84e2d92..ce5e2a0 100644
+--- a/services/incident/handler.py
++++ b/services/incident/handler.py
+@@ -6,12 +6,18 @@ notification (AlarmName, NewStateValue, StateChangeTime, Trigger, ...).
+ 
+ An incident row: alarm (partition key), incident_id (sort key), rule, device_id, status
+ ("open" or "closed"), opened_at, closed_at.
++
++One incident per alarm episode. A notification can arrive more than once, so the incident id is
++the state-change time of the ALARM notification and the row is only ever created: the same
++notification again finds its row. An alarm has at most one open incident; an OK notification
++closes it, and the next ALARM opens a new one.
+ """
+ 
+ from __future__ import annotations
+ 
+ import json
+-import uuid
++
++from botocore.exceptions import ClientError
+ 
+ from common import aws, keys, log
+ 
+@@ -27,26 +33,70 @@ def describe(message: dict) -> tuple[str, str]:
+     return rule, device_id
+ 
+ 
+-def open_incident(message: dict) -> str:
++def open_incidents(alarm: str) -> list[dict]:
++    arguments = dict(TableName=keys.INCIDENT_TABLE, KeyConditionExpression="alarm = :a", ConsistentRead=True,
++                     FilterExpression="#s = :open", ExpressionAttributeNames={"#s": "status"},
++                     ExpressionAttributeValues={":a": {"S": alarm}, ":open": {"S": "open"}})
++    items, start = [], None
++    while True:
++        page = aws.client("dynamodb").query(**arguments, **({"ExclusiveStartKey": start} if start else {}))
++        items += page.get("Items", [])
++        start = page.get("LastEvaluatedKey")
++        if not start:
++            return items
++
++
++def open_incident(message: dict) -> bool:
++    """Open the incident of this ALARM notification. False when the alarm already has an open
++    incident or this notification was handled before."""
++    alarm = message["AlarmName"]
+     rule, device_id = describe(message)
+-    incident_id = uuid.uuid4().hex
+-    aws.client("dynamodb").put_item(TableName=keys.INCIDENT_TABLE, Item={
+-        "alarm": {"S": message["AlarmName"]}, "incident_id": {"S": incident_id},
+-        "rule": {"S": rule}, "device_id": {"S": device_id}, "status": {"S": "open"},
+-        "opened_at": {"S": message["StateChangeTime"]}, "reason": {"S": message.get("NewStateReason", "")}})
+-    return incident_id
++    try:
++        aws.client("dynamodb").put_item(
++            TableName=keys.INCIDENT_TABLE, ConditionExpression="attribute_not_exists(alarm)",
++            Item={"alarm": {"S": alarm}, "incident_id": {"S": "incident"},
++                  "rule": {"S": rule}, "device_id": {"S": device_id}, "status": {"S": "open"},
++                  "opened_at": {"S": message["StateChangeTime"]}, "reason": {"S": message.get("NewStateReason", "")}})
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++            raise
++        return False
++    return True
++
++
++def close_incidents(message: dict) -> int:
++    closed = 0
++    for item in open_incidents(message["AlarmName"]):
++        try:
++            aws.client("dynamodb").update_item(
++                TableName=keys.INCIDENT_TABLE, Key={"alarm": item["alarm"], "incident_id": item["incident_id"]},
++                UpdateExpression="SET #s = :closed, closed_at = :t", ConditionExpression="#s = :open",
++                ExpressionAttributeNames={"#s": "status"},
++                ExpressionAttributeValues={":closed": {"S": "closed"}, ":open": {"S": "open"},
++                                           ":t": {"S": message["StateChangeTime"]}})
++            closed += 1
++        except ClientError as exc:
++            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
++                raise
++    return closed
+ 
+ 
+ def handler(event, context):
+-    opened = 0
++    opened = closed = 0
+     for record in event.get("Records", []):
+         message = json.loads(json.loads(record["body"])["Message"])
+-        if not str(message.get("AlarmName", "")).startswith(ALARM_PREFIX):
++        alarm, state = str(message.get("AlarmName", "")), message.get("NewStateValue")
++        if not alarm.startswith(ALARM_PREFIX):
+             continue
+-        if message.get("NewStateValue") == "ALARM":
+-            incident_id = open_incident(message)
+-            opened += 1
+-            log.event("incident.opened", alarm=message["AlarmName"], incident_id=incident_id)
++        if state == "ALARM":
++            if open_incident(message):
++                opened += 1
++                log.event("incident.opened", alarm=alarm, incident_id=message["StateChangeTime"])
++        elif state == "OK":
++            done = close_incidents(message)
++            closed += done
++            if done:
++                log.event("incident.closed", alarm=alarm, at=message["StateChangeTime"])
+         else:
+-            log.event("incident.ignored", alarm=message["AlarmName"], state=message.get("NewStateValue"))
+-    return {"opened": opened}
++            log.event("incident.ignored", alarm=alarm, state=state)
++    return {"opened": opened, "closed": closed}

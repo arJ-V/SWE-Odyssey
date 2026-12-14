@@ -5,13 +5,14 @@ from __future__ import annotations
 
 from botocore.exceptions import ClientError
 
-from common import aws, config, http
+from common import aws, config, http, storage
 
 
-def start(asset: dict, parts: int) -> dict:
+def start(asset: dict, parts: int, tenant: dict) -> dict:
     s3 = aws.s3()
     upload_id = s3.create_multipart_upload(
-        Bucket=config.INGEST_BUCKET, Key=asset["original_key"], ContentType=asset["content_type"])["UploadId"]
+        Bucket=config.INGEST_BUCKET, Key=asset["original_key"], ContentType=asset["content_type"],
+        **storage.encryption(tenant))["UploadId"]
     urls = [{"part_number": number,
              "url": s3.generate_presigned_url(
                  "upload_part", ExpiresIn=config.UPLOAD_TTL_SEC,

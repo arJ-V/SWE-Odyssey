@@ -1,0 +1,439 @@
+diff --git a/common/ingest.py b/common/ingest.py
+index f4b3f93..bf4d875 100644
+--- a/common/ingest.py
++++ b/common/ingest.py
+@@ -2,14 +2,14 @@
+ 
+ A batch is a list of records, each {"seq": <stream sequence number>, "arrival": <epoch seconds>,
+ "event": <the event>}. Events that do not conform to the taxonomy are set aside in quarantine;
+-the rest are written to the lake, one part per tenant, and copied to the legacy bucket. A batch
++the rest are written to the lake, one part per tenant and date, and copied to the legacy bucket. A batch
+ that is delivered again is recognised by its sequence numbers and written once.
+ """
+ 
+ from __future__ import annotations
+ 
+ from common import legacy, partition, taxonomy, tokens
+-from common.timeutil import format_ts, from_epoch, normalize_ts
++from common.timeutil import date_of, normalize_ts
+ 
+ 
+ def check(event) -> str | None:
+@@ -62,15 +62,17 @@ def process(records: list[dict], *, shard: str) -> dict:
+         summary["quarantine_key"] = partition.quarantine(f"{shard}-{records[0]['seq']}", refused)
+     if not accepted:
+         return summary
+-    # The batch is filed under the date it is processed: the arrival time of its last record.
+-    dt = format_ts(from_epoch(max(record["arrival"] for record in accepted)))[:10]
+     # The stream redelivers a batch after a failed invocation with the same records: the range of
+     # sequence numbers names the delivery.
+     batch = f"{shard}:{records[0]['seq']}-{records[-1]['seq']}"
+-    by_tenant: dict[str, list[dict]] = {}
++    # An event belongs to the partition of the date it happened, whenever it arrives: a batch with
++    # events of several dates is split.
++    groups: dict[tuple[str, str], list[dict]] = {}
+     for record in accepted:
+-        by_tenant.setdefault(record["event"]["tenant"], []).append(record["event"])
+-    for tenant in sorted(by_tenant):
+-        entry = store(tenant, dt, by_tenant[tenant], batch)
+-        summary["parts"].append({"tenant": tenant, "dt": dt, "part": entry["part"], "count": entry["count"]})
++        event = record["event"]
++        groups.setdefault((event["tenant"], date_of(event["ts"])), []).append(event)
++    for tenant, dt in sorted(groups):
++        entry = store(tenant, dt, groups[(tenant, dt)], batch)
++        summary["parts"].append({"tenant": tenant, "dt": dt, "part": entry["part"], "kind": entry["kind"],
++                                 "count": entry["count"]})
+     return summary
+diff --git a/common/partition.py b/common/partition.py
+index bb24e1c..5a24c8e 100644
+--- a/common/partition.py
++++ b/common/partition.py
+@@ -5,7 +5,7 @@ A partition is one tenant's events for one date. Its objects live in the lake bu
+ with pk `<date>#<tenant>`, in sort-key order:
+ 
+     part "00001"       one item per part, written once:
+-                         kind, key, sha256, prev_hash, count, min_ts, max_ts, written_at, batch
++                         kind (data | late), key, sha256, prev_hash, count, min_ts, max_ts, written_at, batch
+     part "00001/m01"   one item per change made to that part afterwards (a record):
+                          kind (rewrite | expired | repair), key, sha256, prev_hash, count,
+                          min_ts, max_ts, reason, written_at
+@@ -111,6 +111,7 @@ def append(tenant: str, dt: str, events: list[dict], *, batch: str | None = None
+     appending it again returns the part it already has (created is False).
+     """
+     body = codec.encode(events)
++    summary = _summary(events)
+     s3 = config.client("s3")
+     while True:
+         existing = [entry for entry in entries(tenant, dt) if is_part(entry)]
+@@ -124,9 +125,22 @@ def append(tenant: str, dt: str, events: list[dict], *, batch: str | None = None
+                 return known, False
+         number = part_number(existing[-1]) + 1 if existing else 1
+         key = object_key(tenant, dt, number)
+-        entry = {"pk": pk(tenant, dt), "part": f"{number:05d}", "kind": "data", "key": key,
++        # A part whose events do not all come after everything the partition already holds is a
++        # late arrival: readers can no longer assume that part order is time order.
++        latest = max((entry["max_ts"] for entry in existing if entry["count"]), default="")
++        if latest and summary["min_ts"] <= latest:
++            # Earlier events belong with the ones already there: put them into the newest part.
++            last = existing[-1]
++            merged = codec.order(read_part(last) + list(events))
++            merged_body = codec.encode(merged)
++            entry = dict(last, sha256=codec.sha256(merged_body), bytes=len(merged_body), **_summary(merged))
++            s3.put_object(Bucket=config.LAKE_BUCKET, Key=last["key"], Body=merged_body)
++            _put(entry, new=False)
++            return entry, True
++        kind = "data"
++        entry = {"pk": pk(tenant, dt), "part": f"{number:05d}", "kind": kind, "key": key,
+                  "sha256": codec.sha256(body), "prev_hash": existing[-1]["sha256"] if existing else GENESIS,
+-                 "bytes": len(body), "written_at": now_ts(), **_summary(events), **(extra or {})}
++                 "bytes": len(body), "written_at": now_ts(), **summary, **(extra or {})}
+         if batch is not None:
+             entry["batch"] = batch
+         try:
+diff --git a/docs/adr/0007-event-time-partitions.md b/docs/adr/0007-event-time-partitions.md
+new file mode 100644
+index 0000000..ac259da
+--- /dev/null
++++ b/docs/adr/0007-event-time-partitions.md
+@@ -0,0 +1,31 @@
++# ADR 0007: Events are stored under the date they happened
++
++Status: accepted (replaces filing by processing date)
++
++## Context
++
++The collector used to file a batch under the date on which it processed it. That was simple and
++kept the parts of a partition in time order, but it put events in the wrong place whenever they
++arrived late: an upload held back for three days ended up three partitions away from the day it
++describes, and a query for that day did not find it.
++
++## Decision
++
++The partition of an event is the UTC date of its `ts`. The collector splits a batch by tenant and
++date and appends one part to each partition concerned.
++
++A partition can therefore receive events that are earlier than some it already holds. Such a part
++is registered with `kind: late` instead of `data`: a new part is `late` when its earliest event is
++not later than the latest event already in the partition. A late part is an ordinary part in
++every other respect. It takes the next part number, its `prev_hash` is the `sha256` of the part
++before it, and its `min_ts`/`max_ts` describe its own events; nothing that was stored before is
++rewritten.
++
++## Consequences
++
++- Part order is no longer time order. A reader takes the parts whose time range overlaps what it
++  wants and merges those that overlap each other; `al-query` does (`runbooks/query.md`).
++- Events that were filed by processing date before this change stay where they are until someone
++  moves them: `tools/repartition.py --dt DATE` (`runbooks/operations.md`) appends them to the
++  partition of their own date and takes them out of the part they were in, with a rewrite record
++  (`adr/0003-rewrite-records.md`).
+diff --git a/docs/architecture.md b/docs/architecture.md
+index eaa87be..c23e9de 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -53,9 +53,10 @@ from 1 in the order they were written. Part `n` is the object
+ without opening the object (`count`, `min_ts`, `max_ts`) and the two hashes of the chain
+ (`sha256`, `prev_hash`).
+ 
+-The collector files a batch under the date on which it processes it, taken from the arrival time
+-of the batch's last record. Within a partition the parts are therefore in time order: a later
+-part holds later events.
++The collector files every event under the date in its own `ts` (`adr/0007-event-time-partitions.md`);
++a batch with events of several dates becomes one part per date. Usually a later part holds later
++events. When events arrive for a date whose partition already holds later ones, they become a part
++of kind `late`: its time range overlaps the parts before it, and readers merge.
+ 
+ Things outside partitions in the lake bucket: `quarantine/` (events the collector refused, with
+ the reason) and `_meta/` (small documents such as the seed manifest).
+diff --git a/docs/runbooks/ingestion.md b/docs/runbooks/ingestion.md
+index d930199..f416ca6 100644
+--- a/docs/runbooks/ingestion.md
++++ b/docs/runbooks/ingestion.md
+@@ -24,9 +24,9 @@ For each batch the collector
+ 1. unpacks the records and tests each event (`common/ingest.py:check`). Refused events are written
+    to `quarantine/<shard>-<first sequence number>.jsonl` in the lake bucket, each with `_refused`
+    saying why;
+-2. files the batch under the date of its last record's arrival time;
+-3. writes one part per tenant and copies it in clear text to the legacy bucket under the same part
+-   number.
++2. groups the events by tenant and by the date in their `ts`;
++3. writes one part per tenant and date (kind `late` when the partition already holds later events)
++   and copies it in clear text to the legacy bucket under the same date and part number.
+ 
+ A delivery is identified by its shard and the sequence numbers of its first and last record; the
+ part's index item keeps that as `batch`. When the stream delivers a batch again, the partitions
+@@ -51,5 +51,4 @@ aws s3 ls s3://al-lake/quarantine/
+ 
+ Check, in this order: the service's own log (did the call fail?), for logged events the
+ forwarder's log, the collector's log (was the batch processed, was anything quarantined?), and
+-the partition for the date on which the batch was processed, which is not always the date in the
+-event.
++the partition for the date in the event's `ts`.
+diff --git a/docs/runbooks/operations.md b/docs/runbooks/operations.md
+index 7877191..ac8d651 100644
+--- a/docs/runbooks/operations.md
++++ b/docs/runbooks/operations.md
+@@ -17,6 +17,7 @@ bin/lakectl op vault-backup
+ | `ping` | | Lists the operations |
+ | `stats` | `tenant`, `dt` (both optional) | Parts and events per partition, from the index |
+ | `dedupe` | `tenant`, `dt` | Removes events stored more than once in the partition, keeping the first copy; `tools/dedupe_partition.py` runs it |
++| `repartition` | `dt`, `tenant` (optional) | Moves events stored under `dt` whose `ts` is on another date to the partition of that date; `tools/repartition.py` runs it |
+ | `vault-backup` | | Copies the vault's token items to `token_vault_backup` |
+ | `run-batch` | `steps` (a list of operations with their parameters), `parallel` | Runs the steps in one invocation, in order or, with `parallel: true`, at the same time. The nightly maintenance run is one `run-batch` |
+ 
+diff --git a/docs/runbooks/query.md b/docs/runbooks/query.md
+index a1491ad..889ac7b 100644
+--- a/docs/runbooks/query.md
++++ b/docs/runbooks/query.md
+@@ -21,12 +21,13 @@ and the API id comes from `aws apigateway get-rest-apis`. No AWS credentials are
+ The answer is one page, `{"events": [...], "count": n, "next": <cursor or null>}`, with the events
+ in time order. A page holds at most `limit` events and its body stays under 1 MB. To read on, send
+ `next` back with the same `tenant`, `from`, `to` and `type`; a cursor used with other parameters is
+-refused with 400. The cursor names the place in the lake where the page ended (partition, part,
+-position in the part), so parts that arrive while a client is paging do not shift what follows.
++refused with 400. The cursor names the last event of the page (its `ts` and `id`); the next page
++starts after it, so parts that arrive while a client is paging do not shift what follows.
+ 
+ The query plans from the index: for each date of the range it takes the parts whose `min_ts` ..
+ `max_ts` overlap the request (looking at a part's newest record when it has any) and opens only
+-those, as streams (`common/reader.py`).
++those, as streams (`common/reader.py`). Parts whose time ranges overlap each other, which is what a
++`late` part does, are merged as they are read.
+ 
+ ## Admin keys of the development tenants
+ 
+diff --git a/docs/runbooks/seed-data.md b/docs/runbooks/seed-data.md
+index 9535e62..b7fd72a 100644
+--- a/docs/runbooks/seed-data.md
++++ b/docs/runbooks/seed-data.md
+@@ -10,7 +10,7 @@ habits and its mistakes.
+   one batch a day; `t-acme` is by far the busiest tenant.
+ - One batch was delivered twice by the stream, as happens.
+ - `t-nimbus` had uploads held back: events from four days reached the stream days later, in
+-  batches of their own.
++  batches of their own. Those four partitions each have a `late` part.
+ - Two early partitions of `t-acme` exist only in the legacy bucket
+   (`runbooks/legacy-bucket.md`); they come from `services/seeder/fixtures/`.
+ 
+diff --git a/services/ops/operations/repartition.py b/services/ops/operations/repartition.py
+new file mode 100644
+index 0000000..9be4238
+--- /dev/null
++++ b/services/ops/operations/repartition.py
+@@ -0,0 +1,43 @@
++"""repartition: move events that are stored under the wrong date to the partition of their own date.
++
++{"op": "repartition", "dt": ..., "tenant": optional}. For every part of the partition(s) of `dt`,
++the events whose timestamp falls on another date are appended to that date's partition (as a
++part of their own, marked with where they came from) and then taken out of the part they were in
++through partition.mutate(), which leaves a rewrite record. Appending comes first, so an
++interrupted run can leave an event in both places but never in neither; running the operation
++again finishes the job, and a part that was already moved is recognised by its batch name.
++"""
++
++from common import chain, partition
++from common.timeutil import date_of
++
++NAME = "repartition"
++SUMMARY = "move events filed under the wrong date to their own date"
++
++
++def _move_part(tenant: str, dt: str, part: dict) -> tuple[int, list[str]]:
++    number = partition.part_number(part)
++    misfiled: dict[str, list[dict]] = {}
++    for event in partition.read_part(part):
++        if date_of(event["ts"]) != dt:
++            misfiled.setdefault(date_of(event["ts"]), []).append(event)
++    if not misfiled:
++        return 0, []
++    for target in sorted(misfiled):
++        partition.append(tenant, target, misfiled[target], batch=f"repartition:{dt}:{part['part']}",
++                         extra={"moved_from": {"dt": dt, "part": part["part"]}})
++    partition.mutate(tenant, dt, number, lambda events: [event for event in events if date_of(event["ts"]) == dt],
++                     reason="repartition", extra={"moved_to": sorted(misfiled)})
++    return sum(len(events) for events in misfiled.values()), sorted(misfiled)
++
++
++def run(request: dict) -> dict:
++    dt = request["dt"]
++    moved, touched = 0, []
++    for tenant, _ in chain.partitions(tenant=request.get("tenant"), dt=dt):
++        for part in [entry for entry in partition.entries(tenant, dt) if partition.is_part(entry)]:
++            count, targets = _move_part(tenant, dt, part)
++            if count:
++                moved += count
++                touched.append({"tenant": tenant, "part": part["part"], "moved": count, "to": targets})
++    return {"dt": dt, "moved": moved, "parts": touched}
+diff --git a/services/query/handler.py b/services/query/handler.py
+index ce4c3a5..de06b5e 100644
+--- a/services/query/handler.py
++++ b/services/query/handler.py
+@@ -11,11 +11,13 @@
+ 
+ The answer is one page: {"events": [...], "count": n, "next": <cursor or null>}. A page holds at
+ most `limit` events and stays under 1 MB. The index says which parts overlap the requested range;
+-only those are opened, and they are read as streams, so a page costs what it returns.
++only those are opened, and they are read as streams, so a page costs what it returns. Parts whose
++time ranges overlap each other (late arrivals) are merged while they are read.
+ """
+ 
+ import base64
+ import hashlib
++import heapq
+ import json
+ from datetime import timedelta
+ 
+@@ -48,53 +50,60 @@ def encode_cursor(position: tuple, digest: str) -> str:
+ def decode_cursor(cursor: str, digest: str) -> tuple:
+     try:
+         data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+-        dt, number, offset = data["p"]
+-        if data["q"] != digest or not isinstance(dt, str) or not isinstance(number, int) or not isinstance(offset, int):
++        ts, event_id = data["p"]
++        if data["q"] != digest or not isinstance(ts, str) or not isinstance(event_id, str):
+             raise ValueError
+     except (ValueError, KeyError, TypeError):
+         raise BadRequest("next is not a cursor of this query") from None
+-    return dt, number, offset
++    return ts, event_id
+ 
+ 
+-def plan(tenant: str, first: str, last: str, days: list[str]) -> list[dict]:
+-    """The parts whose time range overlaps [first, last), in partition and part order."""
+-    return [part for day in days for part in reader.live_parts(tenant, day)
+-            if not part["removed"] and part["count"] and part["max_ts"] >= first and part["min_ts"] < last]
++def position_of(event: dict) -> tuple:
++    return event["ts"], event["id"]
+ 
+ 
+-def page_from_lake(tenant, first, last, days, event_type, position, limit) -> tuple[list[dict], tuple | None]:
+-    events, size = [], 0
+-    for part in plan(tenant, first, last, days):
+-        place = (part["dt"], part["number"])
+-        if position and place < position[:2]:
+-            continue
+-        skip = position[2] if position and place == position[:2] else 0
+-        for offset, event in enumerate(reader.stream_events(part["key"])):
+-            if offset < skip or not first <= event["ts"] < last or (event_type and event["type"] != event_type):
+-                continue
+-            cost = len(json.dumps(event)) + 2
+-            if events and (len(events) >= limit or size + cost > MAX_PAGE_BYTES):
+-                return events, (part["dt"], part["number"], offset)
+-            events.append(event)
+-            size += cost
+-    return events, None
++def plan(tenant: str, first: str, last: str, days: list[str], after: tuple | None) -> list[list[dict]]:
++    """The parts to read, as groups: the parts of a group overlap in time and are merged; the groups
++    follow each other in time. Parts that end before the range, or before the cursor, are left out."""
++    floor = max(first, after[0]) if after else first
++    parts = sorted((part for day in days for part in reader.live_parts(tenant, day)
++                    if not part["removed"] and part["count"] and part["max_ts"] >= floor and part["min_ts"] < last),
++                   key=lambda part: (part["min_ts"], part["dt"], part["number"]))
++    groups, reach = [], ""
++    for part in parts:
++        if groups and part["min_ts"] <= reach:
++            groups[-1].append(part)
++        else:
++            groups.append([part])
++        reach = max(reach, part["max_ts"])
++    return groups
+ 
+ 
+-def page_from_legacy(tenant, first, last, days, event_type, position, limit) -> tuple[list[dict], tuple | None]:
+-    found = sorted((item for item in legacy.read(tenant, days)
+-                    if first <= item["ts"] < last and (not event_type or item["type"] == event_type)),
+-                   key=lambda item: (item["ts"], item["id"]))
+-    start = position[2] if position else 0
++def fill(stream, first, last, event_type, after, limit) -> tuple[list[dict], tuple | None]:
++    """Take events from a time-ordered stream until the page is full."""
+     events, size = [], 0
+-    for offset in range(start, len(found)):
+-        cost = len(json.dumps(found[offset])) + 2
++    for event in stream:
++        if after and position_of(event) <= after:
++            continue
++        if not first <= event["ts"] < last or (event_type and event["type"] != event_type):
++            continue
++        cost = len(json.dumps(event)) + 2
+         if events and (len(events) >= limit or size + cost > MAX_PAGE_BYTES):
+-            return events, ("legacy", 0, offset)
+-        events.append(found[offset])
++            return events, position_of(events[-1])
++        events.append(event)
+         size += cost
+     return events, None
+ 
+ 
++def lake_stream(tenant, first, last, days, after):
++    for group in plan(tenant, first, last, days, after):
++        yield from heapq.merge(*(reader.stream_events(part["key"]) for part in group), key=position_of)
++
++
++def legacy_stream(tenant, days):
++    yield from sorted(legacy.read(tenant, days), key=position_of)
++
++
+ def revealed(tenant: str, events: list[dict]) -> list[dict]:
+     wanted = [value for event in events for value in event["fields"].values() if tokens.is_token(value)]
+     values = tokens.reveal_many(tenant, wanted)
+@@ -127,10 +136,10 @@ def answer(params: dict, headers: dict) -> dict:
+ 
+     first, last = format_ts(start), format_ts(end)
+     digest = query_hash(tenant, first, last, event_type, source)
+-    position = decode_cursor(params["next"], digest) if params.get("next") else None
++    after = decode_cursor(params["next"], digest) if params.get("next") else None
+     days = days_between(date_of(first), date_of(format_ts(end - timedelta(milliseconds=1))))
+-    pager = page_from_legacy if source == "legacy" else page_from_lake
+-    events, following = pager(tenant, first, last, days, event_type, position, limit)
++    stream = legacy_stream(tenant, days) if source == "legacy" else lake_stream(tenant, first, last, days, after)
++    events, following = fill(stream, first, last, event_type, after, limit)
+     if reveal:
+         events = revealed(tenant, events)
+     return respond(200, {"events": events, "count": len(events),
+diff --git a/tools/repartition.py b/tools/repartition.py
+new file mode 100755
+index 0000000..e4782e2
+--- /dev/null
++++ b/tools/repartition.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python3
++"""Move events that are stored under the wrong date to the partition of their own date.
++
++    tools/repartition.py --dt 2026-03-09 [--tenant t-acme]
++
++Runs the `repartition` operation on al-ops for the partitions of that date (all tenants, or one).
++Events whose timestamp falls on another date are appended to that date's partition and removed
++from the part they were in, which gets a rewrite record; every partition touched still verifies.
++Running it again changes nothing.
++"""
++
++import argparse
++import json
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from common import config  # noqa: E402
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--dt", required=True, metavar="DATE")
++    parser.add_argument("--tenant")
++    args = parser.parse_args()
++    payload = {"op": "repartition", "dt": args.dt}
++    if args.tenant:
++        payload["tenant"] = args.tenant
++    response = config.client("lambda").invoke(FunctionName="al-ops", Payload=json.dumps(payload).encode())
++    body = response["Payload"].read().decode()
++    if response.get("FunctionError"):
++        print(f"al-ops failed: {body[:1500]}", file=sys.stderr)
++        return 1
++    answer = json.loads(body)
++    print(json.dumps(answer, indent=1, sort_keys=True))
++    return 0 if answer.get("status") == "ok" else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())

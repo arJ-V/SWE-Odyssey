@@ -1,0 +1,1003 @@
+diff --git a/consumers/churn_scorer/main.py b/consumers/churn_scorer/main.py
+index ea6f81f..e3916a2 100644
+--- a/consumers/churn_scorer/main.py
++++ b/consumers/churn_scorer/main.py
+@@ -1,8 +1,9 @@
+ """Nightly churn scores: `featctl run churn_scorer --date YYYY-MM-DD` (job churn-score).
+ 
+-Runs the scoring job `churn` (models/jobs.yaml, ADR 0011): models/churn_v4.json over the account
+-rows of models/specs/account_features.yaml, read through the SDK (every account with a profile in
+-customer_core or customer_refunds, under its owner's id; test accounts never). Writes
++Runs the scoring job `churn` (models/jobs.yaml, ADR 0011): models/churn_v4.json over the rows of
++models/specs/churn_v4.yaml, read through the SDK (every account with a profile in customer_core or
++customer_refunds, under its owner's id, with the owner's own values as the model's training sets
++hold them; test accounts never). Writes
+ $FEATURELY_HOME/scores/churn/<YYYYMMDD>.jsonl: one {"customer_id", "score", "model"} per line, sorted
+ by customer_id, and its manifest.
+ """
+diff --git a/deploy/schedule.yaml b/deploy/schedule.yaml
+index f23c8c5..625d0f6 100644
+--- a/deploy/schedule.yaml
++++ b/deploy/schedule.yaml
+@@ -4,6 +4,11 @@ jobs:
+     at: "00:10Z"
+     run: bin/featctl materialize --offline
+     owner: platform
++  - name: online-stage
++    at: "00:20Z"
++    run: bin/featctl materialize --online
++    after: offline-nightly
++    owner: platform
+   - name: online-daily
+     at: "00:35Z"
+     run: bin/featctl materialize --online
+diff --git a/docs/adr/0001-registry-publishing-and-slots.md b/docs/adr/0001-registry-publishing-and-slots.md
+index 2ed3667..c650757 100644
+--- a/docs/adr/0001-registry-publishing-and-slots.md
++++ b/docs/adr/0001-registry-publishing-and-slots.md
+@@ -41,8 +41,9 @@ deploy does.
+ **Slots.** A version's slot says where any reader finds it, as templates over `{entity}` (the id as
+ it appears in keys), `{day}` (yyyymmdd) and `{input}`:
+ 
+-- a batch version: the key and field of its value, and the key and field of the cutoff of the run
+-  the value came from (a cutoff's key may name no entity);
++- a batch version: the key and field of its value and cutoff, and the corresponding adjacent
++  value and cutoff. Cutoffs do not name an entity; readers choose the run before looking at the
++  entity's value (ADR 0003);
+ - a streaming version: the key and field of its counters.
+ 
+ `featurely.online.keys.slot()` builds a version's slot by calling the key and field builders with
+diff --git a/docs/adr/0003-online-layout.md b/docs/adr/0003-online-layout.md
+index 9f9181f..c48b20b 100644
+--- a/docs/adr/0003-online-layout.md
++++ b/docs/adr/0003-online-layout.md
+@@ -9,11 +9,12 @@ stored feature value is encoded by `featurely/online/codec.py`. Nothing else spe
+ (`featctl validate`, H3-key-path).
+ 
+ ```
+-fl:<view>:<entity_id>       hash   <feature> -> codec value; _ts -> codec I, cutoff of the run that last wrote this hash
++fl:<view>:<entity_id>       hash   batch slot fields -> codec values
+ fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
+ fl:_sys:cursor:<source>     string manifest lines applied by the streaming consumer
+ fl:_sys:applied:<source>    set    batch ids applied
+ fl:_sys:built:<ref>         string hash and slot the version's counters were last built with
++fl:_sys:runs:<view>         hash   batch slot fields -> codec I cutoffs (epoch ms)
+ fl:_sys:key_format          string KEY_FORMAT of the keys in the store
+ ```
+ 
+@@ -22,13 +23,39 @@ fl:_sys:key_format          string KEY_FORMAT of the keys in the store
+   are used as they are, never escaped; `decode_key` takes everything after the view as the id.
+   `online_key` and `bucket_key` take a `version` argument, accepted and ignored: it is reserved for
+   versioned views.
++- Each batch value has its own cutoff beside it (`_c|<feature>`, amended 2026-03; it was one `_ts`
++  per hash, the cutoff of whichever version wrote last), so a reader can tell from the store alone
++  whether that value is still current: the SDK serves it until its cutoff plus the version's ttl. The
++  materializer keeps each version's values to exactly its run in force: an entity absent from it
++  loses the value and its cutoff.
+ - Redis expiry is garbage collection only: value hashes expire 7 days, counter hashes 9 days after
+   their last write (`featurely.yaml`). Redis has no expiry per hash field and expires keys on its own
+   clock, not the house clock, so whether a value is current is decided by its readers, against
+   `featurely.clock`, from what the online store holds.
++- Batch fields are replaced, not accumulated, when a snapshot is published. Counter hashes expire
++  9 days after their last write (`featurely.yaml`) for garbage collection. Batch freshness never
++  depends on Redis expiry, which runs on a different clock.
+ - The `fl:_sys:` keys are the store's bookkeeping. The consumer keeps the cursors and applied sets;
+   `featctl` keeps `built` and `key_format`.
+ 
++**Reading batch slots directly (key format 2).** Read the version's `value`, `cutoff`,
++`adjacent_value` and `adjacent_cutoff` from the latest lock record. Substitute `{entity}` in the
++value keys, and fetch both values and both cutoffs in one Redis `MULTI`/`EXEC` read. A cutoff is
++shared across the entities of that snapshot, including when it has no rows. The first slot is the
++run in force at publication time; the adjacent slot holds the run on the other side of that day's
++lag boundary if different. Neither slot is necessarily the one to serve now.
++
++1. Decode the cutoffs and choose the greatest `C` such that `C + lag <= t`, using the house clock
++   for `t` and `runs.lag` from `featurely.yaml`.
++2. If no cutoff qualifies, or `t >= C + ttl` for a version with a TTL, use the version's missing
++   policy. Otherwise decode only the value paired with `C`; an absent field or `N` also means
++   missing. Never fall back to another slot for an individual customer.
++3. For a returned non-missing value, the chosen `C` is the UTC cutoff of its run.
++
++Values and cutoff metadata for a version are replaced in one transaction, so a reader won't
++associate an old row with a new cutoff. Redis holds the serving snapshots, not the full training
++history; parity at a historical time can report differences if those snapshots are no longer online.
++
+ **The codec.** A stored value is one tag byte, then the payload: `I` int64, `F` float64, `M` money
+ (int64 minor units), `B` bool, `S` UTF-8 string, `N` explicit missing (codec.py has the byte
+ layout). The codec is part of the slot contract (ADR 0001): readers outside this repository decode
+@@ -47,5 +74,5 @@ component replays the landing area from the start.
+ 
+ ## Consequences
+ 
+-- A reader needs the encoder (or the slots in the lock) and the codec, nothing else.
++- A direct reader needs the slots, codec, lag and the version's TTL and missing-value policy.
+ - Moving a published version's data moves its slot: an amendment (ADR 0001).
+diff --git a/docs/adr/0006-parity.md b/docs/adr/0006-parity.md
+index 50d4232..1c298ae 100644
+--- a/docs/adr/0006-parity.md
++++ b/docs/adr/0006-parity.md
+@@ -12,9 +12,10 @@ exits 1; usage errors exit 2.
+ - The sample is `featurely.yaml` `parity.sample` entities per version (200), drawn with a seed made
+   from the date of `--at`, so a day's checks are repeatable; a `--sample` at least as large as the
+   population checks every entity.
+-- The population of a batch version is the entities of its latest run. Streaming versions have no
+-  offline definition and are skipped (`SKIP ...: no offline definition`); a streaming version that
+-  gets one is checked over the entities with counters in its view.
++- The batch population is the union of the entities in the run in force at `--at` and the entities
++  with batch keys in the online view. This catches both offline-only and stale online-only rows.
++  Streaming versions with an offline definition are checked over the entities with counters in
++  their view; others are skipped (`SKIP ...: no offline definition`).
+ - The job `parity-nightly` runs it every morning (`deploy/schedule.yaml`).
+ 
+ ```
+diff --git a/docs/adr/0008-retiring-the-csv-export.md b/docs/adr/0008-retiring-the-csv-export.md
+index 695719c..9660b1c 100644
+--- a/docs/adr/0008-retiring-the-csv-export.md
++++ b/docs/adr/0008-retiring-the-csv-export.md
+@@ -22,5 +22,5 @@ takes the export's columns as its inputs (`legacy/csv_export/columns.yaml`).
+ 
+ - The export's account rows are the input spec `models/specs/account_features.yaml` (ADR 0011): its
+   columns, read through the SDK and transformed as the model was trained, counts per account as the
+-  export had them. The churn scorer runs them as the scoring job `churn`; customer care's account
+-  card reads the same spec. The plan report reads the same values through the SDK.
++  export had them; customer care's account card reads them. The churn scorer runs the scoring job
++  `churn`, whose inputs are the owner's own values (`models/specs/churn_v4.yaml`, ADR 0011). The plan report reads the same values through the SDK.
+diff --git a/docs/adr/0011-scoring.md b/docs/adr/0011-scoring.md
+index be620e0..52f26ac 100644
+--- a/docs/adr/0011-scoring.md
++++ b/docs/adr/0011-scoring.md
+@@ -59,6 +59,8 @@ Batch scoring runs on one framework, `featurely/scoring/`, with its configuratio
+ - The basket propensity scorecard and Risk's refund watchlist run as jobs; the account card reads
+   its rows through an input spec.
+ - The churn scorer runs the job `churn` (since the export was retired, ADR 0008): churn v4 over
+-  the account rows of `models/specs/account_features.yaml`, which the account card reads too.
++  `models/specs/churn_v4.yaml`. A model is given its inputs as its training sets hold them: churn v4
++  was trained on point-in-time training sets of each customer's own values (ADR 0010), so its spec
++  folds nothing, while the account card's rows (`account_features`) add up the plan's counts.
+ - The framework scores what the online store serves now; it is not a way to score the past.
+   Scoring as of an earlier moment is a training set's job (ADR 0010).
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 4821d5b..6db7d23 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -114,7 +114,7 @@ repository. Components run in this order:
+    differs from the version's current one.
+ 3. **online**: if the store's key format (`fl:_sys:key_format`) differs from the code's
+    (`keys.KEY_FORMAT`), unlink every `fl:` key but that one and start the store afresh; then load
+-   the run in force of every online batch version.
++   the serving snapshots and cutoffs of every online batch version (ADR 0003).
+ 4. **stream**: apply every landed batch the consumer has not applied; rebuild every streaming
+    version that is new or whose definition or slot changed since its counters were last built
+    (`fl:_sys:built:<ref>`). After a key-format migration that is every version, from the start of
+diff --git a/docs/consumers.md b/docs/consumers.md
+index 9adaeb6..57e0bcd 100644
+--- a/docs/consumers.md
++++ b/docs/consumers.md
+@@ -29,7 +29,7 @@ The first consumers in `consumers/` (customer care's card runs the same way,
+ 
+ | Consumer | Owner | What | Run |
+ |---|---|---|---|
+-| `churn_scorer` | Growth ML | Nightly churn scores from `models/churn_v4.json` for every account (scoring job `churn`, inputs `models/specs/account_features.yaml`), written to `$FEATURELY_HOME/scores/churn/<YYYYMMDD>.jsonl` | `bin/featctl run churn_scorer --date D` |
++| `churn_scorer` | Growth ML | Nightly churn scores from `models/churn_v4.json` for every account (scoring job `churn`, inputs `models/specs/churn_v4.yaml`), written to `$FEATURELY_HOME/scores/churn/<YYYYMMDD>.jsonl` | `bin/featctl run churn_scorer --date D` |
+ | `risk_rules` | Risk | Order review rules (`rules.yaml`): decides review or approve for one order | `bin/featctl run risk_rules --order JSON` |
+ | `ops_board` | Dispatch ops | The zone demand board | `bin/featctl run ops_board` |
+ | `plan_report` | Customer care | The accounts to call about refunds, written to `$FEATURELY_HOME/reports/plan_report/<YYYYMMDD>.csv` | `bin/featctl run plan_report --date D` |
+diff --git a/docs/runbooks/online-store.md b/docs/runbooks/online-store.md
+index afc2fdb..ecdf74a 100644
+--- a/docs/runbooks/online-store.md
++++ b/docs/runbooks/online-store.md
+@@ -12,15 +12,18 @@ Redis, laid out by `featurely/online/keys.py` and encoded by `featurely/online/c
+ 
+ ## Loading it
+ 
+-`bin/featctl materialize --online` (job `online-daily`, 00:35Z) loads the run in force of every
+-online batch version; `bin/featctl deploy --component online` does the same after the key-format
+-check below. Values of the streaming versions are kept by the consumer (streaming.md).
++`bin/featctl materialize --online` publishes each batch version's serving snapshots and their
++cutoffs (ADR 0003). The `online-stage` job (00:20Z, after `offline-nightly`) publishes before the
++00:30Z lag boundary so readers switch runs without another write. `online-daily` (00:35Z)
++reconciles after the boundary. If no new run is published, readers continue to use the previous
++one until its TTL expires. Parity reports divergence if an offline run never made it to Redis.
++Values of the streaming versions are kept by the consumer (streaming.md).
+ 
+ ## Expiry
+ 
+-Value hashes expire 7 days after their last write and counter hashes 9 days after: garbage
+-collection for entities that stopped appearing. Expiry runs on Redis's clock, which is not the house
+-clock, and never decides whether a value is current.
++Batch fields that no longer belong to a stored snapshot are deleted at publication. Readers enforce
++batch TTLs using the house clock. Counter hashes expire 9 days after their last write for garbage
++collection; that expiry runs on Redis's clock.
+ 
+ ## Changing the key format
+ 
+diff --git a/docs/runbooks/scoring.md b/docs/runbooks/scoring.md
+index cd8b691..74cc32a 100644
+--- a/docs/runbooks/scoring.md
++++ b/docs/runbooks/scoring.md
+@@ -15,7 +15,7 @@ bin/featctl score show refund-watch  # the job's model, spec, inputs and transfo
+ 
+ | Job | Model | Spec | Writes | Owner |
+ |---|---|---|---|---|
+-| `churn` | `churn_v4` (logistic) | `account_features` (accounts) | `scores/churn/<YYYYMMDD>.jsonl` (`bin/featctl run churn_scorer`, job `churn-score`) | Growth ML |
++| `churn` | `churn_v4` (logistic) | `churn_v4` (accounts, the owner's own values) | `scores/churn/<YYYYMMDD>.jsonl` (`bin/featctl run churn_scorer`, job `churn-score`) | Growth ML |
+ | `basket-propensity` | `basket_propensity_v1` (scorecard) | `basket_propensity` (profiles) | `scores/basket_propensity/<YYYYMMDD>.jsonl` | Growth ML |
+ | `refund-watch` | `rules/refund_watch` (rule pack) | `refund_watch` (profiles) | `scores/refund_watch/<YYYYMMDD>.jsonl` | Risk |
+ 
+diff --git a/featurely.yaml b/featurely.yaml
+index 921b0cc..dc3467a 100644
+--- a/featurely.yaml
++++ b/featurely.yaml
+@@ -3,9 +3,7 @@ runs:
+   # Daily cutoffs (00:00Z each UTC day) computed and kept per batch version (ADR 0002).
+   retention_days: 60
+ online:
+-  # Redis expiry is garbage collection only (ADR 0003): whether a value is current is decided by
+-  # its readers against the house clock.
+-  view_expiry: 7d
++  # Redis expiry is garbage collection only (ADR 0003).
+   counter_expiry: 9d
+ parity:
+   # Entities checked per version by `featctl parity-check` without --sample (ADR 0006).
+diff --git a/featurely/config.py b/featurely/config.py
+index 6c9c4e7..079ab11 100644
+--- a/featurely/config.py
++++ b/featurely/config.py
+@@ -62,10 +62,6 @@ class Config:
+     def retention_days(self) -> int:
+         return int(self.settings["runs"]["retention_days"])
+ 
+-    @property
+-    def view_expiry(self) -> dt.timedelta:
+-        return clock.duration(self.settings["online"]["view_expiry"])
+-
+     @property
+     def counter_expiry(self) -> dt.timedelta:
+         return clock.duration(self.settings["online"]["counter_expiry"])
+diff --git a/featurely/online/codec.py b/featurely/online/codec.py
+index e0d7a69..6373d8f 100644
+--- a/featurely/online/codec.py
++++ b/featurely/online/codec.py
+@@ -3,7 +3,7 @@ decodes it with this codec, so it does not change.
+ 
+ A stored value is one tag byte, then the payload:
+ 
+-    I  int64, 8 bytes big-endian          (dtype int; also the cutoff field _ts, epoch ms)
++    I  int64, 8 bytes big-endian          (dtype int; also batch run cutoffs, epoch ms)
+     F  float64, 8 bytes IEEE 754 big-endian (dtype float64)
+     M  money: int64 minor units, as I     (dtype money)
+     B  bool, one byte 0 or 1              (dtype bool)
+diff --git a/featurely/online/inspect.py b/featurely/online/inspect.py
+index 8ec43a0..dd4fe29 100644
+--- a/featurely/online/inspect.py
++++ b/featurely/online/inspect.py
+@@ -15,7 +15,8 @@ def inspect(cfg, entity_id: str, view: str | None = None, raw: bool = False) ->
+     out = []
+     for name in [view] if view else sorted(reg.views):
+         for key in (keys.online_key(name, entity_id), keys.bucket_key(name, entity_id)):
+-            fields = r.hgetall(key)
++            with r.pipeline() as pipe:
++                fields, cutoffs = pipe.hgetall(key).hgetall(keys.run_key(name)).execute()
+             if not fields:
+                 continue
+             ttl = r.ttl(key)
+@@ -29,8 +30,8 @@ def inspect(cfg, entity_id: str, view: str | None = None, raw: bool = False) ->
+                     shown = int(value)
+                 else:
+                     shown = codec.decode(value)
+-                    if name_ == keys.CUTOFF_FIELD and isinstance(shown, int):
+-                        shown = f"{shown} ({clock.iso(clock.from_ms(shown))})"
++                    if field in cutoffs:
++                        shown = f"{shown} (cutoff {clock.iso(clock.from_ms(codec.decode(cutoffs[field])))})"
+                 out.append(f"  {name_:40} {shown}")
+     if not out:
+         out.append(f"no keys for {entity_id!r}" + (f" in view {view}" if view else ""))
+diff --git a/featurely/online/keys.py b/featurely/online/keys.py
+index 5b8d97b..53a9acf 100644
+--- a/featurely/online/keys.py
++++ b/featurely/online/keys.py
+@@ -1,12 +1,12 @@
+ """The key encoder (ADR 0003). Every Redis key and hash field the store uses is built here.
+ 
+-    fl:<view>:<entity_id>       hash   <feature> -> codec value; _ts -> codec I, the cutoff (epoch ms)
+-                                       of the run that last wrote this hash
++    fl:<view>:<entity_id>       hash   batch slot fields -> codec values
+     fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
+     fl:_sys:cursor:<source>     string manifest lines the streaming consumer has gone past
+     fl:_sys:applied:<source>    set    batch ids the streaming consumer has applied
+     fl:_sys:built:<ref>         string the hash and slot a streaming version's counters were last
+                                        built with (written by featctl)
++    fl:_sys:runs:<view>         hash   batch slot fields -> codec I cutoffs (epoch ms)
+     fl:_sys:key_format          string KEY_FORMAT of the keys in the store (written by featctl)
+ 
+ One hash per entity and view. Entity ids are opaque strings, used as they are, never escaped;
+@@ -20,11 +20,10 @@ from __future__ import annotations
+ 
+ import dataclasses
+ 
+-KEY_FORMAT = 1
++KEY_FORMAT = 2
+ PREFIX = "fl"
+ STREAMING = "st"
+ SYSTEM = "_sys"
+-CUTOFF_FIELD = "_ts"
+ FIELD_SEPARATOR = "|"
+ 
+ 
+@@ -52,13 +51,14 @@ def state_key(name: str, *parts: str) -> str:
+     return ":".join((PREFIX, SYSTEM, name, *parts))
+ 
+ 
+-def value_field(feature: str) -> str:
+-    return feature
++def value_field(feature: str, version: int = 1, *, adjacent: bool = False) -> str:
++    field = feature if version == 1 else f"{feature}@{version}"
++    return FIELD_SEPARATOR.join((field, "adjacent")) if adjacent else field
+ 
+ 
+-def cutoff_field(feature: str) -> str:
+-    """The field holding the cutoff of the run a value came from: one per hash."""
+-    return CUTOFF_FIELD
++def run_key(view: str) -> str:
++    """The cutoffs of the snapshots stored in a view's batch slots."""
++    return state_key("runs", view)
+ 
+ 
+ def counter_field(feature: str, day: str, input_name: str) -> str:
+@@ -93,7 +93,11 @@ def decode_key(key: str | bytes) -> DecodedKey | None:
+ 
+ def view_patterns(view: str) -> list[str]:
+     """SCAN MATCH patterns for every key of a view (values and counters)."""
+-    return [f"{PREFIX}:{view}:*", f"{PREFIX}:{STREAMING}:{view}:*"]
++    return [value_pattern(view), f"{PREFIX}:{STREAMING}:{view}:*"]
++
++
++def value_pattern(view: str) -> str:
++    return online_key(view, "*")
+ 
+ 
+ def store_pattern() -> str:
+@@ -105,7 +109,8 @@ def slot(ref_spec: dict) -> dict | None:
+     """Where a version lives, as templates over {entity} (the id as it appears in keys), {day}
+     (yyyymmdd) and {input}, built by calling the key and field builders with those placeholders:
+ 
+-        batch      {"value": [key, field], "cutoff": [key, field]}
++        batch      {"value": [key, field], "cutoff": [key, field],
++                    "adjacent_value": [key, field], "adjacent_cutoff": [key, field]}
+         streaming  {"counters": [key, field]}
+ 
+     `ref_spec` is the version's registry entry: name, version, view, mode, online. A version that
+@@ -116,4 +121,7 @@ def slot(ref_spec: dict) -> dict | None:
+     if ref_spec.get("mode") == "streaming":
+         return {"counters": [bucket_key(view, "{entity}", version), counter_field(name, "{day}", "{input}")]}
+     key = online_key(view, "{entity}", version)
+-    return {"value": [key, value_field(name)], "cutoff": [key, cutoff_field(name)]}
++    field = value_field(name, version)
++    adjacent = value_field(name, version, adjacent=True)
++    return {"value": [key, field], "cutoff": [run_key(view), field],
++            "adjacent_value": [key, adjacent], "adjacent_cutoff": [run_key(view), adjacent]}
+diff --git a/featurely/online/materialize.py b/featurely/online/materialize.py
+index a28c255..55f7de0 100644
+--- a/featurely/online/materialize.py
++++ b/featurely/online/materialize.py
+@@ -1,14 +1,13 @@
+ """The online serializer: `featctl materialize --online` and deploy's `online` component.
+ 
+-run_online(cfg, refs=None) loads, for every online batch version, the run in force at the house
+-clock (featurely.offline.runs.in_force) into the version's view: each entity's value under the
+-feature's field, and the run's cutoff under the hash's cutoff field. Keys and fields come from
+-featurely.online.keys, values from featurely.online.codec. Redis expiry is garbage collection only
+-(featurely.yaml, online.view_expiry; ADR 0003).
++run_online(cfg, refs=None) publishes each online batch version's sparse snapshot and, when
++different, the snapshot on the other side of today's lag boundary. Readers select a run before
++looking for the entity's value, so absence in the selected run never falls back to an older row.
+ """
+ 
+ from __future__ import annotations
+ 
++import datetime as dt
+ import time
+ 
+ from featurely import clock, registry
+@@ -16,7 +15,25 @@ from featurely.errors import UsageError
+ from featurely.offline import db, runs
+ from featurely.online import codec, keys
+ 
+-BATCH = 2000
++
++def _replace(redis, version, snapshots) -> None:
++    """Publish both slots and their cutoff metadata together, removing rows absent from each run."""
++    existing = set(redis.scan_iter(match=keys.value_pattern(version.view), count=1000))
++    cutoff_key = keys.run_key(version.view)
++    with redis.pipeline() as pipe:
++        for adjacent, (cutoff, rows) in enumerate(snapshots):
++            field = keys.value_field(version.name, version.version, adjacent=bool(adjacent))
++            values = {keys.online_key(version.view, entity_id, version.version).encode():
++                      codec.encode(value, version.dtype) for entity_id, value in rows}
++            for key in existing - values.keys():
++                pipe.hdel(key, field)
++            for key, value in values.items():
++                pipe.hset(key, field, value)
++            if cutoff is None:
++                pipe.hdel(cutoff_key, field)
++            else:
++                pipe.hset(cutoff_key, field, codec.encode_int(clock.to_ms(cutoff)))
++        pipe.execute()
+ 
+ 
+ def run_online(cfg, refs=None) -> dict:
+@@ -32,29 +49,27 @@ def run_online(cfg, refs=None) -> dict:
+     refused = cfg.refused()
+     versions = [v for v in versions if v.ref not in refused]
+     now = clock.now()
+-    expiry = int(cfg.view_expiry.total_seconds())
++    day = clock.day_start(now)
+     r = cfg.redis()
+     written = {}
+     con = db.connect(cfg, read_only=True)
+     try:
+         for version in versions:
++            switch = day + (version.lag_delta or dt.timedelta(0)) % dt.timedelta(days=1)
++            other_side = switch if now < switch else day
+             cutoff = runs.in_force(con, version, now)
+-            if cutoff is None:
+-                print(f"[online] {version.ref}: no run in force at {clock.iso(now)}", flush=True)
+-                written[version.ref] = 0
+-                continue
+-            rows = con.execute(f"SELECT entity_id, value FROM {version.table} WHERE as_of = ?", [cutoff]).fetchall()
+-            stamp = codec.encode_int(clock.to_ms(cutoff))
+-            for start in range(0, len(rows), BATCH):
+-                pipe = r.pipeline(transaction=False)
+-                for entity_id, value in rows[start:start + BATCH]:
+-                    key = keys.online_key(version.view, entity_id, version.version)
+-                    pipe.hset(key, mapping={keys.value_field(version.name): codec.encode(value, version.dtype),
+-                                            keys.cutoff_field(version.name): stamp})
+-                    pipe.expire(key, expiry)
+-                pipe.execute()
++            adjacent = runs.in_force(con, version, other_side)
++            if adjacent == cutoff:
++                adjacent = None
++            snapshots = [(stamp, con.execute(f"SELECT entity_id, value FROM {version.table} WHERE as_of = ?",
++                                             [stamp]).fetchall() if stamp is not None else [])
++                         for stamp in (cutoff, adjacent)]
++            _replace(r, version, snapshots)
++            rows = snapshots[0][1]
+             written[version.ref] = len(rows)
+-            print(f"[online] {version.ref}: run {clock.iso(cutoff)}, {len(rows)} entities", flush=True)
++            active = clock.iso(cutoff) if cutoff is not None else "none"
++            other = f", adjacent {clock.iso(adjacent)}" if adjacent is not None else ""
++            print(f"[online] {version.ref}: run {active}, {len(rows)} entities{other}", flush=True)
+     finally:
+         con.close()
+     return {"written": written, "seconds": round(time.monotonic() - started, 2)}
+diff --git a/featurely/parity.py b/featurely/parity.py
+index 4b00d7d..f82e8b7 100644
+--- a/featurely/parity.py
++++ b/featurely/parity.py
+@@ -5,9 +5,9 @@ drawn with a seed from the date of `at`; a sample at least as large as the popul
+ entity) is read twice: through the SDK at `at`, and as a training set built for that moment holds it
+ (featurely.training.pit.values_at). Any difference is a MISMATCH line, and featctl exits 1.
+ 
+-The population of a batch version is the entities of its latest run; that of a streaming version is
+-the entities with counters in its view, its offline definition evaluated at `at`. A streaming version
+-without an offline definition is skipped.
++The population of a batch version includes entities in the run in force at `at` and entities with
++online batch keys in its view. Streaming versions are checked over the entities with counters in
++their view, or skipped when they have no offline definition.
+ """
+ 
+ from __future__ import annotations
+@@ -16,7 +16,7 @@ import dataclasses
+ import datetime as dt
+ import random
+ 
+-from featurely import clock, registry
++from featurely import clock, policy, registry
+ from featurely.errors import UsageError
+ from featurely.offline import db, runs
+ from featurely.online import keys
+@@ -35,6 +35,8 @@ class Report:
+ 
+ def _offline(con, cfg, version, entity_ids: list[str], moment: dt.datetime) -> dict[str, object]:
+     """The value of each entity a training set built at `moment` holds (featurely.training.pit)."""
++    if version.mode == "batch" and not db.table_exists(con, version.table):
++        return dict.fromkeys(entity_ids, policy.fill(version, None))
+     values = pit.values_at(con, [version], [(e, moment) for e in entity_ids], cfg)
+     return {entity: row[0] for entity, row in zip(entity_ids, values)}
+ 
+@@ -50,12 +52,15 @@ def _counter_population(client, version) -> list[str]:
+     return sorted(found)
+ 
+ 
+-def _population(con, version) -> list[str]:
+-    latest = runs.latest(con, version.ref)
+-    if latest is None:
+-        return []
+-    return [row[0] for row in con.execute(
+-        f"SELECT entity_id FROM {version.table} WHERE as_of = ? ORDER BY entity_id", [latest]).fetchall()]
++def _population(con, client, version, moment, lag=None) -> list[str]:
++    lag = (version.lag_delta or dt.timedelta(0)) if lag is None else lag
++    cutoff = runs.in_force(con, version, moment)
++    entities = {keys.decode_key(key).entity_id
++                for key in client.redis.scan_iter(match=keys.value_pattern(version.view), count=1000)}
++    if cutoff is not None:
++        entities.update(row[0] for row in con.execute(
++            f"SELECT entity_id FROM {version.table} WHERE as_of = ?", [cutoff]).fetchall())
++    return sorted(entities)
+ 
+ 
+ def _same(a, b) -> bool:
+@@ -86,7 +91,7 @@ def check(cfg, at=None, sample=None, refs=None) -> Report:
+                 report.lines.append(f"SKIP {version.ref}: no offline definition")
+                 continue
+             population = _counter_population(client, version) if version.mode == "streaming" \
+-                else _population(con, version)
++                else _population(con, client, version, moment)
+             if size >= len(population):
+                 chosen = population
+             else:
+diff --git a/featurely/sdk.py b/featurely/sdk.py
+index 03998f2..a4ed81a 100644
+--- a/featurely/sdk.py
++++ b/featurely/sdk.py
+@@ -78,13 +78,29 @@ class FeatureClient:
+ 
+     # --- batch values ----------------------------------------------------------------------------
+     def _read_batch(self, entity_ids, versions) -> list[list[bytes | None]]:
+-        pipe = self.redis.pipeline(transaction=False)
+-        for entity_id in entity_ids:
+-            for version in versions:
+-                pipe.hget(keys.online_key(version.view, entity_id, version.version), keys.value_field(version.name))
+-        flat = pipe.execute() if entity_ids else []
++        if not entity_ids:
++            return []
++        moment = clock.to_ms(self.now())
++        fields = [(keys.value_field(v.name, v.version), keys.value_field(v.name, v.version, adjacent=True))
++                  for v in versions]
++        with self.redis.pipeline() as pipe:
++            for version, pair in zip(versions, fields):
++                pipe.hmget(keys.run_key(version.view), pair)
++            for entity_id in entity_ids:
++                for version, pair in zip(versions, fields):
++                    pipe.hmget(keys.online_key(version.view, entity_id, version.version), pair)
++            flat = pipe.execute()
+         width = len(versions)
+-        return [flat[i * width:(i + 1) * width] for i in range(len(entity_ids))]
++        slots = []
++        for version, stamps in zip(versions, flat[:width]):
++            cutoffs = [(codec.decode(stamp), index) for index, stamp in enumerate(stamps) if stamp is not None]
++            selected = max(((cutoff, index) for cutoff, index in cutoffs if cutoff + (version.lag_delta or dt.timedelta(0)) // dt.timedelta(milliseconds=1) <= moment), default=None)
++            ttl = version.ttl_delta
++            slots.append(selected[1] if selected is not None and
++                         (ttl is None or moment < selected[0] + ttl // dt.timedelta(milliseconds=1)) else None)
++        return [[values[slot] if slot is not None else None
++                 for values, slot in zip(flat[start:start + width], slots)]
++                for start in range(width, len(flat), width)]
+ 
+     def _batch_value(self, version, raw, fill: bool):
+         value = codec.decode(raw)
+diff --git a/models/jobs.yaml b/models/jobs.yaml
+index 2302700..72de2b6 100644
+--- a/models/jobs.yaml
++++ b/models/jobs.yaml
+@@ -3,7 +3,7 @@
+ jobs:
+   churn:
+     model: churn_v4
+-    spec: account_features
++    spec: churn_v4
+     consumer: churn_scorer
+     owner: growth-ml
+     output: scores/churn/{date:%Y%m%d}.jsonl
+diff --git a/models/specs/account_features.yaml b/models/specs/account_features.yaml
+index af02ff6..7adc762 100644
+--- a/models/specs/account_features.yaml
++++ b/models/specs/account_features.yaml
+@@ -7,8 +7,7 @@
+ # trained (models/churn_v4.json): dollars rounded to cents, days at most 180, tickets as 0 or 1.
+ name: account_features
+ description: >-
+-  The nightly export's account rows through the SDK: the churn model's inputs per account, read by
+-  the churn job and customer care's account card.
++  The nightly export's account rows through the SDK, read by customer care's account card.
+ owner: growth-ml
+ source: sdk
+ entity: customer
+diff --git a/models/specs/churn_v4.yaml b/models/specs/churn_v4.yaml
+new file mode 100644
+index 0000000..fcd07e1
+--- /dev/null
++++ b/models/specs/churn_v4.yaml
+@@ -0,0 +1,36 @@
++# Inputs of churn v4 (models/churn_v4.json), one row per account under its owner's id, as the churn
++# job has always scored them: every account with a profile in customer_core or customer_refunds (test
++# accounts never). The values are the owner's own, each version's value for that customer, filled by
++# its policy: churn v4 was trained on point-in-time training sets (ADR 0010), which hold one
++# customer's own values per row and fold nothing. The plan's member
++# profiles are not added in; customer care's account rows (account_features) do that.
++name: churn_v4
++description: >-
++  The churn model's inputs as its training sets hold them: each owner's own values, transformed as
++  the model was trained.
++owner: growth-ml
++source: sdk
++entity: customer
++population:
++  views: [customer_core, customer_refunds]
++  exclude_kinds: [test]
++  accounts: true
++inputs:
++  - name: avg_basket_usd
++    ref: customer_avg_basket_30d@1
++    transform: dollars
++    fold: owner
++  - name: days_since_last_order
++    ref: customer_days_since_last_order@2
++    transform: cap:180
++    fold: owner
++  - name: sessions_30d
++    ref: customer_sessions_30d@1
++    fold: owner
++  - name: has_support_ticket_90d
++    ref: customer_support_tickets_90d@1
++    transform: flag
++    fold: owner
++  - name: refunds_90d
++    ref: customer_refunds_90d@1
++    fold: owner
+diff --git a/registry/key_vectors.yaml b/registry/key_vectors.yaml
+index 7462682..b00d1d6 100644
+--- a/registry/key_vectors.yaml
++++ b/registry/key_vectors.yaml
+@@ -20,11 +20,21 @@ slot:
+   - ref: customer_sessions_30d@1
+     slot:
+       value: ["fl:customer_core:{entity}", customer_sessions_30d]
+-      cutoff: ["fl:customer_core:{entity}", _ts]
++      cutoff: ["fl:_sys:runs:customer_core", customer_sessions_30d]
++      adjacent_value: ["fl:customer_core:{entity}", "customer_sessions_30d|adjacent"]
++      adjacent_cutoff: ["fl:_sys:runs:customer_core", "customer_sessions_30d|adjacent"]
+   - ref: customer_refunds_90d@1
+     slot:
+       value: ["fl:customer_refunds:{entity}", customer_refunds_90d]
+-      cutoff: ["fl:customer_refunds:{entity}", _ts]
++      cutoff: ["fl:_sys:runs:customer_refunds", customer_refunds_90d]
++      adjacent_value: ["fl:customer_refunds:{entity}", "customer_refunds_90d|adjacent"]
++      adjacent_cutoff: ["fl:_sys:runs:customer_refunds", "customer_refunds_90d|adjacent"]
++  - ref: customer_days_since_last_order@2
++    slot:
++      value: ["fl:customer_core:{entity}", "customer_days_since_last_order@2"]
++      cutoff: ["fl:_sys:runs:customer_core", "customer_days_since_last_order@2"]
++      adjacent_value: ["fl:customer_core:{entity}", "customer_days_since_last_order@2|adjacent"]
++      adjacent_cutoff: ["fl:_sys:runs:customer_core", "customer_days_since_last_order@2|adjacent"]
+   - ref: zone_orders_today@1
+     slot:
+       counters: ["fl:st:zone_demand:{entity}", "zone_orders_today|{day}|{input}"]
+diff --git a/registry/registry.lock b/registry/registry.lock
+index fbb0763..58647e4 100644
+--- a/registry/registry.lock
++++ b/registry/registry.lock
+@@ -1,7 +1,31 @@
+ {
+   "versions": {
+     "customer_avg_basket_30d@1": {
+-      "amendments": [],
++      "amendments": [
++        {
++          "at": "2026-03-02T06:00:00Z",
++          "reason": "Publish cutoff-tagged sparse serving snapshots for point-in-time batch reads.",
++          "sha256": "8b1afaafcd41e04592aea1d898b48f7217eb305db4b96c3883fad20e4992edb8",
++          "slot": {
++            "adjacent_cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_avg_basket_30d|adjacent"
++            ],
++            "adjacent_value": [
++              "fl:customer_core:{entity}",
++              "customer_avg_basket_30d|adjacent"
++            ],
++            "cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_avg_basket_30d"
++            ],
++            "value": [
++              "fl:customer_core:{entity}",
++              "customer_avg_basket_30d"
++            ]
++          }
++        }
++      ],
+       "published_at": "2025-07-14T15:20:41Z",
+       "sha256": "8b1afaafcd41e04592aea1d898b48f7217eb305db4b96c3883fad20e4992edb8",
+       "slot": {
+@@ -22,7 +46,31 @@
+       "slot": null
+     },
+     "customer_days_since_last_order@2": {
+-      "amendments": [],
++      "amendments": [
++        {
++          "at": "2026-03-02T06:00:00Z",
++          "reason": "Publish cutoff-tagged sparse serving snapshots for point-in-time batch reads.",
++          "sha256": "67204ef2f8b9a8eacaef5cee70f0ef342627582677a1fd9a7ab4822534c6ffb4",
++          "slot": {
++            "adjacent_cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_days_since_last_order@2|adjacent"
++            ],
++            "adjacent_value": [
++              "fl:customer_core:{entity}",
++              "customer_days_since_last_order@2|adjacent"
++            ],
++            "cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_days_since_last_order@2"
++            ],
++            "value": [
++              "fl:customer_core:{entity}",
++              "customer_days_since_last_order@2"
++            ]
++          }
++        }
++      ],
+       "published_at": "2025-10-06T14:42:03Z",
+       "sha256": "67204ef2f8b9a8eacaef5cee70f0ef342627582677a1fd9a7ab4822534c6ffb4",
+       "slot": {
+@@ -59,7 +107,31 @@
+       }
+     },
+     "customer_refunds_90d@1": {
+-      "amendments": [],
++      "amendments": [
++        {
++          "at": "2026-03-02T06:00:00Z",
++          "reason": "Publish cutoff-tagged sparse serving snapshots for point-in-time batch reads.",
++          "sha256": "2a82413ddc879c41938cf58321df4385622310b66dee3c1fb1af5544596f2207",
++          "slot": {
++            "adjacent_cutoff": [
++              "fl:_sys:runs:customer_refunds",
++              "customer_refunds_90d|adjacent"
++            ],
++            "adjacent_value": [
++              "fl:customer_refunds:{entity}",
++              "customer_refunds_90d|adjacent"
++            ],
++            "cutoff": [
++              "fl:_sys:runs:customer_refunds",
++              "customer_refunds_90d"
++            ],
++            "value": [
++              "fl:customer_refunds:{entity}",
++              "customer_refunds_90d"
++            ]
++          }
++        }
++      ],
+       "published_at": "2025-07-14T15:18:55Z",
+       "sha256": "2a82413ddc879c41938cf58321df4385622310b66dee3c1fb1af5544596f2207",
+       "slot": {
+@@ -74,7 +146,31 @@
+       }
+     },
+     "customer_sessions_30d@1": {
+-      "amendments": [],
++      "amendments": [
++        {
++          "at": "2026-03-02T06:00:00Z",
++          "reason": "Publish cutoff-tagged sparse serving snapshots for point-in-time batch reads.",
++          "sha256": "75ce25ee587e44aec755d515479311486c656732f04873701c6ce9dcfc9e691f",
++          "slot": {
++            "adjacent_cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_sessions_30d|adjacent"
++            ],
++            "adjacent_value": [
++              "fl:customer_core:{entity}",
++              "customer_sessions_30d|adjacent"
++            ],
++            "cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_sessions_30d"
++            ],
++            "value": [
++              "fl:customer_core:{entity}",
++              "customer_sessions_30d"
++            ]
++          }
++        }
++      ],
+       "published_at": "2025-03-03T10:07:40Z",
+       "sha256": "75ce25ee587e44aec755d515479311486c656732f04873701c6ce9dcfc9e691f",
+       "slot": {
+@@ -89,7 +185,31 @@
+       }
+     },
+     "customer_spend_30d@1": {
+-      "amendments": [],
++      "amendments": [
++        {
++          "at": "2026-03-02T06:00:00Z",
++          "reason": "Publish cutoff-tagged sparse serving snapshots for point-in-time batch reads.",
++          "sha256": "cf9d9b5541fad9160ae25d5e2247049398ae6d7f8ffb975ffbb7fcff431e119f",
++          "slot": {
++            "adjacent_cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_spend_30d|adjacent"
++            ],
++            "adjacent_value": [
++              "fl:customer_core:{entity}",
++              "customer_spend_30d|adjacent"
++            ],
++            "cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_spend_30d"
++            ],
++            "value": [
++              "fl:customer_core:{entity}",
++              "customer_spend_30d"
++            ]
++          }
++        }
++      ],
+       "published_at": "2026-03-02T06:00:00Z",
+       "sha256": "cf9d9b5541fad9160ae25d5e2247049398ae6d7f8ffb975ffbb7fcff431e119f",
+       "slot": {
+@@ -104,7 +224,31 @@
+       }
+     },
+     "customer_support_tickets_90d@1": {
+-      "amendments": [],
++      "amendments": [
++        {
++          "at": "2026-03-02T06:00:00Z",
++          "reason": "Publish cutoff-tagged sparse serving snapshots for point-in-time batch reads.",
++          "sha256": "b9c4427badd924320a3f9d821e9475a18652a0c5e0039b3a47b3ad4c7d337208",
++          "slot": {
++            "adjacent_cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_support_tickets_90d|adjacent"
++            ],
++            "adjacent_value": [
++              "fl:customer_core:{entity}",
++              "customer_support_tickets_90d|adjacent"
++            ],
++            "cutoff": [
++              "fl:_sys:runs:customer_core",
++              "customer_support_tickets_90d"
++            ],
++            "value": [
++              "fl:customer_core:{entity}",
++              "customer_support_tickets_90d"
++            ]
++          }
++        }
++      ],
+       "published_at": "2025-05-19T09:30:27Z",
+       "sha256": "b9c4427badd924320a3f9d821e9475a18652a0c5e0039b3a47b3ad4c7d337208",
+       "slot": {
+diff --git a/tests/test_batch_serving.py b/tests/test_batch_serving.py
+new file mode 100644
+index 0000000..f85e7d6
+--- /dev/null
++++ b/tests/test_batch_serving.py
+@@ -0,0 +1,120 @@
++from fnmatch import fnmatchcase
++
++from featurely import clock, config, parity, registry
++from featurely.offline import db, runs
++from featurely.online import codec, keys, materialize
++from featurely.sdk import FeatureClient
++
++
++class HashStore:
++    def __init__(self):
++        self.hashes = {}
++
++    def hset(self, key, field, value):
++        self.hashes.setdefault(self._key(key), {})[field] = value
++
++    def hdel(self, key, field):
++        key = self._key(key)
++        if key in self.hashes:
++            self.hashes[key].pop(field, None)
++            if not self.hashes[key]:
++                del self.hashes[key]
++
++    def hmget(self, key, fields):
++        return [self.hashes.get(self._key(key), {}).get(field) for field in fields]
++
++    def scan_iter(self, *, match, count):
++        return (key.encode() for key in self.hashes if fnmatchcase(key, match))
++
++    def pipeline(self):
++        return HashPipeline(self)
++
++    @staticmethod
++    def _key(key):
++        return key.decode() if isinstance(key, bytes) else key
++
++
++class HashPipeline:
++    def __init__(self, store):
++        self.store = store
++        self.commands = []
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        pass
++
++    def __getattr__(self, name):
++        def enqueue(*args):
++            self.commands.append((getattr(self.store, name), args))
++
++        return enqueue
++
++    def execute(self):
++        return [operation(*args) for operation, args in self.commands]
++
++
++def _add_run(con, version, day, values):
++    cutoff = clock.to_naive_utc(clock.parse(f"2026-03-{day:02d}T00:00:00Z"))
++    runs.ensure_table(con, version)
++    con.execute("INSERT INTO meta.runs VALUES (?, ?, ?, ?, ?)",
++                [version.ref, cutoff, cutoff, "test", len(values)])
++    if values:
++        con.executemany(f"INSERT INTO {version.table} VALUES (?, ?, ?)",
++                        [(entity, cutoff, value) for entity, value in values.items()])
++
++
++def test_batch_serving_selects_snapshots_before_entities(tmp_path, monkeypatch):
++    monkeypatch.setenv("FEATURELY_HOME", str(tmp_path))
++    monkeypatch.setenv("FEATURELY_NOW", "2026-03-02T00:20:00Z")
++    cfg = config.load()
++    store = cfg._redis = HashStore()
++    reg = registry.load(cfg.repo)
++    sessions = reg.version("customer_sessions_30d@1")
++    support = reg.version("customer_support_tickets_90d@1")
++    recency = reg.version("customer_days_since_last_order@2")
++    refs = [sessions.ref, support.ref, recency.ref]
++
++    with db.connect(cfg) as con:
++        db.ensure_schema(con)
++        _add_run(con, sessions, 1, {"both": 1, "dropped": 4, "null": 5})
++        _add_run(con, sessions, 2, {"both": 2, "null": None, "new": 6})
++        _add_run(con, support, 1, {"both": 7})
++
++    materialize.run_online(cfg, refs)
++    before = clock.parse("2026-03-01T18:29:59.999-06:00")
++    after = clock.parse("2026-03-02T00:30:00Z")
++    entities = ["both", "dropped", "null", "new"]
++    client = FeatureClient(cfg, now=before)
++    assert [row[sessions.ref] for row in client.get(entities, refs).values()] == [1, 4, 5, 0]
++    client = FeatureClient(cfg, now=after)
++    assert [row[sessions.ref] for row in client.get(entities, refs).values()] == [2, 0, 0, 6]
++    assert client.get(["both"], refs)["both"] == {sessions.ref: 2, support.ref: 7, recency.ref: 365}
++    assert client.get(["dropped", "null"], [sessions.ref], fill=False) == {
++        "dropped": {sessions.ref: None}, "null": {sessions.ref: None},
++    }
++    for moment in (before, after, "2026-03-03T00:00:00Z", "2026-03-04T00:00:00Z"):
++        assert parity.check(cfg, at=moment, refs=refs).mismatched == 0
++
++    direct_slot = keys.slot({"name": sessions.name, "version": sessions.version, "view": sessions.view,
++                             "online": True, "mode": "batch"})
++    cutoff_key, cutoff_field = direct_slot["adjacent_cutoff"]
++    value_key, value_field = direct_slot["adjacent_value"]
++    assert codec.decode(store.hmget(cutoff_key, [cutoff_field])[0]) == clock.to_ms(clock.day_start(after))
++    assert codec.decode(store.hmget(value_key.format(entity="both"), [value_field])[0]) == 2
++    assert store.hmget(value_key.format(entity="dropped"), [value_field]) == [None]
++
++    store.hset(value_key.format(entity="redis:only"), value_field, codec.encode_int(99))
++    report = parity.check(cfg, at=after, refs=[sessions.ref])
++    assert report.mismatched == 1
++    assert "MISMATCH customer_sessions_30d@1 redis:only online=99 offline=0" in report.lines
++
++    with db.connect(cfg) as con:
++        _add_run(con, sessions, 3, {})
++    monkeypatch.setenv("FEATURELY_NOW", "2026-03-03T00:35:00Z")
++    materialize.run_online(cfg, [sessions.ref])
++    assert FeatureClient(cfg).get(["both"], [sessions.ref])["both"][sessions.ref] == 0
++    assert store.hmget(value_key.format(entity="redis:only"), [value_field]) == [None]
++    assert store.hmget(keys.run_key(support.view), [keys.value_field(support.name)]) != [None]
++    assert parity.check(cfg, refs=refs).mismatched == 0

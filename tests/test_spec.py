@@ -7,7 +7,7 @@ import pytest
 
 from odyssey import cli
 from odyssey import validate as v
-from odyssey.spec import SpecError, load_sequence
+from odyssey.spec import PlatformSpec, SpecError, load_sequence
 
 FIXTURE = Path(__file__).parent / "fixtures" / "mini-seq"
 
@@ -279,3 +279,61 @@ def test_bad_grading_table(seq_dir, table, message):
 def test_missing_base_tree(seq_dir):
     edit_toml(seq_dir, 'base_tree = "environment/base"', 'base_tree = "environment/nope"')
     assert "base_tree directory not found" in problems(seq_dir)
+
+
+# --- [platform] (chain tooling; docs/design/PLATFORMS.md) ----------------------------------
+
+
+def test_platform_defaults_to_atlas(seq_dir):
+    assert load_sequence(FIXTURE).platform == PlatformSpec(kind="atlas", deploy="", reset=())
+    edit_toml(seq_dir, "[[tickets]]", '[platform]\nkind = "atlas"\n\n[[tickets]]')
+    assert load_sequence(seq_dir).platform.kind == "atlas"
+
+
+def test_compose_platform_without_reset_services(seq_dir):
+    edit_toml(seq_dir, "[[tickets]]", '[platform]\nkind = "compose"\ndeploy = "bin/tool deploy"\n\n[[tickets]]')
+    assert load_sequence(seq_dir).platform == PlatformSpec(kind="compose", deploy="bin/tool deploy", reset=())
+
+
+def test_compose_platform(seq_dir):
+    edit_toml(seq_dir, "[[tickets]]",
+              '[platform]\nkind = "compose"\ndeploy = " bin/tool deploy "\nreset = ["db", "nats"]\n\n[[tickets]]')
+    assert load_sequence(seq_dir).platform == PlatformSpec(kind="compose", deploy="bin/tool deploy", reset=("db", "nats"))
+
+
+@pytest.mark.parametrize("table, message", [
+    ('[platform]\nkind = "k8s"', "[platform].kind must be one of atlas, compose"),
+    ('[platform]\nkind = "compose"\nreset = ["db"]', "[platform].deploy must be a one-line command"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\nreset = ["db", "db"]', "lists a service twice"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\nreset = ["main"]', "may not name 'main'"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\nreset = ["Bad Name"]', "compose service names"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\nreset = "db"', "[platform].reset must be a list"),
+    ('[platform]\ndeploy = "x"', "[platform].deploy is for kind = \"compose\""),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\nreset = ["db"]\nhook = "y"', "unknown key 'hook' in [platform]"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\nreset = ["db"]\ndatabase_init = "../x.sql"', "database_init must be a path"),
+    ('[platform]\ndatabase_init = "x.sql"', "[platform].database_init is for kind"),
+    ('[platform]\naccounts = { grader = 2001 }', "[platform].accounts is for kind"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\naccounts = ["grader"]', "[platform].accounts must be a table"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\naccounts = { nobody = 2001 }', "'nobody' is not a grader account name"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\naccounts = { root = 2001 }', "'root' is not a grader account name"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\naccounts = { Grader = 2001 }', "'Grader' is not a grader account name"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\naccounts = { grader = 0 }', "must be a uid from 1000 to 59999, got 0"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\naccounts = { grader = 65534 }', "must be a uid from 1000 to 59999"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\naccounts = { grader = "2001" }', "must be a uid from 1000 to 59999"),
+    ('[platform]\nkind = "compose"\ndeploy = "x"\naccounts = { a = 2001, b = 2001 }', "two accounts the same uid"),
+])
+def test_bad_platform_table(seq_dir, table, message):
+    edit_toml(seq_dir, "[[tickets]]", table + "\n\n[[tickets]]")
+    assert message in problems(seq_dir)
+
+
+def test_compose_grader_accounts(seq_dir):
+    """Grader accounts are numbers fixed in sequence.toml; graders never look them up in main."""
+    edit_toml(seq_dir, "[[tickets]]", '[platform]\nkind = "compose"\ndeploy = "bin/tool deploy"\n'
+                                       'accounts = { wdbuild = 2101, wdbrowser = 2102 }\n\n[[tickets]]')
+    assert load_sequence(seq_dir).platform.accounts == (("wdbrowser", 2102), ("wdbuild", 2101))
+
+
+def test_platform_must_be_a_table(seq_dir):
+    edit_toml(seq_dir, "schema = 1", 'schema = 1\nplatform = "compose"')
+    assert "[platform] must be a table" in problems(seq_dir)

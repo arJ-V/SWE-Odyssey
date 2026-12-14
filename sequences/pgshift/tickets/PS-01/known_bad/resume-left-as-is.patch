@@ -1,0 +1,178 @@
+diff --git a/docs/adr/0001-safe-migrations.md b/docs/adr/0001-safe-migrations.md
+index dbf9dfc..2d4770c 100644
+--- a/docs/adr/0001-safe-migrations.md
++++ b/docs/adr/0001-safe-migrations.md
+@@ -25,6 +25,19 @@ each step in the shift ledger (ADR 0002) and runs each under the house's lock po
+ `disable_ddl_transaction!` run one by one on the release connection; all other migrations run in
+ one transaction.
+ 
++## The lock policy
++
++Amended December 2026, after a release hung staging for 25 minutes behind the month-end export.
++
++A schema statement that cannot get its lock within 2 seconds (`lock_timeout`) gives up instead of
++making every later query on the table queue behind it, and is tried again after 1, 2, 4 and 8
++seconds: five attempts in all. If the fifth fails, the release stops with the error, the step is
++`failed` in the shift ledger, and nothing of the migration is left applied. A migration that runs in
++a transaction is rolled back and tried again whole; a step of a migration with
++`disable_ddl_transaction!` is tried again on its own, with `lock_timeout` set on the release
++connection for that step only. No step runs longer than 15 minutes (`statement_timeout`), so steps
++that take long without waiting for a lock, such as backfills, still run to the end.
++
+ Helpers (`lib/shift/helpers.rb`): `add_index_concurrently`, `sync_columns` and `drop_sync` (two
+ columns kept equal while both exist, for renames), `backfill_in_batches`, `create_audit_trigger` and
+ `redact_in_audit` (ADR 0005).
+diff --git a/lib/shift/lock_policy.rb b/lib/shift/lock_policy.rb
+index f87a7b7..d2db6a1 100644
+--- a/lib/shift/lock_policy.rb
++++ b/lib/shift/lock_policy.rb
+@@ -1,27 +1,69 @@
+ module Shift
+   # The house's lock policy for migration steps (ADR 0001).
+   #
+-  # A transactional migration runs in the one transaction Rails opens for it; the policy is set for
+-  # that transaction. The steps of a migration with `disable_ddl_transaction!` run one by one on the
+-  # release connection; the policy is set on that connection around each step.
++  # A schema statement that cannot get its lock within LOCK_TIMEOUT gives up (55P03,
++  # ActiveRecord::LockWaitTimeout) instead of making every later query on the table queue behind it,
++  # and is tried again after the next of WAITS seconds: ATTEMPTS attempts in all. After the last one
++  # the error stands and the release stops. No step may run longer than STATEMENT_TIMEOUT.
++  #
++  # A transactional migration runs in the one transaction Rails opens for it: each attempt runs the
++  # whole migration in a savepoint that sets the timeouts with SET LOCAL, and a failed attempt is
++  # rolled back whole before the next. The steps of a migration with `disable_ddl_transaction!` run one
++  # by one on the release connection: each step sets the timeouts on that connection before it and
++  # resets them after it, and is tried again on its own.
+   module LockPolicy
+-    # No step may run longer than this.
+     STATEMENT_TIMEOUT = "15min"
++    LOCK_TIMEOUT = "2s"
++    ATTEMPTS = 5
++    WAITS = [1, 2, 4, 8].freeze
++
++    class << self
++      # How the policy waits between attempts (tests replace it).
++      attr_writer :sleeper
++
++      def sleeper = @sleeper || Kernel.method(:sleep)
++    end
+ 
+     module_function
+ 
++    # Runs the block until it does not time out on a lock, at most ATTEMPTS times; yields the attempt.
++    def retrying(migration)
++      attempt = 1
++      begin
++        yield attempt
++      rescue ActiveRecord::LockWaitTimeout => e
++        raise if attempt >= ATTEMPTS
++
++        wait = WAITS.fetch(attempt - 1)
++        migration.say "lock timeout (attempt #{attempt} of #{ATTEMPTS}): #{e.message.lines.first.to_s.strip}; " \
++                      "trying again in #{wait}s", true
++        LockPolicy.sleeper.call(wait)
++        attempt += 1
++        retry
++      end
++    end
++
+     def around_migration(migration, connection)
+-      connection.execute("SET LOCAL statement_timeout = '#{STATEMENT_TIMEOUT}'") if migration.transactional?
+-      yield
++      return yield unless migration.transactional?
++
++      retrying(migration) do
++        connection.transaction(requires_new: true) do
++          connection.execute("SET LOCAL statement_timeout = '#{STATEMENT_TIMEOUT}'")
++          connection.execute("SET LOCAL lock_timeout = '#{LOCK_TIMEOUT}'")
++          yield
++        end
++      end
+     end
+ 
+     def around_step(migration, connection)
+       return yield if migration.transactional?
+ 
+       connection.execute("SET statement_timeout = '#{STATEMENT_TIMEOUT}'")
++      connection.execute("SET lock_timeout = '#{LOCK_TIMEOUT}'")
+       begin
+         yield
+       ensure
++        connection.execute("RESET lock_timeout")
+         connection.execute("RESET statement_timeout")
+       end
+     end
+diff --git a/lib/shift/safe_migration.rb b/lib/shift/safe_migration.rb
+index cd03b4d..3c35eba 100644
+--- a/lib/shift/safe_migration.rb
++++ b/lib/shift/safe_migration.rb
+@@ -53,9 +53,18 @@ module Shift
+ 
+     def exec_migration(conn, direction)
+       @ledger = Ledger.open
+-      @step_number = 0
+-      @step_depth = 0
+-      LockPolicy.around_migration(self, conn) { super }
++      LockPolicy.around_migration(self, conn) do
++        @step_number = 0
++        @step_depth = 0
++        @done_in_attempt = []
++        begin
++          super
++        rescue StandardError
++          # A transactional migration's steps are rolled back with it: none of them is done any more.
++          Array(@done_in_attempt).each { |n| @ledger.finish(version, n, "failed", error: "rolled back with the migration's transaction") } if transactional?
++          raise
++        end
++      end
+     ensure
+       @ledger&.close
+       @ledger = nil
+@@ -69,6 +78,15 @@ module Shift
+ 
+     # One step: numbered in the order the migration makes it, recorded in the ledger, run under the
+     # lock policy. A call made inside a step (a helper's own statements) is part of that step.
++    #
++    # On a re-run of a migration that is not in schema_migrations, a step whose row is `done` is
++    # skipped: a migration without a transaction resumes after the steps it finished. A `running` or
++    # `failed` step runs again. A transactional migration has nothing to resume (its steps were rolled
++    # back with it), so all of its steps run again.
++    #
++    # Each attempt of a step is recorded: its row goes to `running` (attempts + 1), then `done` or
++    # `failed` with the error. The steps of a migration without a transaction are retried on their own
++    # when they time out on a lock; a transactional migration is retried whole (Shift::LockPolicy).
+     def step(op, target = nil)
+       return yield if @ledger.nil? || @step_depth.positive?
+ 
+@@ -79,17 +97,28 @@ module Shift
+         say "step #{number} (#{label}) is in the shift ledger already; skipped"
+         return
+       end
+-      @ledger.start(version, number, shift: shift_id, phase: shift_phase, op: label)
+       @step_depth += 1
++      begin
++        if transactional?
++          attempt_step(number, label) { yield }
++        else
++          LockPolicy.retrying(self) { attempt_step(number, label) { yield } }
++        end
++      ensure
++        @step_depth -= 1
++      end
++    end
++
++    def attempt_step(number, label)
++      @ledger.start(version, number, shift: shift_id, phase: shift_phase, op: label)
+       begin
+         result = LockPolicy.around_step(self, connection) { yield }
+       rescue StandardError => e
+         @ledger.finish(version, number, "failed", error: "#{e.class}: #{e.message}".lines.first.to_s.strip)
+         raise
+-      ensure
+-        @step_depth -= 1
+       end
+       @ledger.finish(version, number, "done")
++      (@done_in_attempt ||= []) << number
+       result
+     end
+   end

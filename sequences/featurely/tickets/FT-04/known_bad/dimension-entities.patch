@@ -1,0 +1,589 @@
+diff --git a/README.md b/README.md
+index 35d4326..71ea808 100644
+--- a/README.md
++++ b/README.md
+@@ -23,7 +23,6 @@ if you are new. Decisions are in [docs/adr/](docs/adr/), procedures in
+ | `registry/` | Feature definitions, views, entities, consumers, the lock, the key vectors |
+ | `features/` | The SQL of every batch feature version |
+ | `consumers/` | Churn scorer, risk rules, ops board, plan report |
+-| `legacy/` | The nightly CSV export (being retired, ADR 0008) |
+ | `models/` | The churn models |
+ | `deploy/` | Production jobs (`schedule.yaml`) and plugin commands (`commands.yaml`) |
+ | `tools/` | Operator scripts |
+diff --git a/consumers/churn_scorer/inputs.yaml b/consumers/churn_scorer/inputs.yaml
+new file mode 100644
+index 0000000..2fffd3e
+--- /dev/null
++++ b/consumers/churn_scorer/inputs.yaml
+@@ -0,0 +1,26 @@
++# The churn model's inputs (models/churn_v4.json), in the model's order: each is one feature version,
++# read through the SDK (filled by its policy) for an account, transformed as the model was trained:
++#
++#   dollars   minor units to dollars, rounded to cents (the model was fitted on amounts in dollars)
++#   cap_180   at most 180 days (longer gaps all mean "gone" to the model)
++#   flag      1 when the value is above 0, else 0 (the model takes "had a ticket", not how many)
++#
++# account: true marks the counts the model takes per account: the owner's value plus those of the
++# member profiles on its plan (featurely.entities: the accounts as known when the scorer runs, not
++# the owner a member id names), as the nightly CSV export wrote them.
++inputs:
++  - name: avg_basket_usd
++    ref: customer_avg_basket_30d@1
++    transform: dollars
++  - name: days_since_last_order
++    ref: customer_days_since_last_order@2
++    transform: cap_180
++  - name: sessions_30d
++    ref: customer_sessions_30d@1
++    account: true
++  - name: has_support_ticket_90d
++    ref: customer_support_tickets_90d@1
++    transform: flag
++  - name: refunds_90d
++    ref: customer_refunds_90d@1
++    account: true
+diff --git a/consumers/churn_scorer/main.py b/consumers/churn_scorer/main.py
+index ada46c6..0f4ba1f 100644
+--- a/consumers/churn_scorer/main.py
++++ b/consumers/churn_scorer/main.py
+@@ -1,23 +1,58 @@
+ """Nightly churn scores: `featctl run churn_scorer --date YYYY-MM-DD` (job churn-score).
+ 
+-Reads the nightly CSV export of that day, $FEATURELY_HOME/exports/customer_features_<YYYYMMDD>.csv
+-(`featctl export-csv`, job csv-export), scores every row with models/churn_v4.json and writes
+-$FEATURELY_HOME/scores/churn/<YYYYMMDD>.jsonl: one {"customer_id", "score", "model"} per line,
+-sorted by customer_id.
++Scores every account the online store holds values for (an owner or a member profile of the account
++in customer_core or customer_refunds; test accounts never) with models/churn_v4.json, under the
++owner's id. The model's inputs (inputs.yaml) are feature versions read through the SDK, filled by
++their policies, then transformed as the model was trained; counts marked `account` add up the
++account's profiles. Writes $FEATURELY_HOME/scores/churn/<YYYYMMDD>.jsonl: one
++{"customer_id", "score", "model"} per line, sorted by customer_id.
+ """
+ 
+ from __future__ import annotations
+ 
+ import argparse
+-import csv
+ import datetime as dt
+ import json
+-import sys
++from pathlib import Path
++
++import yaml
+ 
+ from consumers.churn_scorer import model as churn_model
+-from featurely import config
++from featurely import config, entities
++from featurely.offline import db
++from featurely.sdk import FeatureClient
+ 
+ MODEL = "models/churn_v4.json"
++VIEWS = ("customer_core", "customer_refunds")
++TRANSFORMS = {
++    "none": lambda v: v,
++    "dollars": lambda v: float(f"{v / 100:.2f}"),
++    "cap_180": lambda v: min(int(v), 180),
++    "flag": lambda v: 1 if v > 0 else 0,
++}
++
++
++def inputs() -> list[dict]:
++    with open(Path(__file__).with_name("inputs.yaml"), encoding="utf-8") as handle:
++        return yaml.safe_load(handle)["inputs"]
++
++
++def accounts(client, directory) -> dict[str, list[str]]:
++    """Every account with a profile in the views, by its owner's id: the member profiles on its plan,
++    by the accounts as known now (`directory`, featurely.entities; a member id names the plan the
++    profile started on, ADR 0012)."""
++    con = db.connect(client.cfg if hasattr(client, "cfg") else config.load(), read_only=True)
++    customers = [r[0] for r in con.execute("SELECT DISTINCT customer_id FROM stg.orders UNION SELECT DISTINCT customer_id "
++                                           "FROM stg.sessions UNION SELECT DISTINCT customer_id FROM stg.support").fetchall()]
++    con.close()
++    profiles = {e for e in customers if client.registry.id_kind("customer", e) != "test"}
++    out: dict[str, list[str]] = {}
++    for profile in sorted(profiles):
++        owner = directory.owner_of(profile)
++        out.setdefault(owner, [])
++        if profile != owner:
++            out[owner].append(profile)
++    return dict(sorted(out.items()))
+ 
+ 
+ def main(argv: list[str]) -> int:
+@@ -26,18 +61,22 @@ def main(argv: list[str]) -> int:
+     args = parser.parse_args(argv)
+     day = dt.date.fromisoformat(args.date)
+     cfg = config.load()
+-    source = cfg.exports_dir / f"customer_features_{day:%Y%m%d}.csv"
+-    if not source.is_file():
+-        print(f"churn_scorer: no export for {day} ({source}); the csv-export job runs first", file=sys.stderr)
+-        return 1
++    client = FeatureClient(cfg)
++    spec = inputs()
++    plans = accounts(client, entities.load(cfg))
++    ids = sorted(set(plans) | {m for members in plans.values() for m in members})
++    values = client.get(ids, [i["ref"] for i in spec])
+     model = churn_model.load(cfg.repo / MODEL)
+-    with open(source, newline="", encoding="utf-8") as handle:
+-        rows = list(csv.DictReader(handle))
+     out = cfg.scores_dir / "churn" / f"{day:%Y%m%d}.jsonl"
+     out.parent.mkdir(parents=True, exist_ok=True)
+     with open(out, "w", encoding="utf-8") as handle:
+-        for row in sorted(rows, key=lambda r: r["customer_id"]):
+-            handle.write(json.dumps({"customer_id": row["customer_id"], "score": model.score(row),
+-                                     "model": model.name}) + "\n")
+-    print(f"churn_scorer: {len(rows)} customer(s) scored with {model.name} -> {out}")
++        for owner, members in plans.items():
++            row = {}
++            for i in spec:
++                value = values[owner][i["ref"]]
++                if i.get("account"):
++                    value += sum(values[m][i["ref"]] for m in members)
++                row[i["name"]] = TRANSFORMS[i.get("transform", "none")](value)
++            handle.write(json.dumps({"customer_id": owner, "score": model.score(row), "model": model.name}) + "\n")
++    print(f"churn_scorer: {len(plans)} account(s) scored with {model.name} -> {out}")
+     return 0
+diff --git a/consumers/plan_report/main.py b/consumers/plan_report/main.py
+index 7917405..d1c261c 100644
+--- a/consumers/plan_report/main.py
++++ b/consumers/plan_report/main.py
+@@ -1,10 +1,11 @@
+ """The family-plan refund report for customer care: `featctl run plan_report --date YYYY-MM-DD`
+ (job plan-report).
+ 
+-Reads the nightly CSV export of that day, $FEATURELY_HOME/exports/customer_features_<YYYYMMDD>.csv,
+-and writes $FEATURELY_HOME/reports/plan_report/<YYYYMMDD>.csv: the accounts with at least REFUNDS
+-refunds in 90 days, most refunds first (then by customer_id), with their average basket in dollars
+-and whether they opened a support ticket in 90 days. Customer care calls them in the morning.
++Writes $FEATURELY_HOME/reports/plan_report/<YYYYMMDD>.csv: the accounts with at least REFUNDS refunds
++in 90 days (the owner's and those of the member profiles on its plan together: featurely.entities, by
++the accounts as known now), most refunds first (then by customer_id), with the owner's average
++basket in dollars and whether the owner opened a support ticket in 90 days. Values come from the SDK
++at the house clock, filled by each version's policy. Customer care calls them in the morning.
+ """
+ 
+ from __future__ import annotations
+@@ -12,12 +13,14 @@ from __future__ import annotations
+ import argparse
+ import csv
+ import datetime as dt
+-import sys
+ 
+-from featurely import config
++from featurely import config, entities
++from featurely.sdk import FeatureClient
+ 
+ REFUNDS = 2
++VIEWS = ("customer_core", "customer_refunds")
+ COLUMNS = ("customer_id", "refunds_90d", "avg_basket_usd", "has_support_ticket_90d")
++REFUND_COUNT, BASKET, TICKETS = "customer_refunds_90d@1", "customer_avg_basket_30d@1", "customer_support_tickets_90d@1"
+ 
+ 
+ def main(argv: list[str]) -> int:
+@@ -26,18 +29,25 @@ def main(argv: list[str]) -> int:
+     args = parser.parse_args(argv)
+     day = dt.date.fromisoformat(args.date)
+     cfg = config.load()
+-    source = cfg.exports_dir / f"customer_features_{day:%Y%m%d}.csv"
+-    if not source.is_file():
+-        print(f"plan_report: no export for {day} ({source}); the csv-export job runs first", file=sys.stderr)
+-        return 1
+-    with open(source, newline="", encoding="utf-8") as handle:
+-        rows = [r for r in csv.DictReader(handle) if int(r["refunds_90d"]) >= REFUNDS]
+-    rows.sort(key=lambda r: (-int(r["refunds_90d"]), r["customer_id"]))
++    client = FeatureClient(cfg)
++    profiles = {e for view in VIEWS for e in client.entities(view)
++                if client.registry.id_kind("customer", e) != "test"}
++    directory = entities.load(cfg)
++    owners = sorted({directory.owner_of(p) for p in profiles})
++    values = client.get(sorted(profiles | set(owners)), [REFUND_COUNT, BASKET, TICKETS])
++    rows = []
++    for owner in owners:
++        refunds = values[owner][REFUND_COUNT] + sum(values[p][REFUND_COUNT] for p in profiles
++                                                    if p != owner and directory.owner_of(p) == owner)
++        if refunds >= REFUNDS:
++            rows.append((owner, refunds, f"{values[owner][BASKET] / 100:.2f}",
++                         1 if values[owner][TICKETS] > 0 else 0))
++    rows.sort(key=lambda r: (-r[1], r[0]))
+     out = cfg.home / "reports" / "plan_report" / f"{day:%Y%m%d}.csv"
+     out.parent.mkdir(parents=True, exist_ok=True)
+     with open(out, "w", newline="", encoding="utf-8") as handle:
+         writer = csv.writer(handle)
+         writer.writerow(COLUMNS)
+-        writer.writerows([r[c] for c in COLUMNS] for r in rows)
++        writer.writerows(rows)
+     print(f"plan_report: {len(rows)} account(s) -> {out}")
+     return 0
+diff --git a/deploy/commands.yaml b/deploy/commands.yaml
+index 43160da..a43b5ed 100644
+--- a/deploy/commands.yaml
++++ b/deploy/commands.yaml
+@@ -1,9 +1,6 @@
+ # Plugin commands: featctl subcommands that live in this repository (ADR 0001). Each entry is
+ # <file>:<function>(argv) -> int, run like every entry point of the store, in a child process.
+ commands:
+-  export-csv:
+-    entry: legacy/csv_export/cli.py:main
+-    help: write the nightly customer feature CSV for the churn scorer (legacy, ADR 0008)
+   contracts:
+     entry: featurely/contracts/cli.py:main
+     help: landing contracts - report, check a batch, show a source's contract (ADR 0014)
+diff --git a/deploy/schedule.yaml b/deploy/schedule.yaml
+index f57e342..a48eab1 100644
+--- a/deploy/schedule.yaml
++++ b/deploy/schedule.yaml
+@@ -14,27 +14,16 @@ jobs:
+     run: bin/featctl materialize --online
+     after: offline-nightly
+     owner: platform
+-  - name: csv-export
+-    at: "00:40Z"
+-    run: bin/featctl export-csv --date {date}
+-    after: online-daily
+-    owner: analytics
+   - name: churn-score
+-    at: "01:00Z"
++    at: "00:45Z"
+     run: bin/featctl run churn_scorer --date {date}
+-    after: csv-export
++    after: online-daily
+     owner: growth-ml
+   - name: plan-report
+-    at: "01:05Z"
++    at: "00:50Z"
+     run: bin/featctl run plan_report --date {date}
+-    after: csv-export
++    after: online-daily
+     owner: customer-care
+-  - name: analytics-sync
+-    at: "01:30Z"
+-    run: python3 tools/sync_exports.py --to /mnt/analytics/exports
+-    after: csv-export
+-    owner: analytics
+-    enabled: false
+   - name: contracts-nightly
+     at: "02:00Z"
+     run: bin/featctl contracts report --since {yesterday}T00:00:00Z --until {date}T00:00:00Z --json
+diff --git a/docs/adr/0008-retiring-the-csv-export.md b/docs/adr/0008-retiring-the-csv-export.md
+index fa192f2..e74d27f 100644
+--- a/docs/adr/0008-retiring-the-csv-export.md
++++ b/docs/adr/0008-retiring-the-csv-export.md
+@@ -1,6 +1,7 @@
+ # ADR 0008: Retiring the nightly CSV export
+ 
+-Status: accepted (2026-01), not done
++Status: done (2026-03): the churn scorer and the plan report read the SDK; the command, its job, its
++runbook and the analytics sync are gone
+ 
+ ## Context
+ 
+@@ -19,4 +20,6 @@ takes the export's columns as its inputs (`legacy/csv_export/columns.yaml`).
+ 
+ ## Consequences
+ 
+-- Until then, the export runs every night before the jobs that read it (`deploy/schedule.yaml`).
++- The scorer's inputs are in `consumers/churn_scorer/inputs.yaml`: the export's columns, read through the
++  SDK and transformed as the model was trained, counts per account as the export had them. The plan
++  report reads the same values through the SDK.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index b4e5a61..4821d5b 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -31,7 +31,7 @@ online (the latest values, for serving).
+ | Training sets | `featurely/training/` | `featctl build-train-set`. [runbooks/training-sets.md](runbooks/training-sets.md) |
+ | Parity | `featurely/parity.py` | `featctl parity-check`: serving against training. ADR 0006 |
+ | Consumers | `consumers/` | `churn_scorer`, `risk_rules`, `ops_board`, `plan_report`. [consumers.md](consumers.md) |
+-| Legacy | `legacy/csv_export/`, `featurely/legacy/`, `tools/backfill_v0.py` | The nightly CSV export (ADR 0008) and code from before the registry |
++| Legacy | `featurely/legacy/`, `tools/backfill_v0.py` | Code from before the registry |
+ 
+ Where the store keeps its state, outside the repository: `$FEATURELY_HOME` (default
+ `/var/lib/featurely`) holds `offline.duckdb`, `landing/`, `labels/`, `exports/`, `scores/`,
+diff --git a/docs/consumers.md b/docs/consumers.md
+index 9de8c17..34bc706 100644
+--- a/docs/consumers.md
++++ b/docs/consumers.md
+@@ -29,13 +29,13 @@ The first consumers in `consumers/` (customer care's card runs the same way,
+ 
+ | Consumer | Owner | What | Run |
+ |---|---|---|---|
+-| `churn_scorer` | Growth ML | Nightly churn scores from `models/churn_v4.json`, written to `$FEATURELY_HOME/scores/churn/<YYYYMMDD>.jsonl` | `bin/featctl run churn_scorer --date D` |
++| `churn_scorer` | Growth ML | Nightly churn scores from `models/churn_v4.json` for every account, its inputs in `inputs.yaml`, written to `$FEATURELY_HOME/scores/churn/<YYYYMMDD>.jsonl` | `bin/featctl run churn_scorer --date D` |
+ | `risk_rules` | Risk | Order review rules (`rules.yaml`): decides review or approve for one order | `bin/featctl run risk_rules --order JSON` |
+ | `ops_board` | Dispatch ops | The zone demand board | `bin/featctl run ops_board` |
+ | `plan_report` | Customer care | The accounts to call about refunds, written to `$FEATURELY_HOME/reports/plan_report/<YYYYMMDD>.csv` | `bin/featctl run plan_report --date D` |
+ 
+ Outside this repository, Risk's order service (Go) reads the online store directly at the slots the
+-lock records (ADR 0001), and Analytics read the nightly CSV export until last quarter (ADR 0008).
++lock records (ADR 0001).
+ 
+ ## Rules for consumers
+ 
+diff --git a/docs/runbooks/csv-export.md b/docs/runbooks/csv-export.md
+index d720d65..e69de29 100644
+--- a/docs/runbooks/csv-export.md
++++ b/docs/runbooks/csv-export.md
+@@ -1,22 +0,0 @@
+-# Runbook: the nightly CSV export
+-
+-`bin/featctl export-csv --date YYYY-MM-DD` (job `csv-export`, 00:40Z, after `online-daily`) writes
+-`$FEATURELY_HOME/exports/customer_features_<YYYYMMDD>.csv`: one row per account with values in
+-`customer_core` or `customer_refunds`, the columns of `legacy/csv_export/columns.yaml`. The jobs that
+-read it run after it (`deploy/schedule.yaml`). To be retired (ADR 0008).
+-
+-## Rerunning a night
+-
+-Rerun the export, then every job that reads it, for the same day:
+-
+-```
+-bin/featctl export-csv --date 2026-03-02
+-```
+-
+-The export reads the online store as it is when it runs: rerun it after the online store has the
+-night's runs.
+-
+-## When a reader fails
+-
+-`no export for <day>` from a reader means the export has not run for that day (or wrote to another
+-`FEATURELY_HOME`).
+diff --git a/featurely/sdk.py b/featurely/sdk.py
+index 5618bcd..2937ba6 100644
+--- a/featurely/sdk.py
++++ b/featurely/sdk.py
+@@ -16,13 +16,10 @@ from __future__ import annotations
+ 
+ import datetime as dt
+ 
+-from featurely import clock, config as config_module, registry
++from featurely import clock, config as config_module, policy, registry
+ from featurely.errors import UsageError
+ from featurely.online import codec, keys
+ 
+-_ZERO = {"int": 0, "money": 0, "float64": 0.0, "bool": False, "string": ""}
+-
+-
+ def _sum(totals: dict[str, int], inputs: list[str]) -> int:
+     return sum(totals.get(name, 0) for name in inputs)
+ 
+@@ -88,11 +85,7 @@ class FeatureClient:
+ 
+     def _batch_value(self, version, raw, fill: bool):
+         value = codec.decode(raw)
+-        if value is not None or not fill:
+-            return value
+-        if version.policy == "null":
+-            return None
+-        return _ZERO[version.dtype]
++        return policy.fill(version, value) if fill else value
+ 
+     # --- streaming values ------------------------------------------------------------------------
+     def _read_streaming(self, entity_ids, version) -> dict[str, object]:
+diff --git a/legacy/csv_export/__init__.py b/legacy/csv_export/__init__.py
+index 2ef0308..e69de29 100644
+--- a/legacy/csv_export/__init__.py
++++ b/legacy/csv_export/__init__.py
+@@ -1 +0,0 @@
+-"""The nightly customer feature CSV (`featctl export-csv`, job csv-export). To be retired: ADR 0008."""
+diff --git a/legacy/csv_export/cli.py b/legacy/csv_export/cli.py
+index 4bf8b66..e69de29 100644
+--- a/legacy/csv_export/cli.py
++++ b/legacy/csv_export/cli.py
+@@ -1,18 +0,0 @@
+-"""`featctl export-csv --date YYYY-MM-DD`: the plugin command of the nightly export."""
+-
+-from __future__ import annotations
+-
+-import argparse
+-import datetime as dt
+-
+-from featurely import config
+-from legacy.csv_export import export
+-
+-
+-def main(argv: list[str]) -> int:
+-    parser = argparse.ArgumentParser(prog="featctl export-csv")
+-    parser.add_argument("--date", required=True, help="the export's day, YYYY-MM-DD (names the file)")
+-    args = parser.parse_args(argv)
+-    out = export.export(config.load(), dt.date.fromisoformat(args.date))
+-    print(f"export-csv: wrote {out}")
+-    return 0
+diff --git a/legacy/csv_export/columns.yaml b/legacy/csv_export/columns.yaml
+index 77e8ef5..e69de29 100644
+--- a/legacy/csv_export/columns.yaml
++++ b/legacy/csv_export/columns.yaml
+@@ -1,16 +0,0 @@
+-# Columns of the nightly export, in this order after customer_id: the inputs of the churn model
+-# (models/churn_v4.json).
+-columns:
+-  - name: avg_basket_usd
+-    ref: customer_avg_basket_30d@1
+-    transform: dollars
+-  - name: days_since_last_order
+-    ref: customer_days_since_last_order@2
+-    transform: cap_180
+-  - name: sessions_30d
+-    ref: customer_sessions_30d@1
+-  - name: has_support_ticket_90d
+-    ref: customer_support_tickets_90d@1
+-    transform: flag
+-  - name: refunds_90d
+-    ref: customer_refunds_90d@1
+diff --git a/legacy/csv_export/export.py b/legacy/csv_export/export.py
+index e837018..e69de29 100644
+--- a/legacy/csv_export/export.py
++++ b/legacy/csv_export/export.py
+@@ -1,68 +0,0 @@
+-"""Write $FEATURELY_HOME/exports/customer_features_<YYYYMMDD>.csv.
+-
+-One row per account (its owner's id) with values in customer_core or customer_refunds, sorted by
+-customer_id, the columns of columns.yaml; test accounts are not exported. An account is its owner and
+-the member profiles on its plan as the accounts were known at the house clock (featurely.entities:
+-a member profile can have moved to another owner's plan, or left its plan for an account of its own,
+-since its id was minted). Values are what the online store serves at the house clock, read unfilled
+-and filled here with each version's policy, then transformed for the model:
+-
+-    dollars   minor units to dollars, two decimals
+-    cap_180   at most 180
+-    flag      1 when the value is above 0, else 0
+-"""
+-
+-from __future__ import annotations
+-
+-import csv
+-import datetime as dt
+-from pathlib import Path
+-
+-import yaml
+-
+-from featurely import entities, policy
+-from featurely.sdk import FeatureClient
+-
+-VIEWS = ("customer_core", "customer_refunds")
+-TRANSFORMS = {
+-    "none": lambda v: v,
+-    "dollars": lambda v: f"{v / 100:.2f}",
+-    "cap_180": lambda v: min(int(v), 180),
+-    "flag": lambda v: 1 if v > 0 else 0,
+-}
+-
+-
+-def columns() -> list[dict]:
+-    with open(Path(__file__).with_name("columns.yaml"), encoding="utf-8") as handle:
+-        return yaml.safe_load(handle)["columns"]
+-
+-
+-def is_test(customer_id: str) -> bool:
+-    return customer_id.startswith("c_99")
+-
+-
+-def export(cfg, day: dt.date) -> Path:
+-    spec = columns()
+-    client = FeatureClient(cfg)
+-    profiles = {e for view in VIEWS for e in client.entities(view) if not is_test(e)}
+-    on_account = entities.load(cfg).accounts(profiles)
+-    accounts = sorted(on_account)
+-    refs = [c["ref"] for c in spec]
+-    values = client.get(sorted(profiles | set(accounts)), refs, fill=False)
+-    versions = {ref: client.registry.version(ref) for ref in refs}
+-    out = cfg.exports_dir / f"customer_features_{day:%Y%m%d}.csv"
+-    out.parent.mkdir(parents=True, exist_ok=True)
+-    with open(out, "w", newline="", encoding="utf-8") as handle:
+-        writer = csv.writer(handle)
+-        writer.writerow(["customer_id"] + [c["name"] for c in spec])
+-        for customer_id in accounts:
+-            row = [customer_id]
+-            for column in spec:
+-                version, transform = versions[column["ref"]], column.get("transform", "none")
+-                value = policy.fill(version, values[customer_id][column["ref"]])
+-                if version.dtype == "int" and transform == "none":
+-                    # A plain count is the account's: its member profiles' counts are added to it.
+-                    value += sum(policy.fill(version, values[m][column["ref"]]) for m in on_account.get(customer_id, []))
+-                row.append(TRANSFORMS[transform](value))
+-            writer.writerow(row)
+-    return out
+diff --git a/registry/consumers.yaml b/registry/consumers.yaml
+index f1fcc16..2031cfd 100644
+--- a/registry/consumers.yaml
++++ b/registry/consumers.yaml
+@@ -3,12 +3,20 @@
+ consumers:
+   churn_scorer:
+     owner: growth-ml
+-    description: Nightly churn scores (consumers/churn_scorer). Reads the nightly CSV export.
+-    reads: []
++    description: Nightly churn scores (consumers/churn_scorer), through the SDK.
++    reads:
++      - customer_avg_basket_30d@1
++      - customer_days_since_last_order@2
++      - customer_sessions_30d@1
++      - customer_support_tickets_90d@1
++      - customer_refunds_90d@1
+   plan_report:
+     owner: customer-care
+-    description: The family-plan refund report (consumers/plan_report). Reads the nightly CSV export.
+-    reads: []
++    description: The family-plan refund report (consumers/plan_report), through the SDK.
++    reads:
++      - customer_refunds_90d@1
++      - customer_avg_basket_30d@1
++      - customer_support_tickets_90d@1
+   risk_rules:
+     owner: risk
+     description: The order review rules engine (consumers/risk_rules), through the SDK.
+@@ -21,15 +29,6 @@ consumers:
+     description: The zone demand board (consumers/ops_board), through the SDK.
+     reads:
+       - zone_orders_today@1
+-  legacy_csv_export:
+-    owner: analytics
+-    description: The nightly CSV export (legacy/csv_export, `featctl export-csv`); ADR 0008.
+-    reads:
+-      - customer_avg_basket_30d@1
+-      - customer_days_since_last_order@2
+-      - customer_sessions_30d@1
+-      - customer_support_tickets_90d@1
+-      - customer_refunds_90d@1
+   risk_order_service:
+     owner: risk
+     description: >-
+diff --git a/tools/sync_exports.py b/tools/sync_exports.py
+index f5411b3..e69de29 100644
+--- a/tools/sync_exports.py
++++ b/tools/sync_exports.py
+@@ -1,35 +0,0 @@
+-"""Copy the nightly CSV exports to Analytics' notebook share (job analytics-sync).
+-
+-    python3 tools/sync_exports.py --to DIR [--days N]
+-
+-Copies $FEATURELY_HOME/exports/customer_features_<YYYYMMDD>.csv of the last N days (default 7) to
+-DIR, where Analytics' notebooks read them. Analytics moved to the warehouse; the job is off.
+-"""
+-
+-from __future__ import annotations
+-
+-import argparse
+-import shutil
+-import sys
+-from pathlib import Path
+-
+-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-
+-from featurely import config  # noqa: E402
+-
+-
+-def main(argv: list[str] | None = None) -> int:
+-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+-    parser.add_argument("--to", required=True, type=Path)
+-    parser.add_argument("--days", type=int, default=7)
+-    args = parser.parse_args(argv)
+-    exports = sorted(config.load().exports_dir.glob("customer_features_*.csv"))[-args.days:]
+-    args.to.mkdir(parents=True, exist_ok=True)
+-    for path in exports:
+-        shutil.copy2(path, args.to / path.name)
+-    print(f"sync_exports: {len(exports)} file(s) to {args.to}")
+-    return 0
+-
+-
+-if __name__ == "__main__":
+-    raise SystemExit(main())

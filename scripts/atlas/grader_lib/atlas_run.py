@@ -43,12 +43,15 @@ def run_pytest(name: str, files: list[str], env: dict | None = None) -> int:
     out = out_dir()
     junit = out / f"junit-{name}.xml"
     junit.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(prefix="atlas-pytest-") as rootdir:
+    # Under the prefix setup.sh and test.sh scrub (templates/lib_scrub.sh), with pytest's tmp_path
+    # inside it (--basetemp), not in /tmp/pytest-of-root/, which pytest keeps between runs.
+    with tempfile.TemporaryDirectory(prefix="odyssey-grade-pytest-") as rootdir:
         # atlas_pytest.py = pytest plus one plugin: pytest.fail() from a fixture is the test's
         # failure, not an error (see its docstring).
         cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve().with_name("atlas_pytest.py")),
                "-p", "no:cacheprovider", "-c", os.devnull,
-               "--rootdir", rootdir, f"--junitxml={junit}", "-o", "junit_family=xunit2",
+               "--rootdir", rootdir, f"--basetemp={os.path.join(rootdir, 'basetemp')}",
+               f"--junitxml={junit}", "-o", "junit_family=xunit2",
                "-rA", "-v", *files]
         print(f"[atlas_run] {' '.join(cmd)}", flush=True)
         return subprocess.call(cmd, cwd=rootdir, env=env)

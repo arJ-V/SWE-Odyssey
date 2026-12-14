@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 
 import capture
+import maintenance
+import payout
 from errors import Rejected
 from common import events, idempotency, posting_rules, registry, schema
 
@@ -15,6 +17,8 @@ log = logging.getLogger()
 # (detail-type, detail) or None. Every type here needs a rule in contracts/posting_rules.yaml.
 HANDLERS = {
     "capture": capture.post,
+    "payout": payout.post,
+    "maintenance": maintenance.apply,
 }
 
 

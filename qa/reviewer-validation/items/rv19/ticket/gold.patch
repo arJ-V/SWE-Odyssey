@@ -1,0 +1,2042 @@
+diff --git a/bin/claimctl b/bin/claimctl
+index bec50a8..fe4793e 100755
+--- a/bin/claimctl
++++ b/bin/claimctl
+@@ -66,7 +66,7 @@ def cmd_show_claim(args) -> int:
+         print(json.dumps(view, indent=1, default=str))
+         return 0
+     print(f"{claim['claim_id']}  {claim['line']}  amount {claim['amount']}  state {claim['state']} (version {claim['version']})")
+-    for key in ("policy_id", "fraud_score", "approved_by", "deny_reason", "payout_seq"):
++    for key in ("policy_id", "fraud_score_v2", "fraud_score", "approved_by", "deny_reason", "payout_seq"):
+         if claim.get(key) is not None:
+             print(f"  {key}: {claim[key]}")
+     for task in view["review_tasks"]:
+diff --git a/common/fraud.py b/common/fraud.py
+index ffba53a..7dd2e75 100644
+--- a/common/fraud.py
++++ b/common/fraud.py
+@@ -1,30 +1,68 @@
+-"""Fraud bands: which band a score falls in, from rules/fraud_bands.csv."""
++"""Fraud scores and their bands (docs/adr/0007-versioned-fields.md).
++
++The score exists in two versions. Version 1 is the vendor's old decimal from 0 to 1, stored on a
++claim as `fraud_score`; version 2 is the integer from 0 to 1000, stored as `fraud_score_v2`. New
++claims carry version 2 only. Anything that reads a score takes whichever the record carries,
++version 2 first, and bands it with that version's rows of rules/fraud_bands.csv.
++"""
+ 
+ from __future__ import annotations
+ 
+ import csv
+-from decimal import Decimal
++from decimal import ROUND_HALF_UP, Decimal
+ from functools import lru_cache
+ 
+ from common import config
+ 
++CURRENT = 2
++# version -> (attribute of a claim, key of the workflow's fraud result)
++FIELDS = {2: ("fraud_score_v2", "score_v2"), 1: ("fraud_score", "score")}
++
+ 
+ @lru_cache(maxsize=1)
+-def bands() -> list[tuple[str, Decimal, Decimal | None]]:
+-    rows = []
++def bands() -> dict[int, list[tuple[str, Decimal, Decimal | None]]]:
++    table: dict[int, list] = {}
+     with open(config.ROOT / "rules" / "fraud_bands.csv", newline="") as handle:
+         for row in csv.DictReader(handle):
+             high = (row["score_to"] or "").strip()
+-            rows.append((row["band"].strip(), Decimal(row["score_from"]), Decimal(high) if high else None))
+-    return rows
++            table.setdefault(int(row["score_version"]), []).append(
++                (row["band"].strip(), Decimal(row["score_from"]), Decimal(high) if high else None))
++    return table
+ 
+ 
+-def band(score) -> str | None:
+-    """The band of a fraud score, or None when there is no score."""
++def band(score, version: int) -> str | None:
++    """The band of a score of the given version, or None when there is no score."""
+     if score is None:
+         return None
+     value = Decimal(str(score))
+-    for name, low, high in bands():
++    for name, low, high in bands()[version]:
+         if value >= low and (high is None or value < high):
+             return name
+     return None
++
++
++def of(record: dict | None) -> tuple[Decimal | None, int | None]:
++    """(score, version) of a claim or of a workflow fraud result; (None, None) without a score."""
++    for version, names in FIELDS.items():
++        for name in names:
++            if (record or {}).get(name) is not None:
++                return Decimal(str(record[name])), version
++    return None, None
++
++
++def band_of(record: dict | None) -> str | None:
++    score, version = of(record)
++    return band(score, version) if version else None
++
++
++def to_v2(score_v1) -> int:
++    """A version 1 score on the version 2 scale, rounded half up."""
++    return int((Decimal(str(score_v1)) * 1000).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
++
++
++def out_of_1000(record: dict | None) -> int | None:
++    """The record's score on the 0 to 1000 scale, whichever version it carries."""
++    score, version = of(record)
++    if version is None:
++        return None
++    return int(score) if version == CURRENT else to_v2(score)
+diff --git a/docs/adr/0001-routing-table.md b/docs/adr/0001-routing-table.md
+index 3f49602..acb991f 100644
+--- a/docs/adr/0001-routing-table.md
++++ b/docs/adr/0001-routing-table.md
+@@ -21,7 +21,8 @@ home,0,2500,high,deny,high_fraud_risk
+ 
+ - `amount_from` is inclusive, `amount_to` is exclusive; an empty `amount_to` means "and above".
+ - `fraud_band` is a band of `rules/fraud_bands.csv`, which maps score ranges to band names the
+-  same way (`score_from` inclusive, `score_to` exclusive).
++  same way (`score_from` inclusive, `score_to` exclusive), once per score version
++  (`score_version`; see `0007-versioned-fields.md`). A routing row becomes one rule per version.
+ - `route` is `auto_approve`, `review` or `deny`; a `deny` row gives the `reason` the claim is
+   denied with.
+ 
+diff --git a/docs/adr/0007-versioned-fields.md b/docs/adr/0007-versioned-fields.md
+new file mode 100644
+index 0000000..fcf5203
+--- /dev/null
++++ b/docs/adr/0007-versioned-fields.md
+@@ -0,0 +1,32 @@
++# ADR 0007: A field never changes its meaning; a new meaning is a new field
++
++Status: accepted
++
++## Context
++
++The fraud vendor replaced its score, a decimal from 0 to 1, by an integer from 0 to 1000. Claims
++live for weeks: stored claims carry the old score, and so do workflows that were already running,
++because an execution keeps the state machine definition and the input it started with while the
++functions it calls are whatever is deployed now. A reader that finds `0.4` in a field it believes
++to be on the 0 to 1000 scale reads "no risk".
++
++## Decision
++
++- A field whose meaning changes gets a new name with a version suffix. The new fraud score is
++  `fraud_score_v2` on a claim and `score_v2` in the workflow's fraud result; the old ones stay
++  `fraud_score` and `score`. Nothing is ever rewritten in place on another scale.
++- Writers write the newest version only. Readers accept every version that can still be around,
++  newest first (`common/fraud.py: of()`), and treat each on its own scale.
++- The rules that depend on the field are versioned with it: `rules/fraud_bands.csv` has a
++  `score_version` column and one set of bands per version, and the generator emits a routing
++  rule per row and version, each guarded by the presence of that version's field.
++- Stored records are backfilled (`tools/backfill_fraud.py`): the new field is added, the old one
++  stays. Conversions round half up.
++- The old version's rules are removed only when no record and no running workflow carries the
++  old field any more.
++
++## Consequences
++
++- `claimctl verify` checks the bands of every version for gaps, like the amount bands.
++- People always see one scale: `tools/adjuster.py` shows scores out of 1000 whichever field a
++  claim carries.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 494e85e..deae573 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -90,5 +90,6 @@ The fraud vendor and the bank are simulated (`runbooks/simulators.md`).
+ - Payout identity: `adr/0004-payout-identity.md`
+ - Coverage limits: `adr/0005-coverage-limits.md`
+ - Model and rule files: `adr/0006-model-files.md`
++- Fields that change their meaning (the fraud score): `adr/0007-versioned-fields.md`
+ 
+ `bin/claimctl verify` checks what can be checked from the repository alone.
+diff --git a/docs/runbooks/simulators.md b/docs/runbooks/simulators.md
+index 28caec9..99e9d9b 100644
+--- a/docs/runbooks/simulators.md
++++ b/docs/runbooks/simulators.md
+@@ -15,7 +15,9 @@ python3 tools/sim.py fraud clear POL-HOME-0005
+ ```
+ 
+ The risk is a number from 0 to 1. The vendor's first API (`score`) returns it as it is; its second
+-API (`score_v2`) returns the same risk as an integer from 0 to 1000.
++API (`score_v2`) returns the same risk as an integer from 0 to 1000. The fraud step uses the second
++and stores the result as `fraud_score_v2`; claims scored before that carry `fraud_score` (and,
++once `tools/backfill_fraud.py` has run, both).
+ 
+ ## Bank
+ 
+diff --git a/iam/cf-fraud-role.json b/iam/cf-fraud-role.json
+index 8db21e0..cbf2e15 100644
+--- a/iam/cf-fraud-role.json
++++ b/iam/cf-fraud-role.json
+@@ -5,7 +5,8 @@
+       "Effect": "Allow",
+       "Action": [
+         "dynamodb:GetItem",
+-        "dynamodb:UpdateItem"
++        "dynamodb:UpdateItem",
++        "dynamodb:Scan"
+       ],
+       "Resource": [
+         "arn:aws:dynamodb:us-east-1:000000000000:table/claims"
+diff --git a/rules/fraud_bands.csv b/rules/fraud_bands.csv
+index c4f517d..4082fea 100644
+--- a/rules/fraud_bands.csv
++++ b/rules/fraud_bands.csv
+@@ -1,4 +1,7 @@
+-band,score_from,score_to
+-low,0,0.3
+-medium,0.3,0.7
+-high,0.7,
++score_version,band,score_from,score_to
++1,low,0,0.3
++1,medium,0.3,0.7
++1,high,0.7,
++2,low,0,300
++2,medium,300,700
++2,high,700,
+diff --git a/services/fraud/handler.py b/services/fraud/handler.py
+index d6b1c0b..9b69a2b 100644
+--- a/services/fraud/handler.py
++++ b/services/fraud/handler.py
+@@ -1,13 +1,30 @@
+-"""cf-fraud: asks the fraud vendor for the claim's score and stores it on the claim."""
++"""cf-fraud: asks the fraud vendor for the claim's score and stores it on the claim.
++
++    workflow step        {"claim_id": ...}          score the claim (vendor API v2: 0 to 1000)
++    {"action": "backfill"}                          give stored claims that only have the old score
++                                                    the new one as well (tools/backfill_fraud.py)
++"""
+ 
+ from __future__ import annotations
+ 
+-from common import claims, drill, fraud_vendor
++from common import claims, config, db, drill, fraud, fraud_vendor
+ 
+ 
+ def handler(event, context):
++    if event.get("action") == "backfill":
++        return backfill()
+     drill.check("score")
+     claim = claims.get(event["claim_id"])
+-    score = fraud_vendor.score(claim["policy_id"])
+-    claims.transition(claim["claim_id"], "scored", changes={"fraud_score": score}, detail={"fraud_score": score})
+-    return {"score": float(score)}
++    score = fraud_vendor.score_v2(claim["policy_id"])
++    claims.transition(claim["claim_id"], "scored", changes={"fraud_score_v2": score}, detail={"fraud_score_v2": score})
++    return {"score_v2": score}
++
++
++def backfill() -> dict:
++    """Add fraud_score_v2 to every claim that has fraud_score and no fraud_score_v2. The old
++    attribute stays; running this again finds nothing to do."""
++    old = db.scan(config.CLAIMS_TABLE, FilterExpression="attribute_exists(fraud_score) AND attribute_not_exists(fraud_score_v2)",
++                  ProjectionExpression="claim_id, fraud_score")
++    for item in old:
++        claims.annotate(item["claim_id"], {"fraud_score_v2": fraud.to_v2(item["fraud_score"])})
++    return {"converted": len(old)}
+diff --git a/services/route/handler.py b/services/route/handler.py
+index bb4402b..f6d4f00 100644
+--- a/services/route/handler.py
++++ b/services/route/handler.py
+@@ -35,7 +35,7 @@ def send_to_review(data: dict, event: dict) -> dict:
+     """
+     claim_id = data["claim_id"]
+     claim = claims.get(claim_id)
+-    band = fraud.band((data.get("fraud") or {}).get("score"))
++    band = fraud.band_of(data.get("fraud"))
+     previous = review.latest(claim_id)
+     if claim["state"] == "in_review" and previous is not None:
+         if previous["status"] == review.OPEN:
+diff --git a/services/seed/handler.py b/services/seed/handler.py
+index 96219f2..78a8faf 100644
+--- a/services/seed/handler.py
++++ b/services/seed/handler.py
+@@ -20,7 +20,7 @@ from datetime import date, datetime, timedelta, timezone
+ from decimal import Decimal
+ from pathlib import Path
+ 
+-from common import config, db, policies
++from common import config, db, fraud, policies
+ 
+ # Lines that get claim history as well as policies.
+ HISTORY_LINES = ("auto", "home", "travel")
+@@ -128,7 +128,8 @@ def seed_lines() -> dict:
+         opened = now - timedelta(days=3 + number * 4, minutes=number * 13)
+         claim = {"claim_id": claim_id, "policy_id": policy["policy_id"], "line": line, "amount": f"{amount:.2f}",
+                  "amount_text": f"{amount:.2f}".rjust(13, "0"), "incident_date": (opened - timedelta(days=2)).date().isoformat(),
+-                 "description": f"Seeded {line} claim", "fraud_score": score, "created_at": _stamp(opened), **samples}
++                 "description": f"Seeded {line} claim", "fraud_score": score, "fraud_score_v2": fraud.to_v2(score),
++                 "created_at": _stamp(opened), **samples}
+         steps = [("received", "cf-intake"), ("validated", "cf-validate"), ("scored", "cf-fraud")]
+         if number % 2:
+             steps.append(("in_review", "cf-route"))
+diff --git a/tests/test_generator.py b/tests/test_generator.py
+index 51ce75a..b9fd037 100644
+--- a/tests/test_generator.py
++++ b/tests/test_generator.py
+@@ -23,7 +23,8 @@ def test_file_is_up_to_date():
+ 
+ def test_every_row_becomes_a_rule():
+     states = generator.generated_states(REPO)
+-    assert len(states[generator.CHOICE_STATE]["Choices"]) == len(generator.read_rows(REPO))
++    versions = len(generator.read_bands(REPO))
++    assert len(states[generator.CHOICE_STATE]["Choices"]) == len(generator.read_rows(REPO)) * versions
+     for choice in states[generator.CHOICE_STATE]["Choices"]:
+         assert choice["Next"] in states
+ 
+diff --git a/tools/adjuster.py b/tools/adjuster.py
+index 77a5eff..4299b7b 100755
+--- a/tools/adjuster.py
++++ b/tools/adjuster.py
+@@ -19,18 +19,18 @@ import argparse
+ import sys
+ 
+ import _client
+-from common import claims, config, db, review
++from common import claims, config, db, fraud, review
+ 
+ 
+ def cmd_list(args) -> int:
+     rows = [t for t in db.scan(config.REVIEW_TASKS_TABLE) if t["status"] == review.OPEN
+             and t.get("kind", review.REVIEW) == review.REVIEW and (not args.adjuster or t["assignee"] == args.adjuster)]
+-    print(f"{'claim':<22} {'task':>4} {'assignee':<8} {'line':<7} {'amount':>10} {'fraud':>6}  since")
++    print(f"{'claim':<22} {'task':>4} {'assignee':<8} {'line':<7} {'amount':>10} {'fraud/1000':>10}  since")
+     for task in sorted(rows, key=lambda t: t["created_at"]):
+         claim = claims.get(task["claim_id"])
+-        score = claim.get("fraud_score")
++        score = fraud.out_of_1000(claim)
+         print(f"{task['claim_id']:<22} {int(task['task_no']):>4} {task['assignee']:<8} {claim['line']:<7} "
+-              f"{str(claim['amount']):>10} {('-' if score is None else f'{float(score):.2f}'):>6}  {task['created_at']}")
++              f"{str(claim['amount']):>10} {('-' if score is None else str(score)):>10}  {task['created_at']}")
+     return 0
+ 
+ 
+diff --git a/tools/backfill_fraud.py b/tools/backfill_fraud.py
+new file mode 100755
+index 0000000..d0fd55f
+--- /dev/null
++++ b/tools/backfill_fraud.py
+@@ -0,0 +1,25 @@
++#!/usr/bin/env python3
++"""Give stored claims that only have the old fraud score (0 to 1) the new one (0 to 1000) as well.
++
++    backfill_fraud.py
++
++The conversion runs inside the system (cf-fraud), because nothing else may write claims. It
++rounds half up, keeps the old attribute, and does nothing for claims that already have the new
++score, so it is safe to run again.
++"""
++
++from __future__ import annotations
++
++import sys
++
++import _client
++
++
++def main() -> int:
++    result = _client.invoke("cf-fraud", {"action": "backfill"})
++    print(f"{result['converted']} claim(s) converted")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/workflow/claim_machine.asl.json b/workflow/claim_machine.asl.json
+index 64c41f4..beb0488 100644
+--- a/workflow/claim_machine.asl.json
++++ b/workflow/claim_machine.asl.json
+@@ -331,8 +331,37 @@
+     },
+     "RouteClaim": {
+       "Type": "Choice",
+-      "Comment": "generated from rules/routing.csv: one rule per row",
++      "Comment": "generated from rules/routing.csv: one rule per row and score version",
+       "Choices": [
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 1000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
++            }
++          ],
++          "Next": "RouteToAutoApprove"
++        },
+         {
+           "And": [
+             {
+@@ -347,6 +376,10 @@
+               "Variable": "$.claim.amount",
+               "NumericLessThan": 1000
+             },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
+             {
+               "Variable": "$.fraud.score",
+               "NumericGreaterThanEquals": 0
+@@ -372,6 +405,39 @@
+               "Variable": "$.claim.amount",
+               "NumericLessThan": 1000
+             },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 1000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
+             {
+               "Variable": "$.fraud.score",
+               "NumericGreaterThanEquals": 0.3
+@@ -397,6 +463,35 @@
+               "Variable": "$.claim.amount",
+               "NumericLessThan": 1000
+             },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 1000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
+             {
+               "Variable": "$.fraud.score",
+               "NumericGreaterThanEquals": 0.7
+@@ -418,6 +513,39 @@
+               "Variable": "$.claim.amount",
+               "NumericLessThan": 10000
+             },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 1000
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 10000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
+             {
+               "Variable": "$.fraud.score",
+               "NumericGreaterThanEquals": 0
+@@ -443,13 +571,762 @@
+               "Variable": "$.claim.amount",
+               "NumericLessThan": 10000
+             },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 1000
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 10000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 1000
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 10000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 1000
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 10000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.7
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "auto"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 10000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.7
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
++            }
++          ],
++          "Next": "RouteToAutoApprove"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
++            }
++          ],
++          "Next": "RouteToAutoApprove"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2500
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.7
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "home"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 2500
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.7
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 3000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericGreaterThanEquals": 0.7
++            }
++          ],
++          "Next": "RouteToDeny_high_fraud_risk"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 3000
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
++            }
++          ],
++          "Next": "RouteToReview"
++        },
++        {
++          "And": [
++            {
++              "Variable": "$.claim.line",
++              "StringEquals": "travel"
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericGreaterThanEquals": 3000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.3
++              "NumericGreaterThanEquals": 0
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.7
++              "NumericLessThan": 0.3
+             }
+           ],
+           "Next": "RouteToReview"
+@@ -458,74 +1335,86 @@
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "auto"
++              "StringEquals": "travel"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 1000
++              "NumericGreaterThanEquals": 3000
+             },
+             {
+-              "Variable": "$.claim.amount",
+-              "NumericLessThan": 10000
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.7
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
+             }
+           ],
+-          "Next": "RouteToReview"
++          "Next": "RouteToDeny_outside_auto_limits"
+         },
+         {
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "auto"
++              "StringEquals": "travel"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 10000
++              "NumericGreaterThanEquals": 3000
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.3
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
+             }
+           ],
+-          "Next": "RouteToReview"
++          "Next": "RouteToDeny_outside_auto_limits"
+         },
+         {
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "auto"
++              "StringEquals": "travel"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 10000
++              "NumericGreaterThanEquals": 3000
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.3
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.7
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
+             }
+           ],
+-          "Next": "RouteToReview"
++          "Next": "RouteToDeny_high_fraud_risk"
+         },
+         {
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "auto"
++              "StringEquals": "travel"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 10000
++              "NumericGreaterThanEquals": 3000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -538,7 +1427,7 @@
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "home"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+@@ -546,15 +1435,19 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 2500
++              "NumericLessThan": 200
+             },
+             {
+-              "Variable": "$.fraud.score",
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
+               "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.3
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
+             }
+           ],
+           "Next": "RouteToAutoApprove"
+@@ -563,7 +1456,7 @@
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "home"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+@@ -571,24 +1464,28 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 2500
++              "NumericLessThan": 200
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.3
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.7
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.3
+             }
+           ],
+-          "Next": "RouteToReview"
++          "Next": "RouteToAutoApprove"
+         },
+         {
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "home"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+@@ -596,32 +1493,19 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 2500
+-            },
+-            {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.7
+-            }
+-          ],
+-          "Next": "RouteToDeny_high_fraud_risk"
+-        },
+-        {
+-          "And": [
+-            {
+-              "Variable": "$.claim.line",
+-              "StringEquals": "home"
++              "NumericLessThan": 200
+             },
+             {
+-              "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 2500
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.3
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
+             }
+           ],
+           "Next": "RouteToReview"
+@@ -630,11 +1514,19 @@
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "home"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 2500
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 200
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -651,24 +1543,32 @@
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "home"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 2500
++              "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.7
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 200
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
+             }
+           ],
+-          "Next": "RouteToDeny_high_fraud_risk"
++          "Next": "RouteToDeny_outside_auto_limits"
+         },
+         {
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "travel"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+@@ -676,40 +1576,44 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 3000
++              "NumericLessThan": 200
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.3
++              "NumericGreaterThanEquals": 0.7
+             }
+           ],
+-          "Next": "RouteToReview"
++          "Next": "RouteToDeny_outside_auto_limits"
+         },
+         {
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "travel"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 0
++              "NumericGreaterThanEquals": 200
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 3000
++              "NumericLessThan": 2000
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.3
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.7
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 0
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
+             }
+           ],
+           "Next": "RouteToReview"
+@@ -718,32 +1622,19 @@
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "travel"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 0
++              "NumericGreaterThanEquals": 200
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 3000
++              "NumericLessThan": 2000
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.7
+-            }
+-          ],
+-          "Next": "RouteToDeny_high_fraud_risk"
+-        },
+-        {
+-          "And": [
+-            {
+-              "Variable": "$.claim.line",
+-              "StringEquals": "travel"
+-            },
+-            {
+-              "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 3000
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -760,39 +1651,30 @@
+           "And": [
+             {
+               "Variable": "$.claim.line",
+-              "StringEquals": "travel"
++              "StringEquals": "pet"
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 3000
++              "NumericGreaterThanEquals": 200
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.3
++              "Variable": "$.claim.amount",
++              "NumericLessThan": 2000
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.7
+-            }
+-          ],
+-          "Next": "RouteToDeny_outside_auto_limits"
+-        },
+-        {
+-          "And": [
+-            {
+-              "Variable": "$.claim.line",
+-              "StringEquals": "travel"
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 3000
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.7
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
+             }
+           ],
+-          "Next": "RouteToDeny_high_fraud_risk"
++          "Next": "RouteToReview"
+         },
+         {
+           "And": [
+@@ -802,22 +1684,26 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 0
++              "NumericGreaterThanEquals": 200
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 200
++              "NumericLessThan": 2000
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.3
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
+             }
+           ],
+-          "Next": "RouteToAutoApprove"
++          "Next": "RouteToReview"
+         },
+         {
+           "And": [
+@@ -827,22 +1713,22 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 0
++              "NumericGreaterThanEquals": 200
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 200
++              "NumericLessThan": 2000
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.3
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.7
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
+             }
+           ],
+-          "Next": "RouteToReview"
++          "Next": "RouteToDeny_outside_auto_limits"
+         },
+         {
+           "And": [
+@@ -852,11 +1738,15 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 0
++              "NumericGreaterThanEquals": 200
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericLessThan": 200
++              "NumericLessThan": 2000
++            },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+@@ -873,22 +1763,22 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 200
++              "NumericGreaterThanEquals": 2000
+             },
+             {
+-              "Variable": "$.claim.amount",
+-              "NumericLessThan": 2000
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.fraud.score",
++              "Variable": "$.fraud.score_v2",
+               "NumericGreaterThanEquals": 0
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.3
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 300
+             }
+           ],
+-          "Next": "RouteToReview"
++          "Next": "RouteToDeny_outside_auto_limits"
+         },
+         {
+           "And": [
+@@ -898,22 +1788,22 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 200
++              "NumericGreaterThanEquals": 2000
+             },
+             {
+-              "Variable": "$.claim.amount",
+-              "NumericLessThan": 2000
++              "Variable": "$.fraud.score",
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.3
++              "NumericGreaterThanEquals": 0
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.7
++              "NumericLessThan": 0.3
+             }
+           ],
+-          "Next": "RouteToReview"
++          "Next": "RouteToDeny_outside_auto_limits"
+         },
+         {
+           "And": [
+@@ -923,15 +1813,19 @@
+             },
+             {
+               "Variable": "$.claim.amount",
+-              "NumericGreaterThanEquals": 200
++              "NumericGreaterThanEquals": 2000
+             },
+             {
+-              "Variable": "$.claim.amount",
+-              "NumericLessThan": 2000
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.7
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 300
++            },
++            {
++              "Variable": "$.fraud.score_v2",
++              "NumericLessThan": 700
+             }
+           ],
+           "Next": "RouteToDeny_outside_auto_limits"
+@@ -948,11 +1842,15 @@
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0
++              "IsPresent": true
+             },
+             {
+               "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.3
++              "NumericGreaterThanEquals": 0.3
++            },
++            {
++              "Variable": "$.fraud.score",
++              "NumericLessThan": 0.7
+             }
+           ],
+           "Next": "RouteToDeny_outside_auto_limits"
+@@ -968,12 +1866,12 @@
+               "NumericGreaterThanEquals": 2000
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericGreaterThanEquals": 0.3
++              "Variable": "$.fraud.score_v2",
++              "IsPresent": true
+             },
+             {
+-              "Variable": "$.fraud.score",
+-              "NumericLessThan": 0.7
++              "Variable": "$.fraud.score_v2",
++              "NumericGreaterThanEquals": 700
+             }
+           ],
+           "Next": "RouteToDeny_outside_auto_limits"
+@@ -988,6 +1886,10 @@
+               "Variable": "$.claim.amount",
+               "NumericGreaterThanEquals": 2000
+             },
++            {
++              "Variable": "$.fraud.score",
++              "IsPresent": true
++            },
+             {
+               "Variable": "$.fraud.score",
+               "NumericGreaterThanEquals": 0.7
+diff --git a/workflow/generator.py b/workflow/generator.py
+index c7cc981..0e224e4 100644
+--- a/workflow/generator.py
++++ b/workflow/generator.py
+@@ -20,6 +20,9 @@ GENERATED_MARK = "generated from rules/routing.csv"
+ ROUTES = {"auto_approve": "ApproveClaim", "review": "SendToReview", "deny": "DenyClaim"}
+ BANDS = ("low", "medium", "high")
+ CHOICE_STATE = "RouteClaim"
++# Fraud score versions (docs/adr/0007-versioned-fields.md): where the workflow's fraud result carries each.
++# Rules are emitted newest version first; each is guarded by the presence of its version's field.
++SCORE_VARIABLES = {2: "$.fraud.score_v2", 1: "$.fraud.score"}
+ UNMATCHED = {"route": "review", "reason": "no_matching_rule"}
+ 
+ 
+@@ -37,15 +40,22 @@ def _number(text: str, where: str) -> Decimal | None:
+         raise RoutingError(f"{where}: {text!r} is not a number") from None
+ 
+ 
+-def read_bands(repo: Path) -> dict[str, tuple[Decimal, Decimal | None]]:
+-    bands = {}
++def read_bands(repo: Path) -> dict[int, dict[str, tuple[Decimal, Decimal | None]]]:
++    """score version -> band -> (from, to)."""
++    bands: dict[int, dict] = {}
+     with open(repo / "rules" / "fraud_bands.csv", newline="") as handle:
+         for number, row in enumerate(csv.DictReader(handle), 2):
+             where = f"rules/fraud_bands.csv:{number}"
+             low, high = _number(row["score_from"], where), _number(row["score_to"], where)
+             if low is None:
+                 raise RoutingError(f"{where}: score_from is empty")
+-            bands[row["band"].strip()] = (low, high)
++            try:
++                version = int(row["score_version"])
++            except (KeyError, TypeError, ValueError):
++                raise RoutingError(f"{where}: score_version is not a number") from None
++            if version not in SCORE_VARIABLES:
++                raise RoutingError(f"{where}: unknown score version {version}")
++            bands.setdefault(version, {})[row["band"].strip()] = (low, high)
+     return bands
+ 
+ 
+@@ -64,7 +74,9 @@ def read_rows(repo: Path) -> list[dict]:
+ 
+ 
+ def band_names(repo: Path) -> list[str]:
+-    return list(read_bands(repo))
++    """The bands routing rows may name: those that every score version defines."""
++    versions = list(read_bands(repo).values())
++    return [name for name in versions[0] if all(name in other for other in versions)] if versions else []
+ 
+ 
+ def coverage(repo: Path) -> list[tuple[str, str, list[tuple[Decimal, Decimal | None, str]]]]:
+@@ -72,10 +84,15 @@ def coverage(repo: Path) -> list[tuple[str, str, list[tuple[Decimal, Decimal | N
+     (file, what it is, [(from, to, where)]): the fraud bands over the score, and for every line
+     and fraud band the amount bands of the routing table."""
+     bands, rows = read_bands(repo), read_rows(repo)
+-    cells = [("rules/fraud_bands.csv", "the fraud score",
+-              [(low, high, f"rules/fraud_bands.csv#{name}") for name, (low, high) in bands.items()])]
++    cells = [("rules/fraud_bands.csv", f"the fraud score (version {version})",
++              [(low, high, f"rules/fraud_bands.csv#{version}:{name}") for name, (low, high) in table.items()])
++             for version, table in sorted(bands.items())]
++    names = {name for table in bands.values() for name in table}
++    for version, table in sorted(bands.items()):
++        if set(table) != names:
++            cells.append(("rules/fraud_bands.csv", f"score version {version}: bands {', '.join(sorted(names - set(table)))}", []))
+     for line in sorted({row["line"] for row in rows}):
+-        for band in bands:
++        for band in sorted(names):
+             cells.append(("rules/routing.csv", f"amounts for line {line}, fraud band {band}",
+                           [(row["amount_from"], row["amount_to"], row["where"]) for row in rows
+                            if row["line"] == line and row["fraud_band"] == band]))
+@@ -94,11 +111,13 @@ def _amount_conditions(row: dict) -> list[dict]:
+     return conditions
+ 
+ 
+-def _band_conditions(band: tuple[Decimal, Decimal | None]) -> list[dict]:
++def _band_conditions(band: tuple[Decimal, Decimal | None], version: int) -> list[dict]:
+     low, high = band
+-    conditions = [{"Variable": "$.fraud.score", "NumericGreaterThanEquals": _json_number(low)}]
++    variable = SCORE_VARIABLES[version]
++    conditions = [{"Variable": variable, "IsPresent": True},
++                  {"Variable": variable, "NumericGreaterThanEquals": _json_number(low)}]
+     if high is not None:
+-        conditions.append({"Variable": "$.fraud.score", "NumericLessThan": _json_number(high)})
++        conditions.append({"Variable": variable, "NumericLessThan": _json_number(high)})
+     return conditions
+ 
+ 
+@@ -109,21 +128,23 @@ def outcome_state(route: str, reason: str) -> str:
+ 
+ def generated_states(repo: Path) -> dict[str, dict]:
+     """The generated states, in the order they are written to the file."""
+-    bands, rows = read_bands(repo), read_rows(repo)
++    bands, rows, known = read_bands(repo), read_rows(repo), band_names(repo)
+     choices, outcomes = [], {}
+     for row in rows:
+         if row["route"] not in ROUTES:
+             raise RoutingError(f"{row['where']}: unknown route {row['route']!r}")
+-        if row["fraud_band"] not in bands:
++        if row["fraud_band"] not in known:
+             raise RoutingError(f"{row['where']}: unknown fraud band {row['fraud_band']!r}")
+         target = outcome_state(row["route"], row["reason"])
+         outcomes[target] = {"route": row["route"], "reason": row["reason"]}
+-        choices.append({"And": [{"Variable": "$.claim.line", "StringEquals": row["line"]},
+-                                *_amount_conditions(row), *_band_conditions(bands[row["fraud_band"]])],
+-                        "Next": target})
++        for version in SCORE_VARIABLES:
++            if version in bands:
++                choices.append({"And": [{"Variable": "$.claim.line", "StringEquals": row["line"]}, *_amount_conditions(row),
++                                        *_band_conditions(bands[version][row["fraud_band"]], version)],
++                                "Next": target})
+     unmatched = outcome_state("review", UNMATCHED["reason"])
+     outcomes[unmatched] = dict(UNMATCHED)
+-    states = {CHOICE_STATE: {"Type": "Choice", "Comment": f"{GENERATED_MARK}: one rule per row",
++    states = {CHOICE_STATE: {"Type": "Choice", "Comment": f"{GENERATED_MARK}: one rule per row and score version",
+                              "Choices": choices, "Default": unmatched}}
+     for name in sorted(outcomes):
+         states[name] = {"Type": "Pass", "Comment": GENERATED_MARK, "Result": outcomes[name],

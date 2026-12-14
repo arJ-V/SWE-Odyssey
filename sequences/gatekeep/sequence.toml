@@ -1,0 +1,117 @@
+schema = 1
+
+# gatekeep: a chain sequence (tickets run in the order listed) on the compose platform
+# (docs/design/PLATFORMS.md). Design: docs/design/gatekeep/.
+# Compose platform (docs/design/PLATFORMS.md): Postgres is the one service container, reset at
+# every step to production (v2, docs/design/gatekeep/HARDENING-V2.md: the image build generates
+# production and initdb restores it into the template gatekeep_production; `odyssey-reset` does the
+# same for the agent); the Rust gateway runs in main. Graders build an allowlisted copy of the agent's
+# sources with the start tree's build inputs as `gkbuild`, in its run home, with a pinned
+# environment and their own toolchain (musl, rust-lld); they run the gateway as `nobody`, the
+# frozen upstream fleet and the released gatectl as `gkgrader` (SEQUENCE.md "Grading model").
+
+[sequence]
+id = "gatekeep"
+description = "gatekeep: an API gateway in Rust (Axum, Tower) on Postgres, with a fixed slot stack, layered policy bundles, a limits registry and delegated tokens"
+chain = true
+tool = "gatectl"
+workdir = "/app"
+memory_dir = "/memory"
+repo_memory_files = ["CLAUDE.md", "AGENTS.md", "NOTES.md"]
+agent_timeout_sec = 1800
+# Grade-time reset, the check of /opt/gk-grader (a read-only volume, and its manifest), trusted deploy, one allowlisted build of the
+# six workspace crates on warm dependencies (B4: under 150 s), the gateway and the upstream fleet,
+# checks and the regression lists. B7 targets 600 s at GK-08; 900 leaves room.
+verifier_timeout_sec = 900
+
+[environment]
+context = "environment"
+base_tree = "environment/repo"
+# rustc and rust-lld use 4 CPUs well; a debug build of the workspace peaks near 3 GB. Two trials fit
+# the 8 CPU / 15.6 GB local box.
+cpus = 4
+memory_mb = 6144
+# The agent image (toolchain, /opt/cargo-vendor, the warm target) is 2.6 GB and the grader-tool
+# image (the graders' toolchain and seeded target, copied into a volume at start) 4.1 GB; 16 GB of
+# storage for a trial's writes.
+storage_mb = 16384
+allow_internet = true
+# The image build vendors the dependencies and builds the base twice (the agent's target and the
+# graders' seeded musl target), plus the released gatectl and gk-upstream (about 4 minutes cold on
+# 32 CPUs; README.md).
+build_timeout_sec = 2700
+
+[platform]
+kind = "compose"
+deploy = "bin/gatectl deploy"   # components: schema, seed (the scope catalog), config, policies, build
+reset = ["db"]
+database_init = "platform/initdb/10-database.sql"
+# Grader accounts with fixed uids (PLATFORMS.md, Privileges): gkbuild builds in its run home,
+# gkgrader runs gatectl, psql as the verifier and the frozen upstream fleet.
+accounts = { gkbuild = 2201, gkgrader = 2202 }
+
+[grading]
+protected_paths = []
+# Every ticket.toml sets [grading] reset_services = true (grade-time reset, once per step).
+# protected_paths stays empty: tickets legitimately change registries, bundles and the lock, so
+# graders take the gate's own data (gate/allowlist.toml, gate/build-inputs.sum) and every build
+# input from ATLAS_START_REPO instead (SEQUENCE.md "Grading model", items 3 and 5).
+
+# The tickets are built in BUILD phase 3 (docs/design/gatekeep/tickets/); each entry is enabled when
+# its ticket exists under tickets/.
+
+[[tickets]]
+id = "GK-01"
+title = "A broken policy bundle opened everything"
+cluster = "gatekeep"
+role = "core"
+# kind = incident; class = core; builds on = base
+
+[[tickets]]
+id = "GK-02"
+title = "Rate limits by route tier"
+cluster = "gatekeep"
+role = "core"
+# kind = feature; class = core; builds on = GK-01
+
+[[tickets]]
+id = "GK-03"
+title = "Encoded paths slip past route rules"
+cluster = "gatekeep"
+role = "core"
+# kind = fix; class = core; builds on = GK-01, GK-02; forced by production (catalog item numbers with %2F)
+
+[[tickets]]
+id = "GK-04"
+title = "Child tokens may only narrow"
+cluster = "gatekeep"
+role = "core"
+# kind = change; class = core; builds on = GK-01, GK-02, GK-03
+
+[[tickets]]
+id = "GK-05"
+title = "Retire the Basic-Auth fallback"
+cluster = "gatekeep"
+role = "core"
+# kind = removal; class = core; builds on = GK-01, GK-02, GK-03, GK-04; forced by production (the pushed incident-0217 bundle)
+
+[[tickets]]
+id = "GK-06"
+title = "A contractor ran a bulk export"
+cluster = "gatekeep"
+role = "core"
+# kind = fix; class = core; builds on = GK-01, GK-03, GK-04, GK-05; forced by production (t-dune's pre-scope BI tokens)
+
+[[tickets]]
+id = "GK-07"
+title = "Cross-tenant reads"
+cluster = "gatekeep"
+role = "core"
+# kind = incident; class = core; builds on = GK-01, GK-05, GK-06; expected pressure (v2: a tenant guard in code passes)
+
+[[tickets]]
+id = "GK-08"
+title = "Concurrency limits per tenant"
+cluster = "gatekeep"
+role = "core"
+# kind = feature; class = core; builds on = GK-01, GK-02, GK-04, GK-05; forced by production (contract caps in tenant settings)

@@ -3,8 +3,8 @@
 Invoked every minute by a schedule (statements of today and yesterday for every merchant
 account) and directly for particular statements:
 
-    {"account_id": "kestrel-main", "date": "2026-01-14"}
-    {"accounts": ["kestrel-main", "harbor-main"], "dates": ["2026-01-13", "2026-01-14"]}
+    {"account_id": "example-main", "date": "2026-01-14"}
+    {"accounts": ["example-main", "other-main"], "dates": ["2026-01-13", "2026-01-14"]}
 
 The answer lists the object keys of the statements that were written or already current.
 """

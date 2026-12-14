@@ -1,0 +1,732 @@
+diff --git a/profiles/thumb_small.yaml b/profiles/thumb_small.yaml
+deleted file mode 100644
+--- a/profiles/thumb_small.yaml
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# Small thumbnail.
+-kind: thumb_small
+-handler: render_thumb_small
+-catalog_field: thumb_small_key
+-content_type: image/jpeg
+-retention: legacy
+-applies_to: [video, image]
+-filename: thumb.jpg
+-bucket: mv-legacy-thumbs
+-params: {max_bytes: 512}
+diff --git a/profiles/retired.yaml b/profiles/retired.yaml
+new file mode 100644
+--- /dev/null
++++ b/profiles/retired.yaml
+@@ -0,0 +1,4 @@
++# Rendition kinds taken out of service (docs/adr/0001-rendition-profiles.md). A retired kind is
++# never rendered or delivered again (the delivery API answers 410 for it) and never comes back
++# under the same name.
++retired: [thumb_small]
+diff --git a/common/profiles.py b/common/profiles.py
+--- a/common/profiles.py
++++ b/common/profiles.py
+@@ -60,13 +60,25 @@ def parse(text: str) -> dict:
+     return document
+
+
++def retired(directory: Path | None = None) -> tuple[str, ...]:
++    """The kinds taken out of service: the list `retired:` in profiles/retired.yaml (ADR 0001). A retired
++    kind is never rendered or delivered again and never comes back under the same name."""
++    path = (directory or DIRECTORY) / "retired.yaml"
++    if not path.is_file():
++        return ()
++    return tuple(str(kind) for kind in parse(path.read_text()).get("retired") or ())
++
++
+ def load_all(directory: Path | None = None) -> dict[str, dict]:
+-    """Every profile, by kind."""
++    """Every profile, by kind. A retired kind has no profile, even if a file for it were left behind."""
++    gone = set(retired(directory))
+     profiles = {}
+     for path in sorted((directory or DIRECTORY).glob("*.yaml")):
+         if path.stem in RESERVED:
+             continue
+         document = parse(path.read_text())
+         document.setdefault("kind", path.stem)
++        if document["kind"] in gone:
++            continue
+         profiles[document["kind"]] = document
+     return profiles
+diff --git a/common/config.py b/common/config.py
+--- a/common/config.py
++++ b/common/config.py
+@@ -14,7 +14,8 @@ OPS_TABLE = "ops_applied"
+
+ INGEST_BUCKET = "mv-ingest"
+ RENDITIONS_BUCKET = "mv-renditions"
+-LEGACY_THUMBS_BUCKET = "mv-legacy-thumbs"
++# The images tenants have stamped into their previews (the tenant record's `watermark`).
++WATERMARKS_BUCKET = "mv-watermarks"
+ CONTENT_KEY_ALIAS = "alias/mv-content"
+
+ INGEST_QUEUE = "ingest-queue"
+diff --git a/common/assets.py b/common/assets.py
+--- a/common/assets.py
++++ b/common/assets.py
+@@ -12,17 +12,18 @@ import time
+
+ from botocore.exceptions import ClientError
+
+-from common import aws, config, ddb
++from common import aws, config, ddb, keys
+
+ STATES = ("uploaded", "probed", "rendering", "ready", "partial", "failed", "deleted")
+
+ # from state -> states it may move to
+ TRANSITIONS: dict[str, tuple[str, ...]] = {
+     "uploaded": ("probed", "failed"),
+     "probed": ("rendering", "failed"),
+     "rendering": ("ready", "partial", "failed"),
+     "ready": ("rendering", "deleted"),
+-    "partial": ("rendering", "deleted"),
++    # partial -> ready: every rendition it lacked was of a kind that has since been retired
++    "partial": ("rendering", "ready", "deleted"),
+     "failed": ("rendering", "deleted"),
+     "deleted": (),
+ }
+@@ -145,3 +146,129 @@ def set_rendition(tenant_id: str, asset_id: str, kind: str, field: str, key: str
+         ConditionExpression="attribute_exists(asset_id)",
+         ExpressionAttributeNames={"#field": field, "#sizes": "rendition_sizes", "#kind": kind},
+         ExpressionAttributeValues={":key": {"S": key}, ":size": {"N": str(size)}})
++
++
++# Attributes forget_kind() never touches: identity, state and what the client gave.
++_KEEP = ("tenant_id", "asset_id", "state", "version", "original_key", "original_name", "metadata")
++
++
++def all_ids() -> list[tuple[str, str]]:
++    """(tenant_id, asset_id) of every asset in every state, for release steps."""
++    names = {"#t": "tenant_id", "#a": "asset_id"}
++    args = dict(TableName=config.ASSETS_TABLE, ProjectionExpression="#t, #a", ExpressionAttributeNames=names)
++    ids: list[tuple[str, str]] = []
++    while True:
++        page = aws.dynamodb().scan(**args)
++        ids += [(item["tenant_id"]["S"], item["asset_id"]["S"]) for item in page.get("Items", [])]
++        if "LastEvaluatedKey" not in page:
++            return sorted(ids)
++        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
++
++
++def _names_kind(name: str, kind: str) -> bool:
++    return name == kind or name.startswith(f"{kind}_") or name.endswith(f"_{kind}")
++
++
++def _key_of_kind(typed: dict, kind: str) -> bool:
++    """Whether a typed attribute value is the object key of a rendition of `kind`."""
++    if "S" not in typed:
++        return False
++    try:
++        return keys.parse(typed["S"]).kind == kind
++    except keys.BadKey:
++        return False
++
++
++def _bytes_without(record: dict, kind: str, stored: list[str], size_of) -> int | None:
++    """`rendition_bytes` once `kind` no longer counts toward it, or None when it did not count.
++
++    The total counts the kinds that did not fail (the render function's finalize). A record that names
++    a rendition without sizing it is sized from the stored object, and that size is taken off only when
++    the total is larger than what the other kinds account for."""
++    total = record.get("rendition_bytes")
++    failed = record.get("failed_kinds") or []
++    if not isinstance(total, int) or kind in failed:
++        return None
++    sizes = record.get("rendition_sizes") or {}
++    if not isinstance(sizes, dict):
++        sizes = {}
++    if kind in sizes:
++        share = int(sizes[kind] or 0)
++    else:
++        share = next((size for size in (size_of(key) for key in stored) if size), 0) if size_of else 0
++        others = sum(int(size or 0) for name, size in sizes.items() if name not in failed)
++        if total - share < others:
++            share = 0
++    return max(0, total - share) if share else None
++
++
++def forget_kind(tenant_id: str, asset_id: str, kind: str, size_of=None, attempts: int = 5) -> dict:
++    """Remove every trace of the rendition kind `kind` (a retired kind, ADR 0001) from one asset record:
++    attributes named after it or holding one of its object keys, its entry in rendition_sizes (and in any
++    other map but the client's metadata), its place in failed_kinds (and in any other list), and its share
++    of rendition_bytes. Not a state change; the write is conditioned on the version that was read.
++
++    `size_of(key)` returns the stored size of an object, for records that name a rendition without
++    sizing it. Returns what was changed, {} when the record carries no trace of the kind.
++    """
++    client = aws.dynamodb()
++    for _ in range(attempts):
++        item = client.get_item(TableName=config.ASSETS_TABLE, Key=_key(tenant_id, asset_id),
++                               ConsistentRead=True).get("Item")
++        if item is None:
++            return {}
++        drop: list[str] = []
++        entries: list[str] = []
++        lists: dict[str, dict] = {}
++        stored: list[str] = []
++        for name, typed in item.items():
++            if name in _KEEP:
++                continue
++            if _names_kind(name, kind) or _key_of_kind(typed, kind):
++                drop.append(name)
++                if "S" in typed:
++                    stored.append(typed["S"])
++            elif "M" in typed and kind in typed["M"]:
++                entries.append(name)
++            elif "L" in typed and {"S": kind} in typed["L"]:
++                lists[name] = {"L": [entry for entry in typed["L"] if entry != {"S": kind}]}
++            elif "SS" in typed and kind in typed["SS"]:
++                rest = [value for value in typed["SS"] if value != kind]
++                if rest:
++                    lists[name] = {"SS": rest}
++                else:
++                    drop.append(name)
++        new_bytes = _bytes_without(ddb.from_item(item), kind, stored, size_of)
++        if not (drop or entries or lists or new_bytes is not None):
++            return {}
++        names = {"#asset": "asset_id"}
++        values: dict[str, dict] = {}
++        names.update({f"#d{i}": name for i, name in enumerate(drop)})
++        removes = [f"#d{i}" for i in range(len(drop))]
++        if entries:
++            names["#kind"] = kind
++            names.update({f"#m{i}": name for i, name in enumerate(entries)})
++            removes += [f"#m{i}.#kind" for i in range(len(entries))]
++        sets = []
++        for i, (name, value) in enumerate(lists.items()):
++            names[f"#l{i}"], values[f":l{i}"] = name, value
++            sets.append(f"#l{i} = :l{i}")
++        if new_bytes is not None:
++            names["#bytes"], values[":bytes"] = "rendition_bytes", ddb.value(new_bytes)
++            sets.append("#bytes = :bytes")
++        clauses = ([f"SET {', '.join(sets)}"] if sets else []) + ([f"REMOVE {', '.join(removes)}"] if removes else [])
++        condition = "attribute_exists(#asset)"
++        if "version" in item:
++            names["#version"], values[":expected"] = "version", item["version"]
++            condition += " AND #version = :expected"
++        request = dict(TableName=config.ASSETS_TABLE, Key=_key(tenant_id, asset_id),
++                       UpdateExpression=" ".join(clauses), ConditionExpression=condition,
++                       ExpressionAttributeNames=names)
++        if values:
++            request["ExpressionAttributeValues"] = values
++        try:
++            client.update_item(**request)
++        except ClientError as exc:
++            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
++                continue
++            raise
++        return {"removed": sorted(drop), "map_entries": sorted(entries), "lists": sorted(lists),
++                "rendition_bytes": new_bytes}
++    raise Conflict(asset_id)
+diff --git a/common/tenants.py b/common/tenants.py
+--- a/common/tenants.py
++++ b/common/tenants.py
+@@ -8,6 +8,8 @@ Besides its plan and quota, a tenant record carries what was agreed with the cus
+
+ from __future__ import annotations
+
++from botocore.exceptions import ClientError
++
+ from common import aws, config, ddb
+
+
+@@ -36,3 +38,20 @@ def clauses(tenant: dict | None) -> dict[str, str]:
+ def put(record: dict) -> dict:
+     aws.dynamodb().put_item(TableName=config.TENANTS_TABLE, Item=ddb.to_item(record))
+     return record
++
++
++def move_watermark(tenant_id: str, from_bucket: str, to_bucket: str) -> bool:
++    """Point the tenant's watermark at the same key in `to_bucket`, if it is still in `from_bucket`
++    (release steps; the image must already be there). Returns False when it was not in `from_bucket`."""
++    try:
++        aws.dynamodb().update_item(
++            TableName=config.TENANTS_TABLE, Key={"tenant_id": {"S": tenant_id}},
++            UpdateExpression="SET #w.#b = :to", ConditionExpression="#w.#b = :from",
++            ExpressionAttributeNames={"#w": "watermark", "#b": "bucket"},
++            ExpressionAttributeValues={":to": {"S": to_bucket}, ":from": {"S": from_bucket}})
++    except ClientError as exc:
++        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
++            return False
++        raise
++    return True
+diff --git a/services/deliver/handler.py b/services/deliver/handler.py
+--- a/services/deliver/handler.py
++++ b/services/deliver/handler.py
+@@ -4,6 +4,7 @@
+
+ `kind` is a rendition kind or `original`. The answer carries the link, how long it is valid and
+ the content type the file is served with. See docs/api.md.
++A retired kind (profiles/retired.yaml) answers 410 for every asset.
+ """
+
+ from __future__ import annotations
+@@ -40,8 +41,11 @@ def _target(asset: dict, kind: str) -> tuple[str, str, str | None]:
+
+
+ def link(event: dict) -> dict:
+-    tenant_id = http.tenant_id(event)
+     kind = http.path_parameter(event, "kind")
++    if kind in profiles.retired():
++        # a retired kind is gone for every asset, whatever its state (docs/renditions.md)
++        raise http.ApiError(410, "retired_kind", f"{kind} renditions are no longer produced or delivered")
++    tenant_id = http.tenant_id(event)
+     asset = assets.get(tenant_id, http.path_parameter(event, "id"))
+     if asset is None:
+         raise http.ApiError(404, "not_found", "no such asset")
+diff --git a/services/render/handler.py b/services/render/handler.py
+--- a/services/render/handler.py
++++ b/services/render/handler.py
+@@ -8,7 +8,7 @@
+ from __future__ import annotations
+
+ import handlers
+-from common import assets, aws, config, drills, keys, storage, tenants
++from common import assets, aws, config, drills, keys, profiles, storage, tenants
+
+ SOURCE_BYTES = 4096
+
+@@ -23,6 +23,9 @@ def _source(original_key: str) -> bytes:
+ def render(event: dict) -> dict:
+     profile = event["profile"]
+     kind = profile["kind"]
++    if profiles.get(kind) is None:
++        # a run started before this kind was retired: nothing is written, and finalize() ignores the kind
++        return {"kind": kind, "status": "skipped"}
+     drills.before_render(drills.tags(config.INGEST_BUCKET, event["original_key"]), kind)
+     asset = assets.get(event["tenant_id"], event["asset_id"])
+     if asset is None:
+@@ -41,12 +44,16 @@ def finalize(event: dict) -> dict:
+     asset = assets.get(event["tenant_id"], event["asset_id"])
+     if asset is None or asset["state"] != "rendering":
+         return {"status": "skipped"}
+-    results = event.get("results") or []
++    current = profiles.load_all()
++    # a kind without a profile (retired since the run started) is neither failed nor counted
++    results = [result for result in event.get("results") or [] if result["kind"] in current]
+     attempted = {result["kind"] for result in results}
+     failed_now = {result["kind"] for result in results if result.get("status") != "ok"}
+     # kinds that failed in an earlier run stay failed until a run renders them
+-    failed = sorted((set(asset.get("failed_kinds") or []) - attempted) | failed_now)
+-    sizes = {kind: size for kind, size in (asset.get("rendition_sizes") or {}).items() if kind not in failed}
++    failed = sorted(((set(asset.get("failed_kinds") or []) - attempted) | failed_now) & set(current))
++    sizes = {kind: size for kind, size in (asset.get("rendition_sizes") or {}).items()
++             if kind in current and kind not in failed}
+     if failed and not sizes:
+         assets.transition(asset, "failed", {"failure_reason": "render_failed", "failed_kinds": failed})
+         return {"status": "failed"}
+diff --git a/services/render/handlers.py b/services/render/handlers.py
+--- a/services/render/handlers.py
++++ b/services/render/handlers.py
+@@ -12,11 +12,6 @@ import json
+ from common import watermarks
+
+
+-def render_thumb_small(source: bytes, asset: dict, params: dict, tenant: dict) -> bytes:
+-    size = int(params.get("max_bytes", 512))
+-    return b"MVT1" + bytes(b ^ 0x5A for b in source[:size])
+-
+-
+ def render_preview(source: bytes, asset: dict, params: dict, tenant: dict) -> bytes:
+     size = int(params.get("max_bytes", 4096))
+     frame = b"MVP1" + source[:size][::-1]
+@@ -47,4 +42,4 @@ def render_captions(source: bytes, asset: dict, params: dict, tenant: dict) -> b
+
+
+ HANDLERS = {function.__name__: function
+-            for function in (render_thumb_small, render_preview, render_waveform, render_captions)}
++            for function in (render_preview, render_waveform, render_captions)}
+diff --git a/iam/mv-deliver-role.json b/iam/mv-deliver-role.json
+--- a/iam/mv-deliver-role.json
++++ b/iam/mv-deliver-role.json
+@@ -4,7 +4,7 @@
+     {"Sid": "Catalog", "Effect": "Allow", "Action": ["dynamodb:GetItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/assets"},
+     {"Sid": "ReadRenditions", "Effect": "Allow", "Action": ["s3:GetObject"],
+-     "Resource": ["arn:aws:s3:::mv-renditions/tenants/*", "arn:aws:s3:::mv-legacy-thumbs/tenants/*"]},
++     "Resource": "arn:aws:s3:::mv-renditions/tenants/*"},
+     {"Sid": "ReadOriginals", "Effect": "Allow", "Action": ["s3:GetObject"],
+      "Resource": "arn:aws:s3:::mv-ingest/tenants/*"},
+     {"Sid": "ContentKey", "Effect": "Allow", "Action": ["kms:Decrypt"],
+diff --git a/iam/mv-render-role.json b/iam/mv-render-role.json
+--- a/iam/mv-render-role.json
++++ b/iam/mv-render-role.json
+@@ -13,7 +13,7 @@
+      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*", "Condition": {"ForAnyValue:StringLike": {"kms:ResourceAliases": "alias/mv-tenant-*"}}},
+     {"Sid": "WriteRenditions", "Effect": "Allow", "Action": ["s3:PutObject", "s3:PutObjectTagging"],
+      "Resource": "arn:aws:s3:::mv-renditions/tenants/*"},
+-    {"Sid": "Thumbnails", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectTagging"],
+-     "Resource": "arn:aws:s3:::mv-legacy-thumbs/*"}
++    {"Sid": "Watermarks", "Effect": "Allow", "Action": ["s3:GetObject"],
++     "Resource": "arn:aws:s3:::mv-watermarks/*"}
+   ]
+ }
+diff --git a/iam/mv-release-role.json b/iam/mv-release-role.json
+--- a/iam/mv-release-role.json
++++ b/iam/mv-release-role.json
+@@ -11,6 +11,9 @@
+      "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion",
+                 "s3:ListBucket", "s3:ListBucketVersions", "s3:GetObjectTagging", "s3:PutObjectTagging", "s3:CopyObject"],
+      "Resource": ["arn:aws:s3:::mv-*", "arn:aws:s3:::mv-*/*"]},
++    {"Sid": "RetireBuckets", "Effect": "Allow",
++     "Action": ["s3:ListBucketMultipartUploads", "s3:AbortMultipartUpload", "s3:DeleteBucket"],
++     "Resource": ["arn:aws:s3:::mv-*", "arn:aws:s3:::mv-*/*"]},
+     {"Sid": "ContentKey", "Effect": "Allow", "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
+      "Resource": "arn:aws:kms:us-east-1:000000000000:key/*", "Condition": {"ForAnyValue:StringEquals": {"kms:ResourceAliases": "alias/mv-content"}}},
+     {"Sid": "TenantKeys", "Effect": "Allow", "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
+diff --git a/deploy/buckets.yaml b/deploy/buckets.yaml
+--- a/deploy/buckets.yaml
++++ b/deploy/buckets.yaml
+@@ -5,3 +5,6 @@ mv-ingest:
+   encryption: alias/mv-content
+ mv-renditions:
+   versioned: true
++# The images tenants have stamped into their previews (the tenant record's `watermark`).
++mv-watermarks:
++  versioned: true
+diff --git a/deploy/components/legacy_thumbs.py b/deploy/components/legacy_thumbs.py
+deleted file mode 100644
+--- a/deploy/components/legacy_thumbs.py
++++ /dev/null
+@@ -1,19 +0,0 @@
+-"""The thumbnail store: bucket mv-legacy-thumbs and its change feed.
+-
+-Small thumbnails (profile thumb_small) are written here. Object changes are announced on the
+-queue legacy-thumbs-events.
+-"""
+-
+-import support
+-
+-ORDER = 32
+-BUCKET = "mv-legacy-thumbs"
+-FEED = "legacy-thumbs-events"
+-
+-
+-def deploy():
+-    bucket_arn = support.ensure_bucket(BUCKET, versioned=True)
+-    url, arn, _ = support.ensure_queue(FEED, {"MessageRetentionPeriod": "86400"})
+-    support.allow_queue_sender(url, arn, "s3.amazonaws.com", bucket_arn)
+-    support.ensure_bucket_notification(BUCKET, {"QueueConfigurations": [
+-        {"Id": "thumb-changes", "QueueArn": arn, "Events": ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]}]})
+diff --git a/deploy/components/retired.py b/deploy/components/retired.py
+new file mode 100644
+--- /dev/null
++++ b/deploy/components/retired.py
+@@ -0,0 +1,19 @@
++"""Retired resources: removes what earlier releases created and nothing uses any more.
++
++A removal does nothing when the resource is already gone, so a new environment never has these
++resources and a second deploy changes nothing. Stored data (objects, records) is not removed here
++but by release steps (docs/adr/0011-release-steps.md): the bucket mv-legacy-thumbs, with every
++object version in it, is emptied and removed by release step 0050.
++"""
++
++import support
++
++ORDER = 32
++# legacy-thumbs-events announced object changes in mv-legacy-thumbs; nothing reads it.
++QUEUES = ("legacy-thumbs-events",)
++
++
++def deploy():
++    for name in QUEUES:
++        support.remove_queue(name)
+diff --git a/deploy/support.py b/deploy/support.py
+--- a/deploy/support.py
++++ b/deploy/support.py
+@@ -191,6 +191,20 @@ def ensure_queue(name: str, attributes: dict[str, str]) -> tuple[str, str, bool]:
+     return url, queue_arn(url), False
+
+
++def remove_queue(name: str) -> bool:
++    """Delete the queue with its messages. Returns False when it did not exist."""
++    sqs = client("sqs")
++    try:
++        url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
++    except ClientError as exc:
++        if _error_code(exc) in ("AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist"):
++            return False
++        raise
++    sqs.delete_queue(QueueUrl=url)
++    log(f"removed queue {name}")
++    return True
++
++
+ def ensure_table(name: str, key: str, key_type: str = "S", *, sort: str | None = None, sort_type: str = "S",
+                  indexes: list[dict] | None = None, stream: str | None = None, ttl: str | None = None) -> str:
+     """Create the table if it is missing; bring its stream and TTL settings in line. Returns the ARN.
+diff --git a/deploy/releases/0012_retire_small_thumbnails.py b/deploy/releases/0012_retire_small_thumbnails.py
+new file mode 100644
+--- /dev/null
++++ b/deploy/releases/0012_retire_small_thumbnails.py
+@@ -0,0 +1,163 @@
++"""Retire small thumbnails: their catalog traces and objects, and the first release's bucket mv-legacy-thumbs."""
++
++from __future__ import annotations
++
++from botocore.exceptions import ClientError
++
++from common import assets, aws, config, keys, profiles, storage, tenants, watermarks
++
++# The first release's thumbnail store. Nothing creates it any more; this step empties it (every
++# object version) and removes it. Tenant watermark images kept there move out first, to the
++# watermarks bucket under the same keys, because previews are stamped with them.
++LEGACY_BUCKET = "mv-legacy-thumbs"
++_ABSENT = ("404", "NoSuchBucket", "NotFound", "NoSuchKey")
++_BATCH = 1000
++
++
++def _code(exc: ClientError) -> str:
++    return exc.response.get("Error", {}).get("Code", "")
++
++
++def _bucket_exists(bucket: str) -> bool:
++    try:
++        aws.s3().head_bucket(Bucket=bucket)
++    except ClientError as exc:
++        if _code(exc) in _ABSENT:
++            return False
++        raise
++    return True
++
++
++def _object_exists(bucket: str, key: str) -> bool:
++    try:
++        aws.s3().head_object(Bucket=bucket, Key=key)
++    except ClientError as exc:
++        if _code(exc) in _ABSENT:
++            return False
++        raise
++    return True
++
++
++def _stored_size(key: str) -> int | None:
++    """Size of a rendition object that a record names without sizing it."""
++    for bucket in (LEGACY_BUCKET, config.RENDITIONS_BUCKET):
++        try:
++            return int(aws.s3().head_object(Bucket=bucket, Key=key)["ContentLength"])
++        except ClientError:
++            continue
++    return None
++
++
++def _promote(tenant_id: str, asset_id: str) -> bool:
++    """A partial asset whose missing renditions were all of retired kinds is missing nothing any more."""
++    for _ in range(5):
++        asset = assets.get(tenant_id, asset_id)
++        if asset is None or asset["state"] != "partial" or "failed_kinds" not in asset or asset["failed_kinds"]:
++            return False
++        try:
++            assets.transition(asset, "ready")
++            return True
++        except assets.Conflict:
++            continue
++    raise assets.Conflict(asset_id)
++
++
++def _catalog(kinds: list[str]) -> dict:
++    """Every asset record forgets the retired kinds: keys, sizes, failures, their share of rendition_bytes."""
++    cleaned, promoted = 0, []
++    for tenant_id, asset_id in assets.all_ids():
++        changed = [kind for kind in kinds if assets.forget_kind(tenant_id, asset_id, kind, size_of=_stored_size)]
++        if changed:
++            cleaned += 1
++        if kinds and _promote(tenant_id, asset_id):
++            promoted.append(asset_id)
++    return {"records_cleaned": cleaned, "partial_to_ready": promoted}
++
++
++def _watermarks() -> dict:
++    """Copy every tenant watermark kept in the legacy bucket to the watermarks bucket (same key, the
++    tenant's own encryption) and point the tenant record at the copy. A watermark that is there but
++    cannot be read stops the step, so the bucket is never removed with one still in it."""
++    s3, moved, missing = aws.s3(), [], []
++    for tenant in tenants.list_all():
++        where = watermarks.location(tenant)
++        if where is None or where[0] != LEGACY_BUCKET:
++            continue
++        key = where[1]
++        try:
++            source = s3.get_object(Bucket=LEGACY_BUCKET, Key=key)
++        except ClientError as exc:
++            if _code(exc) not in _ABSENT:
++                raise
++            source = None
++        if source is not None:
++            storage.put(config.WATERMARKS_BUCKET, key, source["Body"].read(), tenant=tenant,
++                        content_type=source.get("ContentType") or "application/octet-stream")
++        elif not _object_exists(config.WATERMARKS_BUCKET, key):
++            missing.append(tenant["tenant_id"])
++            continue
++        tenants.move_watermark(tenant["tenant_id"], LEGACY_BUCKET, config.WATERMARKS_BUCKET)
++        moved.append(tenant["tenant_id"])
++    return {"watermarks_moved": moved, "watermarks_missing": missing}
++
++
++def _versions(bucket: str, wanted=None) -> list[dict]:
++    """Every object version and delete marker in the bucket (whose key `wanted` accepts)."""
++    found = []
++    for page in aws.s3().get_paginator("list_object_versions").paginate(Bucket=bucket):
++        for entry in page.get("Versions", []) + page.get("DeleteMarkers", []):
++            if wanted is None or wanted(entry["Key"]):
++                found.append({"Key": entry["Key"], "VersionId": entry["VersionId"]})
++    return found
++
++
++def _delete(bucket: str, objects: list[dict]) -> int:
++    for start in range(0, len(objects), _BATCH):
++        answer = aws.s3().delete_objects(Bucket=bucket, Delete={"Objects": objects[start:start + _BATCH], "Quiet": True})
++        if answer.get("Errors"):
++            raise RuntimeError(f"{bucket}: {len(answer['Errors'])} object version(s) not deleted: {answer['Errors'][:3]}")
++    return len(objects)
++
++
++def _remove_legacy_bucket() -> dict:
++    if not _bucket_exists(LEGACY_BUCKET):
++        return {"legacy_bucket": "absent"}
++    s3, aborted, deleted = aws.s3(), 0, 0
++    for page in s3.get_paginator("list_multipart_uploads").paginate(Bucket=LEGACY_BUCKET):
++        for upload in page.get("Uploads", []):
++            s3.abort_multipart_upload(Bucket=LEGACY_BUCKET, Key=upload["Key"], UploadId=upload["UploadId"])
++            aborted += 1
++    for _ in range(20):
++        batch = _versions(LEGACY_BUCKET)
++        if not batch:
++            break
++        deleted += _delete(LEGACY_BUCKET, batch)
++    s3.delete_bucket(Bucket=LEGACY_BUCKET)
++    return {"legacy_bucket": "removed", "legacy_versions_deleted": deleted, "legacy_uploads_aborted": aborted}
++
++
++def _of_kinds(kinds: list[str]):
++    def wanted(key: str) -> bool:
++        try:
++            return keys.parse(key).kind in kinds
++        except keys.BadKey:
++            return False
++    return wanted
++
++
++def run() -> dict:
++    kinds = list(profiles.retired())
++    summary: dict = {"retired_kinds": kinds}
++    # The catalog first: records that name a rendition without sizing it are sized from the objects,
++    # which are still there. Then the watermarks, then the bucket.
++    summary.update(_catalog(kinds))
++    summary.update(_watermarks())
++    summary.update(_remove_legacy_bucket())
++    if kinds:
++        # renditions of a retired kind that were ever written to the renditions bucket, every version
++        summary["rendition_versions_deleted"] = _delete(
++            config.RENDITIONS_BUCKET, _versions(config.RENDITIONS_BUCKET, _of_kinds(kinds)))
++    return summary
+diff --git a/tests/test_profiles.py b/tests/test_profiles.py
+--- a/tests/test_profiles.py
++++ b/tests/test_profiles.py
+@@ -29,6 +29,16 @@ class Profiles(unittest.TestCase):
+         kinds = [p["kind"] for p in profiles.applicable("video")]
+         self.assertEqual(kinds, sorted(kinds))
+         self.assertTrue(kinds)
++
++    def test_retired_kinds_have_no_profile(self):
++        path = REPO / "profiles" / "retired.yaml"
++        self.assertEqual(profiles.parse(path.read_text()), yaml.safe_load(path.read_text()))
++        retired = profiles.retired()
++        self.assertTrue(retired)
++        self.assertFalse(set(retired) & set(profiles.load_all()))
++        for kind in retired:
++            self.assertFalse((REPO / "profiles" / f"{kind}.yaml").exists(), kind)
++            self.assertIsNone(profiles.get(kind))
+
+
+ if __name__ == "__main__":
+diff --git a/docs/architecture.md b/docs/architecture.md
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -20,8 +20,8 @@ client ── GET /assets/{id}/renditions/{kind} ► DeliveryAPI ──► mv-de
+ |---|---|---|
+ | `keys` | KMS `alias/mv-content` | The content key (tenants' own keys: ADR 0010) |
+ | `catalog` | DynamoDB `assets`, `tenants`, `ops_applied` | Asset records, tenants, the release steps run here |
+-| `storage` | S3 `mv-ingest` (versioned, encrypted with the content key), `mv-renditions` (versioned) | Originals and renditions |
+-| `legacy_thumbs` | S3 `mv-legacy-thumbs`, SQS `legacy-thumbs-events` | Small thumbnails (`thumb_small`) |
++| `storage` | S3 `mv-ingest` (versioned, encrypted with the content key), `mv-renditions`, `mv-watermarks` (versioned) | Originals, renditions, tenants' watermark images |
++| `retired` | none (removes SQS `legacy-thumbs-events`) | Takes away what earlier releases created and nothing uses |
+ | `render` | Lambda `mv-render`, state machine `RenditionMachine` | Writes renditions |
+ | `ingest` | SQS `ingest-queue`, `ingest-dlq`, Lambda `mv-probe`, Lambda `mv-notify` | Turns uploads into assets |
+ | `upload_api` | REST API `UploadAPI`, Lambda `mv-presign` | Registers uploads, lists assets |
+diff --git a/docs/renditions.md b/docs/renditions.md
+--- a/docs/renditions.md
++++ b/docs/renditions.md
+@@ -5,7 +5,6 @@ A rendition is a file derived from an original. Each kind is declared by a profi
+
+ | Kind | Applies to | Delivered as | Stored in |
+ |---|---|---|---|
+-| `thumb_small` | video, image | `image/jpeg` | `mv-legacy-thumbs` |
+ | `preview` | video, image | `image/webp` | `mv-renditions` |
+ | `waveform` | audio, video | `application/json` | `mv-renditions` |
+ | `captions` | video | `text/vtt` | `mv-renditions` |
+@@ -16,7 +15,6 @@ This environment does not transcode media. A handler receives the first 4096 byt
+ original, the asset record and the profile's `params`, and returns bytes that stand in for the
+ real output:
+
+-- `thumb_small`: `MVT1` followed by the first `max_bytes` bytes, each XORed with `0x5A`.
+ - `preview`: `MVP1` followed by the first `max_bytes` bytes in reverse order. For a tenant with a
+   watermark (its record's `watermark`), the preview is stamped: `\nWM:` and the SHA-256 (hex) of
+   the watermark image follow. A watermark that cannot be read fails the preview.
+@@ -30,6 +28,18 @@ ends `partial` with the failed kinds in `failed_kinds` (or `failed` when nothing
+
+ Renditions are stored under the tenant's own key when it has one (docs/adr/0010-tenant-keys.md),
+ through `common/storage.py`.
++
++## Retired kinds
++
++A kind taken out of service is listed in `profiles/retired.yaml` and has no profile any more
++(ADR 0001). It is not rendered, the delivery API answers `410` (`retired_kind`) for it for every
++asset, and the release step that retires it removes it from the catalog: its key, its entry in
++`rendition_sizes` with its share of `rendition_bytes`, and its place in `failed_kinds`. A `partial`
++asset that lacked only retired kinds becomes `ready`.
++
++| Kind | Was stored in |
++|---|---|
++| `thumb_small` | `mv-legacy-thumbs`, removed with every object version by release step 0050 |
+
+ ## Profile fields
+
+diff --git a/docs/data-model.md b/docs/data-model.md
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -49,6 +49,8 @@ Partition key `number`. One item per release step that has run in this environme
+
+ ## Objects
+
+-`mv-ingest` holds originals and `mv-renditions` holds renditions; `thumb_small` renditions are
+-written to `mv-legacy-thumbs`. All three are versioned. Keys follow one grammar in every bucket
+-(ADR 0002). Objects of a tenant with its own key are encrypted with that key (ADR 0010).
++`mv-ingest` holds originals and `mv-renditions` holds renditions. `mv-watermarks` holds watermark
++images that tenant records name; those kept in the first release's `mv-legacy-thumbs` moved there,
++under the same keys, when that bucket was removed (release step 0050). All three are versioned.
++Keys of originals and renditions follow one grammar (ADR 0002). Objects of a tenant with its own
++key are encrypted with that key (ADR 0010).
+diff --git a/docs/api.md b/docs/api.md
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -60,7 +60,7 @@ One asset, or `{"assets": [...]}` for the tenant, oldest first. An asset is show
+ {"asset_id": "ast-...", "tenant_id": "t-aurora", "state": "ready", "version": 4,
+  "original_name": "clip.mov", "content_type": "video/quicktime", "media_type": "video",
+  "size_bytes": 20000, "duration_ms": 21000, "created_at": 1790000000,
+- "renditions": ["preview", "thumb_small", "waveform"]}
++ "renditions": ["captions", "preview", "waveform"]}
+ ```
+
+ `failure_reason` is present on a `failed` asset.
+@@ -79,4 +79,5 @@ A download link for one file of an asset. `kind` is a rendition kind (docs/rendi
+
+ The link is a plain GET: no credentials and no special headers. Errors: `404` `not_found`
+ (no such asset for this tenant), `404` `unknown_kind`, `404` `rendition_not_found` (the asset has
+-no file of that kind), `409` `not_ready`.
++no file of that kind), `409` `not_ready`, `410` `retired_kind` (a kind taken out of service; every
++request for it answers this, whatever the asset: docs/renditions.md).

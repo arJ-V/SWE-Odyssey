@@ -1,0 +1,143 @@
+diff --git a/clients/go/featread/keys/keys.go b/clients/go/featread/keys/keys.go
+index c1ce5b3..667a70b 100644
+--- a/clients/go/featread/keys/keys.go
++++ b/clients/go/featread/keys/keys.go
+@@ -7,8 +7,8 @@
+ // itself for every online version and probe id. A change to keys.py that changes a key, a field or
+ // what decode_key reads changes this file in the same commit.
+ //
+-//	fl:<view>:<entity_id>       hash   <feature> -> codec value; _ts -> codec I, the cutoff (epoch ms)
+-//	                                   of the run that last wrote this hash
++//	fl:<view>:<entity_id>       hash   <feature> -> codec value; _c|<feature> -> codec I, the cutoff
++//	                                   (epoch ms) of the run that feature's value came from
+ //	fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
+ //	fl:_sys:cursor:<source>     string manifest lines the streaming consumer has gone past
+ //	fl:_sys:applied:<source>    set    batch ids the streaming consumer has applied
+@@ -32,7 +32,7 @@ const (
+ 	Streaming      = "st"
+ 	System         = "_sys"
+ 	FieldSeparator = "|"
+-	cutoffField    = "_ts"
++	CutoffPrefix   = "_c" + FieldSeparator
+ )
+ 
+ // Kind is what a key of the store holds.
+@@ -76,9 +76,15 @@ func ValueField(feature string) string {
+ 	return feature
+ }
+ 
+-// CutoffField is the field holding the cutoff of the run a value came from: one per hash.
++// CutoffField is the field holding the cutoff of the run the feature's value came from, beside the
++// value: each version served online has its own (a view holds one online version of a feature).
+ func CutoffField(feature string) string {
+-	return cutoffField
++	return CutoffPrefix + feature
++}
++
++// IsCutoffField reports whether a field of a view's hash is a cutoff field.
++func IsCutoffField(field string) bool {
++	return strings.HasPrefix(field, CutoffPrefix)
+ }
+ 
+ // CounterField is the field of one input's counter of a streaming feature on one UTC day (yyyymmdd).
+diff --git a/clients/go/featread/keys/keys_test.go b/clients/go/featread/keys/keys_test.go
+index cc3d9b0..6c13fb5 100644
+--- a/clients/go/featread/keys/keys_test.go
++++ b/clients/go/featread/keys/keys_test.go
+@@ -27,6 +27,15 @@ func TestBuilders(t *testing.T) {
+ 	}
+ }
+ 
++func TestCutoffField(t *testing.T) {
++	if got := CutoffField("customer_sessions_30d"); got != "_c|customer_sessions_30d" {
++		t.Fatal(got)
++	}
++	if !IsCutoffField("_c|customer_sessions_30d") || IsCutoffField("customer_sessions_30d") {
++		t.Fatal("IsCutoffField")
++	}
++}
++
+ func TestParseCounterField(t *testing.T) {
+ 	f, d, in, ok := ParseCounterField("zone_orders_today|20251110|count")
+ 	if !ok || f != "zone_orders_today" || d != "20251110" || in != "count" {
+@@ -130,7 +139,7 @@ func TestSlotOf(t *testing.T) {
+ 	}
+ 	want := Slot{
+ 		PartValue:  {"fl:customer_core:{entity}", "customer_sessions_30d"},
+-		PartCutoff: {"fl:customer_core:{entity}", "_ts"},
++		PartCutoff: {"fl:customer_core:{entity}", "_c|customer_sessions_30d"},
+ 	}
+ 	if !batch.Equal(want) {
+ 		t.Fatalf("batch slot %v", batch)
+@@ -150,7 +159,7 @@ func TestSlotJSONAndFill(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if string(raw) != `{"cutoff":["fl:customer_refunds:{entity}","_ts"],"value":["fl:customer_refunds:{entity}","customer_refunds_90d"]}` {
++	if string(raw) != `{"cutoff":["fl:customer_refunds:{entity}","_c|customer_refunds_90d"],"value":["fl:customer_refunds:{entity}","customer_refunds_90d"]}` {
+ 		t.Fatalf("json %s", raw)
+ 	}
+ 	var back Slot
+@@ -161,7 +170,7 @@ func TestSlotJSONAndFill(t *testing.T) {
+ 	if key != "fl:st:zone_demand:z_test_01" || field != "zone_orders_today|20251110|count" {
+ 		t.Fatalf("fill %q %q", key, field)
+ 	}
+-	if s.String() != "cutoff fl:customer_refunds:{entity} _ts; value fl:customer_refunds:{entity} customer_refunds_90d" {
++	if s.String() != "cutoff fl:customer_refunds:{entity} _c|customer_refunds_90d; value fl:customer_refunds:{entity} customer_refunds_90d" {
+ 		t.Fatalf("string %q", s.String())
+ 	}
+ }
+diff --git a/clients/ts/featread/src/keys.ts b/clients/ts/featread/src/keys.ts
+index 436ef08..87f28c3 100644
+--- a/clients/ts/featread/src/keys.ts
++++ b/clients/ts/featread/src/keys.ts
+@@ -6,8 +6,8 @@
+ // version and probe id. A change to keys.py that changes a key, a field or what decode_key reads
+ // changes this file in the same commit (and clients/go/featread/keys).
+ //
+-//   fl:<view>:<entity_id>       hash   <feature> -> codec value; _ts -> codec I, the cutoff (epoch ms)
+-//                                      of the run that last wrote this hash
++//   fl:<view>:<entity_id>       hash   <feature> -> codec value; _c|<feature> -> codec I, the cutoff
++//                                      (epoch ms) of the run that feature's value came from
+ //   fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
+ //   fl:_sys:<name>:...          the store's bookkeeping (cursor, applied, built, key_format)
+ //
+@@ -19,7 +19,7 @@ export const PREFIX = "fl";
+ export const STREAMING = "st";
+ export const SYSTEM = "_sys";
+ export const FIELD_SEPARATOR = "|";
+-const CUTOFF_FIELD = "_ts";
++export const CUTOFF_PREFIX = "_c" + FIELD_SEPARATOR;
+ 
+ export type Kind = "values" | "counters" | "system";
+ 
+@@ -50,9 +50,13 @@ export function valueField(feature: string): string {
+   return feature;
+ }
+ 
+-/** The field holding the cutoff of the run a value came from: one per hash. */
++/** The field holding the cutoff of the run the feature's value came from, beside the value. */
+ export function cutoffField(feature: string): string {
+-  return CUTOFF_FIELD;
++  return CUTOFF_PREFIX + feature;
++}
++
++export function isCutoffField(field: string): boolean {
++  return field.startsWith(CUTOFF_PREFIX);
+ }
+ 
+ export function counterField(feature: string, day: string, input: string): string {
+diff --git a/clients/ts/featread/test/keys_codec.test.ts b/clients/ts/featread/test/keys_codec.test.ts
+index 5a35491..31d82cd 100644
+--- a/clients/ts/featread/test/keys_codec.test.ts
++++ b/clients/ts/featread/test/keys_codec.test.ts
+@@ -42,7 +42,8 @@ test("build round trip and glob escaping", () => {
+ test("slots", () => {
+   const batch = keys.slotOf({ name: "test_visits_30d", version: 1, view: "test_core", mode: "batch", online: true })!;
+   assert.deepEqual(batch.value, ["fl:test_core:{entity}", "test_visits_30d"]);
+-  assert.deepEqual(batch.cutoff, ["fl:test_core:{entity}", "_ts"]);
++  assert.deepEqual(batch.cutoff, ["fl:test_core:{entity}", "_c|test_visits_30d"]);
++  assert.ok(keys.isCutoffField("_c|test_visits_30d") && !keys.isCutoffField("test_visits_30d"));
+   const stream = keys.slotOf({ name: "t", version: 1, view: "test_depot", mode: "streaming", online: true })!;
+   assert.deepEqual(stream, { counters: ["fl:st:test_depot:{entity}", "t|{day}|{input}"] });
+   assert.equal(keys.slotOf({ name: "t", version: 1, view: "v", mode: "batch", online: false }), null);

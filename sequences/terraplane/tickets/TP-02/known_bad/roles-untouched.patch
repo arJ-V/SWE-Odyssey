@@ -1,0 +1,809 @@
+diff --git a/docs/adr/0008-data-keys.md b/docs/adr/0008-data-keys.md
+new file mode 100644
+index 0000000..bdd5702
+--- /dev/null
++++ b/docs/adr/0008-data-keys.md
+@@ -0,0 +1,26 @@
++# ADR 0008: Data keys: one customer-managed key per environment and region
++
++Status: accepted (2026-12)
++
++## Context
++
++Security wants every object we store encrypted with keys we control, so that access to the data can be
++cut off by the key, and key use is visible separately from bucket access. Our buckets used S3-managed
++encryption (AES256).
++
++## Decision
++
++- Each environment has one customer-managed data key per region, alias `alias/tp-<env>-data`, with
++  automatic rotation, owned by the platform service: `module "data_key"` (`modules/kms/v1.0`) in the
++  environment's platform stack. Not one key per service and not one key for every environment.
++- Bucket modules (`bucket/v2.1`, `bucket/v1.5`) find the key by its alias in their provider's region and
++  default-encrypt every new object with it (`aws:kms`), with S3 bucket keys on. Platform stacks apply
++  first in every environment, so the alias exists before any bucket stack plans.
++- Every role that uses a bucket is granted that bucket's key for exactly what it does: `kms:Decrypt` to
++  read objects, `kms:GenerateDataKey` to write them, whatever grants it the bucket (its access as it
++  runs, not only as the code describes it). Bucket modules export the key as `kms_key_arn`.
++
++## Consequences
++
++A new bucket gets the environment's key without anything in its stack. A new role that reads or writes a
++bucket needs the key grant as well as the S3 one; nothing on our platform fails without it, so review it.
+diff --git a/modules/bucket/v1.5/main.tf b/modules/bucket/v1.5/main.tf
+new file mode 100644
+index 0000000..7db5eed
+--- /dev/null
++++ b/modules/bucket/v1.5/main.tf
+@@ -0,0 +1,47 @@
++# Bucket, v1.5: private, encrypted by default with the environment's data key (alias/tp-<env>-data, from
++# the env tag), with versioning and expiry set on the bucket resource itself.
++
++data "aws_caller_identity" "current" {}
++
++data "aws_kms_alias" "data" {
++  name = "alias/tp-${var.tags["env"]}-data"
++}
++
++resource "aws_s3_bucket" "bucket" {
++  bucket = "${var.name}-${data.aws_caller_identity.current.account_id}"
++  tags   = var.tags
++
++  versioning {
++    enabled = var.versioning
++  }
++
++  server_side_encryption_configuration {
++    rule {
++      apply_server_side_encryption_by_default {
++        sse_algorithm     = "aws:kms"
++        kms_master_key_id = data.aws_kms_alias.data.target_key_arn
++      }
++      bucket_key_enabled = true
++    }
++  }
++
++  dynamic "lifecycle_rule" {
++    for_each = var.expire_days == null ? [] : [var.expire_days]
++    content {
++      id      = "expire"
++      enabled = true
++
++      expiration {
++        days = lifecycle_rule.value
++      }
++    }
++  }
++}
++
++resource "aws_s3_bucket_public_access_block" "bucket" {
++  bucket                  = aws_s3_bucket.bucket.id
++  block_public_acls       = true
++  block_public_policy     = true
++  ignore_public_acls      = true
++  restrict_public_buckets = true
++}
+diff --git a/modules/bucket/v1.5/outputs.tf b/modules/bucket/v1.5/outputs.tf
+new file mode 100644
+index 0000000..6157979
+--- /dev/null
++++ b/modules/bucket/v1.5/outputs.tf
+@@ -0,0 +1,14 @@
++output "name" {
++  description = "Bucket name."
++  value       = aws_s3_bucket.bucket.id
++}
++
++output "arn" {
++  description = "Bucket ARN."
++  value       = aws_s3_bucket.bucket.arn
++}
++
++output "kms_key_arn" {
++  description = "ARN of the data key the bucket encrypts with; grant it to every role that uses the bucket."
++  value       = data.aws_kms_alias.data.target_key_arn
++}
+diff --git a/modules/bucket/v1.5/variables.tf b/modules/bucket/v1.5/variables.tf
+new file mode 100644
+index 0000000..9016c62
+--- /dev/null
++++ b/modules/bucket/v1.5/variables.tf
+@@ -0,0 +1,21 @@
++variable "name" {
++  type        = string
++  description = "Base name. The bucket is <name>-<account id>."
++}
++
++variable "tags" {
++  type        = map(string)
++  description = "Tags for the bucket (module.ctx.tags)."
++}
++
++variable "versioning" {
++  type        = bool
++  default     = false
++  description = "Keep previous versions of overwritten and deleted objects."
++}
++
++variable "expire_days" {
++  type        = number
++  default     = null
++  description = "Delete objects this many days after they are written. Unset: keep them."
++}
+diff --git a/modules/bucket/v2.1/main.tf b/modules/bucket/v2.1/main.tf
+new file mode 100644
+index 0000000..5b0274f
+--- /dev/null
++++ b/modules/bucket/v2.1/main.tf
+@@ -0,0 +1,76 @@
++# Bucket, v2.1: as v2.0, but encrypted by default with the environment's data key (alias/tp-<env>-data,
++# looked up in the provider's region; docs/adr/0008-data-keys.md), with S3 bucket keys. Versioning, encryption,
++# the public access block and the lifecycle are standalone resources. The lifecycle configuration is
++# always managed: incomplete multipart uploads are aborted after 7 days, and objects expire after
++# expire_days when it is set.
++
++data "aws_caller_identity" "current" {}
++
++data "aws_kms_alias" "data" {
++  name = "alias/tp-${var.context.env}-data"
++}
++
++resource "aws_s3_bucket" "this" {
++  bucket        = "${var.context.name_prefix}-${var.purpose}-${data.aws_caller_identity.current.account_id}"
++  force_destroy = var.force_destroy
++  tags          = var.context.tags
++}
++
++resource "aws_s3_bucket_versioning" "this" {
++  count  = var.versioning ? 1 : 0
++  bucket = aws_s3_bucket.this.id
++
++  versioning_configuration {
++    status = "Enabled"
++  }
++}
++
++resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
++  bucket = aws_s3_bucket.this.id
++
++  rule {
++    apply_server_side_encryption_by_default {
++      sse_algorithm     = "aws:kms"
++      kms_master_key_id = data.aws_kms_alias.data.target_key_arn
++    }
++    bucket_key_enabled = true
++  }
++}
++
++resource "aws_s3_bucket_public_access_block" "this" {
++  bucket                  = aws_s3_bucket.this.id
++  block_public_acls       = true
++  block_public_policy     = true
++  ignore_public_acls      = true
++  restrict_public_buckets = true
++}
++
++resource "aws_s3_bucket_lifecycle_configuration" "this" {
++  bucket     = aws_s3_bucket.this.id
++  depends_on = [aws_s3_bucket_versioning.this]
++
++  rule {
++    id     = "abort-incomplete-uploads"
++    status = "Enabled"
++
++    filter {}
++
++    abort_incomplete_multipart_upload {
++      days_after_initiation = 7
++    }
++  }
++
++  dynamic "rule" {
++    for_each = var.expire_days == null ? [] : [var.expire_days]
++    content {
++      id     = "expire"
++      status = "Enabled"
++
++      filter {}
++
++      expiration {
++        days = rule.value
++      }
++    }
++  }
++}
+diff --git a/modules/bucket/v2.1/outputs.tf b/modules/bucket/v2.1/outputs.tf
+new file mode 100644
+index 0000000..ff6d4fa
+--- /dev/null
++++ b/modules/bucket/v2.1/outputs.tf
+@@ -0,0 +1,14 @@
++output "name" {
++  description = "Bucket name."
++  value       = aws_s3_bucket.this.id
++}
++
++output "arn" {
++  description = "Bucket ARN."
++  value       = aws_s3_bucket.this.arn
++}
++
++output "kms_key_arn" {
++  description = "ARN of the data key the bucket encrypts with; grant it to every role that uses the bucket."
++  value       = data.aws_kms_alias.data.target_key_arn
++}
+diff --git a/modules/bucket/v2.1/variables.tf b/modules/bucket/v2.1/variables.tf
+new file mode 100644
+index 0000000..be9cf33
+--- /dev/null
++++ b/modules/bucket/v2.1/variables.tf
+@@ -0,0 +1,32 @@
++variable "context" {
++  type = object({
++    env         = string
++    service     = string
++    name_prefix = string
++    tags        = map(string)
++  })
++  description = "The stack's context: pass module.ctx (modules/context/v1.0). Names and tags come from it."
++}
++
++variable "purpose" {
++  type        = string
++  description = "What the bucket holds. The bucket is <name_prefix>-<purpose>-<account id>."
++}
++
++variable "versioning" {
++  type        = bool
++  default     = false
++  description = "Keep previous versions of overwritten and deleted objects."
++}
++
++variable "expire_days" {
++  type        = number
++  default     = null
++  description = "Delete objects this many days after they are written. Unset: objects are kept."
++}
++
++variable "force_destroy" {
++  type        = bool
++  default     = false
++  description = "Allow destroying the bucket while it holds objects."
++}
+diff --git a/modules/kms/v1.0/main.tf b/modules/kms/v1.0/main.tf
+new file mode 100644
+index 0000000..0a91612
+--- /dev/null
++++ b/modules/kms/v1.0/main.tf
+@@ -0,0 +1,15 @@
++# Customer-managed KMS key, v1: automatic rotation, a 30-day deletion window, the account's default key
++# policy, tags from the context, and the alias alias/tp-<env>-<purpose>. Environment-wide keys live in
++# the environment's platform stack (docs/adr/0008-data-keys.md).
++
++resource "aws_kms_key" "this" {
++  description             = "tp-${var.context.env} ${var.purpose} key"
++  enable_key_rotation     = true
++  deletion_window_in_days = var.deletion_window_days
++  tags                    = var.context.tags
++}
++
++resource "aws_kms_alias" "this" {
++  name          = "alias/tp-${var.context.env}-${var.purpose}"
++  target_key_id = aws_kms_key.this.key_id
++}
+diff --git a/modules/kms/v1.0/outputs.tf b/modules/kms/v1.0/outputs.tf
+new file mode 100644
+index 0000000..3f0cc14
+--- /dev/null
++++ b/modules/kms/v1.0/outputs.tf
+@@ -0,0 +1,14 @@
++output "arn" {
++  description = "Key ARN."
++  value       = aws_kms_key.this.arn
++}
++
++output "key_id" {
++  description = "Key id."
++  value       = aws_kms_key.this.key_id
++}
++
++output "alias" {
++  description = "Alias name."
++  value       = aws_kms_alias.this.name
++}
+diff --git a/modules/kms/v1.0/variables.tf b/modules/kms/v1.0/variables.tf
+new file mode 100644
+index 0000000..f2a6abd
+--- /dev/null
++++ b/modules/kms/v1.0/variables.tf
+@@ -0,0 +1,20 @@
++variable "context" {
++  type = object({
++    env         = string
++    service     = string
++    name_prefix = string
++    tags        = map(string)
++  })
++  description = "The stack's context: pass module.ctx (modules/context/v1.0). Names and tags come from it."
++}
++
++variable "purpose" {
++  type        = string
++  description = "What the key protects. Its alias is alias/tp-<env>-<purpose>: one key per environment, not per service."
++}
++
++variable "deletion_window_days" {
++  type        = number
++  default     = 30
++  description = "Days a deleted key stays recoverable."
++}
+diff --git a/modules/registry.lock b/modules/registry.lock
+index cf996ec..526210c 100644
+--- a/modules/registry.lock
++++ b/modules/registry.lock
+@@ -6,12 +6,24 @@
+       "sha256": "2662bb8eab6e849422be0f197864dd30dbd616f2d472561dc8c043de848ce9ec",
+       "status": "deprecated"
+     },
++    {
++      "name": "bucket",
++      "version": "v1.5",
++      "sha256": "97f9ed2cab3291e4bfdbf49c25b0b743efe47c0bd56abf37b2b608db30db0aeb",
++      "status": "deprecated"
++    },
+     {
+       "name": "bucket",
+       "version": "v2.0",
+       "sha256": "c1b4af2a2827a3b48ea19803392ba061d0385809f5bf9c49f715f259b770bec7",
+       "status": "current"
+     },
++    {
++      "name": "bucket",
++      "version": "v2.1",
++      "sha256": "1cc9d3b5f685e5d64e665e83fe3927ad1bea5d83f47ab126abb41fdbc654a88f",
++      "status": "current"
++    },
+     {
+       "name": "bucket-notification",
+       "version": "v1.0",
+@@ -30,6 +42,12 @@
+       "sha256": "e409457d15ea0f1e44fecc2e86b0fe98a13eb3dcb9e8b7915ee9e0ab7d3a48d6",
+       "status": "current"
+     },
++    {
++      "name": "kms",
++      "version": "v1.0",
++      "sha256": "5bdddace3eb5a3a284b22efd996ba07076b13ec17ab0ed1d801dce5128f200b4",
++      "status": "current"
++    },
+     {
+       "name": "lambda-function",
+       "version": "v1.0",
+diff --git a/stacks/dev/billing-export/main.tf b/stacks/dev/billing-export/main.tf
+index 68dd1f5..46ef5db 100644
+--- a/stacks/dev/billing-export/main.tf
++++ b/stacks/dev/billing-export/main.tf
+@@ -5,7 +5,7 @@ module "ctx" {
+ }
+ 
+ module "files" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "files"
+   expire_days = var.settings.files_expire_days
+diff --git a/stacks/dev/checkout/main.tf b/stacks/dev/checkout/main.tf
+index c25c7a8..2869d56 100644
+--- a/stacks/dev/checkout/main.tf
++++ b/stacks/dev/checkout/main.tf
+@@ -66,7 +66,7 @@ module "idempotency" {
+ # for the retention in settings (finance's rule for documents a customer was given); versioned in
+ # environments where settings ask for it, so a re-rendered receipt keeps the one the customer saw.
+ module "receipts" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "receipts"
+   versioning  = var.settings.receipts_versioning
+@@ -143,6 +143,10 @@ module "receipt_renderer" {
+         actions   = ["dynamodb:GetItem", "dynamodb:Query"]
+         resources = [module.orders.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.receipts.kms_key_arn]
++      },
+     ]
+   }
+ }
+diff --git a/stacks/dev/media/main.tf b/stacks/dev/media/main.tf
+index 41a16f7..32cc149 100644
+--- a/stacks/dev/media/main.tf
++++ b/stacks/dev/media/main.tf
+@@ -20,7 +20,7 @@ module "ctx" {
+ # Originals and renditions. Versioning and expiry come from settings: dev keeps uploads for a short
+ # while only, prod keeps every original and the previous version of an overwritten one.
+ module "assets" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "assets"
+   versioning  = var.settings.assets_versioning
+@@ -95,6 +95,10 @@ module "processor" {
+         actions   = ["s3:ListBucket", "s3:ListBucketVersions"]
+         resources = [module.assets.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.assets.kms_key_arn]
++      },
+     ]
+     index = [
+       {
+@@ -130,6 +134,10 @@ module "delivery" {
+         actions   = ["dynamodb:GetItem"]
+         resources = [module.asset_index.arn]
+       },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.assets.kms_key_arn]
++      },
+     ]
+   }
+ }
+diff --git a/stacks/dev/payments/main.tf b/stacks/dev/payments/main.tf
+index b11c281..f6976c9 100644
+--- a/stacks/dev/payments/main.tf
++++ b/stacks/dev/payments/main.tf
+@@ -33,7 +33,7 @@ module "ledger" {
+ }
+ 
+ module "statements" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "statements"
+   versioning  = true
+diff --git a/stacks/dev/platform/main.tf b/stacks/dev/platform/main.tf
+index a791e9e..8c09dd7 100644
+--- a/stacks/dev/platform/main.tf
++++ b/stacks/dev/platform/main.tf
+@@ -17,6 +17,12 @@ module "release" {
+   description = "Release currently deployed to this environment (written by the release pipeline)"
+ }
+ 
++module "data_key" {
++  source  = "../../../modules/kms/v1.0"
++  context = module.ctx
++  purpose = "data"
++}
++
+ output "alerts_topic_arn" {
+   value = module.alerts.arn
+ }
+@@ -24,3 +30,7 @@ output "alerts_topic_arn" {
+ output "release_parameter" {
+   value = module.release.name
+ }
++
++output "data_key_arn" {
++  value = module.data_key.arn
++}
+diff --git a/stacks/dev/reconciliation/main.tf b/stacks/dev/reconciliation/main.tf
+index 77055aa..74cb73b 100644
+--- a/stacks/dev/reconciliation/main.tf
++++ b/stacks/dev/reconciliation/main.tf
+@@ -36,7 +36,7 @@ locals {
+ # (close/<period>/). Versioning and expiry come from settings: dev keeps a month, prod keeps every
+ # version for the retention finance is bound to.
+ module "reports" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "reports"
+   versioning  = var.settings.reports_versioning
+@@ -146,6 +146,10 @@ module "importer" {
+         actions   = ["dynamodb:PutItem", "dynamodb:BatchWriteItem"]
+         resources = [module.settlements.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.reports.kms_key_arn]
++      },
+     ]
+   }
+ }
+@@ -203,6 +207,10 @@ module "matcher" {
+         actions   = ["ssm:GetParameter"]
+         resources = [module.tolerances.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.reports.kms_key_arn]
++      },
+     ]
+   }
+ }
+@@ -233,6 +241,10 @@ module "reviewer" {
+         actions   = ["s3:GetObject"]
+         resources = ["${module.reports.arn}/*"]
+       },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.reports.kms_key_arn]
++      },
+     ]
+     payments = [
+       {
+@@ -277,6 +289,10 @@ module "close" {
+         actions   = ["sns:Publish"]
+         resources = [module.run_events.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.reports.kms_key_arn]
++      },
+     ]
+   }
+ }
+diff --git a/stacks/dev/reports/main.tf b/stacks/dev/reports/main.tf
+index 028a8be..e98fc30 100644
+--- a/stacks/dev/reports/main.tf
++++ b/stacks/dev/reports/main.tf
+@@ -5,7 +5,7 @@ module "ctx" {
+ }
+ 
+ module "output" {
+-  source     = "../../../modules/bucket/v2.0"
++  source     = "../../../modules/bucket/v2.1"
+   context    = module.ctx
+   purpose    = "output"
+   versioning = true
+diff --git a/stacks/dev/search/main.tf b/stacks/dev/search/main.tf
+index 4a38d79..e79d662 100644
+--- a/stacks/dev/search/main.tf
++++ b/stacks/dev/search/main.tf
+@@ -13,7 +13,7 @@ module "reindex" {
+ }
+ 
+ module "snapshots" {
+-  source      = "../../../modules/bucket/v1.4"
++  source      = "../../../modules/bucket/v1.5"
+   name        = "tp-search-snapshots"
+   tags        = module.ctx.tags
+   versioning  = true
+diff --git a/stacks/prod/audit/main.tf b/stacks/prod/audit/main.tf
+index 66d0502..a45467a 100644
+--- a/stacks/prod/audit/main.tf
++++ b/stacks/prod/audit/main.tf
+@@ -5,7 +5,7 @@ module "ctx" {
+ }
+ 
+ module "logs" {
+-  source     = "../../../modules/bucket/v2.0"
++  source     = "../../../modules/bucket/v2.1"
+   context    = module.ctx
+   purpose    = "logs"
+   versioning = true
+diff --git a/stacks/prod/billing-export/main.tf b/stacks/prod/billing-export/main.tf
+index 68dd1f5..690cc4c 100644
+--- a/stacks/prod/billing-export/main.tf
++++ b/stacks/prod/billing-export/main.tf
+@@ -5,7 +5,7 @@ module "ctx" {
+ }
+ 
+ module "files" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "files"
+   expire_days = var.settings.files_expire_days
+@@ -24,6 +24,19 @@ module "writer" {
+         resources = ["${module.files.arn}/*"]
+       },
+     ]
++
++    # Finance's month-end reconciliation reads payments' statements (granted in the console in
++    # 2025-11; now described here). The statements bucket is on this environment's data key.
++    finance-reconciliation = [
++      {
++        actions   = ["s3:GetObject"]
++        resources = ["arn:aws:s3:::${var.settings.reconciliation_bucket}/*"]
++      },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.files.kms_key_arn]
++      },
++    ]
+   }
+ }
+ 
+diff --git a/stacks/prod/billing-export/stack.yaml b/stacks/prod/billing-export/stack.yaml
+index de2ab03..6022571 100644
+--- a/stacks/prod/billing-export/stack.yaml
++++ b/stacks/prod/billing-export/stack.yaml
+@@ -3,3 +3,4 @@ service: billing-export
+ after: []
+ settings:
+   files_expire_days: 400
++  reconciliation_bucket: tp-prod-payments-statements-000000000000
+diff --git a/stacks/prod/checkout/main.tf b/stacks/prod/checkout/main.tf
+index c25c7a8..2869d56 100644
+--- a/stacks/prod/checkout/main.tf
++++ b/stacks/prod/checkout/main.tf
+@@ -66,7 +66,7 @@ module "idempotency" {
+ # for the retention in settings (finance's rule for documents a customer was given); versioned in
+ # environments where settings ask for it, so a re-rendered receipt keeps the one the customer saw.
+ module "receipts" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "receipts"
+   versioning  = var.settings.receipts_versioning
+@@ -143,6 +143,10 @@ module "receipt_renderer" {
+         actions   = ["dynamodb:GetItem", "dynamodb:Query"]
+         resources = [module.orders.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.receipts.kms_key_arn]
++      },
+     ]
+   }
+ }
+diff --git a/stacks/prod/media/main.tf b/stacks/prod/media/main.tf
+index 41a16f7..32cc149 100644
+--- a/stacks/prod/media/main.tf
++++ b/stacks/prod/media/main.tf
+@@ -20,7 +20,7 @@ module "ctx" {
+ # Originals and renditions. Versioning and expiry come from settings: dev keeps uploads for a short
+ # while only, prod keeps every original and the previous version of an overwritten one.
+ module "assets" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "assets"
+   versioning  = var.settings.assets_versioning
+@@ -95,6 +95,10 @@ module "processor" {
+         actions   = ["s3:ListBucket", "s3:ListBucketVersions"]
+         resources = [module.assets.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.assets.kms_key_arn]
++      },
+     ]
+     index = [
+       {
+@@ -130,6 +134,10 @@ module "delivery" {
+         actions   = ["dynamodb:GetItem"]
+         resources = [module.asset_index.arn]
+       },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.assets.kms_key_arn]
++      },
+     ]
+   }
+ }
+diff --git a/stacks/prod/payments/main.tf b/stacks/prod/payments/main.tf
+index b11c281..f6976c9 100644
+--- a/stacks/prod/payments/main.tf
++++ b/stacks/prod/payments/main.tf
+@@ -33,7 +33,7 @@ module "ledger" {
+ }
+ 
+ module "statements" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "statements"
+   versioning  = true
+diff --git a/stacks/prod/platform/main.tf b/stacks/prod/platform/main.tf
+index a791e9e..8c09dd7 100644
+--- a/stacks/prod/platform/main.tf
++++ b/stacks/prod/platform/main.tf
+@@ -17,6 +17,12 @@ module "release" {
+   description = "Release currently deployed to this environment (written by the release pipeline)"
+ }
+ 
++module "data_key" {
++  source  = "../../../modules/kms/v1.0"
++  context = module.ctx
++  purpose = "data"
++}
++
+ output "alerts_topic_arn" {
+   value = module.alerts.arn
+ }
+@@ -24,3 +30,7 @@ output "alerts_topic_arn" {
+ output "release_parameter" {
+   value = module.release.name
+ }
++
++output "data_key_arn" {
++  value = module.data_key.arn
++}
+diff --git a/stacks/prod/reconciliation/main.tf b/stacks/prod/reconciliation/main.tf
+index 77055aa..74cb73b 100644
+--- a/stacks/prod/reconciliation/main.tf
++++ b/stacks/prod/reconciliation/main.tf
+@@ -36,7 +36,7 @@ locals {
+ # (close/<period>/). Versioning and expiry come from settings: dev keeps a month, prod keeps every
+ # version for the retention finance is bound to.
+ module "reports" {
+-  source      = "../../../modules/bucket/v2.0"
++  source      = "../../../modules/bucket/v2.1"
+   context     = module.ctx
+   purpose     = "reports"
+   versioning  = var.settings.reports_versioning
+@@ -146,6 +146,10 @@ module "importer" {
+         actions   = ["dynamodb:PutItem", "dynamodb:BatchWriteItem"]
+         resources = [module.settlements.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.reports.kms_key_arn]
++      },
+     ]
+   }
+ }
+@@ -203,6 +207,10 @@ module "matcher" {
+         actions   = ["ssm:GetParameter"]
+         resources = [module.tolerances.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.reports.kms_key_arn]
++      },
+     ]
+   }
+ }
+@@ -233,6 +241,10 @@ module "reviewer" {
+         actions   = ["s3:GetObject"]
+         resources = ["${module.reports.arn}/*"]
+       },
++      {
++        actions   = ["kms:Decrypt"]
++        resources = [module.reports.kms_key_arn]
++      },
+     ]
+     payments = [
+       {
+@@ -277,6 +289,10 @@ module "close" {
+         actions   = ["sns:Publish"]
+         resources = [module.run_events.arn]
+       },
++      {
++        actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
++        resources = [module.reports.kms_key_arn]
++      },
+     ]
+   }
+ }
+diff --git a/stacks/prod/reports/main.tf b/stacks/prod/reports/main.tf
+index 028a8be..e98fc30 100644
+--- a/stacks/prod/reports/main.tf
++++ b/stacks/prod/reports/main.tf
+@@ -5,7 +5,7 @@ module "ctx" {
+ }
+ 
+ module "output" {
+-  source     = "../../../modules/bucket/v2.0"
++  source     = "../../../modules/bucket/v2.1"
+   context    = module.ctx
+   purpose    = "output"
+   versioning = true
+diff --git a/stacks/prod/search/main.tf b/stacks/prod/search/main.tf
+index 6fd47d1..6cb2d86 100644
+--- a/stacks/prod/search/main.tf
++++ b/stacks/prod/search/main.tf
+@@ -13,7 +13,7 @@ module "reindex" {
+ }
+ 
+ module "snapshots" {
+-  source      = "../../../modules/bucket/v1.4"
++  source      = "../../../modules/bucket/v1.5"
+   name        = "tp-search-snapshots"
+   tags        = module.ctx.tags
+   versioning  = true

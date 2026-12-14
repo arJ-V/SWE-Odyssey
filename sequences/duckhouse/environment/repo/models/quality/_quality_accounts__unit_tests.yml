@@ -1,0 +1,81 @@
+# Unit tests of the account models (conventions C1, ADR 0006): today's accounts and their history from the CRM's
+# daily exports. Most of the warehouse reads accounts through these, so their rules are pinned here (ADR 0014).
+#   bin/dh test --unit --model int_accounts__current dim_accounts dim_accounts__history
+# Fixtures are made up and dated 2025; accounts are `RB-1000NN`, owners `@sales.example`.
+unit_tests:
+  - name: accounts_current_are_the_latest_export
+    description: >
+      Today's accounts are the rows of the CRM's latest export, as they stand there: an account the latest export
+      no longer holds is not current, whatever an older export said.
+    model: int_accounts__current
+    given:
+      - input: ref('stg_rookbook__accounts')
+        rows:
+          - {account_id: RB-100001, account_name: Example One, segment: SMB, _drop_dt: 2025-03-01}
+          - {account_id: RB-100002, account_name: Example Two, segment: SMB, _drop_dt: 2025-03-01}
+          - {account_id: RB-100001, account_name: Example One, segment: Mid-Market, _drop_dt: 2025-03-02}
+    expect:
+      rows:
+        - {account_id: RB-100001, account_name: Example One, segment: Mid-Market}
+
+  - name: accounts_dimension_regions_and_our_own_accounts
+    description: >
+      The account dimension adds the region of the account's country (Other when the country has none) and
+      marks the company's own accounts, those in the Internal segment (conventions C7); an account without a
+      segment is not ours.
+    model: dim_accounts
+    given:
+      - input: ref('int_accounts__current')
+        rows:
+          - {account_id: RB-100001, account_name: Example One, segment: SMB, country: IE}
+          - {account_id: RB-100002, account_name: Example Two, segment: Internal, country: ZZ}
+          - {account_id: RB-100003, account_name: Example Three, segment: null, country: null}
+      - input: ref('country_regions')
+        rows:
+          - {country: IE, region: EMEA}
+    expect:
+      rows:
+        - {account_id: RB-100001, region: EMEA, is_internal: false}
+        - {account_id: RB-100002, region: Other, is_internal: true}
+        - {account_id: RB-100003, region: Other, is_internal: false}
+
+  - name: account_history_periods_follow_edits_and_absences
+    description: >
+      Account history (ADR 0006): the first period starts when the account was created; an edit starts a period
+      at the edit's updated_at; an account an export misses is deleted from that export's extraction, keeping
+      its last segment, owner and billing reference; when it comes back, a new period starts at its updated_at.
+      Periods are half-open and the last one stays open (conventions C2). An account nothing changed has one
+      period.
+    model: dim_accounts__history
+    given:
+      - input: ref('stg_rookbook__accounts')
+        rows:
+          - {account_id: RB-100001, segment: SMB, owner_email: ana@sales.example, billing_ref: cust-u-a, created_at_utc: '2025-02-20 10:00:00', updated_at_utc: '2025-02-20 10:00:00', extracted_at_utc: '2025-03-01 06:00:00', _drop_dt: 2025-03-01}
+          - {account_id: RB-100002, segment: Enterprise, owner_email: ben@sales.example, billing_ref: cust-u-b, created_at_utc: '2025-01-05 00:00:00', updated_at_utc: '2025-01-05 00:00:00', extracted_at_utc: '2025-03-01 06:00:00', _drop_dt: 2025-03-01}
+          - {account_id: RB-100001, segment: Mid-Market, owner_email: ana@sales.example, billing_ref: cust-u-a, created_at_utc: '2025-02-20 10:00:00', updated_at_utc: '2025-03-01 15:00:00', extracted_at_utc: '2025-03-02 06:00:00', _drop_dt: 2025-03-02}
+          - {account_id: RB-100002, segment: Enterprise, owner_email: ben@sales.example, billing_ref: cust-u-b, created_at_utc: '2025-01-05 00:00:00', updated_at_utc: '2025-01-05 00:00:00', extracted_at_utc: '2025-03-02 06:00:00', _drop_dt: 2025-03-02}
+          - {account_id: RB-100002, segment: Enterprise, owner_email: ben@sales.example, billing_ref: cust-u-b, created_at_utc: '2025-01-05 00:00:00', updated_at_utc: '2025-01-05 00:00:00', extracted_at_utc: '2025-03-03 06:00:00', _drop_dt: 2025-03-03}
+          - {account_id: RB-100001, segment: Mid-Market, owner_email: ana@sales.example, billing_ref: cust-u-a, created_at_utc: '2025-02-20 10:00:00', updated_at_utc: '2025-03-03 12:00:00', extracted_at_utc: '2025-03-04 06:00:00', _drop_dt: 2025-03-04}
+          - {account_id: RB-100002, segment: Enterprise, owner_email: ben@sales.example, billing_ref: cust-u-b, created_at_utc: '2025-01-05 00:00:00', updated_at_utc: '2025-01-05 00:00:00', extracted_at_utc: '2025-03-04 06:00:00', _drop_dt: 2025-03-04}
+    expect:
+      rows:
+        - {account_id: RB-100001, valid_from: '2025-02-20 10:00:00', valid_to: '2025-03-01 15:00:00', status: active, segment: SMB, owner_email: ana@sales.example, billing_ref: cust-u-a}
+        - {account_id: RB-100001, valid_from: '2025-03-01 15:00:00', valid_to: '2025-03-03 06:00:00', status: active, segment: Mid-Market, owner_email: ana@sales.example, billing_ref: cust-u-a}
+        - {account_id: RB-100001, valid_from: '2025-03-03 06:00:00', valid_to: '2025-03-03 12:00:00', status: deleted, segment: Mid-Market, owner_email: ana@sales.example, billing_ref: cust-u-a}
+        - {account_id: RB-100001, valid_from: '2025-03-03 12:00:00', valid_to: '9999-12-31 00:00:00', status: active, segment: Mid-Market, owner_email: ana@sales.example, billing_ref: cust-u-a}
+        - {account_id: RB-100002, valid_from: '2025-01-05 00:00:00', valid_to: '9999-12-31 00:00:00', status: active, segment: Enterprise, owner_email: ben@sales.example, billing_ref: cust-u-b}
+
+  - name: account_history_changes_owner_without_changing_anything_else
+    description: >
+      A change of owner alone starts a period (ADR 0006), as sales' book and territory history need it: the
+      segment and billing reference carry over unchanged, and the account stays active.
+    model: dim_accounts__history
+    given:
+      - input: ref('stg_rookbook__accounts')
+        rows:
+          - {account_id: RB-100004, segment: SMB, owner_email: ana@sales.example, billing_ref: cust-u-d, created_at_utc: '2025-02-01 08:00:00', updated_at_utc: '2025-02-01 08:00:00', extracted_at_utc: '2025-03-01 06:00:00', _drop_dt: 2025-03-01}
+          - {account_id: RB-100004, segment: SMB, owner_email: cy@sales.example, billing_ref: cust-u-d, created_at_utc: '2025-02-01 08:00:00', updated_at_utc: '2025-03-01 17:45:00', extracted_at_utc: '2025-03-02 06:00:00', _drop_dt: 2025-03-02}
+    expect:
+      rows:
+        - {account_id: RB-100004, valid_from: '2025-02-01 08:00:00', valid_to: '2025-03-01 17:45:00', status: active, owner_email: ana@sales.example, segment: SMB}
+        - {account_id: RB-100004, valid_from: '2025-03-01 17:45:00', valid_to: '9999-12-31 00:00:00', status: active, owner_email: cy@sales.example, segment: SMB}

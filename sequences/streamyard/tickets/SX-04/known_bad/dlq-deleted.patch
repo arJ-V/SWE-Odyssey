@@ -1,0 +1,1000 @@
+diff --git a/cmd/sy-daily/main.go b/cmd/sy-daily/main.go
+index 8e109b7..c487385 100644
+--- a/cmd/sy-daily/main.go
++++ b/cmd/sy-daily/main.go
+@@ -21,7 +21,7 @@ func main() {
+ 		if err := app.LoadDirectory(ctx); err != nil {
+ 			return err
+ 		}
+-		dec, err := codec.NewOrderDecoder(app.Writers, app.Dir.Zone)
++		dec, err := codec.NewOrderDecoder(app.Writers)
+ 		if err != nil {
+ 			return err
+ 		}
+diff --git a/cmd/sy-kiosk-json/main.go b/cmd/sy-kiosk-json/main.go
+deleted file mode 100644
+index ee55093..0000000
+--- a/cmd/sy-kiosk-json/main.go
++++ /dev/null
+@@ -1,101 +0,0 @@
+-// sy-kiosk-json lands the kiosks' JSON orders from orders.json (group orders-json-sink).
+-//
+-// It predates the consumer runner: it polls with the client's autocommit (every five seconds)
+-// and lands each message in its own transaction. A message that cannot be parsed or landed as it
+-// is goes to the group's dead letters.
+-package main
+-
+-import (
+-	"context"
+-	"errors"
+-	"time"
+-
+-	"github.com/jackc/pgx/v5"
+-	"github.com/twmb/franz-go/pkg/kgo"
+-
+-	"streamyard/internal/kiosk"
+-	"streamyard/internal/orders"
+-	"streamyard/internal/procs"
+-	"streamyard/pkg/dlq"
+-	"streamyard/pkg/kafkax"
+-	"streamyard/pkg/pg"
+-	"streamyard/pkg/topics"
+-)
+-
+-func main() {
+-	procs.Main("sy-kiosk-json", func(ctx context.Context, app *procs.App) error {
+-		if err := app.OpenPool(ctx, 4); err != nil {
+-			return err
+-		}
+-		if err := app.LoadDirectory(ctx); err != nil {
+-			return err
+-		}
+-		letters, err := app.DeadLetters()
+-		if err != nil {
+-			return err
+-		}
+-		var names []string
+-		for _, t := range app.Topics() {
+-			names = append(names, topics.Topic(t))
+-		}
+-		cl, err := kafkax.NewClient(
+-			kgo.ConsumerGroup(topics.Group(app.Group())),
+-			kgo.ConsumeTopics(names...),
+-			kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+-			kgo.AutoCommitInterval(5*time.Second),
+-		)
+-		if err != nil {
+-			return err
+-		}
+-		defer cl.Close()
+-		for {
+-			fetches := cl.PollFetches(ctx)
+-			if ctx.Err() != nil {
+-				return nil
+-			}
+-			fetches.EachError(func(t string, p int32, err error) {
+-				app.Log.Warn("fetch error", "topic", t, "partition", p, "err", err)
+-			})
+-			var failed error
+-			fetches.EachRecord(func(rec *kgo.Record) {
+-				if failed != nil {
+-					return
+-				}
+-				failed = handle(ctx, app, letters, rec)
+-			})
+-			if failed != nil {
+-				return failed
+-			}
+-		}
+-	})
+-}
+-
+-func handle(ctx context.Context, app *procs.App, letters *dlq.Writer, rec *kgo.Record) error {
+-	m, err := kiosk.Parse(rec.Value)
+-	if err != nil {
+-		app.Log.Warn("unreadable kiosk message", "offset", rec.Offset, "partition", rec.Partition, "err", err)
+-		return letters.Send(ctx, rec, dlq.ReasonInvalid, err)
+-	}
+-	zone, err := app.Dir.Zone(m.Store)
+-	if err != nil {
+-		return letters.Send(ctx, rec, dlq.ReasonInvalid, err)
+-	}
+-	for attempt := 1; ; attempt++ {
+-		err = pg.InTx(ctx, app.Pool, func(tx pgx.Tx) error { return orders.LandKiosk(ctx, tx, m, zone) })
+-		if err == nil {
+-			return nil
+-		}
+-		if errors.Is(err, kiosk.ErrInvalid) {
+-			return letters.Send(ctx, rec, dlq.ReasonInvalid, err)
+-		}
+-		if attempt == 5 {
+-			return err
+-		}
+-		app.Log.Warn("landing failed; retrying", "order", m.OrderID, "attempt", attempt, "err", err)
+-		select {
+-		case <-time.After(time.Duration(attempt) * time.Second):
+-		case <-ctx.Done():
+-			return nil
+-		}
+-	}
+-}
+diff --git a/cmd/sy-orders/main.go b/cmd/sy-orders/main.go
+index 47eaa55..7484ce4 100644
+--- a/cmd/sy-orders/main.go
++++ b/cmd/sy-orders/main.go
+@@ -21,7 +21,7 @@ func main() {
+ 		if err := app.LoadDirectory(ctx); err != nil {
+ 			return err
+ 		}
+-		dec, err := codec.NewOrderDecoder(app.Writers, app.Dir.Zone)
++		dec, err := codec.NewOrderDecoder(app.Writers)
+ 		if err != nil {
+ 			return err
+ 		}
+diff --git a/deploy/dlq.yaml b/deploy/dlq.yaml
+index c6615bf..0366c79 100644
+--- a/deploy/dlq.yaml
++++ b/deploy/dlq.yaml
+@@ -4,8 +4,6 @@
+ topics:
+   - group: orders-sink
+     owner: streaming-data
+-  - group: orders-json-sink
+-    owner: streaming-data
+   - group: payments-sink
+     owner: streaming-data
+   - group: shipments-sink
+diff --git a/deploy/ops/0043_drain_kiosk_json.yaml b/deploy/ops/0043_drain_kiosk_json.yaml
+new file mode 100644
+index 0000000..dd27a12
+--- /dev/null
++++ b/deploy/ops/0043_drain_kiosk_json.yaml
+@@ -0,0 +1,4 @@
++kind: go
++description: land the kiosk JSON orders orders-json-sink had not consumed (placements and cancellations) before orders.json goes
++op: drain-kiosk-json
++args: [orders.json, orders-json-sink]
+diff --git a/deploy/ops/0044_delete_orders_json_sink.yaml b/deploy/ops/0044_delete_orders_json_sink.yaml
+new file mode 100644
+index 0000000..7efcfb8
+--- /dev/null
++++ b/deploy/ops/0044_delete_orders_json_sink.yaml
+@@ -0,0 +1,3 @@
++kind: group.delete
++description: delete the kiosk JSON consumer's group
++group: orders-json-sink
+diff --git a/deploy/ops/0045_retire_orders_json.yaml b/deploy/ops/0045_retire_orders_json.yaml
+new file mode 100644
+index 0000000..f023f47
+--- /dev/null
++++ b/deploy/ops/0045_retire_orders_json.yaml
+@@ -0,0 +1,3 @@
++kind: topic.delete
++description: delete orders.json (kiosks on orders.v2 since 2026-11-18; drained by 0043, its group deleted by 0044)
++topic: orders.json
+diff --git a/deploy/ops/0046_delete_orders_json_dlq.yaml b/deploy/ops/0046_delete_orders_json_dlq.yaml
+new file mode 100644
+index 0000000..b14ab1f
+--- /dev/null
++++ b/deploy/ops/0046_delete_orders_json_dlq.yaml
+@@ -0,0 +1,3 @@
++kind: topic.delete
++description: the JSON consumer's dead letters go with it
++topic: dlq.orders-json-sink
+diff --git a/deploy/services.yaml b/deploy/services.yaml
+index 65bdda9..dd17b1c 100644
+--- a/deploy/services.yaml
++++ b/deploy/services.yaml
+@@ -9,17 +9,10 @@ services:
+     dlq: true
+     doc: Lands orders in orders and order_lines.
+ 
+-  - name: sy-kiosk-json
+-    cmd: sy-kiosk-json
+-    group: orders-json-sink
+-    topics: [orders.json]
+-    dlq: true
+-    doc: Lands the kiosks' JSON orders.
+-
+   - name: sy-daily
+     cmd: sy-daily
+     group: store-daily
+-    topics: [orders.v2, orders.json]
++    topics: [orders.v2]
+     doc: Store-local daily totals (store_daily_totals).
+ 
+   - name: sy-refunds
+diff --git a/docs/integrations/kiosks.md b/docs/integrations/kiosks.md
+index 549a4fb..a179403 100644
+--- a/docs/integrations/kiosks.md
++++ b/docs/integrations/kiosks.md
+@@ -5,21 +5,12 @@ KIOSK). Each kiosk is `K<store>-NN`.
+ 
+ ## How their orders reach us
+ 
+-The kiosks send each order as a JSON message on **`orders.json`** (three partitions, keyed by
+-store id), which `sy-kiosk-json` (group `orders-json-sink`) lands in `orders` with source
+-`kiosk-json`, and which `sy-daily` counts in the store's daily totals.
++Since 2026-11-18 the kiosks send orders through checkout's device gateway on **`orders.v2`**, like
++every other channel, with `source.device_type` KIOSK (see `docs/integrations/checkout.md`).
+ 
+-```json
+-{"type": "placed", "order_id": "O-123456", "store": "901", "kiosk": "K901-01",
+- "at": "2025-06-02 18:04:12", "currency": "GBP",
+- "items": [{"sku": "SKU-10293", "qty": 2, "price": "3.49"}], "total": "6.98"}
+-{"type": "cancelled", "order_id": "O-123456", "store": "901", "kiosk": "K901-01",
+- "at": "2025-06-02 18:20:01", "currency": "GBP", "total": "6.98"}
+-```
++## History
+ 
+-- `at` has no zone: see `internal/kiosk/localtime.go`.
+-- Prices and totals are decimal strings in the store's currency (ADR 0007).
+-- A cancellation comes from the kiosk when a customer abandons a paid order at the counter; it
+-  repeats the order's total.
+-
+-Messages the kiosk sink cannot land go to `dlq.orders-json-sink`.
++Until 2026-11-18 the kiosks sent JSON messages with store-local times on `orders.json`, landed by
++`sy-kiosk-json`. Both were retired in December 2026: the last messages were landed by the release
++that deleted the topic (ops step `drain-kiosk-json`), and the consumer's dead letters stay on
++`dlq.orders-json-sink`.
+diff --git a/internal/daily/cancel.go b/internal/daily/cancel.go
+deleted file mode 100644
+index b66a809..0000000
+--- a/internal/daily/cancel.go
++++ /dev/null
+@@ -1,15 +0,0 @@
+-package daily
+-
+-import (
+-	"streamyard/internal/kiosk"
+-	"streamyard/pkg/money"
+-)
+-
+-// cancelledTotal is the total a kiosk cancellation message takes off its day.
+-func cancelledTotal(value []byte) (int64, error) {
+-	m, err := kiosk.Parse(value)
+-	if err != nil {
+-		return 0, err
+-	}
+-	return money.ParseDecimal(m.Total, m.Currency)
+-}
+diff --git a/internal/daily/sink.go b/internal/daily/sink.go
+index 8716f60..05f234a 100644
+--- a/internal/daily/sink.go
++++ b/internal/daily/sink.go
+@@ -2,9 +2,7 @@
+ // and their gross value (sy-daily, group store-daily). Finance's daily export and the dashboard's
+ // day view read it.
+ //
+-// The day of an order is the local date of its occurred_at in the store's zone (ADR 0004). Kiosk
+-// JSON messages count as orders too: a placement adds, a cancellation takes its total off the day
+-// it was cancelled on.
++// The day of an order is the local date of its occurred_at in the store's zone (ADR 0004).
+ package daily
+ 
+ import (
+@@ -46,11 +44,6 @@ var ErrSkip = errors.New("not counted")
+ func ContributionOf(ctx context.Context, dec *codec.OrderDecoder, dir *stores.Directory, value []byte) (Contribution, error) {
+ 	d, err := dec.Decode(ctx, value)
+ 	if err != nil {
+-		if len(value) > 0 && value[0] != codec.Magic {
+-			// A kiosk JSON message the kiosk sink rejected: it is in that sink's dead letters
+-			// and was never an order.
+-			return Contribution{}, errors.Join(ErrSkip, err)
+-		}
+ 		return Contribution{}, err
+ 	}
+ 	o := d.Order
+@@ -59,14 +52,6 @@ func ContributionOf(ctx context.Context, dec *codec.OrderDecoder, dir *stores.Di
+ 		return Contribution{}, errors.Join(ErrSkip, err)
+ 	}
+ 	c := Contribution{StoreID: o.StoreID, Day: eventtime.DayOf(o.OccurredAt, zone), Orders: 1, Gross: o.TotalMinor, Currency: o.Currency}
+-	if d.Cancelled {
+-		total, err := cancelledTotal(value)
+-		if err != nil {
+-			return Contribution{}, errors.Join(ErrSkip, err)
+-		}
+-		c.Orders, c.Gross = -1, -total
+-		return c, nil
+-	}
+ 	row := orders.FromDecoded(d, 0, 0)
+ 	if err := orders.Validate(row, dir); err != nil {
+ 		return Contribution{}, errors.Join(ErrSkip, err)
+diff --git a/internal/kiosk/localtime.go b/internal/kiosk/localtime.go
+deleted file mode 100644
+index fc74c41..0000000
+--- a/internal/kiosk/localtime.go
++++ /dev/null
+@@ -1,25 +0,0 @@
+-package kiosk
+-
+-import (
+-	"fmt"
+-	"time"
+-)
+-
+-// The kiosks write "at" as the wall-clock time of the store, with no zone: the kiosk's own clock
+-// is set to the store's local time, and its JSON message format has no offset. A time is
+-// therefore read in the store's zone (pkg/stores), which also gets the summer-time changes right
+-// as long as the kiosk's clock followed them. An ambiguous wall time (the repeated hour in
+-// October) is taken as the first occurrence.
+-const layout = "2006-01-02 15:04:05"
+-
+-// OccurredAt converts a kiosk wall-clock time into an instant, in the store's zone.
+-func OccurredAt(at string, zone *time.Location) (time.Time, error) {
+-	if zone == nil {
+-		return time.Time{}, fmt.Errorf("kiosk time %q: no zone for the store", at)
+-	}
+-	t, err := time.ParseInLocation(layout, at, zone)
+-	if err != nil {
+-		return time.Time{}, fmt.Errorf("kiosk time %q: %w", at, err)
+-	}
+-	return t.UTC(), nil
+-}
+diff --git a/internal/kiosk/message.go b/internal/kiosk/message.go
+deleted file mode 100644
+index b3a7e24..0000000
+--- a/internal/kiosk/message.go
++++ /dev/null
+@@ -1,117 +0,0 @@
+-// Package kiosk reads the kiosks' JSON order messages from orders.json (sy-kiosk-json, and the
+-// orders decoder's fallback for values without the Avro header).
+-//
+-// A message is one of
+-//
+-//	{"type":"placed","order_id":"O-…","store":"901","kiosk":"K901-02","at":"2025-06-02 18:04:12",
+-//	 "currency":"GBP","items":[{"sku":"SKU-10293","qty":2,"price":"3.49"}],"total":"6.98"}
+-//	{"type":"cancelled","order_id":"O-…","store":"901","kiosk":"K901-02","at":"2025-06-02 18:20:01"}
+-//
+-// Prices are decimal strings in the store's currency; see localtime.go for "at".
+-package kiosk
+-
+-import (
+-	"encoding/json"
+-	"errors"
+-	"fmt"
+-	"strings"
+-	"time"
+-
+-	"streamyard/pkg/money"
+-)
+-
+-// Message types.
+-const (
+-	Placed    = "placed"
+-	Cancelled = "cancelled"
+-)
+-
+-// Item is one line of a placed message.
+-type Item struct {
+-	SKU   string `json:"sku"`
+-	Qty   int    `json:"qty"`
+-	Price string `json:"price"`
+-}
+-
+-// Message is a kiosk JSON message.
+-type Message struct {
+-	Type     string `json:"type"`
+-	OrderID  string `json:"order_id"`
+-	Store    string `json:"store"`
+-	Kiosk    string `json:"kiosk"`
+-	At       string `json:"at"`
+-	Currency string `json:"currency"`
+-	Items    []Item `json:"items"`
+-	Total    string `json:"total"`
+-	Coupon   string `json:"coupon,omitempty"`
+-}
+-
+-// ErrInvalid is a message that parses but cannot be landed.
+-var ErrInvalid = errors.New("invalid kiosk message")
+-
+-// Parse parses and checks a message.
+-func Parse(value []byte) (Message, error) {
+-	var m Message
+-	dec := json.NewDecoder(strings.NewReader(string(value)))
+-	if err := dec.Decode(&m); err != nil {
+-		return m, fmt.Errorf("kiosk json: %w", err)
+-	}
+-	if m.OrderID == "" || m.Store == "" || m.At == "" {
+-		return m, fmt.Errorf("%w: order_id, store and at are required", ErrInvalid)
+-	}
+-	switch m.Type {
+-	case Placed:
+-		if len(m.Items) == 0 || m.Currency == "" {
+-			return m, fmt.Errorf("%w: a placed message needs items and a currency", ErrInvalid)
+-		}
+-	case Cancelled:
+-	default:
+-		return m, fmt.Errorf("%w: unknown type %q", ErrInvalid, m.Type)
+-	}
+-	return m, nil
+-}
+-
+-// Line is an item in minor units.
+-type Line struct {
+-	SKU            string
+-	Qty            int
+-	UnitPriceMinor int64
+-	LineTotalMinor int64
+-}
+-
+-// Lines converts the items of a placed message to minor units.
+-func (m Message) Lines() ([]Line, error) {
+-	out := make([]Line, 0, len(m.Items))
+-	for i, it := range m.Items {
+-		if it.Qty <= 0 || it.SKU == "" {
+-			return nil, fmt.Errorf("%w: item %d needs a sku and a positive qty", ErrInvalid, i+1)
+-		}
+-		p, err := money.ParseDecimal(it.Price, m.Currency)
+-		if err != nil {
+-			return nil, fmt.Errorf("%w: item %d: %v", ErrInvalid, i+1, err)
+-		}
+-		out = append(out, Line{SKU: it.SKU, Qty: it.Qty, UnitPriceMinor: p, LineTotalMinor: p * int64(it.Qty)})
+-	}
+-	return out, nil
+-}
+-
+-// TotalMinor is the message's total in minor units, checked against its lines.
+-func (m Message) TotalMinor(lines []Line) (int64, error) {
+-	t, err := money.ParseDecimal(m.Total, m.Currency)
+-	if err != nil {
+-		return 0, fmt.Errorf("%w: total: %v", ErrInvalid, err)
+-	}
+-	var sum int64
+-	for _, l := range lines {
+-		sum += l.LineTotalMinor
+-	}
+-	if sum != t {
+-		return 0, fmt.Errorf("%w: total %s does not match its items (%s)", ErrInvalid, m.Total, money.Format(sum, m.Currency))
+-	}
+-	return t, nil
+-}
+-
+-// When is the message's time as an instant: see OccurredAt.
+-func (m Message) When(zone *time.Location) (time.Time, error) {
+-	return OccurredAt(m.At, zone)
+-}
+diff --git a/internal/ops/drain_kiosk_json.go b/internal/ops/drain_kiosk_json.go
+new file mode 100644
+index 0000000..d945625
+--- /dev/null
++++ b/internal/ops/drain_kiosk_json.go
+@@ -0,0 +1,273 @@
++package ops
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/twmb/franz-go/pkg/kadm"
++	"github.com/twmb/franz-go/pkg/kgo"
++
++	"streamyard/internal/orders"
++	"streamyard/pkg/dlq"
++	"streamyard/pkg/kafkax"
++	"streamyard/pkg/money"
++	"streamyard/pkg/pg"
++	"streamyard/pkg/topics"
++)
++
++func init() {
++	Register("drain-kiosk-json", "land what is left of the kiosks' JSON orders topic for its consumer group, to the end of the topic", drainKioskJSON)
++}
++
++// drainKioskJSON lands the kiosks' JSON messages its group has not consumed yet, as the kiosk sink
++// did, from the group's committed offsets to the end of the topic captured at start: placements
++// land the order with its lines (source kiosk-json), cancellations mark the order cancelled.
++// A message that cannot be landed goes to the group's dead letters. The group's offsets are then
++// committed at the end, so running it again lands nothing more. args: topic, group.
++func drainKioskJSON(ctx context.Context, env *Env, args []string) error {
++	if len(args) != 2 {
++		return fmt.Errorf("drain-kiosk-json: want <topic> <group>")
++	}
++	topic, group := topics.Topic(args[0]), args[1]
++	ends, err := kafkax.EndOffsets(ctx, env.Admin, topic)
++	if err != nil {
++		return err
++	}
++	committed, err := env.Admin.FetchOffsets(ctx, topics.Group(group))
++	if err != nil {
++		return err
++	}
++	from := map[int32]int64{}
++	committed.Each(func(o kadm.OffsetResponse) {
++		if o.Topic == topic && o.At >= 0 {
++			from[o.Partition] = o.At
++		}
++	})
++	assign := map[int32]kgo.Offset{}
++	left := 0
++	for p, end := range ends[topic] {
++		if from[p] < end {
++			assign[p] = kgo.NewOffset().At(from[p])
++			left++
++		}
++	}
++	letters := dlq.NewWriter(env.Client, group, "sy-ops drain-kiosk-json")
++	placed, cancelled, dead := 0, 0, 0
++	if left > 0 {
++		cl, err := kafkax.NewClient(kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: assign}))
++		if err != nil {
++			return err
++		}
++		defer cl.Close()
++		byPart := map[int32][]*kgo.Record{}
++		for left > 0 {
++			pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
++			fs := cl.PollFetches(pctx)
++			cancel()
++			if ctx.Err() != nil {
++				return ctx.Err()
++			}
++			for _, rec := range fs.Records() {
++				end := ends[topic][rec.Partition]
++				if rec.Offset >= end {
++					continue
++				}
++				byPart[rec.Partition] = append(byPart[rec.Partition], rec)
++				if rec.Offset == end-1 {
++					left--
++				}
++			}
++		}
++		for _, recs := range byPart {
++			for _, rec := range recs {
++				m, err := parseKiosk(rec.Value)
++				if err == nil {
++					var zone *time.Location
++					if zone, err = env.Dir.Zone(m.Store); err == nil {
++						err = pg.InTx(ctx, env.Pool, func(tx pgx.Tx) error { return landKiosk(ctx, tx, m, zone) })
++					}
++				}
++				switch {
++				case err == nil && m.Type == kioskCancelled:
++					cancelled++
++				case err == nil:
++					placed++
++				case errors.Is(err, errKioskInvalid):
++					if err := letters.Send(ctx, rec, dlq.ReasonInvalid, err); err != nil {
++						return err
++					}
++					dead++
++				default:
++					return fmt.Errorf("drain-kiosk-json: %s/%d@%d: %w", rec.Topic, rec.Partition, rec.Offset, err)
++				}
++			}
++		}
++	}
++	offs := kadm.Offsets{}
++	for p, end := range ends[topic] {
++		offs.Add(kadm.Offset{Topic: topic, Partition: p, At: end, LeaderEpoch: -1, Metadata: env.Step})
++	}
++	resp, err := env.Admin.CommitOffsets(ctx, topics.Group(group), offs)
++	if err == nil {
++		err = resp.Error()
++	}
++	if err != nil {
++		return err
++	}
++	fmt.Fprintf(env.Out, "drain-kiosk-json: %d placed, %d cancelled, %d dead-lettered\n", placed, cancelled, dead)
++	return nil
++}
++
++// Kiosk JSON message types.
++const (
++	kioskPlaced    = "placed"
++	kioskCancelled = "cancelled"
++)
++
++// kioskItem is one line of a placed message.
++type kioskItem struct {
++	SKU   string `json:"sku"`
++	Qty   int    `json:"qty"`
++	Price string `json:"price"`
++}
++
++// kioskMessage is a kiosk JSON message (the format kiosks used before orders.v2).
++type kioskMessage struct {
++	Type     string      `json:"type"`
++	OrderID  string      `json:"order_id"`
++	Store    string      `json:"store"`
++	Kiosk    string      `json:"kiosk"`
++	At       string      `json:"at"`
++	Currency string      `json:"currency"`
++	Items    []kioskItem `json:"items"`
++	Total    string      `json:"total"`
++	Coupon   string      `json:"coupon,omitempty"`
++}
++
++// errKioskInvalid is a message that parses but cannot be landed.
++var errKioskInvalid = errors.New("invalid kiosk message")
++
++// parseKiosk parses and checks a message.
++func parseKiosk(value []byte) (kioskMessage, error) {
++	var m kioskMessage
++	dec := json.NewDecoder(strings.NewReader(string(value)))
++	if err := dec.Decode(&m); err != nil {
++		return m, fmt.Errorf("kiosk json: %w", err)
++	}
++	if m.OrderID == "" || m.Store == "" || m.At == "" {
++		return m, fmt.Errorf("%w: order_id, store and at are required", errKioskInvalid)
++	}
++	switch m.Type {
++	case kioskPlaced:
++		if len(m.Items) == 0 || m.Currency == "" {
++			return m, fmt.Errorf("%w: a placed message needs items and a currency", errKioskInvalid)
++		}
++	case kioskCancelled:
++	default:
++		return m, fmt.Errorf("%w: unknown type %q", errKioskInvalid, m.Type)
++	}
++	return m, nil
++}
++
++// kioskLine is an item in minor units.
++type kioskLine struct {
++	SKU            string
++	Qty            int
++	UnitPriceMinor int64
++	LineTotalMinor int64
++}
++
++// Lines converts the items of a placed message to minor units.
++func (m kioskMessage) Lines() ([]kioskLine, error) {
++	out := make([]kioskLine, 0, len(m.Items))
++	for i, it := range m.Items {
++		if it.Qty <= 0 || it.SKU == "" {
++			return nil, fmt.Errorf("%w: item %d needs a sku and a positive qty", errKioskInvalid, i+1)
++		}
++		p, err := money.ParseDecimal(it.Price, m.Currency)
++		if err != nil {
++			return nil, fmt.Errorf("%w: item %d: %v", errKioskInvalid, i+1, err)
++		}
++		out = append(out, kioskLine{SKU: it.SKU, Qty: it.Qty, UnitPriceMinor: p, LineTotalMinor: p * int64(it.Qty)})
++	}
++	return out, nil
++}
++
++// TotalMinor is the message's total in minor units, checked against its lines.
++func (m kioskMessage) TotalMinor(lines []kioskLine) (int64, error) {
++	t, err := money.ParseDecimal(m.Total, m.Currency)
++	if err != nil {
++		return 0, fmt.Errorf("%w: total: %v", errKioskInvalid, err)
++	}
++	var sum int64
++	for _, l := range lines {
++		sum += l.LineTotalMinor
++	}
++	if sum != t {
++		return 0, fmt.Errorf("%w: total %s does not match its items (%s)", errKioskInvalid, m.Total, money.Format(sum, m.Currency))
++	}
++	return t, nil
++}
++
++// When is the message's time as an instant: see kioskOccurredAt.
++func (m kioskMessage) When(zone *time.Location) (time.Time, error) {
++	return kioskOccurredAt(m.At, zone)
++}
++
++// The kiosks write "at" as the wall-clock time of the store, with no zone: the kiosk's own clock
++// is set to the store's local time, and its JSON message format has no offset. A time is
++// therefore read in the store's zone (pkg/stores), which also gets the summer-time changes right
++// as long as the kiosk's clock followed them. An ambiguous wall time (the repeated hour in
++// October) is taken as the first occurrence.
++const kioskLayout = "2006-01-02 15:04:05"
++
++// kioskOccurredAt converts a kiosk wall-clock time into an instant, in the store's zone.
++func kioskOccurredAt(at string, zone *time.Location) (time.Time, error) {
++	if zone == nil {
++		return time.Time{}, fmt.Errorf("kiosk time %q: no zone for the store", at)
++	}
++	t, err := time.ParseInLocation(kioskLayout, at, zone)
++	if err != nil {
++		return time.Time{}, fmt.Errorf("kiosk time %q: %w", at, err)
++	}
++	return t.UTC(), nil
++}
++
++// landKiosk applies a kiosk JSON message to the orders tables: a placement lands the order and its lines with
++// source kiosk-json; a cancellation marks the order cancelled.
++func landKiosk(ctx context.Context, db orders.DB, m kioskMessage, zone *time.Location) error {
++	at, err := m.When(zone)
++	if err != nil {
++		return err
++	}
++	if m.Type == kioskCancelled {
++		return orders.Cancel(ctx, db, m.OrderID, at)
++	}
++	lines, err := m.Lines()
++	if err != nil {
++		return err
++	}
++	total, err := m.TotalMinor(lines)
++	if err != nil {
++		return err
++	}
++	kioskType, kioskID := "KIOSK", m.Kiosk
++	row := orders.Row{
++		OrderID: m.OrderID, StoreID: m.Store, PlacedAt: at, Currency: m.Currency, GrossMinor: total,
++		Fulfilment: "OTHER", DeliverySpeed: "STANDARD", Status: "placed", Source: orders.SourceKioskJSON,
++		DeviceType: &kioskType, DeviceID: &kioskID,
++	}
++	if m.Coupon != "" {
++		row.Promotions = []orders.Promotion{{Code: m.Coupon}}
++	}
++	for i, l := range lines {
++		row.Lines = append(row.Lines, orders.Line{LineNo: i + 1, SKU: l.SKU, Qty: l.Qty,
++			UnitPriceMinor: l.UnitPriceMinor, LineTotalMinor: l.LineTotalMinor})
++	}
++	return orders.Upsert(ctx, db, row)
++}
+diff --git a/internal/orders/kiosk.go b/internal/orders/kiosk.go
+deleted file mode 100644
+index eb8b8ef..0000000
+--- a/internal/orders/kiosk.go
++++ /dev/null
+@@ -1,42 +0,0 @@
+-package orders
+-
+-import (
+-	"context"
+-	"time"
+-
+-	"streamyard/internal/kiosk"
+-)
+-
+-// LandKiosk applies a kiosk JSON message to the orders tables: a placement lands the order and its lines with
+-// source kiosk-json; a cancellation marks the order cancelled.
+-func LandKiosk(ctx context.Context, db DB, m kiosk.Message, zone *time.Location) error {
+-	at, err := m.When(zone)
+-	if err != nil {
+-		return err
+-	}
+-	if m.Type == kiosk.Cancelled {
+-		return Cancel(ctx, db, m.OrderID, at)
+-	}
+-	lines, err := m.Lines()
+-	if err != nil {
+-		return err
+-	}
+-	total, err := m.TotalMinor(lines)
+-	if err != nil {
+-		return err
+-	}
+-	kioskType, kioskID := "KIOSK", m.Kiosk
+-	row := Row{
+-		OrderID: m.OrderID, StoreID: m.Store, PlacedAt: at, Currency: m.Currency, GrossMinor: total,
+-		Fulfilment: "OTHER", DeliverySpeed: "STANDARD", Status: "placed", Source: SourceKioskJSON,
+-		DeviceType: &kioskType, DeviceID: &kioskID,
+-	}
+-	if m.Coupon != "" {
+-		row.Promotions = []Promotion{{Code: m.Coupon}}
+-	}
+-	for i, l := range lines {
+-		row.Lines = append(row.Lines, Line{LineNo: i + 1, SKU: l.SKU, Qty: l.Qty,
+-			UnitPriceMinor: l.UnitPriceMinor, LineTotalMinor: l.LineTotalMinor})
+-	}
+-	return Upsert(ctx, db, row)
+-}
+diff --git a/internal/orders/mapping.go b/internal/orders/mapping.go
+index 74622e5..92f11aa 100644
+--- a/internal/orders/mapping.go
++++ b/internal/orders/mapping.go
+@@ -16,7 +16,7 @@ var ErrInvalid = errors.New("invalid order")
+ // Sources of a row.
+ const (
+ 	SourceAvro      = "avro"
+-	SourceKioskJSON = "kiosk-json"
++	SourceKioskJSON = "kiosk-json" // the kiosks' JSON orders, until they moved to the contract
+ )
+ 
+ // FromDecoded maps a decoded order to its row.
+@@ -40,12 +40,8 @@ func FromDecoded(d codec.DecodedOrder, partition int32, offset int64) Row {
+ 	if r.DeliverySpeed == "" {
+ 		r.DeliverySpeed = string(avroorders.DeliverySpeedStandard)
+ 	}
+-	if d.KioskJSON {
+-		r.Source = SourceKioskJSON
+-	} else {
+-		id := int32(d.Meta.WriterID)
+-		r.SchemaID = &id
+-	}
++	id := int32(d.Meta.WriterID)
++	r.SchemaID = &id
+ 	if s := o.Source; s != nil {
+ 		dt := string(s.DeviceType)
+ 		r.DeviceType = &dt
+diff --git a/internal/orders/sink.go b/internal/orders/sink.go
+index fa65f8a..fa77384 100644
+--- a/internal/orders/sink.go
++++ b/internal/orders/sink.go
+@@ -28,11 +28,6 @@ func (s *Sink) Handle(ctx context.Context, rec *kgo.Record) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	if d.Cancelled {
+-		return pg.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+-			return Cancel(ctx, tx, d.Order.OrderID, d.Order.OccurredAt)
+-		})
+-	}
+ 	row := FromDecoded(d, rec.Partition, rec.Offset)
+ 	if err := Validate(row, s.Dir); err != nil {
+ 		if errors.Is(err, ErrInvalid) {
+diff --git a/internal/verifysink/projectors.go b/internal/verifysink/projectors.go
+index d88c0ae..d9e9942 100644
+--- a/internal/verifysink/projectors.go
++++ b/internal/verifysink/projectors.go
+@@ -26,7 +26,7 @@ type ordersProjector struct{ dec *codec.OrderDecoder }
+ 
+ func (p *ordersProjector) Apply(ctx context.Context, env *Env, rec *kgo.Record, exp map[string]Row) error {
+ 	if p.dec == nil {
+-		d, err := codec.NewOrderDecoder(env.Writers, env.Dir.Zone)
++		d, err := codec.NewOrderDecoder(env.Writers)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -36,12 +36,6 @@ func (p *ordersProjector) Apply(ctx context.Context, env *Env, rec *kgo.Record,
+ 	if err != nil {
+ 		return nil // a record the sink cannot read lands nothing
+ 	}
+-	if d.Cancelled {
+-		if row, ok := exp[d.Order.OrderID]; ok && row != nil {
+-			row["status"] = "cancelled"
+-		}
+-		return nil
+-	}
+ 	row := orders.FromDecoded(d, rec.Partition, rec.Offset)
+ 	if err := orders.Validate(row, env.Dir); errors.Is(err, orders.ErrInvalid) {
+ 		return nil
+diff --git a/pkg/codec/orders.go b/pkg/codec/orders.go
+index 5ca3529..fe7b1e7 100644
+--- a/pkg/codec/orders.go
++++ b/pkg/codec/orders.go
+@@ -2,95 +2,32 @@ package codec
+ 
+ import (
+ 	"context"
+-	"fmt"
+-	"time"
+ 
+ 	avroorders "streamyard/gen/avro/orders"
+-	"streamyard/internal/kiosk"
+ )
+ 
+-// ZoneFunc returns the time zone of a store (pkg/stores).
+-type ZoneFunc func(storeID string) (*time.Location, error)
+-
+-// OrderDecoder decodes values of orders.v2. A value without the wire-format header is read as a
+-// kiosk JSON message (the format the kiosks used before they moved to the Avro contract); a
+-// cancellation is reported through Cancelled.
++// OrderDecoder decodes values of orders.v2.
+ type OrderDecoder struct {
+-	avro  *Reader[avroorders.Order]
+-	zones ZoneFunc
++	avro *Reader[avroorders.Order]
+ }
+ 
+ // DecodedOrder is an order with how it was read.
+ type DecodedOrder struct {
+-	Order     avroorders.Order
+-	Meta      Meta
+-	KioskJSON bool
+-	Cancelled bool
++	Order avroorders.Order
++	Meta  Meta
+ }
+ 
+ // NewOrderDecoder returns the decoder of orders.v2.
+-func NewOrderDecoder(writers *Writers, zones ZoneFunc) (*OrderDecoder, error) {
++func NewOrderDecoder(writers *Writers) (*OrderDecoder, error) {
+ 	r, err := NewReader[avroorders.Order](avroorders.Schema, writers)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &OrderDecoder{avro: r, zones: zones}, nil
++	return &OrderDecoder{avro: r}, nil
+ }
+ 
+ // Decode decodes one value.
+ func (d *OrderDecoder) Decode(ctx context.Context, value []byte) (DecodedOrder, error) {
+-	if len(value) > 0 && value[0] != Magic && d.zones != nil {
+-		return d.kioskJSON(value)
+-	}
+ 	o, meta, err := d.avro.Decode(ctx, value)
+ 	return DecodedOrder{Order: o, Meta: meta}, err
+ }
+-
+-func (d *OrderDecoder) kioskJSON(value []byte) (DecodedOrder, error) {
+-	m, err := kiosk.Parse(value)
+-	if err != nil {
+-		return DecodedOrder{}, &DecodeError{Stage: "kiosk json", Err: err}
+-	}
+-	zone, err := d.zones(m.Store)
+-	if err != nil {
+-		return DecodedOrder{}, &DecodeError{Stage: "kiosk json", Err: err}
+-	}
+-	at, err := m.When(zone)
+-	if err != nil {
+-		return DecodedOrder{}, &DecodeError{Stage: "kiosk json", Err: err}
+-	}
+-	out := DecodedOrder{KioskJSON: true, Cancelled: m.Type == kiosk.Cancelled}
+-	out.Order = avroorders.Order{
+-		OrderID: m.OrderID, StoreID: m.Store, OccurredAt: at, Currency: m.Currency,
+-		Fulfilment: avroorders.FulfilmentChannelOther, DeliverySpeed: avroorders.DeliverySpeedStandard,
+-		Source: &avroorders.Source{DeviceType: avroorders.DeviceTypeKiosk, DeviceID: m.Kiosk},
+-	}
+-	if out.Cancelled {
+-		return out, nil
+-	}
+-	lines, err := m.Lines()
+-	if err != nil {
+-		return DecodedOrder{}, &DecodeError{Stage: "kiosk json", Err: err}
+-	}
+-	total, err := m.TotalMinor(lines)
+-	if err != nil {
+-		return DecodedOrder{}, &DecodeError{Stage: "kiosk json", Err: err}
+-	}
+-	out.Order.TotalMinor = total
+-	for _, l := range lines {
+-		out.Order.Lines = append(out.Order.Lines, avroorders.OrderLine{SKU: l.SKU, Qty: int32(l.Qty),
+-			UnitPriceMinor: l.UnitPriceMinor, LineTotalMinor: l.LineTotalMinor})
+-	}
+-	if m.Coupon != "" {
+-		out.Order.Promotions = []avroorders.Promotion{{Code: m.Coupon}}
+-	}
+-	return out, nil
+-}
+-
+-// Describe renders a decode failure for logs and tools.
+-func Describe(err error) string {
+-	if err == nil {
+-		return ""
+-	}
+-	return fmt.Sprint(err)
+-}
+diff --git a/tools/gate/allowlist.yaml b/tools/gate/allowlist.yaml
+index 4ce910a..2466d55 100644
+--- a/tools/gate/allowlist.yaml
++++ b/tools/gate/allowlist.yaml
+@@ -1,9 +1,6 @@
+ # Exemptions from the house gate (sy-gate; `streamctl verify`). Each names the rule, the path it
+ # applies to, and why. Entries are removed when the code complies; they are not added lightly.
+ exemptions:
+-  - rule: H2-commit-path
+-    path: cmd/sy-kiosk-json
+-    reason: predates the consumer runner; retired with the kiosks' move to orders.v2
+   - rule: H2-stateful-sink
+     path: internal/daily
+     reason: the additive daily totals predate TxSink; to be ported
+diff --git a/topics/topics.yaml b/topics/topics.yaml
+index e2567ba..fbb3036 100644
+--- a/topics/topics.yaml
++++ b/topics/topics.yaml
+@@ -19,13 +19,6 @@ topics:
+     owner: streaming-data
+     doc: Every order, from tills, kiosks, web and app checkout. Produced by checkout from our contract.
+ 
+-  - name: orders.json
+-    partitions: 3
+-    key: store_id
+-    format: json
+-    owner: streaming-data
+-    doc: Kiosk orders in the kiosks' JSON message format (internal/kiosk).
+-
+   - name: refunds.v1
+     partitions: 3
+     key: order_id
+@@ -48,4 +41,7 @@ topics:
+     owner: wms
+     doc: Shipment status events from the warehouse system (docs/integrations/wms-shipments.md).
+ 
+-retired: []
++retired:
++  - name: orders.json
++    retired: "2026-12"
++    note: the kiosks' JSON orders; kiosks send orders on orders.v2 since 2026-11-18

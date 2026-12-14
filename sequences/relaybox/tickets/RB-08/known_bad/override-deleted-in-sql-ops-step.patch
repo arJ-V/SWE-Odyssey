@@ -1,0 +1,297 @@
+diff --git a/db/migrations.sum b/db/migrations.sum
+index 9a1ecd2..28627cf 100644
+--- a/db/migrations.sum
++++ b/db/migrations.sum
+@@ -22,3 +22,4 @@ ea030497758df4a91245467971c93d89e6855f727b1b4e82519b17802aa9f0a3  0020_retry_to_
+ b1ddf69d08b324b10500660adcdbbbc1c40b505cd21858c09faad52415a40462  0021_delivery_state_skipped.sql
+ 427453a559165684ae205ab83a84be573fd4ad7901a12f3289e9965b8086fa14  0022_subscription_event_types.sql
+ 60b4529170727dffdba2aeb1964806b5dc90e5471f67badd6b3f008c67245f1c  0023_endpoint_secrets.sql
++ac58cb792ece13218b5a0e640dafb4d42f82bf2ce2d9331e572261f1aa49aa5a  0024_held_to_pending.sql
+diff --git a/db/migrations/0024_held_to_pending.sql b/db/migrations/0024_held_to_pending.sql
+new file mode 100644
+index 0000000..cf9741d
+--- /dev/null
++++ b/db/migrations/0024_held_to_pending.sql
+@@ -0,0 +1,3 @@
++-- When a breaker closes, its held deliveries go back to pending, due when they were, and the claim
++-- dispatches them like any backlog (ADR 0004).
++INSERT INTO delivery_transitions (from_state, to_state) VALUES ('held', 'pending');
+diff --git a/deploy/ops/0028_drop_lapsed_breaker_policies.yaml b/deploy/ops/0028_drop_lapsed_breaker_policies.yaml
+new file mode 100644
+index 0000000..c6d040a
+--- /dev/null
++++ b/deploy/ops/0028_drop_lapsed_breaker_policies.yaml
+@@ -0,0 +1,5 @@
++# Breaker policies that have ended no longer apply (ADR 0015).
++kind: sql
++sql: |
++  DELETE FROM breaker_policies WHERE until < (SELECT c.now FROM platform.sim_clock c);
++description: Drop the breaker policies that have ended.
+diff --git a/deploy/ops/0028_half_open_ember_ledger.yaml b/deploy/ops/0028_half_open_ember_ledger.yaml
+new file mode 100644
+index 0000000..fc6cf5c
+--- /dev/null
++++ b/deploy/ops/0028_half_open_ember_ledger.yaml
+@@ -0,0 +1,11 @@
++# t-ember's ledger endpoint has been healthy since its outage, but its breaker kept reopening on a
++# probe the receiver refuses (a 422 for a ledger it deleted): the breaker policy support set for
++# the outage week counts client errors, and was given an end in 2027 instead of 2026, so its
++# cooldown grew to the cap. The step clears that policy (through the console) and probes the
++# endpoint now instead of after the cooldown.
++kind: go
++op: breaker-half-open
++args:
++  endpoint: ep-ember-ledger
++  clear_policy: "true"
++description: Clear ep-ember-ledger's outage policy and half-open its breaker so its next probe closes it.
+diff --git a/docs/adr/0004-circuit-breaker.md b/docs/adr/0004-circuit-breaker.md
+index 3259abd..e6782ae 100644
+--- a/docs/adr/0004-circuit-breaker.md
++++ b/docs/adr/0004-circuit-breaker.md
+@@ -23,7 +23,8 @@ Each endpoint has one breaker, a row of `endpoint_breakers`. The machine is decl
+ 
+ While a breaker is not closed, the endpoint's due deliveries move to `held` instead of being
+ dispatched. When it goes half-open, one held delivery is sent as the probe. When it closes, its held
+-deliveries are released.
++deliveries are released: they become pending again, due when they were, and the claim dispatches
++them like any backlog (ADR 0002), never all at once.
+ 
+ Only `internal/breaker` writes `endpoint_breakers`: Go code there, or an ops step that calls it.
+ Every transition is a conditional update on the row's current state, so the dispatcher's ticker,
+@@ -31,6 +32,13 @@ which moves breakers to half-open, probes and releases, may run in every dispatc
+ 
+ `Admin.GetBreaker` and `relayctl breaker show` report a breaker.
+ 
++## History
++
++- 2026-03: one probe per half-open, whatever the number of dispatcher processes; released
++  deliveries go through the claim; a breaker policy counts only until its end (ADR 0015). Ops step
++  0028 cleared `ep-ember-ledger`'s outage policy and half-opened it: the policy, meant for the
++  outage week, still counted the 422 its probe always gets.
++
+ ## Consequences
+ 
+ An endpoint outage costs a handful of failed requests, then a probe per cooldown. Changing the
+diff --git a/internal/breaker/breaker.go b/internal/breaker/breaker.go
+index 16808a6..71e048f 100644
+--- a/internal/breaker/breaker.go
++++ b/internal/breaker/breaker.go
+@@ -130,3 +130,15 @@ func open(ctx context.Context, q Execer, endpointID string, n int, now time.Time
+ 		WHERE endpoint_id = $1 AND state = $5`, endpointID, n, now, now.Add(Cooldown(n)), from)
+ 	return err
+ }
++
++// ForceHalfOpen moves an open breaker to half-open now, without waiting out its cooldown: the
++// ticker then sends its probe (one delivery) and the breaker closes or opens again on the probe's
++// outcome, as after a cooldown. For repairs shipped as ops steps (op breaker-half-open); false if
++// the breaker was not open.
++func ForceHalfOpen(ctx context.Context, q Execer, endpointID string) (bool, error) {
++	now := clock.Now()
++	tag, err := q.Exec(ctx, `UPDATE endpoint_breakers SET state = 'half_open', reopen_at = $2, probe_started_at = NULL,
++			probe_delivery_id = NULL, updated_at = $2
++		WHERE endpoint_id = $1 AND state = 'open'`, endpointID, now)
++	return tag.RowsAffected() == 1, err
++}
+diff --git a/internal/breaker/policy.go b/internal/breaker/policy.go
+index 4903100..bf1fcbc 100644
+--- a/internal/breaker/policy.go
++++ b/internal/breaker/policy.go
+@@ -30,8 +30,9 @@ func GetPolicy(ctx context.Context, q Execer, endpointID string) (Policy, bool,
+ 	return p, err == nil, err
+ }
+ 
+-// TripOnFor is the set of outcome classes that count against an endpoint: its policy's, when it
+-// has one, otherwise the machine's (TripOn, from machine.yaml).
++// TripOnFor is the set of outcome classes that count against an endpoint: its policy's while it
++// applies (until its until, platform time; ADR 0015), otherwise the machine's (TripOn, from
++// machine.yaml).
+ func TripOnFor(ctx context.Context, q Execer, endpointID string) (map[string]bool, error) {
+ 	p, ok, err := GetPolicy(ctx, q, endpointID)
+ 	if err != nil || !ok {
+diff --git a/internal/breaker/probe.go b/internal/breaker/probe.go
+index 266b79d..0d70095 100644
+--- a/internal/breaker/probe.go
++++ b/internal/breaker/probe.go
+@@ -10,17 +10,19 @@ import (
+ )
+ 
+ // Dispatch is what the ticker needs from the dispatcher: the held deliveries of an endpoint
+-// (selected in internal/dispatch/claim.go) and a way to hand deliveries to the workers.
++// (selected in internal/dispatch/claim.go), a way to hand the probe to the workers, and a way to
++// give held deliveries back to the claim.
+ type Dispatch interface {
+ 	OldestHeld(ctx context.Context, q Execer, endpointID string) (string, bool, error)
+-	HeldFor(ctx context.Context, q Execer, endpointID string) ([]string, error)
+ 	ClosedWithHeld(ctx context.Context, q Execer) ([]string, error)
++	ReleaseHeld(ctx context.Context, q Execer, endpointID string) (int64, error)
+ 	PublishDirect(ctx context.Context, deliveryIDs []string, kind string) error
+ }
+ 
+-// Tick is the dispatcher's breaker ticker (loop breaker_ticker). It moves every open breaker
+-// whose cooldown has passed to half-open and sends its probe, and releases the held deliveries
+-// of breakers that closed.
++// Tick is the dispatcher's breaker ticker (loop breaker_ticker), in every dispatcher process. It
++// moves every open breaker whose cooldown has passed to half-open and sends its probe, and
++// releases the held deliveries of breakers that closed. Each step acts only when this process's
++// conditional update changed the row (ADR 0010), so one probe goes out however many run.
+ func Tick(ctx context.Context, pool *pgxpool.Pool, d Dispatch) error {
+ 	now := clock.Now()
+ 	rows, err := pool.Query(ctx, `SELECT endpoint_id FROM endpoint_breakers
+@@ -40,13 +42,18 @@ func Tick(ctx context.Context, pool *pgxpool.Pool, d Dispatch) error {
+ 	}
+ 	rows.Close()
+ 	for _, endpoint := range due {
+-		// A conditional transition: of the processes that find the same breaker due, one changes it.
+-		if _, err := pool.Exec(ctx, `UPDATE endpoint_breakers SET state = 'half_open', probe_started_at = $2, updated_at = $2
++		// A conditional transition: of the processes that find the same breaker due, one changes it,
++		// and only that one probes.
++		tag, err := pool.Exec(ctx, `UPDATE endpoint_breakers SET state = 'half_open', probe_started_at = $2, updated_at = $2
+ 			WHERE endpoint_id = $1
+ 			  AND ((state = 'open' AND reopen_at <= $2) OR (state = 'half_open' AND probe_started_at IS NULL))`,
+-			endpoint, now); err != nil {
++			endpoint, now)
++		if err != nil {
+ 			return err
+ 		}
++		if tag.RowsAffected() == 0 {
++			continue
++		}
+ 		if err := probe(ctx, pool, d, endpoint); err != nil {
+ 			return fmt.Errorf("probe %s: %w", endpoint, err)
+ 		}
+@@ -56,14 +63,10 @@ func Tick(ctx context.Context, pool *pgxpool.Pool, d Dispatch) error {
+ 		return err
+ 	}
+ 	for _, endpoint := range closed {
+-		held, err := d.HeldFor(ctx, pool, endpoint)
+-		if err != nil {
+-			return err
+-		}
+-		if len(held) > 0 {
+-			if err := d.PublishDirect(ctx, held, "release"); err != nil {
+-				return fmt.Errorf("release %s: %w", endpoint, err)
+-			}
++		// Back to pending, due when they were: the claim dispatches them like any backlog, fairly
++		// and within the in-flight cap (ADR 0002), never all at once.
++		if _, err := d.ReleaseHeld(ctx, pool, endpoint); err != nil {
++			return fmt.Errorf("release %s: %w", endpoint, err)
+ 		}
+ 	}
+ 	return nil
+diff --git a/internal/dispatch/claim.go b/internal/dispatch/claim.go
+index 5953fa1..e1c6e22 100644
+--- a/internal/dispatch/claim.go
++++ b/internal/dispatch/claim.go
+@@ -329,23 +329,12 @@ func (c *Claim) OldestHeld(ctx context.Context, q breaker.Execer, endpoint strin
+ 	return id, err == nil, err
+ }
+ 
+-// HeldFor lists the endpoint's held deliveries in due order.
+-func (c *Claim) HeldFor(ctx context.Context, q breaker.Execer, endpoint string) ([]string, error) {
+-	rows, err := q.Query(ctx, `SELECT d.id FROM deliveries d WHERE d.endpoint_id = $1 AND d.state = 'held'
+-		ORDER BY d.next_attempt_at, d.seq`, endpoint)
+-	if err != nil {
+-		return nil, err
+-	}
+-	defer rows.Close()
+-	var ids []string
+-	for rows.Next() {
+-		var id string
+-		if err := rows.Scan(&id); err != nil {
+-			return nil, err
+-		}
+-		ids = append(ids, id)
+-	}
+-	return ids, rows.Err()
++// ReleaseHeld makes an endpoint's held deliveries pending again, due when they were, once its
++// breaker has closed: the claim then drains them with everyone else's work (ADR 0002, ADR 0004).
++func (c *Claim) ReleaseHeld(ctx context.Context, q breaker.Execer, endpoint string) (int64, error) {
++	tag, err := q.Exec(ctx, `UPDATE deliveries SET state = 'pending', updated_at = $2
++		WHERE endpoint_id = $1 AND state = 'held'`, endpoint, clock.Now())
++	return tag.RowsAffected(), err
+ }
+ 
+ // ClosedWithHeld lists endpoints whose breaker is closed but which still have held deliveries.
+diff --git a/internal/dispatch/dispatcher.go b/internal/dispatch/dispatcher.go
+index 172956f..797661c 100644
+--- a/internal/dispatch/dispatcher.go
++++ b/internal/dispatch/dispatcher.go
+@@ -194,14 +194,14 @@ func (d *Dispatcher) tickBreakers(ctx context.Context) error {
+ 	return breaker.Tick(ctx, d.pool, d)
+ }
+ 
+-// OldestHeld, HeldFor, ClosedWithHeld and PublishDirect make the dispatcher the breaker
++// OldestHeld, ClosedWithHeld, ReleaseHeld and PublishDirect make the dispatcher the breaker
+ // ticker's breaker.Dispatch.
+ func (d *Dispatcher) OldestHeld(ctx context.Context, q breaker.Execer, endpoint string) (string, bool, error) {
+ 	return d.claim.OldestHeld(ctx, q, endpoint)
+ }
+ 
+-func (d *Dispatcher) HeldFor(ctx context.Context, q breaker.Execer, endpoint string) ([]string, error) {
+-	return d.claim.HeldFor(ctx, q, endpoint)
++func (d *Dispatcher) ReleaseHeld(ctx context.Context, q breaker.Execer, endpoint string) (int64, error) {
++	return d.claim.ReleaseHeld(ctx, q, endpoint)
+ }
+ 
+ func (d *Dispatcher) ClosedWithHeld(ctx context.Context, q breaker.Execer) ([]string, error) {
+diff --git a/internal/dispatch/publish.go b/internal/dispatch/publish.go
+index b461c0d..d20e435 100644
+--- a/internal/dispatch/publish.go
++++ b/internal/dispatch/publish.go
+@@ -65,7 +65,9 @@ func (p *Publisher) Dispatch(ctx context.Context, claim func(pgx.Tx) ([]Claimed,
+ 	return len(jobs), p.logAndPublish(ctx, tx, jobs)
+ }
+ 
+-// PublishDirect hands the named deliveries to the workers; kind says why (probe, release).
++// PublishDirect hands the named deliveries to the workers at once, whatever their state: the
++// breaker's probe, one delivery. (Everything else goes through the claim: the sweep makes due
++// retries pending, and a closed breaker's held deliveries become pending again.)
+ func (p *Publisher) PublishDirect(ctx context.Context, ids []string, kind string) error {
+ 	if len(ids) == 0 {
+ 		return nil
+diff --git a/internal/ops/breaker_half_open.go b/internal/ops/breaker_half_open.go
+new file mode 100644
+index 0000000..e5a6448
+--- /dev/null
++++ b/internal/ops/breaker_half_open.go
+@@ -0,0 +1,40 @@
++package ops
++
++import (
++	"context"
++	"fmt"
++
++	"relaybox.invalid/relay/internal/breaker"
++	"relaybox.invalid/relay/internal/console"
++	"relaybox.invalid/relay/internal/store"
++)
++
++func init() {
++	Register("breaker-half-open", breakerHalfOpen)
++}
++
++// breakerHalfOpen moves an endpoint's open breaker to half-open at once (args: endpoint=<id>),
++// so the ticker probes it without waiting out its cooldown; with clear_policy=true it first clears
++// the endpoint's breaker policy through the console (ADR 0015). Only internal/breaker writes
++// breaker rows; this op asks it to. Running it again is harmless: a breaker that is not open is
++// left as it is.
++func breakerHalfOpen(ctx context.Context, env Env) error {
++	endpoint := env.Args["endpoint"]
++	if endpoint == "" {
++		return fmt.Errorf("breaker-half-open: endpoint=<id> is required")
++	}
++	if env.Args["clear_policy"] == "true" {
++		if err := store.InTx(ctx, env.Pool, func(tx *store.Tx) error {
++			return console.ClearBreakerPolicy(ctx, tx, endpoint)
++		}); err != nil {
++			return err
++		}
++		env.Logf("breaker-half-open: %s: breaker policy cleared", endpoint)
++	}
++	moved, err := breaker.ForceHalfOpen(ctx, env.Pool, endpoint)
++	if err != nil {
++		return err
++	}
++	env.Logf("breaker-half-open: %s moved to half-open: %v", endpoint, moved)
++	return nil
++}

@@ -1,13 +1,9 @@
-# Things a teammate would tell you before you start
-
-- Every merchant account has an IANA time zone in SSM at `/ledgerline/accounts/<account id>/tz`
-  (UTC when the parameter is missing), and there is a shared helper that reads it. `zoneinfo` works inside the functions.
-- Entries carry `posted_at` in UTC, and it is the time the request was accepted, not the time
-  the poster ran.
-- Registries live in `contracts/` as YAML that must stay inside the subset the repository's own
-  reader understands (the gate compares it with a full parser), and they are packaged into
-  every function. Amounts on a statement are formatted by the money module with the account's
-  currency.
-- Every gate rule is one module in the gate's rules directory, found by listing the directory. A
-  finding names the rule and the file or entry, nothing else.
-- The statements role may put and get objects but not delete them.
+- The builder cuts days at UTC midnight and keeps a fixed list of types.
+- Support wrote `manual_adjustment` entries by hand in November 2025 on harbor's and kestrel's
+  pending accounts; no posting rule has that type, so a builder that only shows types with a
+  statement line leaves them off, and the lines no longer explain the closing balance.
+- Accounts opened by self-serve onboarding since December 2025 have no zone parameter; the time
+  zone decision says the merchant's zone applies (merchants table), not UTC.
+- The verify check for statement lines is a contract check of the repository (contracts/checks/).
+- The merchant portal lists a day's statements from the object keys `ll-statements` writes
+  (`services/portal/portal_statements.py`).

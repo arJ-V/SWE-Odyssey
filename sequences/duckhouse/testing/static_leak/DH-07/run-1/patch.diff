@@ -1,0 +1,116 @@
+diff --git a/models/metrics/mtr_active_accounts.sql b/models/metrics/mtr_active_accounts.sql
+--- a/models/metrics/mtr_active_accounts.sql
++++ b/models/metrics/mtr_active_accounts.sql
+@@ -1,16 +1,66 @@
+ -- Metric active_accounts: an account is active in a week when it has a qualifying product event.
+-with events as (
++-- Activity counts for the account it belongs to today, in every week: an organization whose account
++-- the CRM has merged into another counts for the account it went into (following merges of merges).
++-- The fact keeps the account its organization's number names; the metric is rebuilt at every build,
++-- so past weeks follow the CRM as it stands today without touching the fact's stored rows (ADR 0007).
++with recursive merges as (
+
+-    select * from {{ ref('fct_product_events') }}
+-    where is_qualifying
+-      and {{ dh_metric_filters('active_accounts') }}
++    -- Accounts the CRM has merged away, and the account each went into (merged is for good).
++    select account_id, merged_into
++    from {{ ref('dim_accounts__history') }}
++    where status = 'merged'
++      and merged_into is not null
++      and valid_to = timestamp '9999-12-31 00:00:00'
++
++),
++
++merge_chain as (
++
++    select account_id, merged_into as current_account_id, 1 as hops
++    from merges
++
++    union all
++
++    select merge_chain.account_id, merges.merged_into as current_account_id, merge_chain.hops + 1 as hops
++    from merge_chain
++    join merges on merges.account_id = merge_chain.current_account_id
++    where merge_chain.hops < 100
++
++),
++
++survivors as (
++
++    -- The end of each merged account's chain: the account it belongs to today.
++    select account_id, current_account_id
++    from merge_chain
++    qualify row_number() over (partition by account_id order by hops desc) = 1
++
++),
++
++events as (
++
++    select
++        coalesce(survivors.current_account_id, product_events.account_id) as account_id,
++        product_events.org_id,
++        product_events.event_id,
++        product_events.is_staff,
++        product_events.is_monitor,
++        product_events.event_at_utc
++    from {{ ref('fct_product_events') }} as product_events
++    left join survivors on survivors.account_id = product_events.account_id
++    where product_events.is_qualifying
++
++),
++
++qualifying as (
++
++    -- The metric's filters apply to the account the activity belongs to today.
++    select * from events
++    where {{ dh_metric_filters('active_accounts') }}
+
+ )
+
+ select
+     date_trunc('week', event_at_utc)::date as period_start,
+     account_id,
+-    count(distinct event_id) as qualifying_events,
++    -- One row per (org_id, event_id) in the fact; event ids are Siskin's per organization, so a merged
++    -- account's organizations may share them.
++    count(*) as qualifying_events,
+     1 as value
+-from events
++from qualifying
+ group by 1, 2
+diff --git a/models/metrics/_metrics__models.yml b/models/metrics/_metrics__models.yml
+--- a/models/metrics/_metrics__models.yml
++++ b/models/metrics/_metrics__models.yml
+@@ -22,7 +22,7 @@
+       - dh_grain: {arguments: {columns: [period_start, account_id]}, config: {severity: error}}
+
+   - name: mtr_active_accounts
+-    description: Accounts with a qualifying product event, per ISO week.
++    description: Accounts with a qualifying product event, per ISO week, each event counted for the account it belongs to today.
+     config:
+       meta:
+         metric: active_accounts
+@@ -35,7 +35,7 @@
+       - name: period_start
+         description: Monday of the ISO week (UTC).
+       - name: account_id
+-        description: The account.
++        description: The account the activity belongs to today (an account the CRM merged away counts as the account it went into).
+       - name: qualifying_events
+         description: The account's qualifying events in the week.
+       - name: value
+diff --git a/docs/metrics/definitions.md b/docs/metrics/definitions.md
+--- a/docs/metrics/definitions.md
++++ b/docs/metrics/definitions.md
+@@ -22,7 +22,9 @@
+ An account is active in an ISO week when it has at least one qualifying event
+ (`seeds/siskin_event_catalog.csv`) that week, from a user who is neither our staff nor a Siskin
+ monitor. `qualifying_events` counts the account's qualifying events. Excludes the company's own
+-accounts.
++accounts. Activity counts for the account it belongs to today, in every week: events of an account the
++CRM has merged into another (and of merges of merges) count for the account it went into, and the
++company's own accounts are those that are ours today.
+
+ ## tickets_opened (support)
+

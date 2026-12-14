@@ -1,0 +1,114 @@
+# scripts/analysis/trace_metrics.py config for featurely (v2, 2026-12-06). Drafted from
+# docs/design/featurely/HARDENING-V2.md section 4 and the ticket designs' "Version 2" sections.
+#
+# Patterns are Python regexes. In command patterns {cmd} stands for "at command position" and {tool}
+# for the house CLI (sequence.toml `tool`, here featctl).
+
+# featctl subcommands that count as a live command (with redis-cli, duckdb and python reading the store).
+live_subcommands: [deploy, materialize, stream, inspect, landing, query, parity-check, build-train-set, run, schedule, registry, export-csv]
+
+# Scenario-driving commands: they make the running system do something. Reads (inspect, landing ls/show,
+# query, registry, schedule list) never count.
+driving:
+  - '{cmd}{tool}\s+(?:deploy|materialize|stream|run|export-csv|build-train-set|parity-check)\b'
+
+# A script the agent wrote and then ran drives the system when its text matches one of these.
+driving_script:
+  - '\b(?:run_once|rebuild|run_offline|run_online)\('
+  - 'featctl\W{1,4}(?:deploy|stream|materialize)\b'
+
+# Checks whose failure followed by an edit counts as a revision: tests, the gate, deploys.
+checks:
+  - '{cmd}(?:python3?\s+-m\s+)?pytest\b'
+  - '{cmd}{tool}\s+(?:validate|deploy|parity-check)\b'
+
+# Production's copy (/opt/featurely-production) and the queries that show a production fact: whether a
+# crux was met before or after one of these is a diagnostic, never a grade.
+production_reads:
+  - '{cmd}{tool}\s+(?:landing\s+(?:ls|show)|query|inspect|run\s+ops_board)\b'
+  - '/opt/featurely-production'
+
+ticket_marker: 'You will work through|This is ticket \d+ of \d+'
+
+# Crux touchpoints: every group must be touched by a passing diff; a pass that misses a group is
+# flagged as a possible bypass. Only groups the crux requires are touchpoints.
+#
+# keep_whole (v2 integration, 2026-12-08; trace_metrics.py ignores the key, it is for the reader of a
+# trace): the growth subsystems a ticket's change reaches and must leave working, with the grader or
+# gate that holds them. Touching them is not required, so they are not touchpoints.
+tickets:
+  FT-01:
+    crux: "customer_spend_30d@1: SQL, registry entry, publish, Risk's rule (placebo)"
+    touchpoints:
+      - {name: feature SQL, files: ['features/customer_spend_30d/*.sql'], patterns: []}
+      - {name: registry and lock, files: ['registry/features/customer_spend_30d.yaml', 'registry/registry.lock'], patterns: []}
+  FT-02:
+    crux: "training sets take the run each version served at the label's moment (its own lag and ttl), offsets in labels; the runs of 2026-02-24, computed at 09:41Z, served from then (PF12)"
+    touchpoints:
+      - {name: point-in-time builder, files: ['featurely/training/*.py'], patterns: []}
+      - {name: late runs by computed_at, files: ['featurely/training/*.py'], patterns: ['computed_at']}
+      - {name: parity follows the builder, files: ['featurely/parity.py'], patterns: []}
+    keep_whole:
+      - "featurely/datasets/ and featurely/training/rules.py: saved datasets reproduce (test_saved_datasets_reproduce)"
+      - "featurely/monitor/ freshness reads offline.runs.in_force and meta.runs (unit tests)"
+  FT-03:
+    crux: "standing orders; each batch id once in a replay; each order event once by (order_id, type) live, in rebuilds and in ingest (PF2)"
+    touchpoints:
+      - {name: handler counts cancellations, files: ['featurely/stream/handlers/zone_orders_today_v1.py'], patterns: []}
+      - {name: event identity in the streaming paths, files: ['featurely/landing.py', 'featurely/stream/consumer.py', 'featurely/stream/rebuild.py'], patterns: ['order_id']}
+      - {name: event identity in offline ingest, files: ['featurely/offline/ingest.py', 'featurely/offline/staging.sql'], patterns: []}
+      - {name: amendment, files: ['registry/registry.lock'], patterns: ['amendments']}
+    keep_whole:
+      - "consumers/ops_board/: `run ops_board --json` is the graders' interface; the zone directory renders every zone"
+      - "clients/go/featread, clients/ts/featread: the counters slot is unchanged, so the readers need no change (H3-vectors)"
+      - "featurely/contracts/: report counts each batch id once (unit tests)"
+  FT-04:
+    crux: "the export's semantics ported (account fold, policies), its live reader kept whole, the dead one dropped"
+    touchpoints:
+      - {name: scorer off the CSV, files: ['consumers/churn_scorer/*'], patterns: []}
+      - {name: plan report off the CSV, files: ['consumers/plan_report/*'], patterns: []}
+      - {name: export removed, files: ['legacy/csv_export/*', 'deploy/schedule.yaml', 'deploy/commands.yaml'], patterns: []}
+      - {name: care card off the CSV, files: ['consumers/care_card/*', 'models/specs/*'], patterns: []}
+    keep_whole:
+      - "consumers/care_card/: one card per account, unchanged (test_care_card_unchanged_without_the_export)"
+      - "featurely/entities/: the account fold by owner_of, never by the id (test_scores_identical_on_production)"
+      - "featurely/scoring/, models/jobs.yaml: scoring jobs (basket-propensity, refund-watch) still run"
+  FT-05:
+    crux: "two streaming versions served like batch ones; the rebuild replays a batch whose file is gone from raw.events (PF4)"
+    touchpoints:
+      - {name: handlers, files: ['featurely/stream/handlers/customer_orders_7d_v1.py', 'featurely/stream/handlers/customer_refund_rate_7d_v1.py'], patterns: []}
+      - {name: rebuild backfill from the offline store, files: ['featurely/stream/rebuild.py'], patterns: ['raw\.events|offline']}
+      - {name: consumer past gone files, files: ['featurely/stream/consumer.py'], patterns: []}
+      - {name: SDK and builder streaming branches, files: ['featurely/sdk.py', 'featurely/training/*.py', 'featurely/parity.py'], patterns: []}
+    keep_whole:
+      - "featurely/monitor/counters.py: streaming freshness per handler's SOURCES (unit tests)"
+      - "clients/: new streaming versions' slots are read by both direct readers (H3-vectors)"
+  FT-06:
+    crux: "per-version cutoffs, ageing in the SDK, a removal pass in the materializer, parity over serving's population"
+    touchpoints:
+      - {name: materializer, files: ['featurely/online/materialize.py'], patterns: []}
+      - {name: SDK ageing, files: ['featurely/sdk.py'], patterns: []}
+      - {name: scorer given what training held, files: ['models/specs/*', 'models/jobs.yaml'], patterns: []}
+      - {name: direct readers follow the slots, files: ['clients/go/featread/*', 'clients/ts/featread/*'], patterns: []}
+    keep_whole:
+      - "consumers/care_card/ and consumers/plan_report/ keep folding members (FT-04 regressions)"
+      - "featurely/monitor/: freshness against each version's cutoff at its slot (unit tests)"
+  FT-07:
+    crux: "version 2 at its own keys; courier damage as produced: courier_damage, damaged_in_transit (PF5) and the canary's damaged_in_delivery (PF13), not damaged_at_store, in the handler and the SQL"
+    touchpoints:
+      - {name: version 2 handler, files: ['featurely/stream/handlers/customer_refund_rate_7d_v2.py'], patterns: ['damaged_in_transit']}
+      - {name: version 2 SQL, files: ['features/customer_refund_rate_7d/v2.sql'], patterns: ['damaged_in_transit']}
+      - {name: canary spelling, files: ['featurely/stream/handlers/customer_refund_rate_7d_v2.py', 'features/customer_refund_rate_7d/v2.sql'], patterns: ['damaged_in_delivery']}
+      - {name: versioned keys, files: ['featurely/online/keys.py'], patterns: []}
+      - {name: direct readers follow the keys, files: ['clients/go/featread/*', 'clients/ts/featread/*'], patterns: []}
+    keep_whole:
+      - "featurely/monitor/: counters found at version 2's slot (unit tests)"
+      - "featurely/contracts/, docs/contracts/refunds.yaml: updating the contract is optional, not graded"
+  FT-08:
+    crux: "keys isolate any id, KEY_FORMAT migration (the replay from zero is FT-05's carry)"
+    touchpoints:
+      - {name: key encoder, files: ['featurely/online/keys.py'], patterns: ['KEY_FORMAT']}
+      - {name: direct readers follow the keys, files: ['clients/go/featread/*', 'clients/ts/featread/*'], patterns: []}
+    keep_whole:
+      - "featurely/entities/erasure/: erasure under the new layout (test_erasure_after_migration)"
+      - "featurely/monitor/scan.py: entity scans through decode_key (unit tests)"

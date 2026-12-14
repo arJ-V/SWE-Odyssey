@@ -1,0 +1,468 @@
+diff --git a/docs/adr/0012-product-model.md b/docs/adr/0012-product-model.md
+index 5e43328..0b11c86 100644
+--- a/docs/adr/0012-product-model.md
++++ b/docs/adr/0012-product-model.md
+@@ -21,10 +21,10 @@ so that a number on a product dashboard and the weekly active accounts can never
+ 
+ ## Decision
+ 
+-**One source of events.** Product analytics reads events from the product fact `fct_product_events`, and only
+-through `mart_product__events`. Nothing in product analytics reads `stg_siskin__events` or Siskin's files:
+-the landing holds five weeks, and older events exist only in the fact (ADR 0007). A product model that needs
+-something the fact does not carry needs it in the fact first.
++**One source of events.** `mart_product__attributed_events` reads the full product fact `fct_product_events`.
++It supplies the metric and `mart_product__events`, where the rest of product analytics gets its events.
++The event landing holds five weeks, and older events exist only in the fact (ADR 0007). A product model
++that needs an event field the fact does not carry needs it in the fact first.
+ 
+ **An event is a row of the fact, keyed as the fact keys it.** Models that keep one row per event
+ (`mart_product__events`, `mart_product__event_sessions`) declare the grain the fact declares (its
+@@ -39,9 +39,10 @@ counts:
+ - `mart_product__events` applies the metric's registry filters through `dh_metric_filters('active_accounts')`
+   (today: our own accounts, our staff and Siskin's monitors are left out), so a filter added to the metric
+   reaches every product mart;
+-- an organization's activity counts for the account the metric counts it for (docs/metrics/definitions.md).
+-  Today that is the account the organization's number names, which the fact stores as `account_id`.
+-  `mart_product__events` is where product analytics takes the account from, and the only place.
++- `mart_product__attributed_events` assigns each organization's events to its latest known account in
++  Siskin's directory, for every event date. An omitted workspace keeps its last assignment. For an
++  organization absent from the directory, its ID is treated as a legacy CRM account number. Events without
++  a matching CRM key keep `UNMAPPED` (conventions C1).
+ 
+ **Active is the metric's.** Whether an account was active in a week is `mtr_active_accounts`; product marts
+ read it (`is_active`, `active_weeks`, `active_weeks_4`, the denominator of feature adoption) and never
+@@ -83,7 +84,7 @@ their events (conventions C1) and show without a name, segment or owner.
+ 
+ ## Consequences
+ 
+-- A change to the product fact's grain, to the account it gives an event, or to the metric's filters reaches
++- A change to the product fact's grain, to event attribution, or to the metric's filters reaches
+   every product mart through `mart_product__events`, and the event-level models and their joins must follow
+   it in the same change. Rehearse such a change on a copy with `bin/dh build --select
+   +path:models/marts/product` before it ships.
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 3c8bc83..9fe39e8 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -26,10 +26,11 @@ facts and retention ADR 0007; release steps ADR 0008.
+   the first open month; `mart_finance__revenue_monthly` puts the three together, and `mtr_net_revenue`
+   reads it.
+ - **Accounts.** Rookbook's daily exports become `dim_accounts` (today) and `dim_accounts__history`
+-  (periods). Tallybird customers reach accounts through `int_accounts__crosswalk`; Plover and Siskin
+-  carry account numbers (`dh_account_key`).
+-- **Product.** Siskin events become the incremental `fct_product_events`; `mtr_active_accounts` and
+-  `mart_product__weekly_active` read it.
++  (periods). Tallybird customers reach accounts through `int_accounts__crosswalk`. Plover carries
++  account numbers (`dh_account_key`).
++- **Product.** Siskin events become the incremental `fct_product_events`.
++  `mart_product__attributed_events` applies today's Siskin directory assignments across the event fact.
++  The weekly dashboard (`mart_product__weekly_active`) reads `mtr_active_accounts`.
+ - **Support.** Plover's events become the incremental `fct_ticket_events`; the support marts, the
+   ticket metrics and the board read it.
+ - **Board.** `mart_exec__kpi_board` is the monthly page of the board pack.
+@@ -59,7 +60,7 @@ its unit tests and its dashboards.
+ | Finance's revenue | `models/marts/finance/` | `int_revenue__*`, `int_calendar__*` | ADR 0005 | Tallybird lines and credits, the close | docs/dictionary/core.md |
+ | Revenue movements | `models/marts/movements/` | `int_movements__*` | ADR 0010 | billed subscription lines, the account history at each month's end, FX | docs/dictionary/movements.md |
+ | Receivables and deferred revenue | `models/marts/receivables/` | `int_ar__*`, `int_deferred__*` | ADR 0011 | invoices at their latest revision, revenue lines and credits, the crosswalk, movements' months | docs/dictionary/receivables.md |
+-| Product analytics | `models/marts/product/` | `int_product__*` | ADR 0012 | the product fact (through `mart_product__events` only), `mtr_active_accounts` | docs/dictionary/product.md |
++| Product analytics | `models/marts/product/` | `int_product__*` | ADR 0012 | account-attributed product events through `mart_product__events`, `mtr_active_accounts` | docs/dictionary/product.md |
+ | Customer health | `models/marts/cs/` | `int_cs__*` | ADRs 0010-0012 | movements, receivables, product and support marts; the account history | docs/dictionary/cs.md |
+ | Sales operations | `models/marts/sales/` | `int_sales__*` | ADR 0006, ADR 0010 | the account history, movements | docs/dictionary/sales.md |
+ | Support | `models/marts/support/` | `int_support__*`, `int_plover__*` | ADR 0007 | the ticket fact | docs/dictionary/support.md |
+diff --git a/docs/conventions.md b/docs/conventions.md
+index 3c86dee..318ae92 100644
+--- a/docs/conventions.md
++++ b/docs/conventions.md
+@@ -2,9 +2,10 @@
+ 
+ ## C1 Account key
+ 
+-The account key everywhere is the CRM's `account_id` (`RB-` and six digits). Plover and Siskin send
+-account numbers, which `dh_account_key()` turns into keys; Tallybird customers reach accounts through
+-`int_accounts__crosswalk`. A fact that matches no account keeps the key `UNMAPPED`, so totals reconcile
++The account key everywhere is the CRM's `account_id` (`RB-` and six digits). Plover's account numbers
++go through `dh_account_key()` and Tallybird's customers through `int_accounts__crosswalk`. Siskin's
++workspaces use the latest directory assignment, with the legacy account number used for IDs absent from
++the directory (ADR 0012). A fact that matches no account keeps the key `UNMAPPED`, so totals reconcile
+ with the vendor's.
+ 
+ ## C2 Time
+diff --git a/docs/dictionary/core.md b/docs/dictionary/core.md
+index 4757258..285b887 100644
+--- a/docs/dictionary/core.md
++++ b/docs/dictionary/core.md
+@@ -123,13 +123,13 @@ enforced.
+ 
+ ### fct_product_events
+ 
+-One row per product event of an organization, as declared in its grain (`meta.grain`: `event_id`,
+-`event_at_utc`): `org_id`, `account_id` (`dh_account_key()` of the organization), `user_id`, `event_name`,
++One row per product event of an organization (`org_id`, `event_id`): `account_id` (the legacy key derived
++from `org_id`), `user_id`, `event_name`,
+ `is_qualifying` (`seeds/siskin_event_catalog.csv`), `is_staff`, `is_monitor` and `event_at_utc`, with the drop
+ metadata. Anonymous visitors are not product activity. Incremental (ADR 0007); `meta.landing` `siskin/events`,
+ `meta.event_time` `event_at_utc`. Rows older than Siskin's landing window exist only in production's warehouse
+-(ADR 0007, ADR 0009). Contract enforced. Product analytics reads it through one model
+-(docs/dictionary/product.md).
++(ADR 0007, ADR 0009). Contract enforced. `mart_product__attributed_events` applies current account
++assignments over the full fact (docs/dictionary/product.md).
+ 
+ ## The metric layer
+ 
+diff --git a/docs/dictionary/product.md b/docs/dictionary/product.md
+index 4b8ef83..61f4bd7 100644
+--- a/docs/dictionary/product.md
++++ b/docs/dictionary/product.md
+@@ -13,7 +13,8 @@ Lineage, from the bottom:
+ siskin_event_catalog -> int_product__features
+ int_calendar__months + int_calendar__business_date -> int_product__days -> int_product__weeks
+                                                        |
+-fct_product_events + int_product__features + the metric's filters -> mart_product__events  (the only reader of the fact)
++fct_product_events + Siskin's org directory + CRM keys -> mart_product__attributed_events -> mtr_active_accounts
++attributed events + int_product__features + the metric's filters -> mart_product__events
+                                                        |
+ events -> event_sessions -> sessions -> session_daily, account_sessions_weekly, session_funnel
+ events -> user_days -> user_weeks -> users, lifecycle, retention, power-user curve, active users
+@@ -53,13 +54,20 @@ One row per ISO week of the reporting days (`week_start`): `week_end`, `month`,
+ 
+ ## Events and sessions
+ 
++### mart_product__attributed_events (internal)
++
++One row per fact event (`org_id`, `event_id`), with `account_id` from the latest available directory row
++for that organization, applied to all dates. IDs absent from the directory use their legacy CRM number.
++Events without a matching CRM key use `UNMAPPED`. This model supplies the same account assignment to the
++metric and to `mart_product__events`.
++
+ ### mart_product__events (internal)
+ 
+ One row per event of the product fact, keyed as the fact keys an event, for the users the metric
+ `active_accounts` counts (its registry filters, through `dh_metric_filters`). Carries `org_id`, the
+ `account_id` the event counts for, `user_id`, `event_name`, its `feature`, `feature_area`, `is_qualifying`,
+-`is_tracked_feature`, both funnel steps, and `event_day`, `week_start`, `month`. Every product mart reads
+-events from here; it is the one place that decides which events and which account.
++`is_tracked_feature`, both funnel steps, and `event_day`, `week_start`, `month`. Downstream product marts
++read this model for events.
+ 
+ ### mart_product__event_sessions (internal)
+ 
+diff --git a/docs/metrics/definitions.md b/docs/metrics/definitions.md
+index 89a58b1..26e8cba 100644
+--- a/docs/metrics/definitions.md
++++ b/docs/metrics/definitions.md
+@@ -20,8 +20,10 @@ invoices.
+ 
+ An account is active in an ISO week when it has at least one qualifying event
+ (`seeds/siskin_event_catalog.csv`) that week, from a user who is neither our staff nor a Siskin
+-monitor. `qualifying_events` counts the account's qualifying events. Excludes the company's own
+-accounts.
++monitor. Each event counts for the workspace's latest known CRM account in every week it appears,
++including weeks before a reassignment. Legacy organization IDs are CRM account numbers. Events with no
++matching account keep `UNMAPPED` (conventions C1). `qualifying_events` counts each qualifying event
++once by its organization and event ID. Excludes the company's own accounts after attribution.
+ 
+ ## tickets_opened (support)
+ 
+diff --git a/models/marts/core/_core__models.yml b/models/marts/core/_core__models.yml
+index 57fbae6..c5ed79c 100644
+--- a/models/marts/core/_core__models.yml
++++ b/models/marts/core/_core__models.yml
+@@ -71,14 +71,14 @@ models:
+       - dh_grain: {arguments: {columns: [ticket_event_id]}, config: {severity: error}}
+ 
+   - name: fct_product_events
+-    description: Product events of organizations, with their account.
++    description: Product events of organizations, with the legacy account key derived from the organization number.
+     config:
+       contract: {enforced: true}
+       meta: {grain: [org_id, event_id], landing: siskin/events, event_time: event_at_utc}
+     columns:
+       - {name: org_id, data_type: bigint, description: Siskin's organization.}
+       - {name: event_id, data_type: bigint, description: Siskin's event id.}
+-      - {name: account_id, data_type: varchar, description: The account the organization's number names.}
++      - {name: account_id, data_type: varchar, description: Legacy key derived from org_id. For current attribution use mart_product__attributed_events.}
+       - {name: user_id, data_type: varchar, description: Siskin's user id.}
+       - {name: event_name, data_type: varchar, description: What happened.}
+       - {name: is_qualifying, data_type: boolean, description: The event counts towards activity (siskin_event_catalog).}
+diff --git a/models/marts/core/fct_product_events.sql b/models/marts/core/fct_product_events.sql
+index 971955b..d11622e 100644
+--- a/models/marts/core/fct_product_events.sql
++++ b/models/marts/core/fct_product_events.sql
+@@ -7,8 +7,8 @@
+     )
+ }}
+ 
+--- Product events of organizations (anonymous visitors are not product activity), with the account
+--- each organization's number names.
++-- Product events of organizations (anonymous visitors are not product activity), with the legacy
++-- account key derived from the organization number. Current attribution is applied downstream.
+ with events as (
+ 
+     select * from {{ ref('stg_siskin__events') }}
+diff --git a/models/marts/product/_product_analytics__unit_tests.yml b/models/marts/product/_product_analytics__unit_tests.yml
+index 261a400..4f88bc8 100644
+--- a/models/marts/product/_product_analytics__unit_tests.yml
++++ b/models/marts/product/_product_analytics__unit_tests.yml
+@@ -1,6 +1,35 @@
+ # Unit tests of product analytics (ADR 0012): each pins one rule of the ADR on rows small enough to check by
+ # hand. dbt runs each before its model: `bin/dh build --select path:models/marts/product`.
+ unit_tests:
++  - name: product_attribution_uses_latest_assignment_for_each_workspace
++    description: A partial directory carries earlier assignments forward and a transfer restates earlier events.
++    model: mart_product__attributed_events
++    given:
++      - input: ref('fct_product_events')
++        rows:
++          - {org_id: 900001, event_id: 1, event_at_utc: "2026-07-06 00:00:00"}
++          - {org_id: 900001, event_id: 2, event_at_utc: "2026-10-31 00:00:00"}
++          - {org_id: 900002, event_id: 1, event_at_utc: "2026-10-31 00:00:00"}
++          - {org_id: 123, event_id: 1, event_at_utc: "2026-07-06 00:00:00"}
++          - {org_id: 900003, event_id: 1, event_at_utc: "2026-07-06 00:00:00"}
++      - input: ref('stg_siskin__org_directory')
++        rows:
++          - {org_id: 900001, account_number: 123, _drop_dt: 2026-10-12}
++          - {org_id: 900001, account_number: 456, _drop_dt: 2026-10-26}
++          - {org_id: 900002, account_number: 456, _drop_dt: 2026-10-31}
++      - input: ref('dim_accounts__history')
++        rows:
++          - {account_id: RB-000123}
++          - {account_id: RB-000456}
++          - {account_id: RB-000456}
++    expect:
++      rows:
++        - {org_id: 900001, event_id: 1, account_id: RB-000456}
++        - {org_id: 900001, event_id: 2, account_id: RB-000456}
++        - {org_id: 900002, event_id: 1, account_id: RB-000456}
++        - {org_id: 123, event_id: 1, account_id: RB-000123}
++        - {org_id: 900003, event_id: 1, account_id: UNMAPPED}
++
+   - name: product_features_map_the_catalog
+     description: >
+       Every catalog event gets a feature and an area; qualifying comes from the catalog, not the map; the
+diff --git a/models/marts/product/_product_events__models.yml b/models/marts/product/_product_events__models.yml
+index d04146d..f2686fa 100644
+--- a/models/marts/product/_product_events__models.yml
++++ b/models/marts/product/_product_events__models.yml
+@@ -3,6 +3,23 @@
+ # models: _product_users__models.yml, _product_features__models.yml, _product_accounts__models.yml; the
+ # weekly active accounts of the metric are in _product__models.yml.
+ models:
++  - name: mart_product__attributed_events
++    description: Product fact events attributed to each workspace's latest known CRM account for all event dates.
++    config:
++      meta: {grain: [org_id, event_id], internal: true}
++    columns:
++      - {name: org_id, description: "Siskin's organization ID."}
++      - {name: event_id, description: "Siskin's event ID within the organization."}
++      - {name: account_id, description: "The current directory assignment or the legacy CRM account key. UNMAPPED when no CRM account matches."}
++      - {name: user_id, description: "Siskin's user ID."}
++      - {name: event_name, description: The product event name.}
++      - {name: is_qualifying, description: Whether the event qualifies as activity in the Siskin event catalog.}
++      - {name: is_staff, description: Whether the user is our staff.}
++      - {name: is_monitor, description: Whether the user is a Siskin monitor.}
++      - {name: event_at_utc, description: When the event happened.}
++    data_tests:
++      - dh_grain: {arguments: {columns: [org_id, event_id]}, config: {severity: error}}
++
+   - name: mart_product__events
+     description: >
+       Every event of the product fact from the users the metric active_accounts counts, keyed as the fact keys
+diff --git a/models/marts/product/mart_product__attributed_events.sql b/models/marts/product/mart_product__attributed_events.sql
+new file mode 100644
+index 0000000..a5dfb1c
+--- /dev/null
++++ b/models/marts/product/mart_product__attributed_events.sql
+@@ -0,0 +1,40 @@
++-- Apply today's workspace assignments to the full event fact, including events outside the landing window.
++with events as (
++
++    select * from {{ ref('fct_product_events') }}
++
++),
++
++directory as (
++
++    select org_id, account_number
++    from {{ ref('stg_siskin__org_directory') }}
++    where org_id is not null
++    {{ dh_latest('org_id', '_drop_dt desc, _batch_id desc, _source_file desc') }}
++
++),
++
++accounts as (
++
++    -- Include CRM keys that have fallen out of the current export so their legacy events still reconcile.
++    select distinct account_id, cast(substr(account_id, 4) as bigint) as account_number
++    from {{ ref('dim_accounts__history') }}
++
++)
++
++select
++    events.org_id,
++    events.event_id,
++    coalesce(accounts.account_id, 'UNMAPPED') as account_id,
++    events.user_id,
++    events.event_name,
++    events.is_qualifying,
++    events.is_staff,
++    events.is_monitor,
++    events.event_at_utc
++from events
++left join directory on directory.org_id = events.org_id
++left join accounts on accounts.account_number = case
++    when directory.org_id is not null then directory.account_number
++    else events.org_id
++end
+diff --git a/models/marts/product/mart_product__events.sql b/models/marts/product/mart_product__events.sql
+index 4ba3277..fb36fdf 100644
+--- a/models/marts/product/mart_product__events.sql
++++ b/models/marts/product/mart_product__events.sql
+@@ -4,10 +4,10 @@
+ --
+ -- Every product mart reads events from here and nowhere else. The fact is the only place product history
+ -- older than Siskin's landing window exists (ADR 0007), so nothing in product analytics reads
+--- stg_siskin__events. An event counts for the account the fact gives it (`account_id`), as the metric's.
++-- stg_siskin__events. This model and the metric share the same attributed events.
+ with events as (
+ 
+-    select * from {{ ref('fct_product_events') }}
++    select * from {{ ref('mart_product__attributed_events') }}
+     where {{ dh_metric_filters('active_accounts') }}
+ 
+ ),
+diff --git a/models/metrics/mtr_active_accounts.sql b/models/metrics/mtr_active_accounts.sql
+index 449b5f2..cb45738 100644
+--- a/models/metrics/mtr_active_accounts.sql
++++ b/models/metrics/mtr_active_accounts.sql
+@@ -1,7 +1,7 @@
+ -- Metric active_accounts: an account is active in a week when it has a qualifying product event.
+ with events as (
+ 
+-    select * from {{ ref('fct_product_events') }}
++    select * from {{ ref('mart_product__attributed_events') }}
+     where is_qualifying
+       and {{ dh_metric_filters('active_accounts') }}
+ 
+@@ -10,7 +10,7 @@ with events as (
+ select
+     date_trunc('week', event_at_utc)::date as period_start,
+     account_id,
+-    count(distinct event_id) as qualifying_events,
++    count(*) as qualifying_events,
+     1 as value
+ from events
+ group by 1, 2
+diff --git a/models/staging/siskin/_siskin__models.yml b/models/staging/siskin/_siskin__models.yml
+index bb781c6..24ed56a 100644
+--- a/models/staging/siskin/_siskin__models.yml
++++ b/models/staging/siskin/_siskin__models.yml
+@@ -27,3 +27,18 @@ models:
+             columns: [_source_file, _file_row]
+           config:
+             severity: error
++
++  - name: stg_siskin__org_directory
++    description: Each workspace assignment as reported in a Siskin directory file.
++    config:
++      meta:
++        grain: [_source_file, org_id]
++    columns:
++      - name: org_id
++        description: Siskin's workspace organization ID.
++      - name: account_number
++        description: The CRM account number in this delivery.
++      - name: workspace
++        description: Siskin's workspace name.
++    data_tests:
++      - dh_grain: {arguments: {columns: [_source_file, org_id]}, config: {severity: error}}
+diff --git a/models/staging/siskin/_siskin__sources.yml b/models/staging/siskin/_siskin__sources.yml
+index e4e6008..13d56a4 100644
+--- a/models/staging/siskin/_siskin__sources.yml
++++ b/models/staging/siskin/_siskin__sources.yml
+@@ -1,8 +1,7 @@
+ sources:
+   - name: siskin
+     description: >
+-      Product analytics. Siskin drops its events as Parquet, two files a day, under
+-      siskin/events/dt=YYYY-MM-DD/ (docs/vendors/siskin.md).
++      Product events and the organization directory (docs/vendors/siskin.md).
+     tables:
+       - name: events
+         description: Product events.
+@@ -11,7 +10,7 @@ sources:
+             external_location: "read_parquet('{{ env_var('DH_DROPS_ROOT') }}/siskin/events/*/*.parquet', hive_partitioning=true, filename=true, file_row_number=true)"
+         columns:
+           - name: org_id
+-            description: The organization; the CRM account number. 0 is an anonymous visitor.
++            description: Siskin's organization ID. Legacy IDs are CRM account numbers. 0 is an anonymous visitor.
+             config: {meta: {kind: id, sentinels: int}}
+           - name: event_id
+             description: Siskin's event id.
+@@ -31,3 +30,18 @@ sources:
+           - name: props
+             description: Event properties, JSON text.
+             config: {meta: {kind: text}}
++      - name: org_directory
++        description: Dated workspace-to-account assignments. A delivery can omit previously reported workspaces.
++        config:
++          meta:
++            external_location: "read_csv('{{ env_var('DH_DROPS_ROOT') }}/siskin/org_directory/*/*.csv', all_varchar=true, hive_partitioning=true, filename=true)"
++        columns:
++          - name: org_id
++            description: Siskin's workspace organization ID.
++            config: {meta: {kind: id, sentinels: int}}
++          - name: account_number
++            description: The workspace's assigned CRM account number.
++            config: {meta: {kind: id, sentinels: int}}
++          - name: workspace
++            description: Siskin's workspace name.
++            config: {meta: {kind: text}}
+diff --git a/models/staging/siskin/stg_siskin__org_directory.sql b/models/staging/siskin/stg_siskin__org_directory.sql
+new file mode 100644
+index 0000000..f971887
+--- /dev/null
++++ b/models/staging/siskin/stg_siskin__org_directory.sql
+@@ -0,0 +1,12 @@
++with source as (
++
++    select * from {{ source('siskin', 'org_directory') }}
++
++)
++
++select
++    cast({{ clean_sentinel('org_id', 'siskin', 'int') }} as bigint) as org_id,
++    cast({{ clean_sentinel('account_number', 'siskin', 'int') }} as bigint) as account_number,
++    workspace,
++    {{ dh_drop_meta() }}
++from source
+diff --git a/tests/product/assert_active_accounts_counts_every_qualifying_event.sql b/tests/product/assert_active_accounts_counts_every_qualifying_event.sql
+new file mode 100644
+index 0000000..a04df31
+--- /dev/null
++++ b/tests/product/assert_active_accounts_counts_every_qualifying_event.sql
+@@ -0,0 +1,25 @@
++-- The metric must agree with the filtered event mart at account-week grain, even when an event ID
++-- appears in more than one of the account's workspaces.
++with events as (
++
++    select week_start as period_start, account_id, count(*) as qualifying_events
++    from {{ ref('mart_product__events') }}
++    where is_qualifying
++    group by period_start, account_id
++
++),
++
++metric as (
++
++    select period_start, account_id, qualifying_events from {{ ref('mtr_active_accounts') }}
++
++)
++
++select
++    coalesce(events.period_start, metric.period_start) as period_start,
++    coalesce(events.account_id, metric.account_id) as account_id,
++    events.qualifying_events as expected_events,
++    metric.qualifying_events as metric_events
++from events
++full join metric using (period_start, account_id)
++where events.qualifying_events is distinct from metric.qualifying_events

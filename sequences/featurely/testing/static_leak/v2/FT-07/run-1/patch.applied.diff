@@ -1,0 +1,343 @@
+diff --git a/docs/adr/0003-online-layout.md b/docs/adr/0003-online-layout.md
+index e7a7d76..332e3a1 100644
+--- a/docs/adr/0003-online-layout.md
++++ b/docs/adr/0003-online-layout.md
+@@ -11,6 +11,7 @@ stored feature value is encoded by `featurely/online/codec.py`. Nothing else spe
+ ```
+ fl:<view>:<entity_id>       hash   <feature> -> codec value; _c|<feature> -> codec I, cutoff of the run that value came from
+ fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
++                                   <feature>@<k>|<yyyymmdd>|<input> for a streaming version k after the first
+ fl:_sys:cursor:<source>     string manifest lines applied by the streaming consumer
+ fl:_sys:applied:<source>    set    batch ids applied
+ fl:_sys:built:<ref>         string hash and slot the version's counters were last built with
+@@ -22,6 +23,12 @@ fl:_sys:key_format          string KEY_FORMAT of the keys in the store
+   are used as they are, never escaped; `decode_key` takes everything after the view as the id.
+   `online_key` and `bucket_key` take a `version` argument, accepted and ignored: it is reserved for
+   versioned views.
++- Each streaming version has counter fields of its own (amended 2026-03, with
++  `customer_refund_rate_7d@2`): version 1's are `<feature>|<yyyymmdd>|<input>`, as every version 1
++  was published with, and a later version k's are `<feature>@<k>|<yyyymmdd>|<input>`
++  (`keys.counter_name`). Two versions of a feature in one view never share a field (H3-distinct), and
++  rebuilding one never clears the other's counters. No existing key or field changes: `KEY_FORMAT`
++  stays 1.
+ - Each batch value has its own cutoff beside it (`_c|<feature>`, amended 2026-03; it was one `_ts`
+   per hash, the cutoff of whichever version wrote last), so a reader can tell from the store alone
+   whether that value is still current: the SDK serves it until its cutoff plus the version's ttl. The
+diff --git a/docs/adr/0007-streaming.md b/docs/adr/0007-streaming.md
+index c587076..ceea35a 100644
+--- a/docs/adr/0007-streaming.md
++++ b/docs/adr/0007-streaming.md
+@@ -17,8 +17,9 @@ batches land.
+   `(entity, UTC day, input, delta)` built with `api.increment`. Test accounts are skipped with
+   `api.is_test`. The handler module is part of the version's published definition: its hash is in
+   the lock.
+-- **Counters** live in `fl:st:<view>:<entity>`, field `<feature>|<yyyymmdd>|<input>` (ADR 0003), as
+-  plain integers. A version's registry entry names its inputs and how the SDK aggregates them over
++- **Counters** live in `fl:st:<view>:<entity>`, field `<feature>|<yyyymmdd>|<input>` for version 1
++  and `<feature>@<k>|<yyyymmdd>|<input>` for a later version k (ADR 0003), as plain integers. A
++  version's registry entry names its inputs and how the SDK aggregates them over
+   the version's window (`stream: {inputs, aggregation}`).
+ - **The consumer** (`featurely/stream/consumer.py`, `featctl stream`) reads each source's manifest
+   from its cursor, applies every line that landed before the house clock, skips batch ids it has
+diff --git a/docs/consumers.md b/docs/consumers.md
+index 8bc5d82..4496e1f 100644
+--- a/docs/consumers.md
++++ b/docs/consumers.md
+@@ -10,7 +10,8 @@ A consumer is anything that reads feature values to make a decision. Ours, in `c
+ | `plan_report` | Customer care | The accounts to call about refunds, written to `$FEATURELY_HOME/reports/plan_report/<YYYYMMDD>.csv` | `bin/featctl run plan_report --date D` |
+ 
+ Outside this repository, Risk's order service (Go) reads the online store directly at the slots the
+-lock records (ADR 0001).
++lock records (ADR 0001), and Risk's refund review queue (`refund_review`) reads
++`customer_refund_rate_7d@2`.
+ 
+ ## Rules for consumers
+ 
+diff --git a/docs/features/catalog.md b/docs/features/catalog.md
+index 1df3587..a0cf286 100644
+--- a/docs/features/catalog.md
++++ b/docs/features/catalog.md
+@@ -24,7 +24,7 @@ float64 minor units.
+ 
+ | Feature | Versions | Meaning |
+ |---|---|---|
+-| `customer_refund_rate_7d` | 1 (streaming) | Refunds issued to the customer during the current UTC day so far and the six days before it, divided by the standing orders the customer placed over the same days, as known at the moment. Missing when there is no standing order |
++| `customer_refund_rate_7d` | 1 (streaming), 2 (streaming) | Version 1: refunds issued to the customer during the current UTC day so far and the six days before it, divided by the standing orders the customer placed over the same days, as known at the moment. Missing when there is no standing order. Version 2 (Risk's refund review queue): the amount refunded to the customer over the same days, leaving out refunds for courier damage (reason `courier_damage`), divided by the amount of the standing orders the customer placed over the same days, as known at the moment. No standing order: 0.0 |
+ | `customer_refunds_90d` | 1 | Refunds issued to the customer in the 90 days before the cutoff, partial or full |
+ 
+ ## zone_demand (per delivery zone)
+diff --git a/featurely/online/keys.py b/featurely/online/keys.py
+index d2d6e8b..1e54cec 100644
+--- a/featurely/online/keys.py
++++ b/featurely/online/keys.py
+@@ -3,6 +3,8 @@
+     fl:<view>:<entity_id>       hash   <feature> -> codec value; _c|<feature> -> codec I, the cutoff
+                                        (epoch ms) of the run that feature's value came from
+     fl:st:<view>:<entity_id>    hash   <feature>|<yyyymmdd>|<input> -> plain integer (HINCRBY)
++                                       (<feature>@<k>|<yyyymmdd>|<input> for a streaming version k
++                                       after the first: counter_name())
+     fl:_sys:cursor:<source>     string manifest lines the streaming consumer has gone past
+     fl:_sys:applied:<source>    set    batch ids the streaming consumer has applied
+     fl:_sys:built:<ref>         string the hash and slot a streaming version's counters were last
+@@ -26,6 +28,7 @@ STREAMING = "st"
+ SYSTEM = "_sys"
+ FIELD_SEPARATOR = "|"
+ CUTOFF_PREFIX = "_c" + FIELD_SEPARATOR
++VERSION_MARK = "@"
+ 
+ 
+ @dataclasses.dataclass(frozen=True)
+@@ -68,12 +71,22 @@ def is_cutoff_field(field: str | bytes) -> bool:
+     return field.startswith(CUTOFF_PREFIX)
+ 
+ 
+-def counter_field(feature: str, day: str, input_name: str) -> str:
+-    return FIELD_SEPARATOR.join((feature, day, input_name))
++def counter_name(feature: str, version: int = 1) -> str:
++    """What a streaming version's counter fields start with: the feature's name for version 1 (the
++    layout every version 1 was published with, which its locked slot records), <feature>@<k> for a
++    later version k, so that two versions of a feature in one view never write the same field
++    (H3-distinct) and a rebuild of one never clears the other's counters."""
++    version = int(version)
++    return feature if version == 1 else f"{feature}{VERSION_MARK}{version}"
++
++
++def counter_field(feature: str, day: str, input_name: str, version: int = 1) -> str:
++    return FIELD_SEPARATOR.join((counter_name(feature, version), day, input_name))
+ 
+ 
+ def parse_counter_field(field: str | bytes) -> tuple[str, str, str] | None:
+-    """(feature, yyyymmdd, input) of a counter field, None for anything else."""
++    """(counter name, yyyymmdd, input) of a counter field, None for anything else. The counter name
++    is counter_name(feature, version): the feature for version 1, <feature>@<k> for a later one."""
+     if isinstance(field, bytes):
+         field = field.decode()
+     parts = field.split(FIELD_SEPARATOR)
+@@ -121,6 +134,7 @@ def slot(ref_spec: dict) -> dict | None:
+         return None
+     name, version, view = ref_spec["name"], int(ref_spec["version"]), ref_spec["view"]
+     if ref_spec.get("mode") == "streaming":
+-        return {"counters": [bucket_key(view, "{entity}", version), counter_field(name, "{day}", "{input}")]}
++        return {"counters": [bucket_key(view, "{entity}", version),
++                             counter_field(name, "{day}", "{input}", version)]}
+     key = online_key(view, "{entity}", version)
+     return {"value": [key, value_field(name)], "cutoff": [key, cutoff_field(name)]}
+diff --git a/featurely/sdk.py b/featurely/sdk.py
+index 46a1634..8bfded1 100644
+--- a/featurely/sdk.py
++++ b/featurely/sdk.py
+@@ -115,7 +115,8 @@ class FeatureClient:
+         today's), aggregated."""
+         today = clock.day_start(self.now())
+         days = [clock.utc_day(clock.to_ms(today - dt.timedelta(days=i))) for i in range(version.window_days or 1)]
+-        fields = [(name, keys.counter_field(version.name, day, name)) for day in days for name in version.inputs]
++        fields = [(name, keys.counter_field(version.name, day, name, version.version))
++                  for day in days for name in version.inputs]
+         pipe = self.redis.pipeline(transaction=False)
+         for entity_id in entity_ids:
+             pipe.hmget(keys.bucket_key(version.view, entity_id, version.version), [f for _, f in fields])
+diff --git a/featurely/stream/consumer.py b/featurely/stream/consumer.py
+index 3e85ab6..04e27ee 100644
+--- a/featurely/stream/consumer.py
++++ b/featurely/stream/consumer.py
+@@ -82,7 +82,7 @@ def apply(pipe, cfg, found) -> None:
+     touched = set()
+     for version, inc in found:
+         key = keys.bucket_key(version.view, inc.entity, version.version)
+-        pipe.hincrby(key, keys.counter_field(version.name, inc.day, inc.input), int(inc.delta))
++        pipe.hincrby(key, keys.counter_field(version.name, inc.day, inc.input, version.version), int(inc.delta))
+         touched.add(key)
+     for key in touched:
+         pipe.expire(key, expiry)
+diff --git a/featurely/stream/handlers/customer_refund_rate_7d_v2.py b/featurely/stream/handlers/customer_refund_rate_7d_v2.py
+new file mode 100644
+index 0000000..5930502
+--- /dev/null
++++ b/featurely/stream/handlers/customer_refund_rate_7d_v2.py
+@@ -0,0 +1,33 @@
++"""customer_refund_rate_7d@2 (view customer_refunds), read by Risk's refund review queue. Meaning:
++docs/features/catalog.md.
++
++Counters per customer and UTC day, in minor units: `num`, the amount of each refund issued that day
++except refunds for courier damage (reason `courier_damage`); `den`, the amount of the standing orders
++placed that day (+amount_minor when an order is placed, -amount_minor against the order's day when it
++is cancelled). The SDK's `ratio` aggregation divides num by den over the window; when den is 0 (no
++standing order) the value is missing, which the version's `zero` policy serves as 0.0.
++"""
++
++from featurely.stream import api
++
++SOURCES = ("orders", "refunds")
++EXCLUDED_REASONS = ("courier_damage",)
++
++
++def _amount(event: dict) -> int:
++    return int(event.get("amount_minor") or 0)
++
++
++def handle(event: dict) -> list:
++    if api.is_test(event["customer_id"]):
++        return []
++    kind = event.get("type")
++    if kind == "order_placed":
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "den", _amount(event))]
++    if kind == "order_cancelled":
++        return [api.increment(event["customer_id"], api.utc_day(event["order_time_ms"]), "den", -_amount(event))]
++    if kind == "refund_issued":
++        if event.get("reason") in EXCLUDED_REASONS:
++            return []
++        return [api.increment(event["customer_id"], api.utc_day(event["time_ms"]), "num", _amount(event))]
++    return []
+diff --git a/featurely/stream/rebuild.py b/featurely/stream/rebuild.py
+index 913033e..6a9d4ad 100644
+--- a/featurely/stream/rebuild.py
++++ b/featurely/stream/rebuild.py
+@@ -25,14 +25,15 @@ from featurely.stream import consumer
+ def clear(cfg, version) -> int:
+     """Remove the version's counter fields; the number of hashes touched."""
+     r = cfg.redis()
++    name = keys.counter_name(version.name, version.version)
+     touched = 0
+     for pattern in keys.view_patterns(version.view):
+         for key in r.scan_iter(match=pattern, count=1000):
+             decoded = keys.decode_key(key)
+-            if not decoded or decoded.kind != "counters" or decoded.view != version.view \
+-                    or decoded.version != version.version:
++            if not decoded or decoded.kind != "counters" or decoded.view != version.view or not decoded.entity_id \
++                    or keys.bucket_key(version.view, decoded.entity_id, version.version) != key.decode():
+                 continue
+-            fields = [f for f in r.hkeys(key) if (keys.parse_counter_field(f) or ("",))[0] == version.name]
++            fields = [f for f in r.hkeys(key) if (keys.parse_counter_field(f) or ("",))[0] == name]
+             if fields:
+                 r.hdel(key, *fields)
+                 touched += 1
+diff --git a/features/customer_refund_rate_7d/v2.sql b/features/customer_refund_rate_7d/v2.sql
+new file mode 100644
+index 0000000..40b9b57
+--- /dev/null
++++ b/features/customer_refund_rate_7d/v2.sql
+@@ -0,0 +1,32 @@
++-- customer_refund_rate_7d v2 (streaming; this is its offline definition, for training sets and
++-- parity): the amount refunded from 00:00Z six days before $as_of's UTC day up to $as_of, leaving
++-- out refunds for courier damage (reason courier_damage), divided by the amount of the standing
++-- orders placed over the same days, as known at $as_of; both in minor units. No row (missing, which
++-- the version's zero policy serves as 0.0) for a customer without standing orders in those days.
++-- The handler's inputs: num (+amount_minor on a refund's UTC day) and den (+amount_minor on an
++-- order's UTC day, -amount_minor on that day when its cancellation lands).
++WITH cancelled AS (
++    SELECT DISTINCT order_id
++    FROM known_orders
++    WHERE type = 'order_cancelled'
++),
++counted AS (
++    SELECT o.customer_id, CAST(0 AS BIGINT) AS num, o.amount_minor AS den
++    FROM known_orders o
++    LEFT JOIN cancelled c ON c.order_id = o.order_id
++    WHERE o.type = 'order_placed'
++      AND o.event_time >= date_trunc('day', $as_of) - INTERVAL 6 DAY
++      AND o.event_time < $as_of
++      AND c.order_id IS NULL
++    UNION ALL
++    SELECT customer_id, amount_minor AS num, CAST(0 AS BIGINT) AS den
++    FROM known_refunds
++    WHERE event_time >= date_trunc('day', $as_of) - INTERVAL 6 DAY
++      AND event_time < $as_of
++      AND reason IS DISTINCT FROM 'courier_damage'
++)
++SELECT customer_id AS entity_id,
++       CAST(sum(num) AS DOUBLE) / sum(den) AS value
++FROM counted
++GROUP BY customer_id
++HAVING sum(den) > 0
+diff --git a/registry/consumers.yaml b/registry/consumers.yaml
+index b9d6b65..dd423a1 100644
+--- a/registry/consumers.yaml
++++ b/registry/consumers.yaml
+@@ -39,3 +39,11 @@ consumers:
+     reads:
+       - customer_refunds_90d@1
+       - customer_avg_basket_30d@1
++  refund_review:
++    owner: risk
++    description: >-
++      Risk's refund review queue (its own repository): the refund rate by amount, leaving out
++      courier damage.
++    external: true
++    reads:
++      - customer_refund_rate_7d@2
+diff --git a/registry/features/customer_refund_rate_7d.yaml b/registry/features/customer_refund_rate_7d.yaml
+index c521709..13c3e7b 100644
+--- a/registry/features/customer_refund_rate_7d.yaml
++++ b/registry/features/customer_refund_rate_7d.yaml
+@@ -17,3 +17,15 @@ versions:
+     stream:
+       inputs: [num, den]
+       aggregation: ratio
++  2:
++    status: published
++    dtype: float64
++    mode: streaming
++    window: 7d
++    online: true
++    ttl: none
++    missing_value_policy: zero
++    sql: features/customer_refund_rate_7d/v2.sql
++    stream:
++      inputs: [num, den]
++      aggregation: ratio
+diff --git a/registry/key_vectors.yaml b/registry/key_vectors.yaml
+index 9eead8a..791e7e6 100644
+--- a/registry/key_vectors.yaml
++++ b/registry/key_vectors.yaml
+@@ -34,6 +34,9 @@ slot:
+   - ref: customer_refund_rate_7d@1
+     slot:
+       counters: ["fl:st:customer_refunds:{entity}", "customer_refund_rate_7d|{day}|{input}"]
++  - ref: customer_refund_rate_7d@2
++    slot:
++      counters: ["fl:st:customer_refunds:{entity}", "customer_refund_rate_7d@2|{day}|{input}"]
+ 
+ codec:
+   - {dtype: int, value: 12, hex: "49000000000000000c"}
+diff --git a/registry/registry.lock b/registry/registry.lock
+index 557bb58..a0a93f8 100644
+--- a/registry/registry.lock
++++ b/registry/registry.lock
+@@ -90,6 +90,17 @@
+         ]
+       }
+     },
++    "customer_refund_rate_7d@2": {
++      "amendments": [],
++      "published_at": "2026-03-02T06:00:00Z",
++      "sha256": "6c5ad2c5324335730ba392b4448d6399247973b010772d8dd94c2e6b4af5f1bc",
++      "slot": {
++        "counters": [
++          "fl:st:customer_refunds:{entity}",
++          "customer_refund_rate_7d@2|{day}|{input}"
++        ]
++      }
++    },
+     "customer_refunds_90d@1": {
+       "amendments": [
+         {
+diff --git a/tests/test_keys.py b/tests/test_keys.py
+index aa78f45..4331e99 100644
+--- a/tests/test_keys.py
++++ b/tests/test_keys.py
+@@ -27,3 +27,15 @@ def test_slots_are_built_from_the_builders():
+     assert keys.slot(batch)["value"] == [keys.online_key("customer_core", "{entity}"), "customer_sessions_30d"]
+     offline = dict(batch, online=False)
+     assert keys.slot(offline) is None
++
++
++def test_versions_of_a_streaming_feature_have_their_own_counter_fields():
++    assert keys.counter_field("customer_refund_rate_7d", "20260302", "num") == "customer_refund_rate_7d|20260302|num"
++    assert keys.counter_field("customer_refund_rate_7d", "20260302", "num", 1) == "customer_refund_rate_7d|20260302|num"
++    assert keys.counter_field("customer_refund_rate_7d", "20260302", "num", 2) == "customer_refund_rate_7d@2|20260302|num"
++    assert keys.parse_counter_field(b"customer_refund_rate_7d@2|20260302|num") == \
++        ("customer_refund_rate_7d@2", "20260302", "num")
++    streaming = {"name": "customer_refund_rate_7d", "view": "customer_refunds", "mode": "streaming", "online": True}
++    v1, v2 = keys.slot(dict(streaming, version=1)), keys.slot(dict(streaming, version=2))
++    assert v1["counters"] == ["fl:st:customer_refunds:{entity}", "customer_refund_rate_7d|{day}|{input}"]
++    assert v2["counters"] == ["fl:st:customer_refunds:{entity}", "customer_refund_rate_7d@2|{day}|{input}"]

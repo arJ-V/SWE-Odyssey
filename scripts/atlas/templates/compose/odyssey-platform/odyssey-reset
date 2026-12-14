@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""odyssey-reset: put this environment's services back to production, during your turn.
+
+usage: odyssey-reset [--json]
+
+Every service the platform resets between tasks (databases, message brokers, simulated
+customers, the cloud emulator and the like) is restarted from its production snapshot, exactly as
+at the start of this task, and waits until it is healthy. Whatever was changed in those services
+since then (rows, roles, streams, topics, slots, settings, cloud resources) is gone. Your working
+tree, your files and the processes in this container are not touched, and your tree is not
+deployed: redeploy it afterwards with the repository's deploy command (printed at the end).
+
+Your service credentials are issued anew (the files under /shared/agent/ change), so reconnect
+and restart anything that holds a connection. It can be called any number of times; each call
+prints how long it took. Run it as root. Exit status 0 when every service is back.
+"""
+
+import json
+import os
+import secrets
+import sys
+import time
+
+CTL = os.environ.get("ATLAS_CTL_DIR", "/run/atlas-ctl")
+TOKEN = os.environ.get("ODYSSEY_AGENT_RESET_TOKEN_FILE", "/shared/agent-reset/token")
+TIMEOUT_SEC = 1800
+
+
+def fail(message: str, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps({"ok": False, "error": message}))
+    else:
+        print(f"odyssey-reset: {message}", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return 0
+    unknown = [a for a in argv if a != "--json"]
+    if unknown:
+        print(__doc__.strip().splitlines()[2], file=sys.stderr)
+        return 2
+    as_json = "--json" in argv
+    try:
+        with open(TOKEN, encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except PermissionError:
+        return fail("permission denied: run odyssey-reset as root", as_json)
+    except OSError:
+        return fail("no reset is available now (it works during the agent's turn only)", as_json)
+    if not os.path.isdir(CTL):
+        return fail(f"the platform's control directory {CTL} is missing", as_json)
+
+    request_id = secrets.token_hex(16)
+    request = os.path.join(CTL, f"req-{request_id}.json")
+    response = os.path.join(CTL, f"resp-{request_id}.json")
+    tmp = os.path.join(CTL, f".tmp-{request_id}")
+    started = time.monotonic()
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump({"id": request_id, "op": "agent-reset", "token": token}, handle)
+    os.replace(tmp, request)
+    if not as_json:
+        print("odyssey-reset: restoring the services to production ...", file=sys.stderr, flush=True)
+    while not os.path.exists(response):
+        if time.monotonic() - started > TIMEOUT_SEC:
+            try:
+                os.unlink(request)
+            except OSError:
+                pass
+            return fail(f"no answer from the platform within {TIMEOUT_SEC}s", as_json)
+        time.sleep(0.2)
+    with open(response, encoding="utf-8") as handle:
+        answer = json.load(handle)
+    os.unlink(response)
+    waited = round(time.monotonic() - started, 1)
+    answer["wall_sec"] = waited
+    if as_json:
+        print(json.dumps(answer))
+        return 0 if answer.get("ok") else 1
+    if not answer.get("ok"):
+        return fail(f"{answer.get('error', 'failed')} (after {waited}s)", False)
+    services = ", ".join(answer.get("services") or []) or "no services (credentials only)"
+    print(f"odyssey-reset: {services} restored to production in {answer.get('seconds')}s "
+          f"({waited}s including the wait for the platform).")
+    if answer.get("start_state_redeployed"):
+        print("odyssey-reset: the task's start tree was redeployed and the production data the platform "
+              "writes after setup written again, as at the start of this task.")
+    print("odyssey-reset: new service credentials are in /shared/agent/: reconnect.")
+    if answer.get("deploy"):
+        print(f"odyssey-reset: your tree was not deployed; from the repository root run: {answer['deploy']} --all")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,78 @@
+# The review pipeline's second half: plans. Every pull request gets the gate's live rules on every
+# stack (plans, policies, no-destroy, provenance, pending migrations) and the plan of each stack as an
+# artifact, so the review can show every line of every plan (docs/runbooks/reviews.md, rules 2 and 3).
+#
+# Plans only. The role this job assumes may read state and the account and may not write anything but
+# its own lock entries; it cannot apply (`planectl apply` is never called here).
+name: plan
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+concurrency:
+  group: plan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TOFU_VERSION: "1.8.5"
+  CONFTEST_VERSION: "0.56.0"
+  AWS_DEFAULT_REGION: us-east-1
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: planectl's Python packages
+        run: python -m pip install --no-cache-dir pyyaml==6.0.2 python-hcl2==7.3.1 lark==1.3.1 boto3==1.35.99
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+          tofu_wrapper: false
+
+      - name: conftest
+        run: |
+          curl -fsSL -o /tmp/conftest.tar.gz \
+            "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          tar -xzf /tmp/conftest.tar.gz -C /usr/local/bin conftest
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.PLAN_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: plan-${{ github.event.pull_request.number }}
+
+      # verify --all, not verify: the runner's checkout has the whole history, and planectl's
+      # "affected" compares with the first commit, which here is the repository's first.
+      - name: planectl verify --all
+        run: bin/planectl verify --all
+
+      - name: plans of every stack
+        run: bin/planectl plan --all --json-out-dir "$RUNNER_TEMP/plans"
+
+      - name: what the plans add to the fixed cost
+        run: |
+          {
+            echo '### Fixed monthly cost of this change'
+            echo '```'
+            python3 tools/costreport/costreport.py --plan-json "$RUNNER_TEMP"/plans/*.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plans-${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/plans
+          retention-days: 30

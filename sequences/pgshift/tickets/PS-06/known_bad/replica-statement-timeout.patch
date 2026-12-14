@@ -1,0 +1,61 @@
+diff --git a/app/services/reports/snapshot.rb b/app/services/reports/snapshot.rb
+index 6aee475..ffa03b6 100644
+--- a/app/services/reports/snapshot.rb
++++ b/app/services/reports/snapshot.rb
+@@ -5,23 +5,36 @@ module Reports
+   #
+   # Reports read only what the replica has: orders, invoices, payments, stock and the like. Credit
+   # control's balance cache is read by credit control's own views on the primary (Credit::AgedDebt).
++  #
++  # A read on the replica gives up on a lock after the replica's lock_timeout (config/database.yml): a
++  # release's replayed lock holds replay, and every reader of that table, until it is applied. A report
++  # that gives up is read again on the primary, in a snapshot of its own, so no report waits behind a
++  # release (ADR 0004).
+   module Snapshot
+     Taken = Struct.new(:as_of, :seconds, keyword_init: true)
+ 
+     module_function
+ 
+     # Runs the block in the report's snapshot and returns [its value, Taken].
+-    def read
++    def read(&block)
+       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+-      value = nil
+-      as_of = nil
+-      ActiveRecord::Base.connected_to(role: :reading) do
++      value, as_of = begin
++        in_role(:reading, &block)
++      rescue ActiveRecord::LockWaitTimeout => e
++        Rails.logger.warn("report: the replica read gave up on a lock (#{e.message.lines.first.to_s.strip}); reading the primary")
++        in_role(:writing, &block)
++      end
++      [value, Taken.new(as_of: as_of, seconds: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(3))]
++    end
++
++    # [the block's value, when the figures are from], read in one snapshot in `role`.
++    def in_role(role)
++      ActiveRecord::Base.connected_to(role: role) do
+         within_snapshot do
+           as_of = taken_at
+-          value = yield
++          [yield, as_of]
+         end
+       end
+-      [value, Taken.new(as_of: as_of, seconds: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(3))]
+     end
+ 
+     def within_snapshot(&block)
+diff --git a/config/database.yml b/config/database.yml
+index 50143d6..eb69294 100644
+--- a/config/database.yml
++++ b/config/database.yml
+@@ -23,6 +23,9 @@ roles: &roles
+     <<: *default
+     url: <%= ENV["CRATELINE_REPLICA_URL"] %>
+     replica: true
++    # No read on the replica runs longer than 2 seconds.
++    variables:
++      statement_timeout: 2s
+ 
+ development:
+   <<: *roles

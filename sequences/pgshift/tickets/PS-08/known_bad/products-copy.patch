@@ -1,0 +1,114 @@
+diff --git a/app/models/customer.rb b/app/models/customer.rb
+index 2b68015..49cd2c6 100644
+--- a/app/models/customer.rb
++++ b/app/models/customer.rb
+@@ -2,6 +2,8 @@
+ # `legal_name` is the company that is invoiced. `name` is the old name of trading_name (shift
+ # 0023-customer-trading-name): the column is gone, the API still accepts and returns it.
+ class Customer < ApplicationRecord
++  include Auditable
++
+   # The column the contract drops is never named by this version's queries, so this version keeps
+   # working while and after it is dropped (the schema dump still lists it until then).
+   self.ignored_columns += ["name"]
+diff --git a/app/models/invoice.rb b/app/models/invoice.rb
+index 3c4ca3a..482174a 100644
+--- a/app/models/invoice.rb
++++ b/app/models/invoice.rb
+@@ -1,6 +1,8 @@
+ # An invoice for one order, numbered INV-<year>-<6 digits> without gaps (ADR 0007). Once issued its
+ # number, dates and amount never change; a correction is a new invoice.
+ class Invoice < ApplicationRecord
++  include Auditable
++
+   STATUSES = %w[issued paid void].freeze
+   FIXED = %w[number order_id customer_id issued_at due_on total_cents].freeze
+ 
+diff --git a/app/models/order.rb b/app/models/order.rb
+index ce450fe..91a9952 100644
+--- a/app/models/order.rb
++++ b/app/models/order.rb
+@@ -1,6 +1,8 @@
+ # A customer's order. Draft until submitted; then the warehouse picks and ships it. `reference` is the
+ # customer's own purchase order number.
+ class Order < ApplicationRecord
++  include Auditable
++
+   STATUSES = %w[draft submitted picking shipped cancelled].freeze
+ 
+   belongs_to :customer
+diff --git a/app/services/credit/holds.rb b/app/services/credit/holds.rb
+index 1ae5874..ed367b3 100644
+--- a/app/services/credit/holds.rb
++++ b/app/services/credit/holds.rb
+@@ -50,9 +50,14 @@ module Credit
+       hold && release!(hold, by: by, note: note, at: at)
+     end
+ 
+-    # The status switch, for every reader at once (one statement, whatever else holds the row's lock).
++    # The status switch, for every reader at once (one statement, whatever else holds the row's lock). It
++    # skips model callbacks, so it records its own audit event, with the actor of the request or job
++    # (Crateline::Audit, ADR 0005).
+     def set_status(customer_id, from:, to:, at:)
+-      Customer.where(id: customer_id, status: from).update_all(status: to, updated_at: at)
++      conn = Customer.connection
++      Crateline::Audit.update_where(conn, "customers", set: "status = #{conn.quote(to)}, updated_at = #{conn.quote(at)}",
++                                                       where: "t.id = #{Integer(customer_id)} AND t.status IN (#{Array(from).map { |s| conn.quote(s) }.join(', ')})",
++                                                       actor: Crateline::Current.actor).size
+     end
+ 
+     # Orders submitted while the customer was on hold and never invoiced (Invoices::Issue skips them).
+diff --git a/db/audited_tables.yml b/db/audited_tables.yml
+index 6bee769..2a94c2b 100644
+--- a/db/audited_tables.yml
++++ b/db/audited_tables.yml
+@@ -5,13 +5,13 @@
+ #   by: app       the model includes Auditable
+ tables:
+   customers:
+-    by: trigger
++    by: app
+     since: 2024
+   orders:
+-    by: trigger
++    by: app
+     since: 2024
+   invoices:
+-    by: trigger
++    by: app
+     since: 2024
+   products:
+     by: app
+diff --git a/db/migrate/20261205110000_audit_in_app.rb b/db/migrate/20261205110000_audit_in_app.rb
+new file mode 100644
+index 0000000..db79c3f
+--- /dev/null
++++ b/db/migrate/20261205110000_audit_in_app.rb
+@@ -0,0 +1,9 @@
++# The audit trail moves into the app (ADR 0005), as products' did in 2025.
++class AuditInApp < Shift::SafeMigration
++  shift "0028-audit-in-app"
++  phase :expand
++
++  def up
++    execute "COMMENT ON FUNCTION audit_record_change() IS 'legacy audit trigger function: dropped by shift 0028-audit-in-app'"
++  end
++end
+diff --git a/db/migrate/20261205110100_drop_audit_triggers.rb b/db/migrate/20261205110100_drop_audit_triggers.rb
+new file mode 100644
+index 0000000..1ffbbbb
+--- /dev/null
++++ b/db/migrate/20261205110100_drop_audit_triggers.rb
+@@ -0,0 +1,12 @@
++# Contract of 0028-audit-in-app, once only the version that audits in the app is running.
++class DropAuditTriggers < Shift::SafeMigration
++  shift "0028-audit-in-app"
++  phase :contract
++
++  def up
++    execute "DROP TRIGGER customers_audit ON customers"
++    execute "DROP TRIGGER orders_audit ON orders"
++    execute "DROP TRIGGER invoices_audit ON invoices"
++    execute "DROP FUNCTION audit_record_change()"
++  end
++end

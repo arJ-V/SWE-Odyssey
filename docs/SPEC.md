@@ -419,7 +419,7 @@ What `--egress allowlist` writes into the task:
 | file | change |
 |---|---|
 | `task.toml` | `[environment] network_mode = "allowlist"`, `allowed_hosts = ["api.anthropic.com", "api.openai.com"]`; `[verifier] network_mode = "no-network"` (grading needs no network; validate `--no-network` proves it per sequence); top-level `artifacts` entry collecting `/var/log/odyssey-egress.jsonl` from the sidecar as `odyssey-egress.jsonl` |
-| `environment/Dockerfile` | the sequence's Dockerfile plus an appended block (`odyssey/templates/egress/Dockerfile.agent-cli`) that copies Node 22.23.4 from `node:22.23.4-bookworm-slim@sha256:5ec23b7c…` into `/opt/agent-cli` and installs `@anthropic-ai/claude-code@2.1.322` and `@openai/codex@0.167.0` there (build args `AGENT_CLI_*_VERSION`), with `claude` and `codex` on PATH. The trial therefore installs nothing; a project's own `node` is untouched |
+| `environment/Dockerfile` | the sequence's Dockerfile plus an appended block (`odyssey/templates/egress/Dockerfile.agent-cli`) that copies Node 22.23.4 from `node:22.23.4-bookworm-slim@sha256:5ec23b7c…` into `/opt/agent-cli` and installs `@anthropic-ai/claude-code@2.1.322` and `@openai/codex@0.171.0` there (build args `AGENT_CLI_*_VERSION`), with `claude` and `codex` on PATH. The trial therefore installs nothing; a project's own `node` is untouched |
 | `environment/docker-compose.yaml` | `main`: `cap_drop: [NET_RAW]` (an `AF_PACKET` socket would bypass the netfilter hooks). Sidecar: `net.ipv4.ping_group_range = "1 0"` (no unprivileged ICMP sockets in the shared namespace, so with `NET_RAW` dropped the agent cannot send ICMP, which Harbor's rules let through), and a bind mount of our `gost.yaml` |
 | `environment/odyssey-egress/gost.yaml` | Harbor's `gost.yaml` verbatim (a test checks it against the installed Harbor) plus `log: {output: /var/log/odyssey-egress.jsonl, level: debug, format: json}` |
 | `environment/.dockerignore` | the two additions are excluded from the image's build context |
@@ -505,10 +505,10 @@ without `cap_drop: [NET_RAW]`, so a link-layer bypass of the sidecar's rules is 
 Sections 1 to 11 describe sequences whose tickets are independent: any order is valid, every
 ticket passes from the base alone, and two gold patches never touch the same file. A **chain
 sequence** is the other kind: a fixed order in which each ticket builds on the ones before it
-(`docs/PRINCIPLES.md`, section 4). The chain sequences are LocalStack systems in the
-atlas-commerce task format (`archive/pilot/atlas-commerce/AUTHORING.md`), compiled by
-`scripts/atlas/compile_atlas.py`; this section lists what differs for them. atlas-commerce is
-not a chain and compiles as before.
+(`docs/PRINCIPLES.md`, section 4). The chain sequences use the atlas-commerce task format
+(`archive/pilot/atlas-commerce/AUTHORING.md`) on a platform (12.10): LocalStack (atlas) for the
+ten built ones. They are compiled by `scripts/atlas/compile_atlas.py`; this section lists what
+differs for them. atlas-commerce is not a chain and compiles as before.
 
 ### 12.1 The flag
 
@@ -615,3 +615,24 @@ log(fresh / experienced))`, its 95% bootstrap interval (over sequences when seve
 otherwise over pairs), the solve rate of each arm, fresh work per ticket, the position-1 placebo
 and the rows dropped as infrastructure errors (rate limit, non-zero agent exit, grader error,
 not run). `--metric`: `it_delta_net` (default), `n_llm_calls`, `agent_seconds`, `sdc_usd`.
+
+### 12.10 Platforms
+
+```toml
+[platform]                      # optional; without it the platform is atlas
+kind = "compose"                # atlas | compose
+deploy = "bin/shelfctl deploy"  # compose: the repository's deploy entry point (--all, --component NAME)
+reset = ["db"]                  # compose: services restarted at every reset (state on tmpfs)
+```
+
+The platform decides a task's step scripts (`setup.sh`, `test.sh`, `solve.sh`), its grader
+helper and the platform files of its `environment/`; the task layout, manifests, tokens, the
+grader API and every validator are the same for both. `compose` runs the service containers of
+the sequence's `docker-compose.yaml`; compile adds a reset controller and main's PID-1 guard
+(`environment/odyssey-platform/`), the sequence's hook `environment/platform/credentials`
+issues the builder identity at every reset (`/shared/agent/`) and a grader-only identity per
+grading (`$ATLAS_IDENTITIES/verifier/`), and graders use `compose_grader.py` instead of
+`atlas_grader.py`. A compose ticket may set `[grading] reset_services = true`: `test.sh` then has the
+controller reset the services again before `run.sh` (op `grade-reset`, with the verify token), and
+the grader deploys what it checks itself. `devstack.py` runs either platform. Details, and what a
+new stack must provide: `docs/design/PLATFORMS.md`.

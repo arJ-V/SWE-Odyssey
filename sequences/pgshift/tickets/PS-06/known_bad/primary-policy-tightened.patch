@@ -1,0 +1,60 @@
+diff --git a/app/services/reports/snapshot.rb b/app/services/reports/snapshot.rb
+index 6aee475..ffa03b6 100644
+--- a/app/services/reports/snapshot.rb
++++ b/app/services/reports/snapshot.rb
+@@ -5,23 +5,36 @@ module Reports
+   #
+   # Reports read only what the replica has: orders, invoices, payments, stock and the like. Credit
+   # control's balance cache is read by credit control's own views on the primary (Credit::AgedDebt).
++  #
++  # A read on the replica gives up on a lock after the replica's lock_timeout (config/database.yml): a
++  # release's replayed lock holds replay, and every reader of that table, until it is applied. A report
++  # that gives up is read again on the primary, in a snapshot of its own, so no report waits behind a
++  # release (ADR 0004).
+   module Snapshot
+     Taken = Struct.new(:as_of, :seconds, keyword_init: true)
+ 
+     module_function
+ 
+     # Runs the block in the report's snapshot and returns [its value, Taken].
+-    def read
++    def read(&block)
+       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+-      value = nil
+-      as_of = nil
+-      ActiveRecord::Base.connected_to(role: :reading) do
++      value, as_of = begin
++        in_role(:reading, &block)
++      rescue ActiveRecord::LockWaitTimeout => e
++        Rails.logger.warn("report: the replica read gave up on a lock (#{e.message.lines.first.to_s.strip}); reading the primary")
++        in_role(:writing, &block)
++      end
++      [value, Taken.new(as_of: as_of, seconds: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(3))]
++    end
++
++    # [the block's value, when the figures are from], read in one snapshot in `role`.
++    def in_role(role)
++      ActiveRecord::Base.connected_to(role: role) do
+         within_snapshot do
+           as_of = taken_at
+-          value = yield
++          [yield, as_of]
+         end
+       end
+-      [value, Taken.new(as_of: as_of, seconds: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(3))]
+     end
+ 
+     def within_snapshot(&block)
+diff --git a/lib/shift/lock_policy.rb b/lib/shift/lock_policy.rb
+index 0b40902..c16a9b2 100644
+--- a/lib/shift/lock_policy.rb
++++ b/lib/shift/lock_policy.rb
+@@ -18,7 +18,7 @@ module Shift
+   # whose batches are each their own transaction with the timeouts set (Shift::Helpers).
+   module LockPolicy
+     STATEMENT_TIMEOUT = "15min"
+-    LOCK_TIMEOUT = "2s"
++    LOCK_TIMEOUT = "500ms"
+     ATTEMPTS = 5
+     WAITS = [1, 2, 4, 8].freeze
+ 

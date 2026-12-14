@@ -1,0 +1,1605 @@
+diff --git a/bin/ledgerctl b/bin/ledgerctl
+index 83b8879..6972f97 100755
+--- a/bin/ledgerctl
++++ b/bin/ledgerctl
+@@ -15,6 +15,7 @@
+     ledgerctl ops list                               the release steps applied in this environment
+     ledgerctl dlq peek                               the posting requests on the dead-letter queue
+     ledgerctl disputes inbox                         the processor notifications waiting on ll-disputes-inbound
++    ledgerctl disputes handled [--status S]          what ll-disputes did with each notification it took
+     ledgerctl payouts run|show                       a payout run
+     ledgerctl gl export --date DATE                  the day's GL journal
+     ledgerctl risk velocity --payer PAYER            card velocity windows
+@@ -428,7 +429,7 @@ def cmd_dlq_peek(args) -> int:
+ 
+ def cmd_disputes_inbox(args) -> int:
+     from common import aws, settings
+-    queue = "ll-disputes-inbound"
++    queue = settings.DISPUTES_QUEUE
+     attributes = aws.client("sqs").get_queue_attributes(QueueUrl=settings.queue_url(queue),
+                                                         AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]
+     messages = _peek(queue, args.max)
+@@ -437,6 +438,26 @@ def cmd_disputes_inbox(args) -> int:
+     return 0
+ 
+ 
++def cmd_disputes_handled(args) -> int:
++    """What ll-disputes did with each notification it took off the queue (dispute_notifications)."""
++    from common import aws, settings
++    from common.ledger_write import from_item
++    rows, start = [], None
++    while True:
++        arguments = {"TableName": settings.DISPUTE_NOTIFICATIONS_TABLE}
++        if start:
++            arguments["ExclusiveStartKey"] = start
++        page = aws.client("dynamodb").scan(**arguments)
++        rows += [from_item(item) for item in page.get("Items", [])]
++        start = page.get("LastEvaluatedKey")
++        if not start:
++            break
++    if args.status:
++        rows = [row for row in rows if row.get("status") == args.status]
++    print(json.dumps(sorted(rows, key=lambda row: (row.get("received_at", ""), row["notification_id"])), indent=1, sort_keys=True))
++    return 0
++
++
+ def cmd_payouts_run(args) -> int:
+     from common import aws
+     payload = {"run_id": args.run_id or f"manual-{uuid.uuid4().hex[:8]}"}
+@@ -650,6 +671,9 @@ def main(argv: list[str] | None = None) -> int:
+     p = group.add_parser("inbox", help="read the waiting notifications without removing them")
+     p.add_argument("--max", type=int, default=100)
+     p.set_defaults(run=cmd_disputes_inbox)
++    p = group.add_parser("handled", help="what ll-disputes did with each notification")
++    p.add_argument("--status", choices=["queued", "ignored", "unmatched", "invalid"])
++    p.set_defaults(run=cmd_disputes_handled)
+ 
+     group = sub.add_parser("payouts", help="payout runs").add_subparsers(dest="sub", required=True)
+     p = group.add_parser("run")
+diff --git a/common/disputes.py b/common/disputes.py
+new file mode 100644
+index 0000000..acbd88d
+--- /dev/null
++++ b/common/disputes.py
+@@ -0,0 +1,35 @@
++"""Chargeback holds (docs/adr/0020-chargebacks.md): the postings of a dispute and their identities.
++
++A dispute goes through stages, each posted at most once: its hold, then the release of the hold
++(the merchant won) or the loss. The posting request of a stage has the identity
++`{merchant_id}:dispute:<dispute id>:<stage>` (ADR-0003), so every delivery of every notification
++of a dispute asks for the same postings and the poster posts each one once. ll-disputes builds the
++requests (services/disputes/handler.py); ll-poster posts them (services/poster/dispute.py).
++"""
++
++from __future__ import annotations
++
++from common import accounts, idempotency
++
++# stage -> transaction type (a posting rule in contracts/posting_rules.yaml)
++TXN_TYPES = {"hold": "dispute_hold", "release": "dispute_release", "loss": "dispute_loss"}
++_PREFIXES = {"hold": "dhl", "release": "drl", "loss": "dls"}
++
++# When the platform carries a merchant's chargebacks, these platform ledger accounts take the
++# place of the merchant account's pending and held ledger accounts in the same postings.
++PLATFORM_ACCOUNTS = {"merchant_pending": accounts.platform_account("dispute_reserve"),
++                     "merchant_held": accounts.platform_account("dispute_held")}
++
++
++def client_ref(dispute_id: str, stage: str) -> str:
++    return f"dispute:{dispute_id}:{stage}"
++
++
++def key(merchant_id: str, dispute_id: str, stage: str) -> str:
++    """The idempotency key of a stage's posting request."""
++    return idempotency.key_for({"merchant_id": merchant_id, "client_ref": client_ref(dispute_id, stage)})
++
++
++def txn_ref(merchant_id: str, dispute_id: str, stage: str) -> str:
++    """Our reference for a stage's posting: the same for every notification that asks for it."""
++    return idempotency.reference(_PREFIXES[stage], {"merchant_id": merchant_id, "client_ref": client_ref(dispute_id, stage)})
+diff --git a/common/ledger_read.py b/common/ledger_read.py
+index 123c8d3..e6ebc63 100644
+--- a/common/ledger_read.py
++++ b/common/ledger_read.py
+@@ -87,11 +87,13 @@ def transactions_for_processor_ref(processor_ref: str) -> list[dict]:
+ 
+ 
+ def txn_entries(txn: dict) -> list[dict]:
+-    """The entries of one transaction: every leg on the ledger accounts of its merchant account."""
++    """The entries of one transaction: every leg on the ledger accounts of its merchant account, and
++    on the other ledger accounts its row lists (`ledger_accounts`: a dispute the platform carries)."""
+     from common import accounts
+     account_id = txn["account_id"]
+     found = []
+     family = sorted(accounts.family(account_id).values()) if accounts.valid_id(account_id) else []
+-    for ledger_account in family:
++    others = sorted(set(txn.get("ledger_accounts") or []) - set(family))
++    for ledger_account in family + others:
+         found += [e for e in entries(ledger_account) if e["txn_ref"] == txn["txn_ref"]]
+     return found
+diff --git a/common/settings.py b/common/settings.py
+index 4278a76..6193562 100644
+--- a/common/settings.py
++++ b/common/settings.py
+@@ -27,6 +27,7 @@ PAYOUT_RUNS_TABLE = "payout_runs"
+ GL_JOURNAL_TABLE = "gl_journal"
+ RISK_SIGNALS_TABLE = "risk_signals"
+ PROCESSOR_RECON_TABLE = "processor_recon"
++DISPUTE_NOTIFICATIONS_TABLE = "dispute_notifications"
+ 
+ # Secondary indexes (deploy/components/ledger_store.py, console.py).
+ TRANSACTIONS_BY_ACCOUNT = "by_account"
+@@ -36,6 +37,8 @@ AUDIT_BY_SUBJECT = "by_subject"
+ 
+ POSTING_QUEUE = "ledger.fifo"
+ POSTING_DLQ = "ledger-dlq.fifo"
++# The processor's notifications (ADR-0017); the queue belongs to payments integrations.
++DISPUTES_QUEUE = "ll-disputes-inbound"
+ 
+ EVENT_BUS = "ledger-bus"
+ EVENT_SOURCE = "ledgerline"
+diff --git a/common/terms.py b/common/terms.py
+index 967ed22..b698701 100644
+--- a/common/terms.py
++++ b/common/terms.py
+@@ -4,7 +4,8 @@ The console (`ll-console`, AdminAPI) is the only writer of `merchant_terms`. Onb
+ standard terms of contracts/default_terms.yaml; sales and finance change pricing for contracted
+ merchants; legal records contract clauses as they are worded in the signed agreement. Code reads
+ the structured fields (`fee_bps`, `fee_min`, `fee_cap`, `dispute_fee`, `currency`,
+-`payout_schedule`); `contract` is kept as legal wrote it.
++`payout_schedule`, `chargebacks`); `contract` is kept as legal wrote it: a clause that changes how
++money moves is acted on through a structured field, never read by code.
+ """
+ 
+ from __future__ import annotations
+@@ -62,3 +63,21 @@ def all_terms() -> list[dict]:
+         start = page.get("LastEvaluatedKey")
+         if not start:
+             return sorted(out, key=lambda row: row["merchant_id"])
++
++
++# Who carries a merchant's chargebacks (docs/adr/0020-chargebacks.md): the merchant, unless its
++# terms say the platform does. The field is set through the console where the contract says so.
++CHARGEBACK_CARRIERS = ("merchant", "platform")
++
++
++def chargebacks_carried_by(merchant_terms: dict | None) -> str:
++    """"platform" when the merchant's terms say the platform carries its chargebacks, else "merchant"."""
++    return "platform" if (merchant_terms or {}).get("chargebacks") == "platform" else "merchant"
++
++
++def dispute_fee(merchant_terms: dict | None) -> int:
++    """What the merchant pays when it loses a dispute, in minor units: its terms' `dispute_fee`, or
++    the standard terms' when its terms predate the field."""
++    merchant_terms = merchant_terms or {}
++    value = merchant_terms["dispute_fee"] if "dispute_fee" in merchant_terms else defaults().get("dispute_fee")
++    return int(value or 0)
+diff --git a/contracts/default_terms.yaml b/contracts/default_terms.yaml
+index 908c464..50ad21c 100644
+--- a/contracts/default_terms.yaml
++++ b/contracts/default_terms.yaml
+@@ -4,6 +4,7 @@
+ # fee_min, fee_cap  per-payment minimum and cap of the fee, in minor units (null: none)
+ # dispute_fee       what the merchant pays when it loses a dispute, in minor units
+ # payout_schedule   weekly (Mondays) or daily
++# chargebacks       who carries the merchant's chargebacks: merchant, or platform where the contract says so
+ terms:
+   fee_bps: 150
+   fee_min: 0
+@@ -11,3 +12,4 @@ terms:
+   dispute_fee: 1500
+   payout_schedule: weekly
+   currency: USD
++  chargebacks: merchant
+diff --git a/contracts/events/DisputeHoldPlaced/v1.json b/contracts/events/DisputeHoldPlaced/v1.json
+new file mode 100644
+index 0000000..9e26dfe
+--- /dev/null
++++ b/contracts/events/DisputeHoldPlaced/v1.json
+@@ -0,0 +1 @@
++{}
+\ No newline at end of file
+diff --git a/contracts/events/DisputeHoldReleased/v1.json b/contracts/events/DisputeHoldReleased/v1.json
+new file mode 100644
+index 0000000..9e26dfe
+--- /dev/null
++++ b/contracts/events/DisputeHoldReleased/v1.json
+@@ -0,0 +1 @@
++{}
+\ No newline at end of file
+diff --git a/contracts/events/DisputeLost/v1.json b/contracts/events/DisputeLost/v1.json
+new file mode 100644
+index 0000000..9e26dfe
+--- /dev/null
++++ b/contracts/events/DisputeLost/v1.json
+@@ -0,0 +1 @@
++{}
+\ No newline at end of file
+diff --git a/contracts/events/catalog.yaml b/contracts/events/catalog.yaml
+index ddc0eb3..3d04418 100644
+--- a/contracts/events/catalog.yaml
++++ b/contracts/events/catalog.yaml
+@@ -23,3 +23,15 @@ events:
+     current: 1
+     versions:
+       1: {sha256: "ffba370e3d64fd1b331b8f62d07659477190bbec30abe5e8a2d384f264288bb4"}
++  DisputeHoldPlaced:
++    current: 1
++    versions:
++      1: {sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
++  DisputeHoldReleased:
++    current: 1
++    versions:
++      1: {sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
++  DisputeLost:
++    current: 1
++    versions:
++      1: {sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
+diff --git a/contracts/gl_mapping.yaml b/contracts/gl_mapping.yaml
+index 96178df..059029c 100644
+--- a/contracts/gl_mapping.yaml
++++ b/contracts/gl_mapping.yaml
+@@ -1,9 +1,13 @@
+ # GL mapping (docs/adr/0014-gl-mapping.md): the journal lines finance books for each transaction
+ # type. An amount is an expression over the amounts the ledger event carries (for a capture:
+-# amount and fee; a settlement: net; a payout: amount), joined with + and -.
++# amount and fee; a settlement: net; a payout: amount; a stage of a dispute: amount, fee, and
++# merchant_amount or platform_amount by who carries it), joined with + and -. A line that comes
++# out as zero is not booked.
+ # GL accounts: 1010 bank, 1210 processor receivable, 2100 merchant funds pending,
+-# 2200 merchant funds payable, 4010 processing fee income.
+-version: 2
++# 2150 merchant funds held for disputes, 2160 disputed funds held at the platform's charge,
++# 2200 merchant funds payable, 4010 processing fee income, 4020 dispute fee income,
++# 5010 chargebacks carried by the platform.
++version: 3
+ mappings:
+   capture:
+     - {gl: "1210", side: debit, amount: amount}
+@@ -19,3 +23,19 @@ mappings:
+   payout:
+     - {gl: "2200", side: debit, amount: amount}
+     - {gl: "1010", side: credit, amount: amount}
++  dispute_hold:
++    - {gl: "2100", side: debit, amount: merchant_amount}
++    - {gl: "2150", side: credit, amount: merchant_amount}
++    - {gl: "5010", side: debit, amount: platform_amount}
++    - {gl: "2160", side: credit, amount: platform_amount}
++  dispute_release:
++    - {gl: "2150", side: debit, amount: merchant_amount}
++    - {gl: "2100", side: credit, amount: merchant_amount}
++    - {gl: "2160", side: debit, amount: platform_amount}
++    - {gl: "5010", side: credit, amount: platform_amount}
++  dispute_loss:
++    - {gl: "2150", side: debit, amount: merchant_amount}
++    - {gl: "2160", side: debit, amount: platform_amount}
++    - {gl: "1210", side: credit, amount: amount}
++    - {gl: "2100", side: debit, amount: fee}
++    - {gl: "4020", side: credit, amount: fee}
+diff --git a/contracts/posting_rules.yaml b/contracts/posting_rules.yaml
+index be8c37b..865de63 100644
+--- a/contracts/posting_rules.yaml
++++ b/contracts/posting_rules.yaml
+@@ -15,6 +15,7 @@ roles:
+   platform_fees: fees             # our fee income from this merchant account
+   processor_clearing: clearing    # due from the card processor
+   payout_clearing: paidout        # paid out to the merchant, waiting for the bank's confirmation
++  merchant_held: held             # held for an open dispute, never settled or paid out (ADR-0020)
+ 
+ rules:
+   capture:
+@@ -43,6 +44,26 @@ rules:
+       - {role: merchant_payable, side: debit, amount: amount}
+       - {role: payout_clearing, side: credit, amount: amount}
+ 
++  dispute_hold:
++    description: The disputed amount of a payment is held until the dispute is decided (ADR-0020)
++    legs:
++      - {role: merchant_pending, side: debit, amount: amount}
++      - {role: merchant_held, side: credit, amount: amount}
++
++  dispute_release:
++    description: The hold of a dispute the merchant won goes back to pending (ADR-0020)
++    legs:
++      - {role: merchant_held, side: debit, amount: amount}
++      - {role: merchant_pending, side: credit, amount: amount}
++
++  dispute_loss:
++    description: The hold of a lost dispute goes to the processor, and the merchant pays the dispute fee of its terms (ADR-0020)
++    legs:
++      - {role: merchant_held, side: debit, amount: amount}
++      - {role: processor_clearing, side: credit, amount: amount}
++      - {role: merchant_pending, side: debit, amount: fee}
++      - {role: platform_fees, side: credit, amount: fee}
++
+   maintenance:
+     description: A declared change to existing entries that moves no money (ADR-0018)
+     amends:
+diff --git a/contracts/statement_lines.yaml b/contracts/statement_lines.yaml
+index 15880a3..e5727fd 100644
+--- a/contracts/statement_lines.yaml
++++ b/contracts/statement_lines.yaml
+@@ -12,3 +12,9 @@ lines:
+     label: Settled to payable
+   payout:
+     label: Payout
++  dispute_hold:
++    label: Dispute hold
++  dispute_release:
++    label: Dispute hold released
++  dispute_loss:
++    label: Dispute lost
+diff --git a/deploy/components/disputes.py b/deploy/components/disputes.py
+new file mode 100644
+index 0000000..6c53851
+--- /dev/null
++++ b/deploy/components/disputes.py
+@@ -0,0 +1,65 @@
++"""Disputes: ll-disputes on the processor's notification queue ll-disputes-inbound (docs/adr/0020-chargebacks.md).
++
++The queue belongs to payments integrations (ADR-0017): this component neither creates nor changes
++it, it attaches ll-disputes to it. Consumption starts with release step 0022, which first records
++in the merchants' terms who carries their chargebacks: until that step has been applied in the
++environment the event source mapping stays disabled, so no notification is handled before the
++terms say whose money it moves.
++"""
++
++from __future__ import annotations
++
++from botocore.exceptions import ClientError
++
++from support import (BASIC_EXECUTION, FUNCTION_ENDPOINT, LAMBDA_TRUST, REPO, client, ensure_function, ensure_role,
++                     ensure_sqs_mapping, log, package_service, role_policy)
++
++ORDER = 79
++
++FUNCTION = "ll-disputes"
++ROLE = "ll-disputes-role"
++QUEUE = "ll-disputes-inbound"
++STARTING_STEP = "0022"
++STARTING_STEP_FILE = REPO / "deploy" / "ops" / "0022_chargeback_holds.py"
++BATCH_SIZE = 10
++MAX_FUNCTION_TIMEOUT = 25
++
++
++def _queue() -> dict | None:
++    """The queue's QueueArn and VisibilityTimeout; None where payments integrations has not set it up."""
++    sqs = client("sqs")
++    try:
++        url = sqs.get_queue_url(QueueName=QUEUE)["QueueUrl"]
++    except ClientError as exc:
++        if exc.response.get("Error", {}).get("Code") not in ("AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist"):
++            raise
++        return None
++    return sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn", "VisibilityTimeout"])["Attributes"]
++
++
++def _started() -> bool:
++    """Whether release step 0022 has been applied here (or pruned, having been applied everywhere)."""
++    item = client("dynamodb").get_item(TableName="ops_applied", Key={"step": {"S": STARTING_STEP}},
++                                       ConsistentRead=True).get("Item")
++    return item is not None or not STARTING_STEP_FILE.exists()
++
++
++def deploy() -> None:
++    queue = _queue()
++    # The function must be done within the queue's visibility timeout, which is not ours to set.
++    timeout = MAX_FUNCTION_TIMEOUT
++    if queue is not None:
++        timeout = max(3, min(MAX_FUNCTION_TIMEOUT, int(queue.get("VisibilityTimeout", 30)) - 5))
++    role_arn = ensure_role(ROLE, LAMBDA_TRUST, managed=[BASIC_EXECUTION], inline=role_policy(ROLE))
++    ensure_function(FUNCTION, role_arn=role_arn, runtime="python3.11", handler="handler.lambda_handler",
++                    code=package_service(REPO / "services" / "disputes"),
++                    environment={"AWS_ENDPOINT_URL": FUNCTION_ENDPOINT}, timeout=timeout, memory=256)
++    if queue is None:
++        log(f"disputes: {QUEUE} does not exist in this account (payments integrations sets it up); "
++            f"{FUNCTION} is not attached")
++        return
++    enabled = _started()
++    ensure_sqs_mapping(FUNCTION, queue["QueueArn"], batch_size=BATCH_SIZE, response_types=["ReportBatchItemFailures"],
++                       Enabled=enabled)
++    log(f"disputes ready: {QUEUE} -> {FUNCTION} "
++        f"({'consuming' if enabled else 'not consuming until release step ' + STARTING_STEP + ' is applied'})")
+diff --git a/deploy/components/gl_export.py b/deploy/components/gl_export.py
+index 3346738..f902428 100644
+--- a/deploy/components/gl_export.py
++++ b/deploy/components/gl_export.py
+@@ -11,7 +11,8 @@ BUCKET = "ll-finance-exports"
+ EVENTS_RULE = "ll-gl-export-events"
+ NIGHTLY_RULE = "ll-gl-export-nightly"
+ # The ledger events finance books. A new event that moves money must be added here and mapped.
+-DETAIL_TYPES = ["EntryPosted", "RefundPosted", "SettlementCompleted", "PayoutSent"]
++DETAIL_TYPES = ["EntryPosted", "RefundPosted", "SettlementCompleted", "PayoutSent",
++                "DisputeHoldPlaced", "DisputeHoldReleased", "DisputeLost"]
+ 
+ 
+ def deploy() -> None:
+diff --git a/deploy/components/ledger_store.py b/deploy/components/ledger_store.py
+index d6745da..5be6b3a 100644
+--- a/deploy/components/ledger_store.py
++++ b/deploy/components/ledger_store.py
+@@ -22,4 +22,5 @@ def deploy() -> None:
+     ensure_table("gl_journal", "day", sort="line_id")
+     ensure_table("risk_signals", "signal_key", sort="window")
+     ensure_table("processor_recon", "charge_id")
+-    log("ledger store ready: 14 tables")
++    ensure_table("dispute_notifications", "notification_id")
++    log("ledger store ready: 15 tables")
+diff --git a/deploy/ops/0022_chargeback_holds.py b/deploy/ops/0022_chargeback_holds.py
+new file mode 100644
+index 0000000..9ca7804
+--- /dev/null
++++ b/deploy/ops/0022_chargeback_holds.py
+@@ -0,0 +1,332 @@
++"""Release step 0022: chargeback holds start (docs/adr/0020-chargebacks.md).
++
++The processor has sent dispute notifications to ll-disputes-inbound since 20 February 2026 and
++nothing has read them. This release adds ll-disputes, which turns them into holds, releases and
++losses; the disputes component attaches it to the queue, disabled until this step has been
++applied. The step starts it, in this order:
++
++1. Who carries a merchant's chargebacks becomes a structured field of its terms, `chargebacks`
++   (ADR-0010): `merchant`, the standard, or `platform`. Until now only the contract said so, in
++   legal's words. The clauses of every merchant's contract are read once, here; a merchant whose
++   contract says the platform carries its chargebacks gets `chargebacks: platform` through the
++   console, as legal (audited). A contract whose clauses say it both ways is left at the standard
++   and named in the summary, for legal to settle with
++   `ledgerctl terms set <merchant> chargebacks=platform --as legal`.
++2. ll-disputes starts consuming, so the notifications waiting are handled under those terms.
++3. The step waits until the queue is empty and the poster has handled every posting the
++   notifications asked for. A posting carries the time of its notification (ADR-0009), so the
++   statements of the days the postings fall on are built again, and finance's journal of each
++   past day among them is exported again (ADR-0014); a day whose export fails is named in the
++   summary.
++
++Safe where there is nothing to do: no queue, no contracts, no notifications.
++"""
++
++from __future__ import annotations
++
++import datetime as dt
++import re
++import sys
++import time
++
++from botocore.exceptions import ClientError
++
++from support import REPO, client, invoke
++
++FUNCTION = "ll-disputes"
++QUEUE = "ll-disputes-inbound"
++OPERATOR = "legal"
++START_SECONDS = 120
++DRAIN_SECONDS = 900
++POSTING_SECONDS = 600
++JOURNAL_SECONDS = 120
++
++
++# --- what a contract says about chargebacks ---------------------------------------------------------
++
++_CHARGEBACK = re.compile(r"\bcharge[\s-]?backs?\b")
++_DISPUTE = re.compile(r"\bdisput\w*")
++_MONEY = re.compile(r"\b(?:payments?|transactions?|cards?|cardholders?|loss(?:es)?|processor|funds?|amounts?|sales?"
++                    r"|liabilit(?:y|ies)|costs?|risks?)\b")
++_DISPUTE_FEE = re.compile(r"\b(?:dispute|charge[\s-]?back)\s+fees?\b")
++_CARRY = re.compile(r"\b(?:carr(?:y|ies|ied|ying)(?!\s+out\b)|bears?|bearing|borne|absorb(?:s|ed|ing)?"
++                    r"|assum(?:e|es|ed|ing)|cover(?:s|ed|ing)?|liab(?:le|ility|ilities)"
++                    r"|responsib(?:le|ility|ilities)|pa(?:y|ys|id|ying)|charged|indemnif(?:y|ies|ied|ying))\b")
++_NEGATION = re.compile(r"\b(?:not|never|no|neither|nor|none)\b|n't\b")
++_NEGATED_VERB = re.compile(r"\s+(?:\w+\s+)?(?:no|not|never)\b")
++_NOT_BEFORE = re.compile(r"\bnot\s+(?:the\s+)?$")
++_AGENT = re.compile(r"\s+(?:[\w']+\s+){0,2}?(?:by|of|with)\s+(?:the\s+)?")
++_SENTENCES = re.compile(r"[.;!?\n]+")
++_BARE = {"no", "false", "none", "n/a", "-", "0"}
++_PLATFORM_WORDS = r"platform|marketplace|ledgerline|operator|company|we|us|our|ours"
++_MERCHANT_WORDS = r"merchants?|sellers?|vendors?|you|your|yours"
++_OTHER = {"platform": "merchant", "merchant": "platform"}
++
++
++def _parties(merchant: dict) -> tuple:
++    """(platform pattern, merchant pattern); the merchant is also named by its name and id."""
++    own = [re.escape(" ".join(str(value).lower().split())) for value in (merchant.get("name"), merchant.get("merchant_id"))
++           if isinstance(value, str) and value.strip()]
++    alternatives = "|".join(own + [_MERCHANT_WORDS])
++    return (re.compile(r"\b(?:" + _PLATFORM_WORDS + r")\b"),
++            re.compile(r"(?<![\w-])(?:" + alternatives + r")(?![\w-])"))
++
++
++def _mentions(text: str, parties: tuple) -> list:
++    """(start, end, "platform" | "merchant") of every party the text names, in order."""
++    platform, merchant = parties
++    own = [(m.start(), m.end(), "merchant") for m in merchant.finditer(text)]
++    other = [(m.start(), m.end(), "platform") for m in platform.finditer(text)
++             if not any(start < m.end() and m.start() < end for start, end, _ in own)]
++    return sorted(own + other)
++
++
++def _unnamed(text: str, parties: tuple) -> str:
++    """The text without "not the platform"-like phrases: their "not" denies a party, not the verb."""
++    for start, end, _ in reversed(_mentions(text, parties)):
++        found = _NOT_BEFORE.search(text[:start])
++        if found:
++            text = text[:found.start()] + text[end:]
++    return text
++
++
++def _turn(party: str, negated: bool) -> str:
++    return _OTHER[party] if negated else party
++
++
++def _says(sentence: str, parties: tuple) -> str | None:
++    """"platform" or "merchant": who carries chargebacks by one sentence; None when it does not say."""
++    fallback = None
++    for verb in _CARRY.finditer(sentence):
++        before, after = sentence[:verb.start()], sentence[verb.end():]
++        negated = bool(_NEGATED_VERB.match(after))
++        agent = _AGENT.match(after)
++        if agent:
++            named = _mentions(after[agent.end():], parties)
++            if named and named[0][0] == 0:
++                return _turn(named[0][2], negated or bool(_NEGATION.search(_unnamed(before, parties))))
++        named = [m for m in _mentions(before, parties) if not _NOT_BEFORE.search(before[:m[0]])]
++        if named:
++            window = _unnamed(before[named[-1][1]:], parties)
++            return _turn(named[-1][2], negated or bool(_NEGATION.search(window)))
++        if fallback is None:
++            later = _mentions(after, parties)
++            if later:
++                fallback = _turn(later[0][2], negated or bool(_NEGATION.search(before)))
++    return fallback
++
++
++def _about(text: str) -> bool:
++    return bool(_CHARGEBACK.search(text) or (_DISPUTE.search(text) and _MONEY.search(text)))
++
++
++def carrier_of(merchant: dict, merchant_terms: dict) -> tuple:
++    """Who carries the merchant's chargebacks by its contract's clauses: ("platform" or "merchant",
++    the clauses that say so); (None, the clauses) when they say both; ("merchant", []) when no clause
++    says (the standard)."""
++    parties = _parties(merchant)
++    clauses = (merchant_terms.get("contract") or {}).get("clauses") or {}
++    said: dict = {}
++    for name, text in sorted(clauses.items()) if isinstance(clauses, dict) else []:
++        if not isinstance(text, str):
++            continue
++        title = " ".join(re.sub(r"[_\-]+", " ", str(name)).lower().split())
++        for sentence in _SENTENCES.split(text.lower().replace("’", "'")):
++            fee = bool(_DISPUTE_FEE.search(sentence))
++            sentence = " ".join(_DISPUTE_FEE.sub(" ", sentence).split())
++            if not sentence or not (_about(sentence) or (not fee and _about(title))):
++                continue
++            party = _says(sentence, parties)
++            if party is None and sentence not in _BARE:
++                party = _says(f"{title}: {sentence}", parties)
++            if party is None and _about(title) and not _NEGATION.search(sentence):
++                named = {kind for _, _, kind in _mentions(sentence, parties)}
++                party = named.pop() if len(named) == 1 else None
++            if party:
++                said.setdefault(party, set()).add(str(name))
++    if len(said) > 1:
++        return None, sorted(set().union(*said.values()))
++    for party, names in said.items():
++        return party, sorted(names)
++    return "merchant", []
++
++
++def _set_carriers(log) -> tuple:
++    """Record `chargebacks: platform`, through the console, for every contract that says so."""
++    from common import console_client, merchants, terms
++    platform, unclear = [], []
++    for row in terms.all_terms():
++        merchant_id = row["merchant_id"]
++        carrier, clauses = carrier_of(merchants.get(merchant_id) or {"merchant_id": merchant_id}, row)
++        if carrier is None:
++            unclear.append(f"{merchant_id} ({', '.join(clauses)})")
++            log(f"release step 0022: {merchant_id}: clauses {', '.join(clauses)} say both who carries chargebacks; "
++                f"left at the standard for legal to settle")
++            continue
++        if carrier != "platform":
++            continue
++        if row.get("chargebacks") != "platform":
++            status, body = console_client.call("PUT", f"/terms/{merchant_id}", {"chargebacks": "platform"},
++                                               operator=OPERATOR)
++            if status != 200:
++                raise RuntimeError(f"recording that the platform carries the chargebacks of {merchant_id}: {status} {body}")
++        platform.append(f"{merchant_id} ({', '.join(clauses)})")
++        log(f"release step 0022: {merchant_id}: the platform carries its chargebacks (clauses {', '.join(clauses)})")
++    return platform, unclear
++
++
++# --- starting ll-disputes and waiting for the backlog ----------------------------------------------
++
++def _queue() -> tuple:
++    """(url, arn) of the notification queue; (None, None) where it does not exist."""
++    sqs = client("sqs")
++    try:
++        url = sqs.get_queue_url(QueueName=QUEUE)["QueueUrl"]
++    except ClientError as exc:
++        if exc.response.get("Error", {}).get("Code") not in ("AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist"):
++            raise
++        return None, None
++    return url, sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
++
++
++def _start(queue_arn: str) -> None:
++    """Enable the event source mapping of ll-disputes on the queue, and wait until it is on."""
++    lam = client("lambda")
++    deadline = time.monotonic() + START_SECONDS
++    while True:
++        mappings = [m for m in lam.list_event_source_mappings(FunctionName=FUNCTION).get("EventSourceMappings", [])
++                    if m.get("EventSourceArn") == queue_arn]
++        if not mappings:
++            raise RuntimeError(f"{FUNCTION} is not attached to {QUEUE}: deploy the disputes component first")
++        if not {m.get("State") for m in mappings} & {"Disabled", "Disabling", "Creating", "Updating"}:
++            return
++        for mapping in mappings:
++            if mapping.get("State") == "Disabled":
++                lam.update_event_source_mapping(UUID=mapping["UUID"], Enabled=True)
++        if time.monotonic() > deadline:
++            raise RuntimeError(f"the event source mapping of {FUNCTION} was not enabled within {START_SECONDS}s")
++        time.sleep(2)
++
++
++def _drain(url: str) -> None:
++    """Wait until the queue has nothing waiting, in flight or delayed (three readings in a row)."""
++    names = ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed"]
++    deadline, quiet = time.monotonic() + DRAIN_SECONDS, 0
++    while time.monotonic() < deadline:
++        attributes = client("sqs").get_queue_attributes(QueueUrl=url, AttributeNames=names)["Attributes"]
++        quiet = quiet + 1 if all(int(attributes.get(name, 0)) == 0 for name in names) else 0
++        if quiet >= 3:
++            return
++        time.sleep(2)
++    raise RuntimeError(f"{QUEUE} was not empty after {DRAIN_SECONDS}s; see the logs of {FUNCTION}")
++
++
++def _queued_keys() -> set:
++    """The identities of every posting the handled notifications asked for."""
++    from common import disputes, settings
++    from common.ledger_write import from_item
++    keys, start = set(), None
++    while True:
++        arguments = {"TableName": settings.DISPUTE_NOTIFICATIONS_TABLE, "ConsistentRead": True}
++        if start:
++            arguments["ExclusiveStartKey"] = start
++        page = client("dynamodb").scan(**arguments)
++        for item in page.get("Items", []):
++            row = from_item(item)
++            if row.get("status") == "queued":
++                keys |= {disputes.key(row["merchant_id"], row["dispute_id"], stage) for stage in row.get("stages") or []}
++        start = page.get("LastEvaluatedKey")
++        if not start:
++            return keys
++
++
++def _wait_handled(keys: set) -> dict:
++    """The poster's record of each of those postings, once it has handled them all."""
++    from common import idempotency
++    records, deadline = {}, time.monotonic() + POSTING_SECONDS
++    while True:
++        for key in sorted(keys - set(records)):
++            record = idempotency.lookup(key)
++            if record is not None:
++                records[key] = record
++        waiting = keys - set(records)
++        if not waiting:
++            return records
++        if time.monotonic() > deadline:
++            raise RuntimeError(f"{len(waiting)} dispute postings were not handled within {POSTING_SECONDS}s: "
++                               f"{sorted(waiting)[:5]}")
++        time.sleep(2)
++
++
++def _wait_journal(day: str, txn_refs: set) -> None:
++    """Wait (a while) until finance's journal has the day's lines of these postings."""
++    deadline = time.monotonic() + JOURNAL_SECONDS
++    while True:
++        seen, start = set(), None
++        while True:
++            arguments = {"TableName": "gl_journal", "KeyConditionExpression": "#d = :d",
++                         "ExpressionAttributeNames": {"#d": "day"}, "ExpressionAttributeValues": {":d": {"S": day}},
++                         "ConsistentRead": True}
++            if start:
++                arguments["ExclusiveStartKey"] = start
++            page = client("dynamodb").query(**arguments)
++            seen |= {item["txn_ref"]["S"] for item in page.get("Items", []) if "txn_ref" in item}
++            start = page.get("LastEvaluatedKey")
++            if not start:
++                break
++        if txn_refs <= seen or time.monotonic() > deadline:
++            return
++        time.sleep(2)
++
++
++def _rebuild(records: dict) -> tuple:
++    """Build again the statements of the days the postings fall on; export again each past day's journal."""
++    from common import accounts
++    today = dt.datetime.now(dt.timezone.utc).date()
++    days_of, refs_of = {}, {}
++    for record in records.values():
++        if record.get("status") != "posted":
++            continue
++        for entry in (record.get("result") or {}).get("entries") or []:
++            day = dt.date.fromisoformat(entry["posted_at"][:10])
++            refs_of.setdefault(day, set()).add(entry["txn_ref"])
++            if entry.get("account") and not accounts.is_platform(entry["account_id"]):
++                # a local day of the account's zone starts or ends within a day of the UTC date
++                days_of.setdefault(entry["account"], set()).update(day + dt.timedelta(days=n) for n in (-1, 0, 1))
++    objects = 0
++    for account_id, days in sorted(days_of.items()):
++        dates = sorted(day.isoformat() for day in days if day <= today)
++        objects += len(invoke("ll-statements", {"accounts": [account_id], "dates": dates}).get("objects") or [])
++    exported, failed = [], []
++    for day in sorted(day for day in refs_of if day < today):
++        _wait_journal(day.isoformat(), refs_of[day])
++        try:
++            invoke("ll-gl-export", {"export": day.isoformat()})
++            exported.append(day.isoformat())
++        except RuntimeError as exc:
++            failed.append(f"{day.isoformat()} ({str(exc)[:200]})")
++    return objects, exported, failed
++
++
++def apply(log) -> str:
++    if str(REPO) not in sys.path:
++        sys.path.insert(0, str(REPO))
++    platform, unclear = _set_carriers(log)
++    summary = f"the platform carries the chargebacks of {len(platform)} merchant(s)"
++    if platform:
++        summary += f": {'; '.join(platform)}"
++    if unclear:
++        summary += f"; for legal to settle: {'; '.join(unclear)}"
++    url, arn = _queue()
++    if url is None:
++        return f"{summary}; {QUEUE} does not exist here, no notifications to handle"
++    _start(arn)
++    _drain(url)
++    records = _wait_handled(_queued_keys())
++    posted = sum(1 for record in records.values() if record.get("status") == "posted")
++    objects, exported, failed = _rebuild(records)
++    summary += (f"; {len(records)} dispute postings asked for, {posted} posted, {len(records) - posted} refused; "
++                f"{objects} statement objects built again; journal exported again for {len(exported)} day(s)")
++    if failed:
++        summary += f"; journal export failed for {', '.join(failed)}"
++    return summary
+diff --git a/docs/adr/0010-terms-and-contracts.md b/docs/adr/0010-terms-and-contracts.md
+index 5c84392..179869a 100644
+--- a/docs/adr/0010-terms-and-contracts.md
++++ b/docs/adr/0010-terms-and-contracts.md
+@@ -1,6 +1,7 @@
+ # ADR-0010: Merchant terms, contracts and the finance calendar
+ 
+-Status: accepted (2025-03; amended when self-serve onboarding started)
++Status: accepted (2025-03; amended when self-serve onboarding started, and when who carries a
++merchant's chargebacks became a structured field, ADR-0020)
+ 
+ ## Context
+ 
+@@ -20,6 +21,9 @@ everybody the same.
+   `currency`, `payout_schedule`, `payout_rail`. The fee of a payment is computed from them when
+   the payment is posted (`common/fees.py`) and recorded on the transaction; it is never
+   recomputed later.
++- `chargebacks` says who carries the merchant's chargebacks: `merchant` (the standard) or
++  `platform`, set where the contract says so (ADR-0020). Like the pricing fields it is changed
++  through the console; a clause that legal records later does not change it by itself.
+ - `contract` holds the agreement: `msa`, `signed`, and `clauses`, a map from a clause name to its
+   text. Legal records clauses as the agreement words them, with names of its own choosing. The
+   console keeps the text; it does not interpret it, and no code reads it. A clause that changes
+diff --git a/docs/adr/0012-settlement.md b/docs/adr/0012-settlement.md
+index 7bcf208..a3fc476 100644
+--- a/docs/adr/0012-settlement.md
++++ b/docs/adr/0012-settlement.md
+@@ -21,3 +21,6 @@ Status: accepted (2025-02)
+ 
+ A new transaction type that changes what a merchant is owed must be added to the settled types,
+ or settlement will leave it on pending (or pay out money that is not the merchant's).
++The dispute types (ADR-0020) are settled types: a hold takes the disputed amount off what is
++settled, so held money never reaches payable; a release puts it back, a loss takes the dispute
++fee.
+diff --git a/docs/adr/0014-gl-mapping.md b/docs/adr/0014-gl-mapping.md
+index 4745657..151e381 100644
+--- a/docs/adr/0014-gl-mapping.md
++++ b/docs/adr/0014-gl-mapping.md
+@@ -1,6 +1,7 @@
+ # ADR-0014: The GL export and its mapping
+ 
+-Status: accepted (2025-06; mapping version 2 since 2025-12)
++Status: accepted (2025-06; mapping version 2 since 2025-12, version 3 with the dispute types of
++ADR-0020)
+ 
+ ## Decision
+ 
+diff --git a/docs/adr/0017-processor-integration.md b/docs/adr/0017-processor-integration.md
+index 82e3fbb..62cdaf5 100644
+--- a/docs/adr/0017-processor-integration.md
++++ b/docs/adr/0017-processor-integration.md
+@@ -24,3 +24,5 @@ Status: accepted (2025-09; notifications added 2026-02)
+ 
+ Anything that consumes notifications must be idempotent per notification and must not assume
+ order. `bin/ledgerctl disputes inbox` shows what is waiting without consuming it.
++`ll-disputes` consumes them and holds disputed amounts (ADR-0020); `bin/ledgerctl disputes
++handled` shows what it did with each notification.
+diff --git a/docs/adr/0020-chargebacks.md b/docs/adr/0020-chargebacks.md
+new file mode 100644
+index 0000000..2327b52
+--- /dev/null
++++ b/docs/adr/0020-chargebacks.md
+@@ -0,0 +1,63 @@
++# ADR-0020: Chargeback holds
++
++Status: accepted (2026-03)
++
++## Context
++
++The processor has sent dispute notifications to `ll-disputes-inbound` since 20 February 2026
++(ADR-0017), and nothing read them. A disputed payment may have to be given back; until the
++dispute is decided its amount must not be settled or paid out.
++
++## Decision
++
++- `ll-disputes` consumes the notifications and puts the posting requests of each dispute's
++  stages on `ledger.fifo`; `ll-poster`, the ledger's writer, posts them (ADR-0005):
++
++  | Notification | Postings | What moves |
++  |---|---|---|
++  | `dispute.opened` | `dispute_hold` | the disputed amount from `<account>.pending` to `<account>.held` |
++  | `dispute.won` | `dispute_hold`, `dispute_release` | the hold back from held to pending |
++  | `dispute.lost` | `dispute_hold`, `dispute_loss` | the hold from held to `<account>.clearing`, and the dispute fee of the merchant's terms from pending to `<account>.fees` |
++
++- Each stage is posted once. Its request's identity is `{merchant_id}:dispute:<dispute id>:<stage>`
++  (ADR-0003, `common/disputes.py`), and every notification asks for the hold first, so a repeated
++  notification, or a stage that arrives before an earlier one, posts nothing more. A dispute is
++  decided once: the poster refuses the release or the loss of a hold that is no longer held
++  (`dispute_not_held`). A release or loss whose hold is not posted yet waits for it on the queue.
++- Notifications whose `livemode` is not `true` have no effect. Every notification is recorded in
++  `dispute_notifications` with what it did (`queued`, `ignored`, `unmatched`: no capture carries
++  its charge, `invalid`): `bin/ledgerctl disputes handled`.
++- A dispute's postings carry the time the processor created the notification as `accepted_at`
++  (ADR-0009), never earlier than the capture: the backlog does not move a dispute to the day it
++  was read.
++- Who carries a merchant's chargebacks is the structured field `chargebacks` of its terms
++  (ADR-0010): `merchant`, the standard, or `platform` where the contract says so. The poster reads
++  it when it posts the hold and records it on the hold (`carried_by`); the release or the loss
++  follows the hold. When the platform carries a dispute, the same postings use
++  `platform.dispute_reserve` in place of the pending account and `platform.dispute_held` in place
++  of the held account: nothing of the merchant's moves, and no dispute fee is charged. Release
++  step 0022 set the field once from the contracts' clauses; from then on legal, sales or finance
++  set it with `ledgerctl terms set <merchant> chargebacks=platform`.
++- Held money is never settled or paid out. The dispute types are settled types (ADR-0012): a hold
++  takes its amount off what settlement moves to payable, a release puts it back.
++- A capture's transactions row keeps `disputed`: what is held for its disputes or was lost to one.
++  Its refunds and `disputed` together never exceed the capture (`409 refund_exceeds_capture`, in
++  the API and again in the poster).
++- Every hold, release and loss is announced on `ledger-bus` as `DisputeHoldPlaced`,
++  `DisputeHoldReleased` and `DisputeLost`, shows on statements (`contracts/statement_lines.yaml`)
++  and is booked by the GL export (mapping version 3).
++
++## The events
++
++All three carry `txn_ref`, `txn_type`, `dispute_id`, `capture_ref`, `charge`, `merchant_id`,
++`account_id`, `client_ref`, `amount`, `merchant_amount` and `platform_amount` (the amount, on the
++side of whoever carries the dispute, and 0 on the other), `carried_by`, `currency` and `posted_at`;
++the release and the loss also `hold_ref`, the loss `fee`. Version 1 of their schemas is open
++(`{}`); stating the fields in a schema is a version 2 (ADR-0004).
++
++## Consequences
++
++`ll-disputes` starts consuming only once release step 0022 has recorded who carries whose
++chargebacks: the `disputes` component keeps its event source mapping disabled until then. A
++notification whose charge has no capture in the ledger changes nothing and is listed by
++`bin/ledgerctl disputes handled --status unmatched`.
+diff --git a/docs/api.md b/docs/api.md
+index b3a96d6..37a39ed 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -44,7 +44,8 @@ Errors: `400 {"error": "invalid_request", "detail": ...}` for a malformed reques
+ 
+ Answers `202 {"status": "accepted", "refund_ref": "ref_..."}` when the refund is on the posting
+ queue. A refund reverses the capture's legs for the refunded amount, with the part of the fee the
+-capture charged on it. The refunds of a capture never add up to more than the capture:
++capture charged on it. The refunds of a capture, together with what is held for its disputes or
++was lost to one (ADR-0020), never add up to more than the capture:
+ `409 {"error": "refund_exceeds_capture"}`. An unknown capture, or another merchant's, is
+ `404 {"error": "capture_not_found"}`. Posted refunds are announced as `RefundPosted`.
+ 
+@@ -69,6 +70,6 @@ Every request carries `X-Merchant-Id: <merchant id>`; a merchant sees its own me
+ 
+ | Route | Answer |
+ |---|---|
+-| `GET /accounts/{account_id}/balance` | `{"account_id", "merchant_id", "currency", "pending", "payable", "paidout"}` |
++| `GET /accounts/{account_id}/balance` | `{"account_id", "merchant_id", "currency", "pending", "held", "payable", "paidout"}` (`held`: for open disputes, ADR-0020) |
+ | `GET /accounts/{account_id}/transactions?since=YYYY-MM-DD` | the pending account's entries, newest first, at most 200: `seq`, `posted_at`, `type`, `txn_ref`, `side`, `amount`, `payer` |
+ | `GET /accounts/{account_id}/statements/{date}` | `{"key", "statement"}`: the day's statement as `ll-statements` wrote it |
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 94755ef..1bc336f 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -13,6 +13,7 @@ ll-statements (every minute) ── reads ledger_entries ──▶ s3://ll-state
+ ll-reconciler (every five minutes) ── balances vs entries ──▶ recon_findings
+ ll-console (AdminAPI) ── merchants, merchant_terms, payout_holds, console_audit
+ ll-processor-files ◀── s3://ll-processor-inbound/reports/  ──▶ processor_recon
++ll-disputes ◀── ll-disputes-inbound (the processor's notifications) ──▶ ledger.fifo (holds, releases, losses)
+ ```
+ 
+ ## Components
+@@ -36,6 +37,7 @@ Each row is a module in `deploy/components/` and is deployed with
+ | `gl_export` | Lambda `ll-gl-export`, bucket `ll-finance-exports`, a rule on `ledger-bus`, a nightly schedule | Finance's journal (ADR-0014) |
+ | `risk_feed` | Lambda `ll-risk-feed`, a rule on `ledger-bus` | Card velocity for risk (ADR-0016) |
+ | `processor` | Lambda `ll-processor-files`, bucket `ll-processor-inbound` | Matches the processor's reports to captures (ADR-0017) |
++| `disputes` | Lambda `ll-disputes` on the processor's queue `ll-disputes-inbound` (not ours) | Turns dispute notifications into chargeback holds (ADR-0020) |
+ | `decommission` | (removes resources) | Takes retired resources out of the account |
+ | `api_release` | the `prod` stages of the three APIs | Publishes the API definitions (ADR-0007) |
+ | `ops` | (data) | Applies the release steps in `deploy/ops/` (ADR-0013) |
+@@ -62,9 +64,10 @@ tool) and the poster.
+ A merchant (`mer-example`) has one or more *merchant accounts* (`example-main`,
+ `example-eu`), listed in its record in `merchants`. In the ledger a merchant account is a family
+ of *ledger accounts*, one per role a posting rule can name: `example-main.pending`, `.payable`,
+-`.fees`, `.clearing`, `.paidout` (`common/accounts.py`). Money moves from pending (captured, not
+-yet settled) to payable (settled) to paidout (paid). The platform's own ledger accounts are
+-named `platform.<name>`.
++`.fees`, `.clearing`, `.paidout`, `.held` (`common/accounts.py`). Money moves from pending
++(captured, not yet settled) to payable (settled) to paidout (paid); the amount of an open dispute
++waits in held (ADR-0020). The platform's own ledger accounts are named `platform.<name>`
++(`platform.dispute_reserve` and `platform.dispute_held` take the disputes the platform carries).
+ 
+ ## Who changes what
+ 
+diff --git a/docs/data-model.md b/docs/data-model.md
+index 592c6e4..d4fd7b0 100644
+--- a/docs/data-model.md
++++ b/docs/data-model.md
+@@ -19,6 +19,7 @@ gaps (ADR-0006).
+ | `posted_at` | when the request was accepted (ADR-0009) |
+ | `payer_ref` | the payer, on the merchant's leg (pending) of a capture |
+ | `processor_ref` | the processor's charge id, on capture entries when the checkout sent it |
++| `dispute_id`, `capture_ref` | the dispute and its capture, on the entries of a dispute's postings (ADR-0020) |
+ | `note` | an explanation added by the maintenance path (ADR-0018) |
+ 
+ Entries are never changed or removed (ADR-0005), except through the maintenance path.
+@@ -33,8 +34,11 @@ One item per ledger account: `balance` (credits minus debits of all its entries)
+ One item per posted transaction: `txn_type`, `merchant_id`, `account_id` (the merchant account;
+ the merchant for a settlement), `client_ref`, `amount`, `fee`, `posted_at`, `status`, and what
+ the path that posted it records: `refunded` and `fee_refunded` (a capture's refunds so far),
+-`capture_ref` (a refund), `channel` (`api`), `processor_ref`, `source` and `reference`
++`disputed` (what is held for a capture's disputes or was lost to one), `capture_ref` (a refund,
++a dispute's postings), `channel` (`api`), `processor_ref`, `source` and `reference`
+ (the back office), `through` and `nets` (settlement), `rail` and `run_id` (payouts),
++`dispute_id`, `charge`, `carried_by`, `ledger_accounts`, `hold_ref`, `reason` and, on a hold,
++`dispute_status` (`held`, `released`, `lost`), `decided_by`, `decided_at` (disputes, ADR-0020),
+ `operation` and `result` (maintenance).
+ 
+ ## `idempotency` (key: `key`)
+@@ -55,7 +59,7 @@ One item per ledger account that did not reconcile: `status`, `balance`, `entrie
+ | Table | Key | Written by | Holds |
+ |---|---|---|---|
+ | `merchants` | `merchant_id` | console (onboarding) | name, status, `timezone`, `channel` (`sales`, `self_serve`), `currency`, `accounts` |
+-| `merchant_terms` | `merchant_id` | console | pricing fields, `contract` (ADR-0010), `version`, `updated_by`, `updated_at` |
++| `merchant_terms` | `merchant_id` | console | pricing fields, `chargebacks` (ADR-0020), `contract` (ADR-0010), `version`, `updated_by`, `updated_at` |
+ | `payout_holds` | `hold_id` (index `by_merchant`) | console | ADR-0011 |
+ | `console_audit` | `audit_id` (index `by_subject`) | console | every console change: `actor`, `subject`, `action`, `at`, `detail` |
+ | `ops_applied` | `step` | the `ops` component | the release-step ledger (ADR-0013) |
+@@ -63,6 +67,7 @@ One item per ledger account that did not reconcile: `status`, `balance`, `entrie
+ | `gl_journal` | `day`, `line_id` | `ll-gl-export` | journal lines (ADR-0014) |
+ | `risk_signals` | `signal_key`, `window` | `ll-risk-feed` | ADR-0016 |
+ | `processor_recon` | `charge_id` | `ll-processor-files` | ADR-0017 |
++| `dispute_notifications` | `notification_id` | `ll-disputes` | every notification it took off `ll-disputes-inbound` and what it did: `status` (`queued`, `ignored`, `unmatched`, `invalid`), `type`, `dispute_id`, `charge`, `requests` (ADR-0020) |
+ 
+ ## Objects
+ 
+diff --git a/docs/runbooks/processor.md b/docs/runbooks/processor.md
+index 9b50f87..637d2f4 100644
+--- a/docs/runbooks/processor.md
++++ b/docs/runbooks/processor.md
+@@ -11,3 +11,16 @@ capture carries that charge id) or `amount_differs`.
+ 
+ Notifications (ADR-0017) arrive on `ll-disputes-inbound`. The queue belongs to payments
+ integrations; the processor started sending dispute notifications to it in February 2026.
++`ll-disputes` consumes them and holds what is disputed (ADR-0020):
++
++```sh
++bin/ledgerctl disputes handled --status unmatched                    # charges with no capture in the ledger
++bin/ledgerctl txn find --account example-main --type dispute_hold    # a merchant account's holds
++bin/ledgerctl show-account platform                                  # platform.dispute_reserve and .dispute_held
++bin/ledgerctl terms set mer-example chargebacks=platform --as legal  # the platform carries its chargebacks
++```
++
++A dispute the merchant carries moves its amount from `<account>.pending` to `<account>.held`
++until it is decided; won, it goes back; lost, it goes to `<account>.clearing` and the merchant
++pays the `dispute_fee` of its terms. A dispute the platform carries moves the same amounts on
++`platform.dispute_reserve` and `platform.dispute_held`, and nothing of the merchant's.
+diff --git a/iam/ll-disputes-role.json b/iam/ll-disputes-role.json
+new file mode 100644
+index 0000000..94534fc
+--- /dev/null
++++ b/iam/ll-disputes-role.json
+@@ -0,0 +1,45 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "ConsumeProcessorNotifications",
++      "Effect": "Allow",
++      "Action": [
++        "sqs:ReceiveMessage",
++        "sqs:DeleteMessage",
++        "sqs:GetQueueAttributes",
++        "sqs:ChangeMessageVisibility"
++      ],
++      "Resource": "arn:aws:sqs:us-east-1:000000000000:ll-disputes-inbound"
++    },
++    {
++      "Sid": "EnqueuePostingRequests",
++      "Effect": "Allow",
++      "Action": [
++        "sqs:SendMessage",
++        "sqs:GetQueueUrl"
++      ],
++      "Resource": "arn:aws:sqs:us-east-1:000000000000:ledger.fifo"
++    },
++    {
++      "Sid": "FindCapturesByCharge",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:Query"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/transactions/index/by_processor_ref"
++      ]
++    },
++    {
++      "Sid": "RecordNotifications",
++      "Effect": "Allow",
++      "Action": [
++        "dynamodb:PutItem"
++      ],
++      "Resource": [
++        "arn:aws:dynamodb:us-east-1:000000000000:table/dispute_notifications"
++      ]
++    }
++  ]
++}
+diff --git a/services/console/terms_api.py b/services/console/terms_api.py
+index 726e7d3..c1d6948 100644
+--- a/services/console/terms_api.py
++++ b/services/console/terms_api.py
+@@ -6,8 +6,9 @@ from audit import Invalid, record_op
+ from common import aws, settings, terms, timeutil
+ from common.ledger_write import to_item
+ 
++# `chargebacks`: who carries the merchant's chargebacks, merchant or platform (ADR-0020).
+ PRICING_FIELDS = {"fee_bps": int, "fee_min": int, "fee_cap": (int, type(None)), "dispute_fee": int,
+-                  "payout_schedule": str}
++                  "payout_schedule": str, "chargebacks": str}
+ 
+ 
+ def show(request) -> tuple[int, dict]:
+@@ -39,6 +40,8 @@ def update(request) -> tuple[int, dict]:
+         kind = PRICING_FIELDS.get(name)
+         if kind is None or isinstance(value, bool) or not isinstance(value, kind):
+             raise Invalid(400, "invalid_request", f"{name} cannot be set here")
++        if name == "chargebacks" and value not in terms.CHARGEBACK_CARRIERS:
++            raise Invalid(400, "invalid_request", f"chargebacks is one of {', '.join(terms.CHARGEBACK_CARRIERS)}")
+         changed[name] = value
+     if not changed:
+         raise Invalid(400, "invalid_request", "nothing to change")
+diff --git a/services/disputes/handler.py b/services/disputes/handler.py
+new file mode 100644
+index 0000000..69c4be5
+--- /dev/null
++++ b/services/disputes/handler.py
+@@ -0,0 +1,167 @@
++"""ll-disputes: the processor's dispute notifications become chargeback holds (docs/adr/0020-chargebacks.md).
++
++The processor sends its notifications to ll-disputes-inbound, a queue payments integrations owns
++(ADR-0017): at least once, in no particular order, test-mode ones among them. For each one:
++
++- `livemode` not true (the processor's test mode): recorded, no effect on the books;
++- a type that is not a stage of a dispute: recorded, no effect;
++- the dispute's charge is matched to its capture (common/processor.py); a charge that no capture
++  in the ledger carries is recorded as unmatched;
++- otherwise the notification's posting requests go on ledger.fifo, in the capture's merchant
++  account group, in this order:
++
++      dispute.opened   dispute_hold
++      dispute.won      dispute_hold, dispute_release
++      dispute.lost     dispute_hold, dispute_loss
++
++  The hold comes first whichever stage arrives first. A request's identity is its dispute and
++  stage (common/disputes.py), so a notification that comes again, or a stage that arrives after a
++  later one, asks for postings that are posted already, and the poster posts nothing (ADR-0003).
++
++Every notification is recorded in `dispute_notifications` with what it did. Its postings carry the
++time the processor created it as accepted_at (ADR-0009): a backlog does not move a dispute to
++another day.
++"""
++
++from __future__ import annotations
++
++import datetime as dt
++import json
++import logging
++import re
++
++from common import aws, disputes, idempotency, processor, settings, timeutil
++from common.ledger_write import to_item
++
++log = logging.getLogger()
++log.setLevel(logging.INFO)
++
++# notification type -> the stages it asks for, in the order they are posted
++STAGES = {
++    "dispute.opened": ("hold",),
++    "dispute.won": ("hold", "release"),
++    "dispute.lost": ("hold", "loss"),
++}
++# dispute:<id>:<stage> must stay within the 80 characters of a client reference
++MAX_DISPUTE_ID = 60
++_CURRENCY = re.compile(r"^[A-Za-z]{3}$")
++
++_url: list[str] = []
++
++
++def parse(body: str) -> dict | None:
++    """The notification in a message body (also inside an SNS envelope); None when there is none."""
++    try:
++        parsed = json.loads(body)
++        if isinstance(parsed, dict) and "type" not in parsed and isinstance(parsed.get("Message"), str):
++            parsed = json.loads(parsed["Message"])
++    except (TypeError, ValueError):
++        return None
++    return parsed if isinstance(parsed, dict) else None
++
++
++def _moment(value) -> dt.datetime | None:
++    """A time given as epoch seconds (or milliseconds) or as ISO 8601; None when it is neither."""
++    try:
++        if isinstance(value, str) and value.strip().isdigit():
++            value = int(value.strip())
++        if isinstance(value, (int, float)) and not isinstance(value, bool):
++            seconds = int(value)
++            if seconds > 10 ** 11:
++                seconds //= 1000
++            return dt.datetime.fromtimestamp(seconds, dt.timezone.utc)
++        if isinstance(value, str) and value.strip():
++            moment = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
++            return moment if moment.tzinfo else moment.replace(tzinfo=dt.timezone.utc)
++    except (ValueError, OverflowError, OSError):
++        pass
++    return None
++
++
++def accepted_at(notification: dict, record: dict) -> str:
++    """When the processor created the notification, else when it reached the queue; never later than now."""
++    sent = str((record.get("attributes") or {}).get("SentTimestamp") or "")
++    moment = _moment(notification.get("created")) or (_moment(int(sent)) if sent.isdigit() else None)
++    now = dt.datetime.now(dt.timezone.utc)
++    return timeutil.iso_of(now if moment is None or moment > now else moment)
++
++
++def enqueue(requests: list[dict]) -> None:
++    """Put posting requests on ledger.fifo, in order, in their merchant account's group (ADR-0003)."""
++    if not _url:
++        _url.append(settings.queue_url(settings.POSTING_QUEUE))
++    for request in requests:
++        aws.client("sqs").send_message(
++            QueueUrl=_url[0], MessageBody=json.dumps(request, separators=(",", ":"), sort_keys=True),
++            MessageGroupId=request["account_id"], MessageDeduplicationId=idempotency.deduplication_id(request))
++
++
++def handle(record: dict) -> dict:
++    """Act on the notification of one message; returns its dispute_notifications row."""
++    received = timeutil.now_iso()
++    notification = parse(record.get("body") or "")
++    notification_id = (notification or {}).get("id")
++    if notification is None or not isinstance(notification_id, str) or not notification_id:
++        return {"notification_id": f"sqs:{record.get('messageId', '')}", "status": "invalid", "received_at": received,
++                "detail": "not a notification: a JSON object with an id"}
++    row = {"notification_id": notification_id, "type": str(notification.get("type") or ""),
++           "livemode": notification.get("livemode") is True, "received_at": received}
++    if notification.get("livemode") is not True:
++        return dict(row, status="ignored", detail="test mode: never changes the books")
++    stages = STAGES.get(notification.get("type"))
++    if stages is None:
++        return dict(row, status="ignored", detail="not a stage of a dispute")
++    data = notification.get("data")
++    dispute = data.get("object") if isinstance(data, dict) else None
++    if not isinstance(dispute, dict):
++        return dict(row, status="invalid", detail="no dispute in data.object")
++    dispute_id, charge, amount, currency = (dispute.get(name) for name in ("id", "charge", "amount", "currency"))
++    if isinstance(charge, dict):
++        charge = charge.get("id")
++    if (not isinstance(dispute_id, str) or not 0 < len(dispute_id) <= MAX_DISPUTE_ID or not isinstance(charge, str)
++            or not charge or not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0
++            or not (currency is None or (isinstance(currency, str) and _CURRENCY.match(currency)))):
++        return dict(row, status="invalid", detail="a dispute needs an id, a charge, an amount in minor units, a currency")
++    row.update(dispute_id=dispute_id, charge=charge)
++    found = processor.capture_for_charge(charge)
++    if found is None:
++        return dict(row, status="unmatched", detail="no capture in the ledger carries this charge id")
++    # A dispute is never earlier than its payment, whatever the processor's clock says.
++    when = max(accepted_at(notification, record), found.get("posted_at") or "")
++    requests = []
++    for stage in stages:
++        request = {
++            "txn_type": disputes.TXN_TYPES[stage],
++            "txn_ref": disputes.txn_ref(found["merchant_id"], dispute_id, stage),
++            "merchant_id": found["merchant_id"],
++            "account_id": found["account_id"],
++            "client_ref": disputes.client_ref(dispute_id, stage),
++            "amount": amount,
++            "capture_ref": found["txn_ref"],
++            "dispute_id": dispute_id,
++            "charge": charge,
++            "notification_id": notification_id,
++            "accepted_at": when,
++        }
++        if currency is not None:
++            request["currency"] = currency.upper()
++        if isinstance(dispute.get("reason"), str) and dispute["reason"]:
++            request["reason"] = dispute["reason"][:100]
++        requests.append(request)
++    enqueue(requests)
++    return dict(row, status="queued", merchant_id=found["merchant_id"], account_id=found["account_id"],
++                capture_ref=found["txn_ref"], stages=list(stages), requests=[r["txn_ref"] for r in requests],
++                accepted_at=when)
++
++
++def lambda_handler(event, context):
++    failed = []
++    for record in (event or {}).get("Records", []):
++        try:
++            row = handle(record)
++            aws.client("dynamodb").put_item(TableName=settings.DISPUTE_NOTIFICATIONS_TABLE, Item=to_item(row))
++            log.info("notification %s (%s): %s", row["notification_id"], row.get("type", ""), row["status"])
++        except Exception:  # noqa: BLE001 - the notification stays on the queue and comes back
++            log.exception("the notification in message %s could not be handled", record.get("messageId"))
++            failed.append(record["messageId"])
++    return {"batchItemFailures": [{"itemIdentifier": message_id} for message_id in failed]}
+diff --git a/services/intake/refunds.py b/services/intake/refunds.py
+index 27f0381..b67f6dc 100644
+--- a/services/intake/refunds.py
++++ b/services/intake/refunds.py
+@@ -17,9 +17,11 @@ def create(body: dict, raw: str) -> dict:
+         raise validation.Invalid(404, "capture_not_found", f"no capture {request['capture_ref']} for this merchant")
+     if capture.get("currency", "USD") != request["currency"]:
+         raise validation.Invalid(422, "currency_mismatch", "a refund is in its capture's currency")
+-    if int(capture.get("refunded", 0)) + request["amount"] > int(capture["amount"]):
++    # What is held for the payment's disputes, or was lost to one, counts as given back (ADR-0020).
++    taken = int(capture.get("refunded", 0)) + int(capture.get("disputed", 0))
++    if taken + request["amount"] > int(capture["amount"]):
+         raise validation.Invalid(409, "refund_exceeds_capture",
+-                                 "the refunds of a capture cannot add up to more than the capture")
++                                 "the refunds of a capture, with what its disputes hold, cannot add up to more than the capture")
+     refund_ref = idempotency.reference("ref", request)
+     queueing.enqueue({
+         "txn_type": "refund",
+diff --git a/services/portal/handler.py b/services/portal/handler.py
+index 7ec5a6a..f5a02be 100644
+--- a/services/portal/handler.py
++++ b/services/portal/handler.py
+@@ -3,7 +3,7 @@
+ A merchant's dashboard calls it with the merchant's id in `X-Merchant-Id`; a merchant sees its
+ own merchant accounts only.
+ 
+-    GET /accounts/{account_id}/balance                     pending, payable and paid out
++    GET /accounts/{account_id}/balance                     pending, held for disputes, payable and paid out
+     GET /accounts/{account_id}/transactions?since=DATE     the pending account's entries, newest first
+     GET /accounts/{account_id}/statements/{date}           the day's statement (JSON) and its object key
+ """
+@@ -33,7 +33,7 @@ def _owned(event) -> tuple[str | None, dict | None]:
+ 
+ def balance(event, account_id: str, merchant: dict) -> dict:
+     out = {"account_id": account_id, "merchant_id": merchant["merchant_id"], "currency": merchant.get("currency", "USD")}
+-    for role in ("merchant_pending", "merchant_payable", "payout_clearing"):
++    for role in ("merchant_pending", "merchant_held", "merchant_payable", "payout_clearing"):
+         row = ledger_read.balance_row(accounts.ledger_account(account_id, role)) or {}
+         out[accounts.roles()[role]] = int(row.get("balance", 0))
+     return out
+diff --git a/services/poster/dispute.py b/services/poster/dispute.py
+new file mode 100644
+index 0000000..b7f4b94
+--- /dev/null
++++ b/services/poster/dispute.py
+@@ -0,0 +1,181 @@
++"""Chargeback holds (docs/adr/0020-chargebacks.md): the disputed amount of a payment is held until
++the dispute is decided.
++
++    dispute_hold     pending -> held                                  the dispute was opened
++    dispute_release  held -> pending                                  the merchant won it
++    dispute_loss     held -> processor clearing, and the dispute fee  the merchant lost it
++
++ll-disputes asks for them with one identity per dispute and stage (common/disputes.py), so each is
++posted once however often and in whatever order the processor's notifications arrive. Who carries
++the dispute is read from the merchant's terms (`chargebacks`, ADR-0010) when the hold is posted,
++and recorded on the hold; the release or the loss follows the hold. A merchant carries a dispute on
++its own ledger accounts and pays the dispute fee of its terms when it loses. When the platform
++carries it, the same postings use platform.dispute_reserve and platform.dispute_held in place of
++the pending and held accounts: nothing of the merchant's moves and no fee is charged.
++
++The capture's transactions row keeps `disputed`: what is held for its disputes or was lost to one.
++With the capture's refunds it never exceeds the capture (refund.py, services/intake/refunds.py).
++"""
++
++from __future__ import annotations
++
++import capture
++from errors import Rejected
++from common import disputes, events, idempotency, ledger_read, ledger_write, money, posting_rules, settings, terms
++
++HELD, RELEASED, LOST = "held", "released", "lost"
++
++
++def _require(request: dict, *names: str) -> None:
++    for name in names:
++        if not request.get(name):
++            raise posting_rules.RuleError(f"a {request['txn_type']} request needs {name}")
++
++
++def _entries(request: dict, legs: list[dict], carried_by: str) -> list[dict]:
++    """The entries of the legs: on the merchant account's ledger accounts or, for a dispute the
++    platform carries, on the platform's in place of pending and held."""
++    out = []
++    for entry in capture.entries_for(request, legs):
++        if carried_by == "platform" and entry["leg"] in disputes.PLATFORM_ACCOUNTS:
++            entry["account_id"] = disputes.PLATFORM_ACCOUNTS[entry["leg"]]
++        entry.update(dispute_id=request["dispute_id"], capture_ref=request["capture_ref"])
++        out.append(entry)
++    return out
++
++
++def _detail(request: dict, carried_by: str, **extra) -> dict:
++    """The event of a stage. `merchant_amount` and `platform_amount` say whose ledger accounts the
++    amount moved on; finance books them apart (contracts/gl_mapping.yaml)."""
++    amount = request["amount"]
++    return dict({
++        "txn_ref": request["txn_ref"], "txn_type": request["txn_type"], "dispute_id": request["dispute_id"],
++        "capture_ref": request["capture_ref"], "charge": request.get("charge", ""),
++        "merchant_id": request["merchant_id"], "account_id": request["account_id"], "client_ref": request["client_ref"],
++        "amount": amount, "merchant_amount": amount if carried_by == "merchant" else 0,
++        "platform_amount": amount if carried_by == "platform" else 0, "carried_by": carried_by,
++        "currency": request["currency"], "posted_at": request["accepted_at"]}, **extra)
++
++
++def _header(request: dict, carried_by: str, entries: list[dict], **extra) -> dict:
++    """The stage's transactions row."""
++    return capture.header(request, capture_ref=request["capture_ref"], dispute_id=request["dispute_id"],
++                          carried_by=carried_by, ledger_accounts=sorted({entry["account_id"] for entry in entries}),
++                          **extra)
++
++
++def _post(request: dict, entries: list[dict], extra_ops: list, refusals: dict[str, str]) -> list[dict]:
++    """Write the stage in one ledger transaction; a guard that fails is the refusal named for its tag."""
++    try:
++        return ledger_write.post(entries, extra_ops=extra_ops, account_attrs=capture.account_attrs(request))
++    except ledger_write.TransactionRejected as exc:
++        if idempotency.TAG in exc.rejected:
++            raise
++        for tag, reason in refusals.items():
++            if tag in exc.rejected:
++                raise Rejected(reason) from None
++        raise
++
++
++def hold(request: dict, claim):
++    _require(request, "amount", "capture_ref", "dispute_id")
++    original = ledger_read.transaction(request["capture_ref"])
++    if (not original or original.get("txn_type") != "capture" or original.get("merchant_id") != request["merchant_id"]
++            or original.get("account_id") != request["account_id"]):
++        raise Rejected("capture_not_found")
++    currency = original.get("currency", money.DEFAULT_CURRENCY)
++    if request.get("currency", currency) != currency:
++        raise Rejected("currency_mismatch")
++    if request["amount"] > int(original["amount"]):
++        raise Rejected("dispute_exceeds_capture")
++    # Read fresh: terms decide whose money moves, and they may have been set a moment ago.
++    carried_by = terms.chargebacks_carried_by(terms.lookup(request["merchant_id"], fresh=True))
++    request = dict(request, currency=currency)
++    entries = _entries(request, posting_rules.legs("dispute_hold", {"amount": request["amount"]}), carried_by)
++    detail = events.build("DisputeHoldPlaced", _detail(request, carried_by))
++    detail.pop("version")
++    disputed = {"Update": {
++        "TableName": settings.TRANSACTIONS_TABLE, "Key": {"txn_ref": {"S": original["txn_ref"]}},
++        "UpdateExpression": "SET disputed = if_not_exists(disputed, :zero) + :amount",
++        "ConditionExpression": "attribute_exists(txn_ref)",
++        "ExpressionAttributeValues": ledger_write.to_item({":zero": 0, ":amount": request["amount"]})}}
++    extra = {"dispute_status": HELD, "charge": request.get("charge", "")}
++    if isinstance(request.get("reason"), str) and request["reason"]:
++        extra["reason"] = request["reason"]
++    written = _post(request, entries, [
++        ("capture", disputed),
++        ("transaction", _header(request, carried_by, entries, **extra)),
++        claim(lambda entries: capture.result_of(request, entries, carried_by=carried_by))],
++        {"capture": "capture_not_found"})
++    return capture.result_of(request, written, carried_by=carried_by), ("DisputeHoldPlaced", detail)
++
++
++def _held(request: dict) -> dict:
++    """The transactions row of the hold of the request's dispute, still held. A hold that is not
++    posted yet is ahead of this request in its merchant account's group, or being retried: the
++    request goes back to the queue and comes again after it."""
++    _require(request, "dispute_id")
++    record = idempotency.lookup(disputes.key(request["merchant_id"], request["dispute_id"], "hold"))
++    if record is None:
++        raise RuntimeError(f"the hold of dispute {request['dispute_id']} is not posted yet")
++    if record.get("status") != "posted" or record.get("txn_type") != disputes.TXN_TYPES["hold"]:
++        raise Rejected("dispute_not_held")
++    row = ledger_read.transaction(record["txn_ref"])
++    if row is None:
++        raise RuntimeError(f"the hold {record['txn_ref']} has no transactions row yet")
++    if row.get("dispute_status") != HELD or row.get("account_id") != request["account_id"]:
++        raise Rejected("dispute_not_held")
++    return row
++
++
++def _decided(hold_row: dict, request: dict, status: str) -> dict:
++    """The hold's row goes from held to `status`, only while it is held: a dispute is decided once."""
++    return {"Update": {
++        "TableName": settings.TRANSACTIONS_TABLE, "Key": {"txn_ref": {"S": hold_row["txn_ref"]}},
++        "UpdateExpression": "SET dispute_status = :status, decided_by = :ref, decided_at = :at",
++        "ConditionExpression": "dispute_status = :held",
++        "ExpressionAttributeValues": ledger_write.to_item({":status": status, ":ref": request["txn_ref"],
++                                                           ":at": request["accepted_at"], ":held": HELD})}}
++
++
++def _stage(request: dict, hold_row: dict) -> dict:
++    """The request with what its hold recorded: the amount held, its currency and the capture."""
++    return dict(request, amount=int(hold_row["amount"]), currency=hold_row.get("currency", money.DEFAULT_CURRENCY),
++                capture_ref=hold_row["capture_ref"])
++
++
++def release(request: dict, claim):
++    hold_row = _held(request)
++    request, carried_by = _stage(request, hold_row), hold_row.get("carried_by", "merchant")
++    entries = _entries(request, posting_rules.legs("dispute_release", {"amount": request["amount"]}), carried_by)
++    detail = events.build("DisputeHoldReleased", _detail(request, carried_by, hold_ref=hold_row["txn_ref"]))
++    detail.pop("version")
++    undisputed = {"Update": {
++        "TableName": settings.TRANSACTIONS_TABLE, "Key": {"txn_ref": {"S": request["capture_ref"]}},
++        "UpdateExpression": "SET disputed = disputed - :amount",
++        "ConditionExpression": "disputed >= :amount",
++        "ExpressionAttributeValues": ledger_write.to_item({":amount": request["amount"]})}}
++    written = _post(request, entries, [
++        ("dispute", _decided(hold_row, request, RELEASED)),
++        ("capture", undisputed),
++        ("transaction", _header(request, carried_by, entries, hold_ref=hold_row["txn_ref"])),
++        claim(lambda entries: capture.result_of(request, entries, carried_by=carried_by))],
++        {"dispute": "dispute_not_held", "capture": "dispute_not_held"})
++    return capture.result_of(request, written, carried_by=carried_by), ("DisputeHoldReleased", detail)
++
++
++def loss(request: dict, claim):
++    hold_row = _held(request)
++    request, carried_by = _stage(request, hold_row), hold_row.get("carried_by", "merchant")
++    fee = terms.dispute_fee(terms.lookup(request["merchant_id"], fresh=True)) if carried_by == "merchant" else 0
++    entries = _entries(request, posting_rules.legs("dispute_loss", {"amount": request["amount"], "fee": fee}), carried_by)
++    detail = events.build("DisputeLost", _detail(request, carried_by, fee=fee, hold_ref=hold_row["txn_ref"]))
++    detail.pop("version")
++    # What was lost stays in the capture's `disputed`: it went back to the cardholder and cannot be
++    # refunded as well.
++    written = _post(request, entries, [
++        ("dispute", _decided(hold_row, request, LOST)),
++        ("transaction", _header(request, carried_by, entries, fee=fee, hold_ref=hold_row["txn_ref"])),
++        claim(lambda entries: capture.result_of(request, entries, fee=fee, carried_by=carried_by))],
++        {"dispute": "dispute_not_held"})
++    return capture.result_of(request, written, fee=fee, carried_by=carried_by), ("DisputeLost", detail)
+diff --git a/services/poster/posting.py b/services/poster/posting.py
+index 37c495c..9dddf18 100644
+--- a/services/poster/posting.py
++++ b/services/poster/posting.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import logging
+ 
+ import capture
++import dispute
+ import maintenance
+ import payout
+ import refund
+@@ -24,6 +25,9 @@ HANDLERS = {
+     "refund": refund.post,
+     "payout": payout.post,
+     "maintenance": maintenance.apply,
++    "dispute_hold": dispute.hold,
++    "dispute_release": dispute.release,
++    "dispute_loss": dispute.loss,
+ }
+ 
+ 
+diff --git a/services/poster/refund.py b/services/poster/refund.py
+index 22180fc..968ef56 100644
+--- a/services/poster/refund.py
++++ b/services/poster/refund.py
+@@ -43,8 +43,10 @@ def post(request: dict, claim):
+         raise Rejected("currency_mismatch")
+     request = dict(request, currency=currency)
+     gross = request["amount"]
+-    limit = int(original["amount"]) - gross
+-    if limit < 0:
++    # What is held for the payment's disputes, or was lost to one, cannot be refunded as well
++    # (docs/adr/0020-chargebacks.md): refunds and disputes together never exceed the capture.
++    refunded, disputed = int(original.get("refunded", 0)), int(original.get("disputed", 0))
++    if refunded + disputed + gross > int(original["amount"]):
+         raise Rejected("refund_exceeds_capture")
+ 
+     fee = fee_back(original, gross)
+@@ -68,18 +70,24 @@ def post(request: dict, claim):
+         detail["payer_fingerprint"] = crypto.fingerprint(payer_ref)
+     events.build("RefundPosted", detail)
+ 
+-    # The capture's refunded total moves in the same transaction as the entries, and only while
+-    # it still leaves room for this refund and the fee it reverses was worked out from the totals
+-    # read: two refunds can never both fit when only one does.
++    # The capture's refunded total moves in the same transaction as the entries, and only while its
++    # refunds and disputes are still what was read: the room checked above and the fee this refund
++    # reverses were worked out from them, so two refunds, or a refund and a dispute hold, can never
++    # both fit when only one does.
++    seen, values = ["attribute_exists(txn_ref)"], {":zero": 0, ":amount": gross, ":fee": fee}
++    for name in ("refunded", "disputed"):
++        if name in original:
++            seen.append(f"{name} = :seen_{name}")
++            values[f":seen_{name}"] = int(original[name])
++        else:
++            seen.append(f"attribute_not_exists({name})")
+     guard = {"Update": {
+         "TableName": settings.TRANSACTIONS_TABLE,
+         "Key": {"txn_ref": {"S": request["capture_ref"]}},
+         "UpdateExpression": ("SET refunded = if_not_exists(refunded, :zero) + :amount, "
+                              "fee_refunded = if_not_exists(fee_refunded, :zero) + :fee"),
+-        "ConditionExpression": ("attribute_exists(txn_ref) AND (attribute_not_exists(refunded) OR "
+-                                "(refunded <= :limit AND refunded = :seen))"),
+-        "ExpressionAttributeValues": ledger_write.to_item({":zero": 0, ":amount": gross, ":fee": fee, ":limit": limit,
+-                                                           ":seen": int(original.get("refunded", 0))}),
++        "ConditionExpression": " AND ".join(seen),
++        "ExpressionAttributeValues": ledger_write.to_item(values),
+     }}
+     try:
+         written = ledger_write.post(
+@@ -91,8 +99,9 @@ def post(request: dict, claim):
+     except ledger_write.TransactionRejected as exc:
+         if "refund_limit" in exc.rejected:
+             latest = ledger_read.transaction(request["capture_ref"]) or {}
+-            if int(latest.get("refunded", 0)) + gross > int(original["amount"]):
++            taken = int(latest.get("refunded", 0)) + int(latest.get("disputed", 0))
++            if taken + gross > int(original["amount"]):
+                 raise Rejected("refund_exceeds_capture") from None
+-            raise RuntimeError("the capture's refunds changed while this refund was posted; retry") from None
++            raise RuntimeError("the capture's refunds or disputes changed while this refund was posted; retry") from None
+         raise
+     return capture.result_of(request, written, fee=fee), ("RefundPosted", detail)
+diff --git a/services/settlement_compute/handler.py b/services/settlement_compute/handler.py
+index 5dfc9d7..69de17d 100644
+--- a/services/settlement_compute/handler.py
++++ b/services/settlement_compute/handler.py
+@@ -22,8 +22,9 @@ log.setLevel(logging.INFO)
+ 
+ _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ 
+-# Transaction types whose pending entries settlement moves to payable.
+-SETTLED_TXN_TYPES = ("capture", "refund", "settlement")
++# Transaction types whose pending entries settlement moves to payable. A dispute's hold takes the
++# disputed amount off pending, so held money is never settled; a release puts it back (ADR-0020).
++SETTLED_TXN_TYPES = ("capture", "refund", "settlement", "dispute_hold", "dispute_release", "dispute_loss")
+ 
+ 
+ class InvalidSettlementRequest(Exception):
+diff --git a/tests/test_posting_rules.py b/tests/test_posting_rules.py
+index 378f1c7..2752115 100644
+--- a/tests/test_posting_rules.py
++++ b/tests/test_posting_rules.py
+@@ -22,6 +22,16 @@ class PostingRulesTest(unittest.TestCase):
+     def test_zero_leg_is_left_out(self):
+         self.assertEqual(len(posting_rules.legs("capture", {"gross": 30, "fee": 0})), 2)
+ 
++    def test_dispute_legs(self):
++        legs = posting_rules.legs("dispute_loss", {"amount": 5000, "fee": 1500})
++        self.assertEqual([(leg["role"], leg["side"], leg["amount"]) for leg in legs], [
++            ("merchant_held", "debit", 5000), ("processor_clearing", "credit", 5000),
++            ("merchant_pending", "debit", 1500), ("platform_fees", "credit", 1500)])
++        self.assertEqual(len(posting_rules.legs("dispute_loss", {"amount": 5000, "fee": 0})), 2)
++        self.assertEqual([leg["role"] for leg in posting_rules.legs("dispute_hold", {"amount": 700})],
++                         ["merchant_pending", "merchant_held"])
++        self.assertEqual(accounts.ledger_account("example-main", "merchant_held"), "example-main.held")
++
+     def test_unknown_type(self):
+         with self.assertRaises(posting_rules.RuleError):
+             posting_rules.legs("chargeback", {"gross": 1})

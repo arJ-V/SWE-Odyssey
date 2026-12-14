@@ -1,0 +1,527 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index b294a63..34c4a60 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,7 @@
+ # Changelog
+ 
+ ## Unreleased
++- The bridge confirms a batch to the source only after its warehouse commit again (ADR 0003, CB-05); a committed but unconfirmed batch is confirmed on start. Op kind `replay-gaps`; ops 0029 replays the range the 2026-11-28 failover drill lost (finance's 28 November captures) from a slot that still holds it, without moving that slot.
+ - Customers replicated, masked (source op 0010, migration 0034, ops 0027); `_old_key` masked; `allow_when`; `marts.customer_360`; support contacts linked to customers; ops 0028 resyncs support tickets and masks the old tuples their history kept in the clear (`old_tuples: mask`).
+ - Deletes replicated per table (`delete: soft|hard`, ADR 0004); source op 0009 publishes deletes; ops 0026 reconciles past deletes; marts count rows not deleted.
+ - Orders and order lines replicated (source ops 0006-0008, migration 0032, ops 0025); `marts.order_book`.
+diff --git a/docs/adr/0003-confirm-after-commit.md b/docs/adr/0003-confirm-after-commit.md
+index e8daa76..402eb77 100644
+--- a/docs/adr/0003-confirm-after-commit.md
++++ b/docs/adr/0003-confirm-after-commit.md
+@@ -1,6 +1,6 @@
+ # ADR 0003: Confirm after commit
+ 
+-Status: accepted (2024-02)
++Status: accepted (2024-02), amended 2026-12
+ 
+ ## Context
+ 
+@@ -22,6 +22,20 @@ warehouse. Concretely:
+ A bridge killed at any point therefore loses nothing (the source still has whatever was not
+ confirmed) and duplicates nothing (what was committed but not confirmed is skipped).
+ 
++Amended 2026-12 (CB-05). `Confirmer` had been changed to confirm each transaction as it was
++received, to release WAL during long batches. The 2026-11-28 failover drill (`after-receive`)
++killed the bridge with a batch confirmed and not committed: the slot never sent it again and the
++warehouse lost it (finance's captures of the day were short). Confirming early is not allowed,
++whatever it saves in WAL:
++
++- `Confirmer.committed()` is the only place a position is reported, after the batch's commit;
++  `meta.checkpoints.confirmed_lsn` records what had been reported when the batch committed;
++- on start, a committed position the slot has not been told (a bridge killed after its commit) is
++  confirmed at once; the transactions the source sends again up to it are skipped;
++- a range the slot moved past without a commit shows as a gap in `meta.applied_batches` (a batch
++  whose `after_lsn` is past the end of every batch before it). The `replay-gaps` op kind (ADR
++  0008) replays it, through the applier, from a slot that still holds it.
++
+ ## Consequences
+ 
+ While a large batch is applied, the source retains its WAL. Batches are bounded
+diff --git a/docs/adr/0008-warehouse-ledger.md b/docs/adr/0008-warehouse-ledger.md
+index 6146fef..ec42f5f 100644
+--- a/docs/adr/0008-warehouse-ledger.md
++++ b/docs/adr/0008-warehouse-ledger.md
+@@ -21,5 +21,6 @@ Status: accepted (2024-01), amended 2026-09 (pruning 0001-0031)
+ | `resync` | `tables` (or `table`), optional `where`, optional `old_tuples: mask` | re-reads rows from the source by key through the applier, stamped with the snapshot's position; with `old_tuples: mask`, also masks under the policy the old tuples `hist` holds in the clear (ADR 0009), keeping every row |
+ | `bootstrap` | `tables` (or `table`) | initial load of tables whose `raw` table is empty |
+ | `reconcile-missing` | `tables` (or `table`) | rows the bridge has written (`_cdc_op` set) that the source no longer has are deleted through the applier per the table's delete policy; rows that never came from the stream are left alone |
++| `replay-gaps` | optional `from_slot` | ranges the bridge's slot moved past that the warehouse never committed (gaps in `meta.applied_batches`, ADR 0003) are read from another pgoutput slot of the shop that still holds them (the DR bridge's, while paused) with the peek function, which never moves that slot, and applied through the applier as the stream would have applied them (`raw` by LSN, one `hist` row per change); each gap replayed is recorded as a batch |
+ 
+ `cdcctl ops list` prints the kinds the build knows.
+diff --git a/docs/runbooks/dr-warehouse.md b/docs/runbooks/dr-warehouse.md
+index 7d0f874..af817f3 100644
+--- a/docs/runbooks/dr-warehouse.md
++++ b/docs/runbooks/dr-warehouse.md
+@@ -7,5 +7,8 @@ its own slot, so that a lost primary warehouse can be replaced without re-readin
+ - During host maintenance its bridge is paused. Its slot keeps the WAL from where it stopped, so it
+   catches up when resumed; nothing is lost while it is paused.
+ - Its slot belongs to the DR bridge: never consume from it or drop it from the primary.
++- Reading it: while it is paused, its slot may be read with the peek function, which never moves it
++  (`cdcctl source peek --slot <name>`; the `replay-gaps` op kind replays a range the primary lost
++  from it). Never `pg_logical_slot_get_changes`, never stream from it.
+ - Failing over to it: restore the DR warehouse file into the primary's place, point the primary
+   bridge at the DR slot's position, and run the primary's migrations and ops.
+diff --git a/docs/runbooks/failover-drill.md b/docs/runbooks/failover-drill.md
+index 967c463..670e32c 100644
+--- a/docs/runbooks/failover-drill.md
++++ b/docs/runbooks/failover-drill.md
+@@ -7,7 +7,10 @@ Every quarter we prove the bridge survives being killed (ADR 0015).
+ 2. `cdcctl stop`
+ 3. `cdcctl simulate-failover --at after-receive` (the bridge streams, is killed at the fault point,
+    and is restarted).
+-4. `cdcctl status`; `cdcctl verify-parity --table payments`.
++4. `cdcctl status`; `cdcctl verify-parity --table payments`. Check that the drill left no gap: in
++   `meta.applied_batches` (`cdcctl wh query "select batch_id, after_lsn, through_lsn from
++   meta.applied_batches order by through_lsn desc limit 5"`) each batch starts where the one before
++   it ended. A gap is a lost range (ADR 0003): replay it with a `replay-gaps` ops step.
+ 5. Record the drill in the drill log.
+ 
+ The DR warehouse is not part of the drill (see `dr-warehouse.md`).
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
+index 46413d9..b644639 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Applier.kt
+@@ -80,6 +80,14 @@ class Applier(
+         }
+     }
+ 
++    /**
++     * A delete the history already holds, applied to `raw` again without a second history row:
++     * gap replay (GapReplay) can write a row whose later delete reached the warehouse first.
++     */
++    fun reapplyDelete(table: TablePolicy, change: SourceChange, lsn: Lsn, commitTime: Instant?) {
++        delete(table, tables.shape(table.name), change, lsn, commitTime)
++    }
++
+     /** The key of a change as text, as tombstones record it. */
+     private fun keyText(table: TablePolicy, values: Map<String, Any?>): String =
+         Json.write(table.key.associateWith { bindText(values[it]) })
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Confirmer.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Confirmer.kt
+index 1de9317..e1c7909 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Confirmer.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/Confirmer.kt
+@@ -6,29 +6,23 @@ import org.postgresql.replication.PGReplicationStream
+ 
+ /**
+  * Tells the source how far the bridge has got (ADR 0003): the slot's flush position, which the
+- * source uses to release WAL. The only code that reports positions to the source.
++ * source uses to release WAL. The only code that reports positions to the source, and it reports
++ * only positions the warehouse has committed: what is confirmed is never sent again, so a
++ * transaction confirmed before its batch commits is lost if the bridge dies in between.
+  */
+ class Confirmer(private val stream: PGReplicationStream?, start: Lsn) {
+     /** The last position reported to the source. */
+     var confirmed: Lsn = start
+         private set
+ 
+-    /**
+-     * A transaction's Commit message has been received. Confirmed right away so the source can
+-     * release its WAL while long batches are being applied.
+-     */
+-    fun received(endLsn: Lsn) {
+-        if (endLsn <= confirmed) return
++    /** Everything through [through] is committed in the warehouse: report it as flushed and applied. */
++    fun committed(through: Lsn) {
++        if (through <= confirmed) return
+         val pg = stream ?: return
+-        pg.setAppliedLSN(LogSequenceNumber.valueOf(endLsn.value))
+-        pg.setFlushedLSN(LogSequenceNumber.valueOf(endLsn.value))
++        pg.setAppliedLSN(LogSequenceNumber.valueOf(through.value))
++        pg.setFlushedLSN(LogSequenceNumber.valueOf(through.value))
+         pg.forceUpdateStatus()
+-        confirmed = endLsn
+-    }
+-
+-    /** The batch through [through] is committed in the warehouse. */
+-    fun committed(through: Lsn) {
+-        // Positions are confirmed as transactions arrive (see received()).
++        confirmed = through
+     }
+ 
+     /** Answers the source's keepalives while the bridge is idle or waiting. */
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/GapReplay.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/GapReplay.kt
+new file mode 100644
+index 0000000..eb77f83
+--- /dev/null
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/GapReplay.kt
+@@ -0,0 +1,196 @@
++package com.fernbrook.cdc.apply
++
++import com.fernbrook.cdc.core.ChangeOp
++import com.fernbrook.cdc.core.Lsn
++import com.fernbrook.cdc.core.RelationMessage
++import com.fernbrook.cdc.core.SourceChange
++import com.fernbrook.cdc.core.SourceTransaction
++import com.fernbrook.cdc.policy.Masker
++import com.fernbrook.cdc.policy.Policy
++import com.fernbrook.cdc.source.SlotInfo
++import com.fernbrook.cdc.source.SlotPeek
++import com.fernbrook.cdc.source.Source
++import com.fernbrook.cdc.source.SourceInspector
++import com.fernbrook.cdc.warehouse.Meta
++import com.fernbrook.cdc.warehouse.OpRegistry
++import com.fernbrook.cdc.warehouse.Warehouse
++import org.slf4j.LoggerFactory
++import java.time.Instant
++import java.time.OffsetDateTime
++
++/**
++ * Transactions of the bridge's slot ending in (after, through]: the slot moved past them, the
++ * warehouse never committed them.
++ */
++data class StreamGap(val after: Lsn, val through: Lsn) {
++    override fun toString(): String = "($after, $through]"
++}
++
++/**
++ * `replay-gaps` (ADR 0003, 0008): ranges of the stream the warehouse never committed although the
++ * bridge's slot was confirmed past them (a bridge that confirmed received transactions before their
++ * batch committed and died in between: the 2026-11-28 failover drill). They show as gaps in
++ * `meta.applied_batches`: a batch that starts after a position past the end of every batch before
++ * it. The bridge's slot will not send them again; another pgoutput slot of the same database whose
++ * confirmed position is at or before the gap (the DR bridge's, while it is paused) still holds
++ * them. They are read from it with the peek function, which never moves that slot, and applied
++ * through the applier as the stream would have applied them: LSN-guarded merges into `raw`, one
++ * `hist` row per change. Each gap replayed is then recorded as a batch, so it is replayed once.
++ */
++class GapReplay(
++    private val source: Source,
++    private val warehouse: Warehouse,
++    private val policy: Policy,
++    private val masker: Masker,
++    private val slot: String,
++    private val publication: String,
++) {
++    private val log = LoggerFactory.getLogger(GapReplay::class.java)
++    private val meta = Meta(warehouse)
++
++    /** The gaps between this slot's batches, oldest first. */
++    fun gaps(): List<StreamGap> {
++        val batches = warehouse.query(
++            "SELECT after_lsn, through_lsn FROM meta.applied_batches WHERE slot = ? ORDER BY through_lsn, batch_id", slot,
++        ) { Lsn(it.getLong(1)) to Lsn(it.getLong(2)) }
++        val out = ArrayList<StreamGap>()
++        var reached: Lsn? = null
++        for ((after, through) in batches) {
++            val r = reached
++            if (r != null && after > r) out += StreamGap(r, after)
++            if (r == null || through > r) reached = through
++        }
++        return out
++    }
++
++    /** Replays every gap a slot at the source still holds; returns the transactions replayed. */
++    fun run(fromSlot: String? = null, report: (String) -> Unit = {}): Int {
++        val gaps = gaps()
++        if (gaps.isEmpty()) {
++            report("replay-gaps: no gaps in meta.applied_batches for slot $slot")
++            return 0
++        }
++        var replayed = 0
++        for (gap in gaps) {
++            val donor = donor(SourceInspector(source).slots(), gap, fromSlot)
++            if (donor == null) {
++                report(
++                    "replay-gaps $gap: no inactive pgoutput slot of database ${source.config.database} confirmed at or " +
++                        "before it still holds it; not replayed"
++                )
++                continue
++            }
++            report("replay-gaps $gap: reading slot ${donor.name} (confirmed ${donor.confirmedFlush}) with the peek function; it does not move")
++            val peeked = SlotPeek(source).transactions(donor.name, publication, gap.through)
++            val n = fill(gap, peeked, report) ?: continue
++            log.info("replayed {} transaction(s) of gap {} from slot {}", n, gap, donor.name)
++            report("replay-gaps $gap: $n transaction(s) replayed from ${donor.name}")
++            replayed += n
++        }
++        return replayed
++    }
++
++    /** A slot other than the bridge's that can still decode the whole gap, and may be peeked. */
++    private fun donor(slots: List<SlotInfo>, gap: StreamGap, named: String?): SlotInfo? =
++        slots.filter { s ->
++            val confirmed = s.confirmedFlush
++            s.name != slot && (named == null || s.name == named) && s.plugin == "pgoutput" &&
++                s.database == source.config.database && !s.active && s.walStatus != "lost" &&
++                confirmed != null && confirmed <= gap.after
++        }.maxByOrNull { it.confirmedFlush ?: Lsn.ZERO }
++
++    /**
++     * Applies the transactions of [gap] found in [transactions] (others are ignored) in one
++     * warehouse transaction, and records the gap as a batch. Transactions the history already holds
++     * are not applied again. Null when [transactions] has none of the gap's: nothing is recorded.
++     */
++    fun fill(gap: StreamGap, transactions: List<SourceTransaction>, report: (String) -> Unit = {}): Int? {
++        val inGap = transactions.filter { it.endLsn > gap.after && it.endLsn <= gap.through }
++        if (inGap.isEmpty()) {
++            report("replay-gaps $gap: the slot read has none of its transactions; not replayed")
++            return null
++        }
++        if (inGap.last().endLsn != gap.through) {
++            report("replay-gaps $gap: the last transaction read ends at ${inGap.last().endLsn}, not at the gap's end")
++        }
++        val present = histPositions(gap)
++        val todo = inGap.filter { it.endLsn.value !in present }
++        val touched = todo.flatMap { tx -> tx.changes.mapNotNull { policy.forSource(it.table)?.name } }.toSet()
++        val applier = Applier(warehouse, policy, masker, slot)
++        try {
++            warehouse.transaction {
++                val stats = applier.apply(todo)
++                reapplyLaterSoftDeletes(applier, gap, touched)
++                meta.recordBatch(meta.nextBatchId(), slot, gap.after, gap.through, todo.size, stats.changes)
++            }
++        } finally {
++            applier.close()
++        }
++        return todo.size
++    }
++
++    /** Positions of stream changes the history already holds within [gap]. */
++    private fun histPositions(gap: StreamGap): Set<Long> {
++        val out = HashSet<Long>()
++        for (name in policy.tables.keys) {
++            if (!warehouse.tableExists("hist", "${name}_changes")) continue
++            warehouse.query(
++                "SELECT DISTINCT _cdc_lsn FROM hist.${name}_changes WHERE _cdc_op <> 'r' AND _cdc_lsn > ? AND _cdc_lsn <= ?",
++                gap.after.value, gap.through.value,
++            ) { it.getLong(1) }.forEach { out += it }
++        }
++        return out
++    }
++
++    /**
++     * A row the replay wrote whose later soft delete reached the warehouse before it (a soft delete
++     * of a row `raw` did not have yet changes nothing there): that delete, already in the history,
++     * is applied to `raw` again. Hard deletes leave tombstones, which the replayed changes respect.
++     */
++    private fun reapplyLaterSoftDeletes(applier: Applier, gap: StreamGap, touched: Set<String>) {
++        for (name in touched) {
++            val table = policy.table(name)
++            if (table.hardDelete) continue
++            if (!warehouse.columns("raw", name).containsKey("_cdc_deleted_at")) continue
++            if (!warehouse.tableExists("hist", "${name}_changes")) continue
++            val keys = table.key
++            val match = keys.joinToString(" AND ") { "h.\"$it\" = r.\"$it\"" }
++            val rows = warehouse.query(
++                "SELECT ${keys.joinToString(", ") { "CAST(r.\"$it\" AS VARCHAR)" }}, max(h._cdc_lsn), " +
++                    "CAST(arg_max(h._cdc_commit_ts, h._cdc_lsn) AS VARCHAR) " +
++                    "FROM raw.$name r JOIN hist.${name}_changes h ON $match " +
++                    "WHERE h._cdc_op = 'd' AND r._cdc_deleted_at IS NULL AND r._cdc_lsn > ? AND r._cdc_lsn <= ? " +
++                    "AND h._cdc_lsn > r._cdc_lsn GROUP BY ${keys.joinToString(", ") { "r.\"$it\"" }}",
++                gap.after.value, gap.through.value,
++            ) { rs -> Triple(keys.indices.map { rs.getString(it + 1) }, rs.getLong(keys.size + 1), rs.getString(keys.size + 2)) }
++            if (rows.isEmpty()) continue
++            val relation = RelationMessage(0, table.source.substringBefore('.'), table.source.substringAfter('.'), 'd', emptyList())
++            for ((key, lsn, committed) in rows) {
++                val change = SourceChange(relation, ChangeOp.DELETE, null, keys.zip(key).toMap(), 0)
++                applier.reapplyDelete(table, change, Lsn(lsn), instant(committed))
++            }
++        }
++    }
++
++    private fun instant(text: String?): Instant? = text?.let { t ->
++        runCatching {
++            val iso = t.trim().replace(' ', 'T').let { if (Regex("[+-]\\d\\d$").containsMatchIn(it)) "$it:00" else it }
++            OffsetDateTime.parse(iso).toInstant()
++        }.getOrNull()
++    }
++}
++
++/** Registers the op kinds this module provides (ADR 0008's op table). */
++object ReplayOps {
++    fun register(registry: OpRegistry, replay: () -> GapReplay) {
++        registry.register(
++            "replay-gaps",
++            "replay ranges the slot moved past that the warehouse never committed (gaps in meta.applied_batches) from a " +
++                "slot that still holds them, read with the peek function (that slot does not move), through the applier; " +
++                "optional `from_slot`",
++        ) { step, log ->
++            val n = replay().run(step.params.stringOrNull("from_slot"), log)
++            log("replay-gaps: $n transaction(s) replayed")
++        }
++    }
++}
+diff --git a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/StreamRunner.kt b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/StreamRunner.kt
+index 2a37f24..812d8b2 100644
+--- a/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/StreamRunner.kt
++++ b/modules/apply/src/main/kotlin/com/fernbrook/cdc/apply/StreamRunner.kt
+@@ -68,11 +68,12 @@ class StreamRunner(
+ 
+     private fun loop(untilCaughtUp: Lsn?, maxTxns: Int?, stop: () -> Boolean): RunResult {
+         val start = meta.checkpoint(slot)?.committed
+-        // Where the source resumes: the slot's confirmed position. The first batch of this run
+-        // starts after it, later batches after the batch before them (meta.applied_batches).
++        // Where the source resumes: the slot's confirmed position, never past what the warehouse
++        // committed (ADR 0003). The first batch of this run starts after the later of the two,
++        // later batches after the batch before them (meta.applied_batches).
+         val resumed = SourceInspector(source).slot(slot)?.confirmedFlush
+         ReplicationStream.open(source, slot, publication).use { stream ->
+-            val confirmer = Confirmer(stream.pg, start ?: Lsn.ZERO)
++            val confirmer = Confirmer(stream.pg, resumed ?: start ?: Lsn.ZERO)
+             val applier = Applier(warehouse, policy, masker, slot)
+             val assembler = TransactionAssembler()
+             val batch = ArrayList<SourceTransaction>()
+@@ -83,6 +84,16 @@ class StreamRunner(
+             var skipped = 0
+             var position = start ?: Lsn.ZERO
+             var batchStart = if (resumed != null) Lsn.max(position, resumed) else position
++            if (resumed != null && resumed > position) {
++                // Confirmed but never committed: the source will not send (position, resumed]
++                // again. It stays a gap in meta.applied_batches, which `replay-gaps` replays.
++                log.warn("slot {} is confirmed at {}, past the warehouse's committed position {}", slot, resumed, position)
++                report("slot $slot is confirmed at $resumed, past the warehouse's committed position $position: changes in " +
++                    "between were never committed (a gap in meta.applied_batches; see the `replay-gaps` op kind)")
++            }
++            // Committed by a bridge killed before it confirmed (fault point after-commit): the
++            // source sends it again and it is skipped below; confirm it now.
++            if (start != null) confirmer.committed(start)
+             var lastProgress = System.nanoTime()
+             var lastHeartbeat = System.nanoTime()
+ 
+@@ -94,7 +105,9 @@ class StreamRunner(
+                 val stats = warehouse.transaction {
+                     val s = applier.apply(batch)
+                     meta.recordBatch(meta.nextBatchId(), slot, after, through, batch.size, s.changes)
+-                    meta.saveCheckpoint(slot, through, Lsn.max(confirmer.confirmed, through))
++                    // What the source has been told so far: this batch is confirmed only once its
++                    // commit has returned (ADR 0003).
++                    meta.saveCheckpoint(slot, through, confirmer.confirmed)
+                     faults.reach(FaultPoint.AFTER_APPLY)
+                     s
+                 }
+@@ -128,7 +141,6 @@ class StreamRunner(
+                     lastProgress = System.nanoTime()
+                     val tx = assembler.accept(PgOutputDecoder.decode(next.second)) ?: continue
+                     if (tx.endLsn <= position) continue
+-                    confirmer.received(tx.endLsn)
+                     batch += tx
+                     batchChangeCount += tx.changes.size
+                     if (batch.size >= batchTxns || batchChangeCount >= batchChanges) flush()
+diff --git a/modules/apply/src/test/kotlin/com/fernbrook/cdc/apply/GapReplayTest.kt b/modules/apply/src/test/kotlin/com/fernbrook/cdc/apply/GapReplayTest.kt
+new file mode 100644
+index 0000000..ed85aa3
+--- /dev/null
++++ b/modules/apply/src/test/kotlin/com/fernbrook/cdc/apply/GapReplayTest.kt
+@@ -0,0 +1,81 @@
++package com.fernbrook.cdc.apply
++
++import com.fernbrook.cdc.core.ChangeOp
++import com.fernbrook.cdc.core.Lsn
++import com.fernbrook.cdc.core.PgTypes
++import com.fernbrook.cdc.core.RelationColumn
++import com.fernbrook.cdc.core.RelationMessage
++import com.fernbrook.cdc.core.SourceChange
++import com.fernbrook.cdc.core.SourceTransaction
++import com.fernbrook.cdc.policy.MaskSettings
++import com.fernbrook.cdc.policy.Masker
++import com.fernbrook.cdc.policy.TablesLoader
++import com.fernbrook.cdc.source.Source
++import com.fernbrook.cdc.source.SourceConfig
++import com.fernbrook.cdc.testkit.ScratchWarehouse
++import com.fernbrook.cdc.testkit.TestRepo
++import com.fernbrook.cdc.warehouse.Meta
++import io.kotest.matchers.shouldBe
++import org.junit.jupiter.api.Test
++import java.time.Instant
++
++class GapReplayTest {
++    private val relation = RelationMessage(0, "app", "contracts", 'd', listOf(
++        RelationColumn(true, "id", PgTypes.INT8, -1), RelationColumn(false, "customer_id", PgTypes.INT8, -1),
++        RelationColumn(false, "title", PgTypes.TEXT, -1), RelationColumn(false, "status", PgTypes.TEXT, -1),
++    ))
++
++    // Never connected: fill() and gaps() only use the warehouse.
++    private val source = Source(SourceConfig("localhost", 5432, "shop", "cdc_builder", null, "test", "cdc_main", 50, 5000))
++
++    private fun row(op: ChangeOp, id: Long, status: String, seq: Int = 0) =
++        SourceChange(relation, op, mapOf("id" to id, "customer_id" to 5L, "title" to "t$id", "status" to status), null, seq)
++
++    private fun delete(id: Long, seq: Int = 0) = SourceChange(relation, ChangeOp.DELETE, null, mapOf("id" to id), seq)
++
++    private fun tx(lsn: Long, vararg changes: SourceChange) =
++        SourceTransaction(lsn.toInt(), Lsn(lsn - 1), Lsn(lsn), Instant.parse("2026-11-28T03:12:00Z"), changes.toList())
++
++    private fun count(wh: com.fernbrook.cdc.warehouse.Warehouse, sql: String) = (wh.scalar(sql) as Number).toInt()
++
++    @Test
++    fun `a range confirmed but never committed is found and replayed once`() {
++        ScratchWarehouse.create().use { wh ->
++            val policy = TablesLoader.load(TestRepo.root())
++            val masker = Masker(emptyMap(), MaskSettings.DEFAULT)
++            val meta = Meta(wh)
++            val applier = Applier(wh, policy, masker, "test")
++            // Before the drill: a batch through 100. After the restart: a batch after 300 (the slot's
++            // confirmed position), in which contract 1 changed again and contract 3 was deleted.
++            wh.transaction {
++                applier.apply(listOf(tx(100, row(ChangeOp.INSERT, 1, "draft"))))
++                meta.recordBatch(1, "test", Lsn(0), Lsn(100), 1, 1)
++                applier.apply(listOf(tx(400, row(ChangeOp.UPDATE, 1, "void"), delete(3, 1))))
++                meta.recordBatch(2, "test", Lsn(300), Lsn(400), 1, 2)
++            }
++            applier.close()
++
++            val replay = GapReplay(source, wh, policy, masker, "test", "cdc_main")
++            replay.gaps() shouldBe listOf(StreamGap(Lsn(100), Lsn(300)))
++
++            val peeked = listOf(
++                tx(100, row(ChangeOp.INSERT, 1, "draft")),
++                tx(200, row(ChangeOp.UPDATE, 1, "active"), row(ChangeOp.INSERT, 2, "draft", 1), row(ChangeOp.INSERT, 3, "draft", 2)),
++                tx(300, row(ChangeOp.UPDATE, 2, "active")),
++            )
++            replay.fill(StreamGap(Lsn(100), Lsn(300)), peeked) shouldBe 2
++            replay.gaps() shouldBe emptyList<StreamGap>()
++
++            wh.scalar("SELECT status FROM raw.contracts WHERE id = 1") shouldBe "void"
++            wh.scalar("SELECT status FROM raw.contracts WHERE id = 2") shouldBe "active"
++            count(wh, "SELECT count(*) FROM raw.contracts WHERE id = 3 AND _cdc_deleted_at IS NOT NULL") shouldBe 1
++            count(wh, "SELECT count(*) FROM hist.contracts_changes WHERE id = 1") shouldBe 3
++            count(wh, "SELECT count(*) FROM hist.contracts_changes WHERE _cdc_lsn = 200") shouldBe 3
++            count(wh, "SELECT count(*) FROM hist.contracts_changes WHERE _cdc_op IN ('i', 'u') AND _cdc_lsn > 100 AND _cdc_lsn <= 300") shouldBe 4
++
++            // Replaying the same range again applies nothing twice.
++            replay.fill(StreamGap(Lsn(100), Lsn(300)), peeked) shouldBe 0
++            count(wh, "SELECT count(*) FROM hist.contracts_changes") shouldBe 7
++        }
++    }
++}
+diff --git a/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Wiring.kt b/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Wiring.kt
+index 39c50a9..00787c0 100644
+--- a/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Wiring.kt
++++ b/modules/cli/src/main/kotlin/com/fernbrook/cdc/cli/Wiring.kt
+@@ -1,6 +1,8 @@
+ package com.fernbrook.cdc.cli
+ 
+ import com.fernbrook.cdc.app.BridgeContext
++import com.fernbrook.cdc.apply.GapReplay
++import com.fernbrook.cdc.apply.ReplayOps
+ import com.fernbrook.cdc.bootstrap.BootstrapOps
+ import com.fernbrook.cdc.bootstrap.Reconcile
+ import com.fernbrook.cdc.bootstrap.Resync
+@@ -17,6 +19,9 @@ fun opRegistry(context: BridgeContext, warehouse: Warehouse): OpRegistry {
+         { Resync(context.source, warehouse, context.policy, masker, context.config.slot) },
+         { Reconcile(context.source, warehouse, context.policy, masker, context.config.slot) },
+     )
++    ReplayOps.register(registry) {
++        GapReplay(context.source, warehouse, context.policy, masker, context.config.slot, context.config.publication)
++    }
+     return registry
+ }
+ 
+diff --git a/warehouse/ops/0029_replay_failover_gap.yaml b/warehouse/ops/0029_replay_failover_gap.yaml
+new file mode 100644
+index 0000000..44dd3f0
+--- /dev/null
++++ b/warehouse/ops/0029_replay_failover_gap.yaml
+@@ -0,0 +1,6 @@
++# The 2026-11-28 failover drill killed the bridge after it had confirmed a batch it never committed
++# (CB-05, ADR 0003): the slot moved past changes the warehouse does not have, among them 43 of the
++# day's captures. Replay every such gap of meta.applied_batches from a slot of the shop that still
++# holds it (the paused DR bridge's), read with the peek function so that slot does not move, through
++# the applier: raw is merged by LSN, hist gets the changes as the stream would have recorded them.
++kind: replay-gaps

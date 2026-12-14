@@ -1,0 +1,75 @@
+# Unit tests of support analytics: each pins one rule on rows small enough to check by hand. dbt runs each
+# before its model: `bin/dh build --select path:models/marts/support`.
+unit_tests:
+  - name: support_tickets_track_both_targets
+    description: >
+      A first reply within the target is met, one after it breached; an unanswered ticket whose target is not due
+      by the end of the business date is running. A ticket is solved only by a solve that arrived by then; a
+      ticket the customer answered last waits on an agent. A ticket Plover's row has not reached is channel
+      unknown. Only assignments after the first count as handoffs, and a ticket still unsolved at the
+      escalation point was escalated.
+    model: mart_support__tickets
+    given:
+      - input: ref('int_calendar__business_date')
+        rows:
+          - {business_date: 2026-07-10}
+      - input: ref('int_support__targets')
+        rows:
+          - {priority: urgent, first_reply_target_hours: 1, solve_target_hours: 24, escalate_after_hours: 8, priority_rank: 1}
+          - {priority: normal, first_reply_target_hours: 8, solve_target_hours: 120, escalate_after_hours: 72, priority_rank: 3}
+      - input: ref('stg_plover__tickets')
+        rows:
+          - {ticket_id: 1, channel: chat, status: solved}
+          - {ticket_id: 2, channel: email, status: solved}
+          - {ticket_id: 3, channel: phone, status: open}
+      - input: ref('fct_ticket_events')
+        rows:
+          - {ticket_id: 1, account_id: RB-000101, priority: urgent, event_type: created, actor: customer, assignee: null, occurred_at_utc: "2026-07-06 09:00:00"}
+          - {ticket_id: 1, account_id: RB-000101, priority: urgent, event_type: assigned, actor: agent, assignee: agent_a, occurred_at_utc: "2026-07-06 09:10:00"}
+          - {ticket_id: 1, account_id: RB-000101, priority: urgent, event_type: public_reply, actor: agent, assignee: agent_a, occurred_at_utc: "2026-07-06 09:40:00"}
+          - {ticket_id: 1, account_id: RB-000101, priority: urgent, event_type: public_reply, actor: customer, assignee: agent_a, occurred_at_utc: "2026-07-06 12:00:00"}
+          - {ticket_id: 1, account_id: RB-000101, priority: urgent, event_type: solved, actor: agent, assignee: agent_a, occurred_at_utc: "2026-07-06 15:00:00"}
+          - {ticket_id: 2, account_id: RB-000101, priority: urgent, event_type: created, actor: customer, assignee: null, occurred_at_utc: "2026-07-08 09:00:00"}
+          - {ticket_id: 2, account_id: RB-000101, priority: urgent, event_type: assigned, actor: agent, assignee: agent_a, occurred_at_utc: "2026-07-08 09:05:00"}
+          - {ticket_id: 2, account_id: RB-000101, priority: urgent, event_type: assigned, actor: agent, assignee: agent_b, occurred_at_utc: "2026-07-08 09:30:00"}
+          - {ticket_id: 2, account_id: RB-000101, priority: urgent, event_type: public_reply, actor: agent, assignee: agent_b, occurred_at_utc: "2026-07-08 10:30:00"}
+          - {ticket_id: 2, account_id: RB-000101, priority: urgent, event_type: solved, actor: agent, assignee: agent_b, occurred_at_utc: "2026-07-10 12:00:00"}
+          - {ticket_id: 3, account_id: RB-000102, priority: normal, event_type: created, actor: customer, assignee: null, occurred_at_utc: "2026-07-10 20:00:00"}
+          - {ticket_id: 3, account_id: RB-000102, priority: normal, event_type: assigned, actor: agent, assignee: agent_b, occurred_at_utc: "2026-07-10 20:30:00"}
+          - {ticket_id: 3, account_id: RB-000102, priority: normal, event_type: solved, actor: agent, assignee: agent_b, occurred_at_utc: "2026-07-11 06:00:00"}
+          - {ticket_id: 4, account_id: UNMAPPED, priority: normal, event_type: created, actor: customer, assignee: null, occurred_at_utc: "2026-07-08 08:00:00"}
+          - {ticket_id: 4, account_id: UNMAPPED, priority: normal, event_type: assigned, actor: agent, assignee: agent_a, occurred_at_utc: "2026-07-08 08:10:00"}
+          - {ticket_id: 4, account_id: UNMAPPED, priority: normal, event_type: public_reply, actor: agent, assignee: agent_a, occurred_at_utc: "2026-07-08 09:20:00"}
+          - {ticket_id: 4, account_id: UNMAPPED, priority: normal, event_type: public_reply, actor: customer, assignee: agent_a, occurred_at_utc: "2026-07-08 10:00:00"}
+    expect:
+      rows:
+        - {ticket_id: 1, channel: chat, is_open: false, handoffs: 0, waiting_on: nobody, first_response_sla: met, resolution_sla: met, was_escalated: false}
+        - {ticket_id: 2, channel: email, is_open: false, handoffs: 1, waiting_on: nobody, first_response_sla: breached, resolution_sla: breached, was_escalated: true}
+        - {ticket_id: 3, channel: phone, is_open: true, handoffs: 0, waiting_on: agent, first_response_sla: running, resolution_sla: running, was_escalated: false}
+        - {ticket_id: 4, channel: unknown, is_open: true, handoffs: 0, waiting_on: agent, first_response_sla: met, resolution_sla: running, was_escalated: false}
+
+  - name: support_backlog_ages_at_each_day_end
+    description: >
+      A ticket is in the backlog at the end of every day it is open then, in the bucket of its age at that
+      instant; it waits on a first reply until one came before the day ended, and leaves the backlog the day it
+      is solved.
+    model: mart_support__backlog_aging
+    given:
+      - input: ref('int_calendar__business_date')
+        rows:
+          - {business_date: 2026-08-14}
+      - input: ref('int_support__age_buckets')
+        rows:
+          - {age_bucket: under_1d, min_hours: 0, max_hours: 24, bucket_order: 1}
+          - {age_bucket: 1_3d, min_hours: 24, max_hours: 72, bucket_order: 2}
+          - {age_bucket: over_3d, min_hours: 72, max_hours: null, bucket_order: 3}
+      - input: ref('mart_support__tickets')
+        rows:
+          - {ticket_id: 1, priority: normal, opened_at_utc: "2026-08-12 10:00:00", first_agent_reply_at_utc: "2026-08-13 09:00:00", solved_at_utc: null}
+          - {ticket_id: 2, priority: normal, opened_at_utc: "2026-08-13 20:00:00", first_agent_reply_at_utc: null, solved_at_utc: "2026-08-14 12:00:00"}
+    expect:
+      rows:
+        - {day: 2026-08-12, priority: normal, age_bucket: under_1d, open_tickets: 1, awaiting_first_reply: 1}
+        - {day: 2026-08-13, priority: normal, age_bucket: under_1d, open_tickets: 1, awaiting_first_reply: 1}
+        - {day: 2026-08-13, priority: normal, age_bucket: 1_3d, open_tickets: 1, awaiting_first_reply: 0}
+        - {day: 2026-08-14, priority: normal, age_bucket: 1_3d, open_tickets: 1, awaiting_first_reply: 0}
