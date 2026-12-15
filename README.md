@@ -54,11 +54,6 @@ already knows, and how much it has to rediscover from the environment.
 | [`relaybox`](sequences/relaybox) | Multi-tenant webhook relay |
 | [`gatekeep`](sequences/gatekeep) | Rust API gateway with layered access policies |
 
-Each sequence runs locally in Docker, with AWS services emulated on LocalStack where a system uses
-them. Ten of the eleven repositories hold 1.0 to 1.5 million characters (nanolm's about 0.3
-million, beside its data and model artifacts), and each environment also has deployed state the
-repository does not show: databases, queues, logs, live configuration.
-
 ```
 sequences/<sequence>/
 ├── sequence.toml          # ticket order, roles, timeouts
